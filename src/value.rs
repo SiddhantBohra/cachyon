@@ -767,6 +767,55 @@ mod tests {
     }
 
     #[test]
+    fn large_zset_stays_ordered_through_rescoring_and_shrinking() {
+        let mut z = ZSet::new();
+        let mut model = std::collections::BTreeMap::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..5_000u64 {
+            let member = Bytes::from(format!("m{i}"));
+            let score = (next() % 1_000) as f64;
+            z.insert(member.clone(), score);
+            model.insert(member, score);
+        }
+        // Re-score most members, then remove most of them.
+        for i in 0..5_000u64 {
+            if i % 5 != 0 {
+                let member = Bytes::from(format!("m{i}"));
+                let score = (next() % 1_000) as f64 - 500.0;
+                z.insert(member.clone(), score);
+                model.insert(member, score);
+            }
+        }
+        let check = |z: &ZSet, model: &std::collections::BTreeMap<Bytes, f64>| {
+            let mut sorted: Vec<(f64, Bytes)> =
+                model.iter().map(|(m, &s)| (s, m.clone())).collect();
+            sorted.sort_by(|a, b| compare(a.0, &a.1, b.0, &b.1));
+            let got: Vec<(f64, Bytes)> = z.iter().map(|(m, s)| (s, m.clone())).collect();
+            assert_eq!(got, sorted);
+            for (rank, (_, member)) in sorted.iter().enumerate().step_by(37) {
+                assert_eq!(z.rank(member), Some(rank));
+            }
+        };
+        check(&z, &model);
+        for i in 0..5_000u64 {
+            if i % 50 != 0 {
+                let member = format!("m{i}");
+                assert!(z.remove(member.as_bytes()));
+                model.remove(member.as_bytes());
+            }
+        }
+        check(&z, &model);
+        assert_eq!(z.len(), 100);
+        assert!(z.nodes.capacity() < 1_000);
+    }
+
+    #[test]
     fn zset_negative_zero_ties_with_zero() {
         let mut z = ZSet::new();
         z.insert(b("b"), 0.0);
