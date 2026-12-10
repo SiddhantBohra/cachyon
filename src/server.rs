@@ -94,7 +94,7 @@ pub async fn serve_until(
                     let _slot = slot;
                     let mut socket = socket;
                     match handle(&mut socket, &engine, stop).await {
-                        Ok(()) => close(socket).await,
+                        Ok(how) => close(socket, how).await,
                         Err(error) => {
                             tracing::debug!(%peer, %error, "connection ended with an error");
                         }
@@ -146,31 +146,51 @@ impl Drop for ClientSlot {
 async fn refuse(mut socket: TcpStream) {
     let sent = tokio::time::timeout(LINGER, socket.write_all(MAX_CLIENTS_REPLY)).await;
     if matches!(sent, Ok(Ok(()))) {
-        close(socket).await;
+        close(socket, Close::Linger).await;
     }
 }
 
-/// Longest the max-clients reply may take to send.
+/// Longest a closing connection waits for its peer to stop sending.
 const LINGER: Duration = Duration::from_secs(1);
-/// Most unread input discarded when closing a connection.
+/// Most unread input discarded when closing a connection at once.
 const DISCARD_AT_CLOSE: usize = 1024 * 1024;
+
+/// How a connection that has sent its last reply is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Close {
+    /// The peer was not in the middle of sending: discard any input already
+    /// received and close.
+    Now,
+    /// The peer may still be sending (we stopped it mid-batch, or it quit or
+    /// broke the protocol): wait up to [`LINGER`] for it to finish.
+    Linger,
+}
 
 /// Close a connection without losing the replies still on their way.
 ///
 /// Closing a socket whose input has not all been read makes the kernel send
 /// RST instead of FIN, and the peer may then discard replies it has not read
-/// yet. So send FIN after the replies, and discard the input already received
-/// (without waiting for more) before closing.
-async fn close(mut socket: TcpStream) {
+/// yet. So send FIN after the replies, then discard input: what has already
+/// arrived, and with [`Close::Linger`] whatever arrives until the peer closes
+/// its side or [`LINGER`] has passed.
+async fn close(mut socket: TcpStream, how: Close) {
     if socket.shutdown().await.is_err() {
         return;
     }
     let mut sink = [0u8; 16 * 1024];
-    let mut discarded = 0;
-    while discarded < DISCARD_AT_CLOSE {
-        match socket.try_read(&mut sink) {
-            Ok(n) if n > 0 => discarded += n,
-            _ => break,
+    match how {
+        Close::Now => {
+            let mut discarded = 0;
+            while discarded < DISCARD_AT_CLOSE {
+                match socket.try_read(&mut sink) {
+                    Ok(n) if n > 0 => discarded += n,
+                    _ => break,
+                }
+            }
+        }
+        Close::Linger => {
+            let drain = async { while matches!(socket.read(&mut sink).await, Ok(n) if n > 0) {} };
+            let _ = tokio::time::timeout(LINGER, drain).await;
         }
     }
 }
@@ -191,7 +211,7 @@ async fn handle(
     socket: &mut TcpStream,
     engine: &Engine,
     mut stop: watch::Receiver<bool>,
-) -> io::Result<()> {
+) -> io::Result<Close> {
     socket.set_nodelay(true)?;
     // The parser keeps its place between reads and consumes each argument as
     // soon as it is complete, so `input` only ever holds the unfinished part
@@ -203,10 +223,12 @@ async fn handle(
         // Run every complete command already received, then send the replies
         // together: a pipelined batch costs one write.
         loop {
-            // At shutdown, finish only the command that was running.
-            if *stop.borrow() {
+            // At shutdown, finish only the command that was running. The
+            // flag is only ever set once, so "changed" means "stopping"; this
+            // is a single atomic load.
+            if stop.has_changed().unwrap_or(true) {
                 socket.write_all(&output).await?;
-                return Ok(());
+                return Ok(Close::Linger);
             }
             match parser.parse(&input) {
                 Ok((command, used)) => {
@@ -216,7 +238,7 @@ async fn handle(
                     if name.eq_ignore_ascii_case(b"QUIT") {
                         Resp::ok().encode(&mut output);
                         socket.write_all(&output).await?;
-                        return Ok(());
+                        return Ok(Close::Linger);
                     }
                     engine.execute(&args).encode(&mut output);
                     if output.len() >= FLUSH_AT {
@@ -228,7 +250,7 @@ async fn handle(
                 Err(ParseError::Invalid(reason)) => {
                     Resp::error(format!("ERR Protocol error: {reason}")).encode(&mut output);
                     socket.write_all(&output).await?;
-                    return Ok(());
+                    return Ok(Close::Linger);
                 }
             }
         }
@@ -239,12 +261,12 @@ async fn handle(
         tokio::select! {
             read = socket.read_buf(&mut input) => {
                 if read? == 0 {
-                    return Ok(());
+                    return Ok(Close::Now);
                 }
             }
             // Shutting down while waiting for a client: nothing is running
             // and every reply has been sent.
-            _ = stop.wait_for(|&stopping| stopping) => return Ok(()),
+            _ = stop.wait_for(|&stopping| stopping) => return Ok(Close::Now),
         }
     }
 }

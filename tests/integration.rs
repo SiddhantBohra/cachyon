@@ -425,6 +425,77 @@ mod binary {
         }
     }
 
+    /// A client still pipelining when SIGTERM arrives receives whole replies
+    /// and then a clean end of stream, not a reset.
+    #[test]
+    fn sigterm_while_a_client_keeps_pipelining() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let mut server = Server::start();
+        let mut client = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        let value = vec![b'y'; 64 * 1024];
+        client.write_all(&command(&[b"SET", b"v", &value])).unwrap();
+        let mut ok = [0u8; 5];
+        client.read_exact(&mut ok).unwrap();
+        assert_eq!(&ok, b"+OK\r\n");
+
+        // Keep sending until the server's end of stream has been seen, as a
+        // client would, then close the sending side.
+        let done = Arc::new(AtomicBool::new(false));
+        let mut writer = client.try_clone().unwrap();
+        let writer = std::thread::spawn({
+            let done = Arc::clone(&done);
+            move || {
+                let get = command(&[b"GET", b"v"]);
+                let mut sent = 0usize;
+                while !done.load(Ordering::Acquire) {
+                    if writer.write_all(&get).is_err() {
+                        break;
+                    }
+                    sent += 1;
+                }
+                let _ = writer.shutdown(std::net::Shutdown::Write);
+                sent
+            }
+        });
+
+        let mut expected_reply = format!("${}\r\n", value.len()).into_bytes();
+        expected_reply.extend_from_slice(&value);
+        expected_reply.extend_from_slice(b"\r\n");
+        let mut received = Vec::new();
+        let mut chunk = vec![0u8; 256 * 1024];
+        let mut signalled = false;
+        loop {
+            let n = client
+                .read(&mut chunk)
+                .expect("reset instead of a clean close");
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..n]);
+            if !signalled && received.len() > 10 * expected_reply.len() {
+                server.signal("TERM");
+                signalled = true;
+            }
+        }
+        done.store(true, Ordering::Release);
+        let sent = writer.join().unwrap();
+
+        assert!(signalled, "the server closed before it was signalled");
+        assert!(
+            received.len().is_multiple_of(expected_reply.len()),
+            "a reply was cut short"
+        );
+        let replies = received.len() / expected_reply.len();
+        assert!(replies >= 10 && replies <= sent);
+        assert!(received
+            .chunks(expected_reply.len())
+            .all(|reply| reply == expected_reply));
+        assert_eq!(server.wait().code(), Some(0));
+        server.wait_for_log("larderdb stopped");
+    }
+
     #[test]
     fn idle_server_stops_at_once_on_sigterm() {
         let mut server = Server::start();

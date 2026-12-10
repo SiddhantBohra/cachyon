@@ -64,27 +64,30 @@ fn parse_args() -> Result<Config> {
     Ok(config)
 }
 
-/// Completes when the process is asked to stop: SIGTERM or SIGINT (Ctrl-C).
-async fn shutdown_requested() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut terminate) => {
-                tokio::select! {
-                    _ = terminate.recv() => tracing::info!("received SIGTERM, shutting down"),
-                    _ = tokio::signal::ctrl_c() => tracing::info!("received SIGINT, shutting down"),
-                }
-                return;
-            }
-            Err(error) => tracing::warn!(%error, "cannot handle SIGTERM"),
+/// Registers the SIGTERM and SIGINT handlers at once (so a signal arriving
+/// from now on is never given its default action), and returns a future that
+/// completes when either arrives.
+#[cfg(unix)]
+fn shutdown_signals() -> Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate()).context("cannot handle SIGTERM")?;
+    let mut interrupt = signal(SignalKind::interrupt()).context("cannot handle SIGINT")?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => tracing::info!("received SIGTERM, shutting down"),
+            _ = interrupt.recv() => tracing::info!("received SIGINT, shutting down"),
         }
-    }
-    if let Err(error) = tokio::signal::ctrl_c().await {
-        tracing::warn!(%error, "cannot handle SIGINT");
-        std::future::pending::<()>().await;
-    }
-    tracing::info!("received SIGINT, shutting down");
+    })
+}
+
+#[cfg(not(unix))]
+fn shutdown_signals() -> Result<impl std::future::Future<Output = ()>> {
+    Ok(async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tracing::info!("received Ctrl-C, shutting down");
+    })
 }
 
 #[tokio::main]
@@ -96,6 +99,7 @@ async fn main() -> Result<()> {
         .init();
 
     let config = parse_args()?;
+    let shutdown = shutdown_signals()?;
     let store = match config.shards {
         Some(shards) => Store::new(shards),
         None => Store::with_default_shards(),
@@ -120,7 +124,7 @@ async fn main() -> Result<()> {
     };
     // Returns once a shutdown signal has arrived and every connection has
     // finished (or the grace period has run out). No command runs after this.
-    server::serve_until(listener, Arc::clone(&engine), options, shutdown_requested()).await?;
+    server::serve_until(listener, Arc::clone(&engine), options, shutdown).await?;
     sweeper.abort();
     let _ = sweeper.await;
 
