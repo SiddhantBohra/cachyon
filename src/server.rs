@@ -109,7 +109,10 @@ pub async fn serve_until(
     drop(listener);
     stop_tx.send_replace(true);
     let finish = async { while connections.join_next().await.is_some() {} };
-    if tokio::time::timeout(options.shutdown_grace, finish).await.is_err() {
+    if tokio::time::timeout(options.shutdown_grace, finish)
+        .await
+        .is_err()
+    {
         tracing::warn!(
             connections = connections.len(),
             "closing connections that did not finish in time"
@@ -125,7 +128,9 @@ struct ClientSlot(Arc<AtomicUsize>);
 impl ClientSlot {
     fn claim(clients: &Arc<AtomicUsize>, max: usize) -> Option<ClientSlot> {
         clients
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max).then_some(n + 1)
+            })
             .ok()
             .map(|_| ClientSlot(Arc::clone(clients)))
     }

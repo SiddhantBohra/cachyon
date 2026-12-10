@@ -126,7 +126,10 @@ async fn pipelined_commands_reply_in_order() {
         for i in 0..rounds {
             let reply = read_reply(&mut reader, &mut buffer).await;
             assert_eq!(reply, Some(Resp::Integer(i + 1)));
-            assert_eq!(read_reply(&mut reader, &mut buffer).await, Some(bulk(&value)));
+            assert_eq!(
+                read_reply(&mut reader, &mut buffer).await,
+                Some(bulk(&value))
+            );
             if i % 100 == 0 {
                 let reply = read_reply(&mut reader, &mut buffer).await;
                 assert_eq!(reply, Some(Resp::simple("PONG")));
@@ -136,7 +139,9 @@ async fn pipelined_commands_reply_in_order() {
     tokio::join!(send, receive);
 }
 
-async fn start_server_with(options: server::Options) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
+async fn start_server_with(
+    options: server::Options,
+) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let engine = Arc::new(Engine::new(Store::new(4)));
@@ -145,7 +150,9 @@ async fn start_server_with(options: server::Options) -> (SocketAddr, oneshot::Se
         let _ = stopped.await;
     };
     let server = tokio::spawn(async move {
-        server::serve_until(listener, engine, options, shutdown).await.unwrap();
+        server::serve_until(listener, engine, options, shutdown)
+            .await
+            .unwrap();
     });
     (addr, stop, server)
 }
@@ -402,9 +409,14 @@ mod binary {
             let mut expected_reply = format!("${}\r\n", big.len()).into_bytes();
             expected_reply.extend_from_slice(&big);
             expected_reply.extend_from_slice(b"\r\n");
-            assert!(!received.is_empty() && received.len() % expected_reply.len() == 0,
-                "SIG{signal}: {} bytes received, not a whole number of replies", received.len());
-            assert!(received.chunks(expected_reply.len()).all(|reply| reply == expected_reply));
+            assert!(
+                !received.is_empty() && received.len().is_multiple_of(expected_reply.len()),
+                "SIG{signal}: {} bytes received, not a whole number of replies",
+                received.len()
+            );
+            assert!(received
+                .chunks(expected_reply.len())
+                .all(|reply| reply == expected_reply));
 
             let status = server.wait();
             assert_eq!(status.code(), Some(0), "SIG{signal}: {status}");
@@ -420,13 +432,20 @@ mod binary {
         let started = Instant::now();
         server.signal("TERM");
         assert_eq!(server.wait().code(), Some(0));
-        assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
     fn out_of_range_options_are_rejected() {
         for (args, message) in [
-            (&["--shards", "100000"][..], "--shards must be between 1 and 1024"),
+            (
+                &["--shards", "100000"][..],
+                "--shards must be between 1 and 1024",
+            ),
             (&["--shards", "0"], "--shards must be between 1 and 1024"),
             (&["--maxclients", "0"], "--maxclients must be at least 1"),
         ] {

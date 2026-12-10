@@ -166,7 +166,11 @@ impl LenLine {
     /// 0). Returns the header's value and size once its CRLF has arrived.
     /// Junk is rejected as soon as it is seen, so a header never grows beyond
     /// a couple of dozen bytes.
-    fn advance(&mut self, buf: &[u8], rules: &LenRules) -> Result<Option<(i64, usize)>, ParseError> {
+    fn advance(
+        &mut self,
+        buf: &[u8],
+        rules: &LenRules,
+    ) -> Result<Option<(i64, usize)>, ParseError> {
         loop {
             let at = 1 + self.scanned;
             let Some(&byte) = buf.get(at) else {
@@ -746,7 +750,12 @@ mod tests {
     #[test]
     fn parses_complete_values() {
         for (wire, expected) in samples() {
-            assert_eq!(parse(wire), Ok((expected, wire.len())), "{:?}", wire.escape_ascii().to_string());
+            assert_eq!(
+                parse(wire),
+                Ok((expected, wire.len())),
+                "{:?}",
+                wire.escape_ascii().to_string()
+            );
         }
     }
 
@@ -852,11 +861,20 @@ mod tests {
         });
         assert!(largest < 64 * 1024, "parse allocated {largest} bytes");
         let largest = alloc_probe::largest_allocation_during(|| {
-            assert_eq!(parse_command(b"*2147483647\r\n"), Err(ParseError::Incomplete));
+            assert_eq!(
+                parse_command(b"*2147483647\r\n"),
+                Err(ParseError::Incomplete)
+            );
             let mut parser = CommandParser::new();
-            assert_eq!(parser.parse(b"*2147483647\r\n$1\r\na\r\n").unwrap(), (None, 20));
+            assert_eq!(
+                parser.parse(b"*2147483647\r\n$1\r\na\r\n").unwrap(),
+                (None, 20)
+            );
         });
-        assert!(largest < 64 * 1024, "parse_command allocated {largest} bytes");
+        assert!(
+            largest < 64 * 1024,
+            "parse_command allocated {largest} bytes"
+        );
     }
 
     #[test]
@@ -876,7 +894,11 @@ mod tests {
         assert_eq!(used, longest.len());
         // Every prefix of it, the CR included, is merely incomplete.
         for cut in [MAX_LINE_LEN, MAX_LINE_LEN + 1, MAX_LINE_LEN + 2] {
-            assert_eq!(parse(&longest[..cut]), Err(ParseError::Incomplete), "cut at {cut}");
+            assert_eq!(
+                parse(&longest[..cut]),
+                Err(ParseError::Incomplete),
+                "cut at {cut}"
+            );
         }
         // One byte more is invalid, terminated or not.
         let mut too_long = vec![b'+'];
@@ -893,9 +915,15 @@ mod tests {
         longest.push(b'\n');
         assert_eq!(parse_command(&longest).unwrap().1, MAX_INLINE_LEN + 1);
         let mut too_long = vec![b'a'; MAX_INLINE_LEN + 1];
-        assert!(matches!(parse_command(&too_long), Err(ParseError::Invalid(_))));
+        assert!(matches!(
+            parse_command(&too_long),
+            Err(ParseError::Invalid(_))
+        ));
         too_long.push(b'\n');
-        assert!(matches!(parse_command(&too_long), Err(ParseError::Invalid(_))));
+        assert!(matches!(
+            parse_command(&too_long),
+            Err(ParseError::Invalid(_))
+        ));
     }
 
     /// Commands, valid and invalid, used by the incremental-parser tests.
@@ -980,7 +1008,10 @@ mod tests {
         let mut parser = CommandParser::new();
         // The header and the first argument are consumed; the partial second
         // argument is left in the caller's buffer.
-        assert_eq!(parser.parse(b"*2\r\n$4\r\nECHO\r\n$5\r\nhel").unwrap(), (None, 18));
+        assert_eq!(
+            parser.parse(b"*2\r\n$4\r\nECHO\r\n$5\r\nhel").unwrap(),
+            (None, 18)
+        );
         assert_eq!(parser.parse(b"hel").unwrap(), (None, 0));
         assert_eq!(
             parser.parse(b"hello\r\n*1").unwrap(),
@@ -1015,7 +1046,10 @@ mod tests {
                 wire.escape_ascii()
             );
         }
-        assert_eq!(parse_command(b"*2147483647\r\n"), Err(ParseError::Incomplete));
+        assert_eq!(
+            parse_command(b"*2147483647\r\n"),
+            Err(ParseError::Incomplete)
+        );
         assert_eq!(parse_command(b"*-2\r\nPING"), Ok((vec![], 5)));
         assert_eq!(parse_command(b"*-10\r\n"), Ok((vec![], 6)));
     }
@@ -1039,7 +1073,10 @@ mod tests {
             (b"ECHO \"\\xZZ\"", &[b"ECHO", b"xZZ"]),
             (b"ECHO \"\\x4\"", &[b"ECHO", b"x4"]),
             (b"ECHO \"\\X41\"", &[b"ECHO", b"X41"]),
-            (b"ECHO \"\\q\\b\\a\\r\\t\\\\\\\"\"", &[b"ECHO", b"q\x08\x07\r\t\\\""]),
+            (
+                b"ECHO \"\\q\\b\\a\\r\\t\\\\\\\"\"",
+                &[b"ECHO", b"q\x08\x07\r\t\\\""],
+            ),
             (b"ECHO a\x00b c", &[b"ECHO", b"a"]),
             (b"ECHO \"a\x00b\"", &[]),
             (b"", &[]),
@@ -1050,10 +1087,20 @@ mod tests {
             match split_inline(line) {
                 Ok(args) => assert_eq!(args, expected, "{}", line.escape_ascii()),
                 // A NUL inside quotes leaves them unterminated.
-                Err(e) => assert!(expected.is_empty() && line.contains(&0), "{}: {e}", line.escape_ascii()),
+                Err(e) => assert!(
+                    expected.is_empty() && line.contains(&0),
+                    "{}: {e}",
+                    line.escape_ascii()
+                ),
             }
         }
-        for bad in [&b"ECHO \"a b"[..], b"ECHO \"a\"b", b"ECHO 'a'b", b"ECHO \"a\\\"", b"ECHO 'a"] {
+        for bad in [
+            &b"ECHO \"a b"[..],
+            b"ECHO \"a\"b",
+            b"ECHO 'a'b",
+            b"ECHO \"a\\\"",
+            b"ECHO 'a",
+        ] {
             assert!(split_inline(bad).is_err(), "{}", bad.escape_ascii());
         }
     }
