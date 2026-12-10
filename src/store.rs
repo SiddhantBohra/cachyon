@@ -85,6 +85,36 @@ impl Shard {
         self.map.insert(key, Entry { value, expires_at });
     }
 
+    /// The value under `key`, created with `make` if the key is missing. An
+    /// existing value keeps its expiry; a new one has none.
+    pub fn get_or_insert_with(
+        &mut self,
+        key: &Bytes,
+        now: u64,
+        make: impl FnOnce() -> Value,
+    ) -> &mut Value {
+        self.purge_if_expired(key, now);
+        let entry = self.map.entry(key.clone()).or_insert_with(|| Entry {
+            value: make(),
+            expires_at: None,
+        });
+        &mut entry.value
+    }
+
+    /// Delete `key` if it holds a collection with no elements left. Call this
+    /// after removing elements, because an empty collection must not exist.
+    /// Returns true if the key was deleted.
+    pub fn remove_if_empty(&mut self, key: &[u8]) -> bool {
+        let empty = self
+            .map
+            .get(key)
+            .is_some_and(|entry| entry.value.is_empty_collection());
+        if empty {
+            self.take(key);
+        }
+        empty
+    }
+
     /// Remove a live key and return its value.
     pub fn remove(&mut self, key: &[u8], now: u64) -> Option<Value> {
         self.purge_if_expired(key, now);
@@ -326,6 +356,38 @@ mod tests {
         assert!(shard.set_expiry(b"a", None, 79));
         assert!(shard.expiries.is_empty());
         assert!(shard.contains(b"a", 10_000));
+    }
+
+    #[test]
+    fn get_or_insert_and_remove_if_empty() {
+        use std::collections::VecDeque;
+        let store = Store::new(1);
+        let mut shard = store.lock(b"l");
+        let list = || Value::List(VecDeque::new());
+        if let Value::List(items) = shard.get_or_insert_with(&k("l"), 0, list) {
+            items.push_back(k("x"));
+        }
+        assert!(!shard.remove_if_empty(b"l"));
+        shard.set_expiry(b"l", Some(100), 0);
+        // An existing value is returned as it is, with its expiry.
+        assert!(matches!(
+            shard.get_or_insert_with(&k("l"), 50, list),
+            Value::List(items) if items.len() == 1
+        ));
+        assert_eq!(shard.expiry(b"l", 50), Some(Some(100)));
+        // Once expired, the key is recreated empty with no expiry.
+        assert!(matches!(
+            shard.get_or_insert_with(&k("l"), 100, list),
+            Value::List(items) if items.is_empty()
+        ));
+        assert_eq!(shard.expiry(b"l", 100), Some(None));
+        assert!(shard.remove_if_empty(b"l"));
+        assert!(!shard.remove_if_empty(b"l"));
+        assert!(shard.is_empty());
+        assert!(shard.expiries.is_empty());
+
+        shard.set(k("s"), s("text"), None);
+        assert!(!shard.remove_if_empty(b"s"));
     }
 
     #[test]

@@ -103,13 +103,25 @@ pub fn into_command(value: Resp) -> Result<Vec<Bytes>, ParseError> {
 }
 
 fn parse_inline(buf: &[u8]) -> Result<(Vec<Bytes>, usize), ParseError> {
-    let (line, used) = read_line(buf, 0)?;
+    // Like Redis, accept a bare LF as well as CRLF here, so that
+    // `echo PING | nc host port` works.
+    let Some(end) = buf.iter().position(|&b| b == b'\n') else {
+        if buf.len() > MAX_LINE_LEN {
+            return invalid("too big inline request");
+        }
+        return Err(ParseError::Incomplete);
+    };
+    if end > MAX_LINE_LEN + 1 {
+        return invalid("too big inline request");
+    }
+    let line = &buf[..end];
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
     let args = line
         .split(|b| b.is_ascii_whitespace())
         .filter(|part| !part.is_empty())
         .map(Bytes::copy_from_slice)
         .collect();
-    Ok((args, used))
+    Ok((args, end + 1))
 }
 
 /// Read one CRLF-terminated line starting at `pos`. Returns the line without
@@ -477,7 +489,9 @@ mod tests {
         assert_eq!(args, vec![b(b"SET"), b(b"k"), b(b"v")]);
         assert_eq!(used, 12);
         assert_eq!(parse_command(b"\r\n"), Ok((vec![], 2)));
+        assert_eq!(parse_command(b"PING\n"), Ok((vec![b(b"PING")], 5)));
         assert_eq!(parse_command(b"PIN"), Err(ParseError::Incomplete));
+        assert_eq!(parse_command(b"PING\r"), Err(ParseError::Incomplete));
         assert_eq!(parse_command(b""), Err(ParseError::Incomplete));
     }
 

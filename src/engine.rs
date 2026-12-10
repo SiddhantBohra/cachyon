@@ -1,5 +1,6 @@
 //! Command dispatch and execution.
 
+use crate::commands;
 use crate::resp::Resp;
 use crate::store::{now_ms, Store};
 use crate::value::Value;
@@ -7,11 +8,11 @@ use bytes::Bytes;
 
 /// A command either produces a reply or fails with an error reply; using
 /// `Result` lets handlers bail out with `?`.
-type Reply = Result<Resp, Resp>;
+pub(crate) type Reply = Result<Resp, Resp>;
 
-const WRONG_TYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
-const NOT_INTEGER: &str = "ERR value is not an integer or out of range";
-const SYNTAX: &str = "ERR syntax error";
+pub(crate) const WRONG_TYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+pub(crate) const NOT_INTEGER: &str = "ERR value is not an integer or out of range";
+pub(crate) const SYNTAX: &str = "ERR syntax error";
 
 /// Executes commands against a [`Store`].
 pub struct Engine {
@@ -63,7 +64,8 @@ impl Engine {
             b"PTTL" => self.ttl("pttl", rest, 1, now),
             b"PERSIST" => self.persist(rest, now),
             b"DBSIZE" => self.dbsize(rest),
-            _ => Err(unknown_command(name, rest)),
+            other => commands::dispatch(&self.store, other, rest, now)
+                .unwrap_or_else(|| Err(unknown_command(name, rest))),
         };
         reply.unwrap_or_else(|error| error)
     }
@@ -255,7 +257,7 @@ impl Engine {
 
 /// The absolute time `amount * scale` milliseconds after `now`, or `None` on
 /// overflow.
-fn deadline(amount: i64, scale: i64, now: u64) -> Option<u64> {
+pub(crate) fn deadline(amount: i64, scale: i64, now: u64) -> Option<u64> {
     let millis = amount.checked_mul(scale)?;
     let at = i64::try_from(now).ok()?.checked_add(millis)?;
     u64::try_from(at).ok()
@@ -263,7 +265,7 @@ fn deadline(amount: i64, scale: i64, now: u64) -> Option<u64> {
 
 /// Parse a decimal integer the way Redis does: an optional minus sign and
 /// digits, with no whitespace, plus sign or leading zeros.
-fn parse_i64(text: &[u8]) -> Option<i64> {
+pub(crate) fn parse_i64(text: &[u8]) -> Option<i64> {
     let digits = text.strip_prefix(b"-").unwrap_or(text);
     let canonical = match digits {
         [] => false,
@@ -277,11 +279,11 @@ fn parse_i64(text: &[u8]) -> Option<i64> {
     std::str::from_utf8(text).ok()?.parse().ok()
 }
 
-fn wrong_arity(name: &str) -> Resp {
+pub(crate) fn wrong_arity(name: &str) -> Resp {
     Resp::error(format!("ERR wrong number of arguments for '{name}' command"))
 }
 
-fn invalid_expire(name: &str) -> Resp {
+pub(crate) fn invalid_expire(name: &str) -> Resp {
     Resp::error(format!("ERR invalid expire time in '{name}' command"))
 }
 
