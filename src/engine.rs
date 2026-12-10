@@ -85,7 +85,21 @@ impl Engine {
         }
     }
 
-    /// `SET key value [NX|XX] [GET] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]`
+    /// `SET key value [NX|XX|IFEQ value|IFNE value|IFDEQ digest|IFDNE digest]
+    /// [GET] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]`
+    ///
+    /// The conditions (Redis 8.4) compare the current value, or its
+    /// [`DIGEST`](commands::keyspace::digest), with the argument. On a missing
+    /// key IFEQ and IFDEQ do not set and IFNE and IFDNE do; on a key of
+    /// another type they fail with WRONGTYPE. A digest is only checked to be
+    /// 16 bytes long (and only when the key holds a string); it is compared
+    /// case-insensitively, so one that is not hexadecimal simply never
+    /// matches.
+    ///
+    /// One deliberate difference: when a bad digest meets GET on an existing
+    /// string, Redis 8.12.2 sends two replies (the old value, then the digest
+    /// error) and so desynchronises the connection; LarderDB sends only the
+    /// error.
     fn set(&self, args: &[Bytes], now: u64) -> Reply {
         let [key, value, options @ ..] = args else {
             return Err(wrong_arity("set"));
@@ -99,17 +113,20 @@ impl Engine {
         }
         let (mut nx, mut xx, mut get, mut keep_ttl) = (false, false, false, false);
         let mut expire: Option<(Expire, &Bytes)> = None;
-        // As in Redis, an option may be repeated (the last expiry wins) but
-        // conflicting options are a syntax error, and every option is checked
-        // before any expiry value is.
+        let mut condition: Option<(Condition, &Bytes)> = None;
+        // As in Redis, an option may be repeated (the last expiry or
+        // comparison value wins) but conflicting options are a syntax error,
+        // and every option is checked before any expiry value is. Option
+        // names are read as C strings: Redis ignores anything after a NUL.
         let mut options = options.iter();
         while let Some(option) = options.next() {
-            let kind = match option.to_ascii_uppercase().as_slice() {
-                b"NX" if !xx => {
+            let exclusive = nx || xx || condition.is_some();
+            let kind = match c_str(option).to_ascii_uppercase().as_slice() {
+                b"NX" if !xx && condition.is_none() => {
                     nx = true;
                     continue;
                 }
-                b"XX" if !nx => {
+                b"XX" if !nx && condition.is_none() => {
                     xx = true;
                     continue;
                 }
@@ -120,6 +137,22 @@ impl Engine {
                 b"KEEPTTL" if expire.is_none() => {
                     keep_ttl = true;
                     continue;
+                }
+                name @ (b"IFEQ" | b"IFNE" | b"IFDEQ" | b"IFDNE") => {
+                    let kind = match name {
+                        b"IFEQ" => Condition::Equal,
+                        b"IFNE" => Condition::NotEqual,
+                        b"IFDEQ" => Condition::DigestEqual,
+                        _ => Condition::DigestNotEqual,
+                    };
+                    let same_kind = condition.is_some_and(|(old, _)| old == kind);
+                    match options.next() {
+                        Some(operand) if same_kind || !exclusive => {
+                            condition = Some((kind, operand));
+                            continue;
+                        }
+                        _ => return Err(Resp::error(SYNTAX)),
+                    }
                 }
                 b"EX" => Expire::Ex,
                 b"PX" => Expire::Px,
@@ -146,15 +179,33 @@ impl Engine {
         }
 
         let mut shard = self.store.lock(key);
-        let old = match shard.get(key, now) {
-            Some(Value::String(old)) if get => Some(Resp::Bulk(old.clone())),
-            Some(_) if get => return Err(Resp::error(WRONG_TYPE)),
+        let current = match shard.get(key, now) {
+            Some(Value::String(current)) => Some(current.clone()),
+            Some(_) if get || condition.is_some() => return Err(Resp::error(WRONG_TYPE)),
             _ => None,
+        };
+        let old = current.clone().filter(|_| get).map(Resp::Bulk);
+        let allowed = match (condition, &current) {
+            (None, _) => true,
+            (Some((kind, _)), None) => matches!(kind, Condition::NotEqual | Condition::DigestNotEqual),
+            (Some((kind, operand)), Some(current)) => match kind {
+                Condition::Equal => current == operand,
+                Condition::NotEqual => current != operand,
+                Condition::DigestEqual | Condition::DigestNotEqual => {
+                    if operand.len() != commands::keyspace::DIGEST_LEN {
+                        return Err(Resp::error(
+                            "ERR must be exactly 16 hexadecimal characters",
+                        ));
+                    }
+                    let same = commands::keyspace::digest(current).eq_ignore_ascii_case(operand);
+                    same == (kind == Condition::DigestEqual)
+                }
+            },
         };
         let existing = shard.expiry(key, now);
         // What a SET that did not happen, or a SET ... GET, replies with.
         let unset_reply = old.clone().unwrap_or(Resp::Null);
-        if (xx && existing.is_none()) || (nx && existing.is_some()) {
+        if !allowed || (xx && existing.is_none()) || (nx && existing.is_some()) {
             return Ok(unset_reply);
         }
         if keep_ttl {
@@ -259,14 +310,14 @@ impl Engine {
         };
         let (mut nx, mut xx, mut gt, mut lt) = (false, false, false, false);
         for option in options {
-            match option.to_ascii_uppercase().as_slice() {
+            match c_str(option).to_ascii_uppercase().as_slice() {
                 b"NX" => nx = true,
                 b"XX" => xx = true,
                 b"GT" => gt = true,
                 b"LT" => lt = true,
                 _ => {
                     let mut message = b"ERR Unsupported option ".to_vec();
-                    message.extend_from_slice(option);
+                    message.extend_from_slice(c_str(option));
                     return Err(error_from_bytes(&message));
                 }
             }
@@ -383,14 +434,39 @@ pub(crate) fn invalid_expire(name: &str) -> Resp {
     Resp::error(format!("ERR invalid expire time in '{name}' command"))
 }
 
-/// An error reply from raw bytes, which need not be UTF-8. CR and LF are
-/// replaced with spaces so the reply stays one line.
-fn error_from_bytes(message: &[u8]) -> Resp {
-    let clean: Vec<u8> = message
+/// An error reply from raw bytes, which need not be UTF-8, cleaned up as
+/// Redis's `addReplyErrorFormat` does: CR and LF at the end are dropped and
+/// any others become spaces, so the reply stays one line. Client-supplied
+/// pieces should be cut with [`c_str`] first, since Redis formats them with
+/// `%s`.
+pub(crate) fn error_from_bytes(message: &[u8]) -> Resp {
+    let is_newline = |b: &u8| *b == b'\r' || *b == b'\n';
+    let end = message.iter().rposition(|b| !is_newline(b)).map_or(0, |i| i + 1);
+    let clean: Vec<u8> = message[..end]
         .iter()
-        .map(|&b| if b == b'\r' || b == b'\n' { b' ' } else { b })
+        .map(|&b| if is_newline(&b) { b' ' } else { b })
         .collect();
     Resp::Error(Bytes::from(clean))
+}
+
+/// The bytes before the first NUL: how Redis sees an argument it reads as a C
+/// string (option names, and text it echoes in errors with `%s`).
+pub(crate) fn c_str(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+/// SET's comparison conditions.
+#[derive(PartialEq, Clone, Copy)]
+enum Condition {
+    /// `IFEQ value`
+    Equal,
+    /// `IFNE value`
+    NotEqual,
+    /// `IFDEQ digest`
+    DigestEqual,
+    /// `IFDNE digest`
+    DigestNotEqual,
 }
 
 /// Redis's "unknown command" error, reproduced byte for byte because clients
@@ -398,12 +474,12 @@ fn error_from_bytes(message: &[u8]) -> Resp {
 /// until the list reaches 128 bytes, and each is cut at its first NUL.
 fn unknown_command(name: &[u8], args: &[Bytes]) -> Resp {
     const LIMIT: usize = 128;
-    fn c_str(bytes: &[u8], limit: usize) -> &[u8] {
-        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        &bytes[..end.min(limit)]
+    fn c_str_max(bytes: &[u8], limit: usize) -> &[u8] {
+        let bytes = c_str(bytes);
+        &bytes[..bytes.len().min(limit)]
     }
     let mut message = b"ERR unknown command '".to_vec();
-    message.extend_from_slice(c_str(name, LIMIT));
+    message.extend_from_slice(c_str_max(name, LIMIT));
     message.push(b'\'');
     if !args.is_empty() {
         message.extend_from_slice(b", with args beginning with: ");
@@ -414,7 +490,7 @@ fn unknown_command(name: &[u8], args: &[Bytes]) -> Resp {
             }
             let room = LIMIT - listed.len();
             listed.push(b'\'');
-            listed.extend_from_slice(c_str(arg, room));
+            listed.extend_from_slice(c_str_max(arg, room));
             listed.extend_from_slice(b"' ");
         }
         message.extend_from_slice(&listed);
