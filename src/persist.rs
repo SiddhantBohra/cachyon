@@ -70,7 +70,8 @@
 //!    (all shard locks), and capture or pin the state to dump before releasing
 //!    it. This module cannot check that.
 //! 2. **Write** the records to `snapshot.resp.tmp` with a header naming
-//!    generation `G+1` and a footer holding the record count, then fsync it.
+//!    generation `G+1` and a footer holding the record count (data records
+//!    that would look like the footer are escaped), then fsync it.
 //! 3. **Publish**: rename it over `snapshot.resp`, fsync the directory.
 //! 4. **Discard**: delete every `wal-g` with `g <= G`.
 //!
@@ -132,6 +133,9 @@ const SNAPSHOT_FILE: &str = "snapshot.resp";
 const LOCK_FILE: &str = "LOCK";
 const SNAPSHOT_MAGIC: &[u8] = b"LARDERDB-SNAPSHOT";
 const SNAPSHOT_END: &[u8] = b"LARDERDB-SNAPSHOT-END";
+/// Prefixed to a data record whose first element is [`SNAPSHOT_END`] or this
+/// marker, so that no data record can ever be read as the footer.
+const SNAPSHOT_ESCAPE: &[u8] = b"LARDERDB-SNAPSHOT-ESCAPED";
 const SNAPSHOT_VERSION: &[u8] = b"1";
 
 // ---------------------------------------------------------------------------
@@ -219,14 +223,92 @@ fn parent_dir(path: &Path) -> &Path {
 fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        File::open(dir)?.sync_all()
+        File::open(dir)?.sync_all()?;
     }
     #[cfg(not(unix))]
     {
         // Directories cannot be opened for syncing here; the rename itself is
         // the best that can be done.
         let _ = dir;
-        Ok(())
+    }
+    #[cfg(test)]
+    trace::record(trace::Event::SyncDir(dir.to_path_buf()));
+    Ok(())
+}
+
+/// Fsync a file other than the log (the log's sink fsyncs itself). `path`
+/// names it for the test trace only.
+fn sync_file(file: &File, path: &Path) -> io::Result<()> {
+    file.sync_all()?;
+    #[cfg(test)]
+    trace::record(trace::Event::SyncFile(path.to_path_buf()));
+    #[cfg(not(test))]
+    let _ = path;
+    Ok(())
+}
+
+/// Create `dir` and any missing ancestors, and make each creation durable by
+/// fsyncing the directory that received the new entry.
+fn create_dir_durable(dir: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut current = dir;
+    loop {
+        match fs::metadata(current) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(current);
+                match current.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => current = parent,
+                    _ => break,
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    fs::create_dir_all(dir)?;
+    // Outermost first, so each entry is durable before anything below it.
+    for created in missing.iter().rev() {
+        sync_dir(parent_dir(created))?;
+    }
+    Ok(())
+}
+
+/// Test-only record of the durability-relevant steps taken outside the log
+/// sink, so tests can check that none is skipped or reordered.
+#[cfg(test)]
+mod trace {
+    use parking_lot::Mutex;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) enum Event {
+        SyncFile(PathBuf),
+        SyncDir(PathBuf),
+        Rename(PathBuf),
+    }
+
+    impl Event {
+        fn path(&self) -> &Path {
+            match self {
+                Event::SyncFile(p) | Event::SyncDir(p) | Event::Rename(p) => p,
+            }
+        }
+    }
+
+    static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(event: Event) {
+        EVENTS.lock().push(event);
+    }
+
+    /// Take the events whose path is inside `root` (tests run in parallel and
+    /// each uses its own directory).
+    pub(super) fn take(root: &Path) -> Vec<Event> {
+        let mut events = EVENTS.lock();
+        let (mine, others): (Vec<_>, Vec<_>) =
+            events.drain(..).partition(|e| e.path().starts_with(root));
+        *events = others;
+        mine
     }
 }
 
@@ -628,7 +710,7 @@ impl Writer {
         };
         while let Some((mut batch, force_sync)) = self.next_batch() {
             if let Err(e) = self.process(&mut batch, force_sync) {
-                self.shared.state.lock().failed = Some(Failure::of(&e));
+                self.fail(&e);
                 tracing::error!("write-ahead log stopped: {e}");
                 // `guard` wakes everyone; `batch` (and any rotation requests
                 // left in it) is dropped only after the failure is recorded.
@@ -684,6 +766,11 @@ impl Writer {
                     // The old file must be complete on disk before the new one
                     // can be seen to exist: startup relies on that.
                     if let Err(e) = self.sync_now() {
+                        // Poison the log before the caller can hear about
+                        // it: once `rotate` has returned this error, no
+                        // `submit` may be accepted (under `EverySec` its
+                        // `Ok` would be a lie, as the record is discarded).
+                        self.fail(&e);
                         let _ = reply.send(Err(Failure::of(&e).to_error()));
                         return Err(e);
                     }
@@ -703,6 +790,15 @@ impl Writer {
             self.sync_now()?;
         }
         Ok(())
+    }
+
+    /// Poison the log (keeping the first failure) and wake every waiter.
+    fn fail(&self, err: &io::Error) {
+        let mut st = self.shared.state.lock();
+        if st.failed.is_none() {
+            st.failed = Some(Failure::of(err));
+        }
+        self.shared.done.notify_all();
     }
 
     fn sync_now(&mut self) -> io::Result<()> {
@@ -827,7 +923,8 @@ where
 /// Cut `path` down to `len` bytes and fsync it. Used to drop the torn tail
 /// that [`replay`] reported. Refuses to make the file longer.
 pub fn truncate_to(path: impl AsRef<Path>, len: u64) -> io::Result<()> {
-    let file = OpenOptions::new().write(true).open(path.as_ref())?;
+    let path = path.as_ref();
+    let file = OpenOptions::new().write(true).open(path)?;
     let current = file.metadata()?.len();
     if len > current {
         return Err(io::Error::new(
@@ -838,7 +935,7 @@ pub fn truncate_to(path: impl AsRef<Path>, len: u64) -> io::Result<()> {
     if len < current {
         file.set_len(len)?;
     }
-    file.sync_all()
+    sync_file(&file, path)
 }
 
 // ---------------------------------------------------------------------------
@@ -862,8 +959,13 @@ fn snapshot_tmp_path(path: &Path) -> PathBuf {
 /// most one writer per path may exist at a time ([`DataDir`] enforces this).
 ///
 /// The file holds a header record, the caller's records, and a footer record;
-/// [`load_snapshot`] checks and strips the two. (Plain [`replay`] reads the
-/// file too, and yields them like any other record.)
+/// [`load_snapshot`] checks and strips the two. A caller's record whose first
+/// element is the footer's marker (`LARDERDB-SNAPSHOT-END`) or the escape
+/// marker (`LARDERDB-SNAPSHOT-ESCAPED`) is stored with the escape marker
+/// prepended, so no record can pass for the footer; `load_snapshot` removes
+/// it again. (Plain [`replay`] reads the file too, and yields header, footer
+/// and escaped records as they are stored.) Such a record therefore cannot
+/// have the maximum number of elements.
 pub struct SnapshotWriter {
     out: Option<BufWriter<File>>,
     tmp: PathBuf,
@@ -906,7 +1008,15 @@ impl SnapshotWriter {
 
     /// Add one record.
     pub fn write(&mut self, record: &[Bytes]) -> io::Result<()> {
-        self.put(record)?;
+        match record.first() {
+            Some(first) if is_reserved(first) => {
+                let mut escaped = Vec::with_capacity(record.len() + 1);
+                escaped.push(Bytes::from_static(SNAPSHOT_ESCAPE));
+                escaped.extend_from_slice(record);
+                self.put(&escaped)?;
+            }
+            _ => self.put(record)?,
+        }
         self.records += 1;
         Ok(())
     }
@@ -928,9 +1038,11 @@ impl SnapshotWriter {
         let out = self.out.take().ok_or_else(closed_error)?;
         let result = (|| {
             let file = out.into_inner().map_err(|e| e.into_error())?;
-            file.sync_all()?;
+            sync_file(&file, &self.tmp)?;
             drop(file);
             fs::rename(&self.tmp, &self.path)?;
+            #[cfg(test)]
+            trace::record(trace::Event::Rename(self.path.clone()));
             sync_dir(parent_dir(&self.path))
         })();
         if result.is_err() {
@@ -961,9 +1073,9 @@ pub struct SnapshotInfo {
 /// Returns `None` if there is no snapshot.
 ///
 /// A snapshot is published whole or not at all, so a missing header, a missing
-/// or mismatched footer, or a torn tail is corruption, not a crash artefact.
-/// That is only known at the end of the file: on error, discard whatever
-/// `apply` built.
+/// or mismatched footer, anything after the footer, or a torn tail is
+/// corruption, not a crash artefact. That is only known at the end of the
+/// file: on error, discard whatever `apply` built.
 pub fn load_snapshot<F>(path: impl AsRef<Path>, mut apply: F) -> io::Result<Option<SnapshotInfo>>
 where
     F: FnMut(Vec<Bytes>) -> io::Result<()>,
@@ -976,22 +1088,40 @@ where
     }
 
     let mut generation: Option<u64> = None;
-    // The footer is recognised by being last, so every record is held back
-    // until the one after it arrives.
-    let mut held: Option<Vec<Bytes>> = None;
+    // The footer is recognised by its marker, which no data record carries
+    // unescaped (see `SnapshotWriter`), not by its position.
+    let mut footer: Option<u64> = None;
     let mut applied = 0u64;
-    let report = replay(path, |record| {
+    let mut offset = 0u64;
+    let report = replay(path, |mut record| {
+        let at = offset;
+        offset += encoded_len(&record);
         if generation.is_none() {
             generation = Some(
                 parse_header(&record)
-                    .ok_or_else(|| corrupt(path, 0, "missing or unsupported snapshot header"))?,
+                    .ok_or_else(|| corrupt(path, at, "missing or unsupported snapshot header"))?,
             );
             return Ok(());
         }
-        if let Some(previous) = held.replace(record) {
-            apply(previous)?;
-            applied += 1;
+        if footer.is_some() {
+            return Err(corrupt(path, at, "record after the snapshot footer"));
         }
+        let first = record[0].as_ref();
+        if first == SNAPSHOT_END {
+            footer = Some(
+                parse_footer(&record).ok_or_else(|| corrupt(path, at, "malformed snapshot footer"))?,
+            );
+            return Ok(());
+        }
+        if first == SNAPSHOT_ESCAPE {
+            // Canonical form only: escaped exactly when the writer escapes.
+            if record.len() < 2 || !is_reserved(&record[1]) {
+                return Err(corrupt(path, at, "malformed escaped record"));
+            }
+            record.remove(0);
+        }
+        apply(record)?;
+        applied += 1;
         Ok(())
     })?;
 
@@ -1001,7 +1131,6 @@ where
     let Some(wal_generation) = generation else {
         return Err(corrupt(path, 0, "missing snapshot header"));
     };
-    let footer = held.as_deref().and_then(parse_footer);
     if footer != Some(applied) {
         return Err(corrupt(
             path,
@@ -1015,7 +1144,31 @@ where
     }))
 }
 
+/// A data record with this first element is stored escaped.
+fn is_reserved(first: &[u8]) -> bool {
+    first == SNAPSHOT_END || first == SNAPSHOT_ESCAPE
+}
+
+/// Bytes `record` occupies in a file (as a RESP array of bulk strings).
+fn encoded_len(record: &[Bytes]) -> u64 {
+    let digits = |n: usize| n.to_string().len() as u64;
+    let header = 1 + digits(record.len()) + 2;
+    let parts: u64 = record
+        .iter()
+        .map(|part| 1 + digits(part.len()) + 2 + part.len() as u64 + 2)
+        .sum();
+    header + parts
+}
+
+/// A number in the one form the writer produces: decimal digits, no sign, no
+/// leading zero (except `0` itself), within `u64`.
 fn parse_decimal(bytes: &[u8]) -> Option<u64> {
+    let canonical = !bytes.is_empty()
+        && bytes.iter().all(u8::is_ascii_digit)
+        && (bytes[0] != b'0' || bytes.len() == 1);
+    if !canonical {
+        return None;
+    }
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
@@ -1105,8 +1258,28 @@ struct DirInner {
     dir: PathBuf,
     wal: Wal,
     state: Mutex<DirState>,
-    /// Held for its advisory lock.
-    _lock: File,
+    /// Held for its advisory lock. Last, so the log is closed before the lock
+    /// is released.
+    _lock: DirLock,
+}
+
+/// The data directory's lock file, locked; dropping it unlocks explicitly.
+///
+/// Closing the descriptor is not enough. The lock belongs to the open file
+/// description, and a process being spawned by any thread holds a copy of
+/// every descriptor of its parent (close-on-exec ones included: `std` opens
+/// all files with `O_CLOEXEC`) until its `exec` completes. If that copy is the
+/// last one, the lock outlives the close and an immediate re-open reports the
+/// directory busy. Unlocking acts on the description itself, so the lock is
+/// free as soon as the handle is dropped whatever children hold.
+struct DirLock(File);
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.unlock() {
+            tracing::warn!("unlocking the data directory: {e}");
+        }
+    }
 }
 
 /// A directory holding one snapshot and the log generations that follow it.
@@ -1135,14 +1308,14 @@ impl DataDir {
         F: FnMut(Source, Vec<Bytes>) -> io::Result<()>,
     {
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
+        create_dir_durable(&dir)?;
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .open(dir.join(LOCK_FILE))?;
-        match lock.try_lock() {
-            Ok(()) => {}
+        let lock = match lock.try_lock() {
+            Ok(()) => DirLock(lock),
             Err(TryLockError::WouldBlock) => {
                 return Err(io::Error::new(
                     io::ErrorKind::ResourceBusy,
@@ -1150,7 +1323,7 @@ impl DataDir {
                 ))
             }
             Err(TryLockError::Error(e)) => return Err(e),
-        }
+        };
 
         let snapshot = snapshot_path(&dir);
         match fs::remove_file(snapshot_tmp_path(&snapshot)) {
@@ -1253,8 +1426,12 @@ impl DataDir {
                 "a snapshot is already in progress",
             ));
         }
-        st.last_generation += 1;
-        let generation = st.last_generation;
+        // Refuse rather than wrap: a wrapped generation would sort before the
+        // ones it follows and make recovery apply records twice.
+        let generation = st.last_generation.checked_add(1).ok_or_else(|| {
+            io::Error::other("the log generation counter is exhausted; no further snapshot is possible")
+        })?;
+        st.last_generation = generation;
         self.inner.wal.rotate(wal_path(&self.inner.dir, generation))?;
         let writer = SnapshotWriter::create(snapshot_path(&self.inner.dir), generation)?;
         st.snapshotting = true;
