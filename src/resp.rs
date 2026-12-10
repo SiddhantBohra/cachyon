@@ -75,14 +75,367 @@ pub fn parse(buf: &[u8]) -> Result<(Resp, usize), ParseError> {
 /// (`PING\r\n`, as typed into telnet). Returns the arguments and the bytes used.
 /// An empty array or blank inline line yields an empty argument list, which the
 /// caller should skip.
+///
+/// This starts from scratch on every call. A server reading a stream should
+/// keep a [`CommandParser`] per connection instead, so that bytes already
+/// examined are not examined again when more arrive.
 pub fn parse_command(buf: &[u8]) -> Result<(Vec<Bytes>, usize), ParseError> {
-    match buf.first() {
-        None => Err(ParseError::Incomplete),
-        Some(b'*') => {
-            let (value, used) = parse(buf)?;
-            Ok((into_command(value)?, used))
+    match CommandParser::new().parse(buf)? {
+        (Some(args), used) => Ok((args, used)),
+        (None, _) => Err(ParseError::Incomplete),
+    }
+}
+
+/// Most arguments one command may have (Redis: `INT_MAX`).
+pub const MAX_COMMAND_ARGS: u64 = i32::MAX as u64;
+/// Most bytes that may precede the LF of an inline command: a
+/// [`MAX_LINE_LEN`] line plus its CR.
+pub const MAX_INLINE_LEN: usize = MAX_LINE_LEN + 1;
+/// Argument slots reserved when a command header arrives, however many
+/// arguments it declares: the declared count comes from the peer.
+const INITIAL_ARG_SLOTS: u64 = 1024;
+
+/// Incremental parser for the commands arriving on one connection.
+///
+/// [`CommandParser::parse`] remembers how far it got, so feeding it a stream
+/// one read at a time examines every byte a bounded number of times and copies
+/// every argument once, however large the command and however the bytes are
+/// split across reads.
+///
+/// Protocol errors match Redis: a non-bulk element is rejected as soon as its
+/// type byte is seen, length headers must be canonical integers, a
+/// multibulk length of zero or less is an empty command, and inline commands
+/// are split with Redis' quoting rules.
+#[derive(Debug, Default)]
+pub struct CommandParser {
+    state: State,
+    /// Arguments of the multibulk command being read.
+    args: Vec<Bytes>,
+}
+
+#[derive(Debug, Default)]
+enum State {
+    /// At the start of a command.
+    #[default]
+    Start,
+    /// Reading the `*N\r\n` header.
+    ArrayLen(LenLine),
+    /// Reading the `$N\r\n` header of the next argument; `remaining` arguments
+    /// (this one included) are still to come.
+    BulkLen { remaining: u64, line: LenLine },
+    /// Waiting for `len` bytes of argument data and its CRLF.
+    Body { remaining: u64, len: usize },
+    /// Reading an inline command; `scanned` bytes hold no LF, and `nul` says
+    /// whether they hold a NUL byte.
+    Inline { scanned: usize, nul: bool },
+}
+
+/// Progress through a length header (`*N\r\n` or `$N\r\n`), kept between
+/// reads so no byte of it is looked at twice.
+#[derive(Debug, Default, Clone, Copy)]
+struct LenLine {
+    /// Bytes after the type byte already examined.
+    scanned: usize,
+    negative: bool,
+    digits: usize,
+    value: u64,
+}
+
+/// What a [`LenLine`] is allowed to hold.
+struct LenRules {
+    /// Largest accepted value.
+    max: u64,
+    /// Whether a negative value is accepted (`*` yes, `$` no).
+    negative: bool,
+    error: &'static str,
+}
+
+const ARRAY_LEN: LenRules = LenRules {
+    max: MAX_COMMAND_ARGS,
+    negative: true,
+    error: "invalid multibulk length",
+};
+const BULK_LEN: LenRules = LenRules {
+    max: MAX_BULK_LEN as u64,
+    negative: false,
+    error: "invalid bulk length",
+};
+
+impl LenLine {
+    /// Continue reading the header at the front of `buf` (type byte at index
+    /// 0). Returns the header's value and size once its CRLF has arrived.
+    /// Junk is rejected as soon as it is seen, so a header never grows beyond
+    /// a couple of dozen bytes.
+    fn advance(&mut self, buf: &[u8], rules: &LenRules) -> Result<Option<(i64, usize)>, ParseError> {
+        loop {
+            let at = 1 + self.scanned;
+            let Some(&byte) = buf.get(at) else {
+                return Ok(None);
+            };
+            match byte {
+                b'-' if self.scanned == 0 && rules.negative => self.negative = true,
+                b'0'..=b'9' => {
+                    // Like Redis' `string2ll`: no leading zeros and no `-0`.
+                    let leading_zero = self.digits > 0 && self.value == 0;
+                    let minus_zero = self.negative && self.digits == 0 && byte == b'0';
+                    if leading_zero || minus_zero {
+                        return invalid(rules.error);
+                    }
+                    self.value = self
+                        .value
+                        .saturating_mul(10)
+                        .saturating_add(u64::from(byte - b'0'));
+                    self.digits += 1;
+                    let limit = if self.negative { 1 << 63 } else { rules.max };
+                    if self.value > limit {
+                        return invalid(rules.error);
+                    }
+                }
+                b'\r' if self.digits > 0 => {
+                    return match buf.get(at + 1) {
+                        None => Ok(None),
+                        Some(b'\n') => {
+                            let value = if self.negative {
+                                (self.value as i64).wrapping_neg()
+                            } else {
+                                self.value as i64
+                            };
+                            Ok(Some((value, at + 2)))
+                        }
+                        Some(_) => invalid("expected CRLF line ending"),
+                    };
+                }
+                _ => return invalid(rules.error),
+            }
+            self.scanned += 1;
         }
-        Some(_) => parse_inline(buf),
+    }
+}
+
+impl CommandParser {
+    pub fn new() -> CommandParser {
+        CommandParser::default()
+    }
+
+    /// Continue parsing the command at the front of `buf`.
+    ///
+    /// Returns the bytes consumed and, once a whole command has arrived, its
+    /// arguments (empty for a blank line or an empty array, which the caller
+    /// should skip). Bytes are consumed even when no command is complete yet:
+    /// the caller must drop exactly that many bytes from the front of its
+    /// buffer, and pass what remains (plus anything read since) to the next
+    /// call. After an error the parser must not be used again.
+    pub fn parse(&mut self, buf: &[u8]) -> Result<(Option<Vec<Bytes>>, usize), ParseError> {
+        let mut pos = 0;
+        loop {
+            let rest = &buf[pos..];
+            match &mut self.state {
+                State::Start => match rest.first() {
+                    None => return Ok((None, pos)),
+                    Some(b'*') => self.state = State::ArrayLen(LenLine::default()),
+                    Some(_) => {
+                        self.state = State::Inline {
+                            scanned: 0,
+                            nul: false,
+                        }
+                    }
+                },
+                State::ArrayLen(line) => {
+                    let Some((len, used)) = line.advance(rest, &ARRAY_LEN)? else {
+                        return Ok((None, pos));
+                    };
+                    pos += used;
+                    if len <= 0 {
+                        self.state = State::Start;
+                        return Ok((Some(Vec::new()), pos));
+                    }
+                    let len = len as u64;
+                    self.args = Vec::with_capacity(len.min(INITIAL_ARG_SLOTS) as usize);
+                    self.state = State::BulkLen {
+                        remaining: len,
+                        line: LenLine::default(),
+                    };
+                }
+                State::BulkLen { remaining, line } => {
+                    match rest.first() {
+                        None => return Ok((None, pos)),
+                        Some(b'$') => {}
+                        Some(&other) => {
+                            return invalid(format!("expected '$', got '{}'", char::from(other)))
+                        }
+                    }
+                    let Some((len, used)) = line.advance(rest, &BULK_LEN)? else {
+                        return Ok((None, pos));
+                    };
+                    pos += used;
+                    self.state = State::Body {
+                        remaining: *remaining,
+                        len: len as usize,
+                    };
+                }
+                State::Body { remaining, len } => {
+                    let len = *len;
+                    // Check whatever part of the trailing CRLF has arrived, so
+                    // a bad terminator is reported as soon as it is visible.
+                    if rest.get(len).is_some_and(|&b| b != b'\r')
+                        || rest.get(len + 1).is_some_and(|&b| b != b'\n')
+                    {
+                        return invalid("expected CRLF after bulk string");
+                    }
+                    if rest.len() < len + 2 {
+                        return Ok((None, pos));
+                    }
+                    self.args.push(Bytes::copy_from_slice(&rest[..len]));
+                    pos += len + 2;
+                    let remaining = *remaining - 1;
+                    if remaining == 0 {
+                        self.state = State::Start;
+                        return Ok((Some(std::mem::take(&mut self.args)), pos));
+                    }
+                    self.state = State::BulkLen {
+                        remaining,
+                        line: LenLine::default(),
+                    };
+                }
+                State::Inline { scanned, nul } => {
+                    // Like Redis, accept a bare LF as well as CRLF here, so
+                    // that `echo PING | nc host port` works. Redis looks for
+                    // the LF with `strchr`, which stops at a NUL byte: a line
+                    // with a NUL before its LF never ends, and is rejected
+                    // once it is too long.
+                    let found = if *nul {
+                        None
+                    } else {
+                        rest[*scanned..].iter().position(|&b| b == b'\n' || b == 0)
+                    };
+                    let found = match found {
+                        Some(i) if rest[*scanned + i] == 0 => {
+                            *nul = true;
+                            None
+                        }
+                        other => other,
+                    };
+                    let Some(found) = found else {
+                        if rest.len() > MAX_INLINE_LEN {
+                            return invalid("too big inline request");
+                        }
+                        *scanned = rest.len();
+                        return Ok((None, pos));
+                    };
+                    let end = *scanned + found;
+                    if end > MAX_INLINE_LEN {
+                        return invalid("too big inline request");
+                    }
+                    let line = &rest[..end];
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    let args = split_inline(line)?;
+                    self.state = State::Start;
+                    return Ok((Some(args), pos + end + 1));
+                }
+            }
+        }
+    }
+}
+
+/// `isspace` in the C locale, which Redis uses to skip blanks between inline
+/// arguments (it includes vertical tab, unlike `u8::is_ascii_whitespace`).
+fn is_c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    (b as char).to_digit(16).map(|d| d as u8)
+}
+
+/// Split an inline command into arguments the way Redis does
+/// (`sdssplitargs`): arguments are separated by blanks; `"..."` may contain
+/// blanks and understands `\xHH`, `\n`, `\r`, `\t`, `\b`, `\a` and `\<any>`;
+/// `'...'` may contain blanks and understands only `\'`; a closing quote must
+/// be followed by a blank or the end of the line; an unterminated quote is a
+/// protocol error.
+pub fn split_inline(line: &[u8]) -> Result<Vec<Bytes>, ParseError> {
+    // Redis splits a C string, so a NUL byte ends the line.
+    let line = match line.iter().position(|&b| b == 0) {
+        Some(nul) => &line[..nul],
+        None => line,
+    };
+    let at = |i: usize| line.get(i).copied();
+    let unbalanced = || invalid("unbalanced quotes in request");
+    let mut args = Vec::new();
+    let mut p = 0;
+    loop {
+        while at(p).is_some_and(is_c_space) {
+            p += 1;
+        }
+        if p >= line.len() {
+            return Ok(args);
+        }
+        let mut current = Vec::new();
+        let (mut in_double, mut in_single, mut done) = (false, false, false);
+        while !done {
+            let c = at(p);
+            if in_double {
+                match c {
+                    None => return unbalanced(),
+                    Some(b'\\') if at(p + 1) == Some(b'x') => {
+                        match (at(p + 2).and_then(hex_value), at(p + 3).and_then(hex_value)) {
+                            (Some(high), Some(low)) => {
+                                current.push(high * 16 + low);
+                                p += 3;
+                            }
+                            _ => {
+                                current.push(b'x');
+                                p += 1;
+                            }
+                        }
+                    }
+                    Some(b'\\') if at(p + 1).is_some() => {
+                        p += 1;
+                        current.push(match line[p] {
+                            b'n' => b'\n',
+                            b'r' => b'\r',
+                            b't' => b'\t',
+                            b'b' => b'\x08',
+                            b'a' => b'\x07',
+                            other => other,
+                        });
+                    }
+                    Some(b'"') => {
+                        if at(p + 1).is_some_and(|b| !is_c_space(b)) {
+                            return unbalanced();
+                        }
+                        done = true;
+                    }
+                    Some(b) => current.push(b),
+                }
+            } else if in_single {
+                match c {
+                    None => return unbalanced(),
+                    Some(b'\\') if at(p + 1) == Some(b'\'') => {
+                        p += 1;
+                        current.push(b'\'');
+                    }
+                    Some(b'\'') => {
+                        if at(p + 1).is_some_and(|b| !is_c_space(b)) {
+                            return unbalanced();
+                        }
+                        done = true;
+                    }
+                    Some(b) => current.push(b),
+                }
+            } else {
+                match c {
+                    None | Some(b' ' | b'\n' | b'\r' | b'\t') => done = true,
+                    Some(b'"') => in_double = true,
+                    Some(b'\'') => in_single = true,
+                    Some(b) => current.push(b),
+                }
+            }
+            if p < line.len() {
+                p += 1;
+            }
+        }
+        args.push(Bytes::from(current));
     }
 }
 
@@ -100,28 +453,6 @@ pub fn into_command(value: Resp) -> Result<Vec<Bytes>, ParseError> {
         Resp::NullArray => Ok(Vec::new()),
         _ => invalid("expected an array of bulk strings"),
     }
-}
-
-fn parse_inline(buf: &[u8]) -> Result<(Vec<Bytes>, usize), ParseError> {
-    // Like Redis, accept a bare LF as well as CRLF here, so that
-    // `echo PING | nc host port` works.
-    let Some(end) = buf.iter().position(|&b| b == b'\n') else {
-        if buf.len() > MAX_LINE_LEN {
-            return invalid("too big inline request");
-        }
-        return Err(ParseError::Incomplete);
-    };
-    if end > MAX_LINE_LEN + 1 {
-        return invalid("too big inline request");
-    }
-    let line = &buf[..end];
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let args = line
-        .split(|b| b.is_ascii_whitespace())
-        .filter(|part| !part.is_empty())
-        .map(Bytes::copy_from_slice)
-        .collect();
-    Ok((args, end + 1))
 }
 
 /// Read one CRLF-terminated line starting at `pos`. Returns the line without
@@ -324,6 +655,56 @@ fn put_line(out: &mut BytesMut, kind: u8, body: &[u8]) {
     out.put_slice(b"\r\n");
 }
 
+/// Records the largest allocation made by the current thread, so tests can
+/// check that a declared length is not trusted for pre-allocation.
+#[cfg(test)]
+mod alloc_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static LARGEST: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn note(size: usize) {
+        let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(size)));
+    }
+
+    pub struct Probe;
+
+    // SAFETY: every call is forwarded unchanged to the system allocator.
+    unsafe impl GlobalAlloc for Probe {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note(layout.size());
+            System.alloc(layout)
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note(layout.size());
+            System.alloc_zeroed(layout)
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note(new_size);
+            System.realloc(ptr, layout, new_size)
+        }
+    }
+
+    #[global_allocator]
+    static PROBE: Probe = Probe;
+
+    /// The largest single allocation `f` made on this thread.
+    pub fn largest_allocation_during(f: impl FnOnce()) -> usize {
+        LARGEST.with(|largest| largest.set(0));
+        f();
+        LARGEST.with(Cell::get)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,8 +845,18 @@ mod tests {
 
     #[test]
     fn huge_declared_array_does_not_allocate() {
-        // A million-element header with no body must just be incomplete.
-        assert_eq!(parse(b"*1048576\r\n"), Err(ParseError::Incomplete));
+        // A header with no body must just be incomplete, and must not make
+        // the parser reserve room for what the header declares.
+        let largest = alloc_probe::largest_allocation_during(|| {
+            assert_eq!(parse(b"*1048576\r\n"), Err(ParseError::Incomplete));
+        });
+        assert!(largest < 64 * 1024, "parse allocated {largest} bytes");
+        let largest = alloc_probe::largest_allocation_during(|| {
+            assert_eq!(parse_command(b"*2147483647\r\n"), Err(ParseError::Incomplete));
+            let mut parser = CommandParser::new();
+            assert_eq!(parser.parse(b"*2147483647\r\n$1\r\na\r\n").unwrap(), (None, 20));
+        });
+        assert!(largest < 64 * 1024, "parse_command allocated {largest} bytes");
     }
 
     #[test]
@@ -473,6 +864,198 @@ mod tests {
         let mut buf = vec![b'+'];
         buf.resize(MAX_LINE_LEN + 10, b'a');
         assert!(matches!(parse(&buf), Err(ParseError::Invalid(_))));
+    }
+
+    #[test]
+    fn line_of_exactly_the_maximum_length_is_accepted() {
+        let mut longest = vec![b'+'];
+        longest.resize(1 + MAX_LINE_LEN, b'a');
+        longest.extend_from_slice(b"\r\n");
+        let (value, used) = parse(&longest).unwrap();
+        assert_eq!(value, Resp::Simple(Bytes::from(vec![b'a'; MAX_LINE_LEN])));
+        assert_eq!(used, longest.len());
+        // Every prefix of it, the CR included, is merely incomplete.
+        for cut in [MAX_LINE_LEN, MAX_LINE_LEN + 1, MAX_LINE_LEN + 2] {
+            assert_eq!(parse(&longest[..cut]), Err(ParseError::Incomplete), "cut at {cut}");
+        }
+        // One byte more is invalid, terminated or not.
+        let mut too_long = vec![b'+'];
+        too_long.resize(2 + MAX_LINE_LEN, b'a');
+        assert!(matches!(parse(&too_long), Err(ParseError::Invalid(_))));
+        too_long.extend_from_slice(b"\r\n");
+        assert!(matches!(parse(&too_long), Err(ParseError::Invalid(_))));
+    }
+
+    #[test]
+    fn inline_line_of_exactly_the_maximum_length_is_accepted() {
+        let mut longest = vec![b'a'; MAX_INLINE_LEN];
+        assert_eq!(parse_command(&longest), Err(ParseError::Incomplete));
+        longest.push(b'\n');
+        assert_eq!(parse_command(&longest).unwrap().1, MAX_INLINE_LEN + 1);
+        let mut too_long = vec![b'a'; MAX_INLINE_LEN + 1];
+        assert!(matches!(parse_command(&too_long), Err(ParseError::Invalid(_))));
+        too_long.push(b'\n');
+        assert!(matches!(parse_command(&too_long), Err(ParseError::Invalid(_))));
+    }
+
+    /// Commands, valid and invalid, used by the incremental-parser tests.
+    fn command_samples() -> Vec<&'static [u8]> {
+        vec![
+            b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n",
+            b"*1\r\n$4\r\nPING\r\n",
+            b"*2\r\n$4\r\nECHO\r\n$0\r\n\r\n",
+            b"*2\r\n$4\r\nECHO\r\n$4\r\na\r\nb\r\n",
+            b"*0\r\n",
+            b"*-1\r\n",
+            b"*-2\r\n",
+            b"*-9223372036854775808\r\n",
+            b"*12\r\n$1\r\na\r\n$1\r\na\r\n$1\r\na\r\n$1\r\na\r\n$1\r\na\r\n$1\r\na\r\n\
+              $1\r\na\r\n$1\r\na\r\n$1\r\na\r\n$1\r\na\r\n$1\r\na\r\n$10\r\n0123456789\r\n",
+            b"PING\r\n",
+            b"SET k \"a b\" 'c d'\n",
+            b"\r\n",
+            b"*2\r\n:1\r\n",
+            b"*01\r\n",
+            b"*-0\r\n",
+            b"*1\r\n$-1\r\n",
+            b"*1\r\n$04\r\nPING\r\n",
+            b"*1\r\n$3\r\nfooXY",
+            b"*1\r\n$3\r\nfoo\rX",
+            b"*1x",
+            b"*2147483648\r\n",
+            b"*1\r\n$536870913\r\n",
+            b"*-9223372036854775809\r\n",
+            b"SET k \"a\r\n",
+            b"ECHO a\x00b\r\nPING\r\n",
+        ]
+    }
+
+    /// Feed `wire` to one parser in the given pieces, dropping consumed bytes
+    /// as a server would. Returns the first command or error.
+    fn feed_in_pieces(wire: &[u8], cuts: &[usize]) -> Result<(Vec<Bytes>, usize), ParseError> {
+        let mut parser = CommandParser::new();
+        let mut consumed = 0;
+        for &cut in cuts.iter().chain(std::iter::once(&wire.len())) {
+            match parser.parse(&wire[consumed..cut])? {
+                (Some(args), used) => return Ok((args, consumed + used)),
+                (None, used) => consumed += used,
+            }
+        }
+        Err(ParseError::Incomplete)
+    }
+
+    #[test]
+    fn incremental_parse_does_not_depend_on_read_boundaries() {
+        for wire in command_samples() {
+            let whole = parse_command(wire);
+            let shown = wire.escape_ascii().to_string();
+            for cut in 0..=wire.len() {
+                let piecewise = feed_in_pieces(wire, &[cut]);
+                match (&whole, &piecewise) {
+                    (Err(ParseError::Invalid(_)), Err(ParseError::Invalid(_))) => {}
+                    _ => assert_eq!(piecewise, whole, "{shown} cut at {cut}"),
+                }
+            }
+            let every_byte: Vec<usize> = (0..wire.len()).collect();
+            match (&whole, feed_in_pieces(wire, &every_byte)) {
+                (Err(ParseError::Invalid(_)), Err(ParseError::Invalid(_))) => {}
+                (_, piecewise) => assert_eq!(piecewise, whole, "{shown} byte by byte"),
+            }
+        }
+    }
+
+    #[test]
+    fn every_strict_prefix_of_a_command_is_incomplete() {
+        for wire in command_samples() {
+            if let Ok((_, used)) = parse_command(wire) {
+                for cut in 0..used {
+                    assert_eq!(parse_command(&wire[..cut]), Err(ParseError::Incomplete));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parser_consumes_finished_arguments() {
+        let mut parser = CommandParser::new();
+        // The header and the first argument are consumed; the partial second
+        // argument is left in the caller's buffer.
+        assert_eq!(parser.parse(b"*2\r\n$4\r\nECHO\r\n$5\r\nhel").unwrap(), (None, 18));
+        assert_eq!(parser.parse(b"hel").unwrap(), (None, 0));
+        assert_eq!(
+            parser.parse(b"hello\r\n*1").unwrap(),
+            (Some(vec![b(b"ECHO"), b(b"hello")]), 7)
+        );
+        assert_eq!(parser.parse(b"*1").unwrap(), (None, 0));
+    }
+
+    #[test]
+    fn command_errors_match_redis() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"*2\r\n:1\r\n", "expected '$', got ':'"),
+            (b"*3\r\n$4\r\nPING\r\n-x", "expected '$', got '-'"),
+            (b"*01\r\n", "invalid multibulk length"),
+            (b"*-0\r\n", "invalid multibulk length"),
+            (b"*+1\r\n", "invalid multibulk length"),
+            (b"*\r\n", "invalid multibulk length"),
+            (b"*1 \r\n", "invalid multibulk length"),
+            (b"*2147483648\r\n", "invalid multibulk length"),
+            (b"*1\r\n$04\r\n", "invalid bulk length"),
+            (b"*1\r\n$-1\r\n", "invalid bulk length"),
+            (b"*1\r\n$-0\r\n", "invalid bulk length"),
+            (b"*1\r\n$\r\n", "invalid bulk length"),
+            (b"*1\r\n$536870913\r\n", "invalid bulk length"),
+            (b"SET k \"a b\r\n", "unbalanced quotes in request"),
+        ];
+        for (wire, message) in cases {
+            assert_eq!(
+                parse_command(wire),
+                Err(ParseError::Invalid(message.to_string())),
+                "{}",
+                wire.escape_ascii()
+            );
+        }
+        assert_eq!(parse_command(b"*2147483647\r\n"), Err(ParseError::Incomplete));
+        assert_eq!(parse_command(b"*-2\r\nPING"), Ok((vec![], 5)));
+        assert_eq!(parse_command(b"*-10\r\n"), Ok((vec![], 6)));
+    }
+
+    #[test]
+    fn inline_arguments_are_split_like_redis() {
+        let cases: &[(&[u8], &[&[u8]])] = &[
+            (b"ECHO \"a b\"", &[b"ECHO", b"a b"]),
+            (b"ECHO 'a b'", &[b"ECHO", b"a b"]),
+            (b"ECHO \"\\x41\\n\"", &[b"ECHO", b"A\n"]),
+            (b"ECHO \"\" ''", &[b"ECHO", b"", b""]),
+            (b"ECHO ab\"cd\"", &[b"ECHO", b"abcd"]),
+            (b"ECHO a'b'", &[b"ECHO", b"ab"]),
+            (b"ECHO a\x0bb", &[b"ECHO", b"a\x0bb"]),
+            (b"ECHO a\x0cb", &[b"ECHO", b"a\x0cb"]),
+            (b"\x0b\x0cECHO x\t", &[b"ECHO", b"x"]),
+            (b"ECHO a\rb", &[b"ECHO", b"a", b"b"]),
+            (b"ECHO \"a\"\x0bb", &[b"ECHO", b"a", b"b"]),
+            (b"ECHO 'it\\'s'", &[b"ECHO", b"it's"]),
+            (b"ECHO 'a\\nb'", &[b"ECHO", b"a\\nb"]),
+            (b"ECHO \"\\xZZ\"", &[b"ECHO", b"xZZ"]),
+            (b"ECHO \"\\x4\"", &[b"ECHO", b"x4"]),
+            (b"ECHO \"\\X41\"", &[b"ECHO", b"X41"]),
+            (b"ECHO \"\\q\\b\\a\\r\\t\\\\\\\"\"", &[b"ECHO", b"q\x08\x07\r\t\\\""]),
+            (b"ECHO a\x00b c", &[b"ECHO", b"a"]),
+            (b"ECHO \"a\x00b\"", &[]),
+            (b"", &[]),
+            (b"   ", &[]),
+        ];
+        for (line, expected) in cases {
+            let expected: Vec<Bytes> = expected.iter().map(|a| Bytes::copy_from_slice(a)).collect();
+            match split_inline(line) {
+                Ok(args) => assert_eq!(args, expected, "{}", line.escape_ascii()),
+                // A NUL inside quotes leaves them unterminated.
+                Err(e) => assert!(expected.is_empty() && line.contains(&0), "{}: {e}", line.escape_ascii()),
+            }
+        }
+        for bad in [&b"ECHO \"a b"[..], b"ECHO \"a\"b", b"ECHO 'a'b", b"ECHO \"a\\\"", b"ECHO 'a"] {
+            assert!(split_inline(bad).is_err(), "{}", bad.escape_ascii());
+        }
     }
 
     #[test]

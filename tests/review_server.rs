@@ -57,7 +57,6 @@ async fn read_line(socket: &mut TcpStream) -> Vec<u8> {
 /// valid command if they arrive in one read and a protocol error if the final
 /// LF arrives in a later read: "Incomplete" is not a prefix-closed answer.
 #[test]
-#[ignore = "inline length limit depends on how the bytes are split across reads"]
 fn inline_limit_does_not_depend_on_read_boundaries() {
     let mut line = vec![b'a'; MAX_LINE_LEN + 1];
     let without_lf = parse_command(&line);
@@ -76,7 +75,6 @@ fn inline_limit_does_not_depend_on_read_boundaries() {
 /// quotes are kept as data and `SET k "a b"` becomes a four-argument SET
 /// (reply `-ERR syntax error`).
 #[test]
-#[ignore = "inline commands do not understand quotes (resp.rs:119)"]
 fn inline_command_honours_quotes() {
     let (parsed, _) = parse_command(b"SET k \"a b\"\r\n").unwrap();
     assert_eq!(parsed, args(&[b"SET", b"k", b"a b"]));
@@ -91,7 +89,6 @@ fn inline_command_honours_quotes() {
 /// Redis: `-ERR Protocol error: unbalanced quotes in request` and the
 /// connection is closed. LarderDB runs the line as a command.
 #[test]
-#[ignore = "unbalanced quotes in an inline command are not a protocol error"]
 fn inline_command_rejects_unbalanced_quotes() {
     assert!(matches!(
         parse_command(b"SET k \"a b\r\n"),
@@ -107,7 +104,6 @@ fn inline_command_rejects_unbalanced_quotes() {
 /// arbitrarily large tree of integers or nested arrays that can never become
 /// a command.
 #[test]
-#[ignore = "a non-bulk array element is only rejected once the whole array has arrived"]
 fn non_bulk_element_is_rejected_as_soon_as_it_is_seen() {
     for wire in [
         &b"*2\r\n:1\r\n"[..],
@@ -131,7 +127,6 @@ fn non_bulk_element_is_rejected_as_soon_as_it_is_seen() {
 /// e.g. `MSET` with more than 524,287 pairs or `DEL`/`SADD` with more than
 /// 1,048,575 keys cannot be sent.
 #[test]
-#[ignore = "commands with more than 1,048,576 arguments are a protocol error"]
 fn command_may_have_more_than_a_million_arguments() {
     assert_eq!(parse_command(b"*1048577\r\n"), Err(ParseError::Incomplete));
 }
@@ -140,7 +135,6 @@ fn command_may_have_more_than_a_million_arguments() {
 /// (`*-2\r\n` followed by PING answers `+PONG`). LarderDB accepts only `*-1`
 /// and `*0` and closes the connection for `*-2`.
 #[test]
-#[ignore = "a negative multibulk length other than -1 closes the connection"]
 fn negative_multibulk_length_is_an_empty_command() {
     assert_eq!(parse_command(b"*-2\r\n"), Ok((vec![], 5)));
 }
@@ -149,7 +143,6 @@ fn negative_multibulk_length_is_an_empty_command() {
 /// `invalid bulk length`; LarderDB runs them (resp.rs:147 uses `str::parse`,
 /// which takes leading zeros and `-0`).
 #[test]
-#[ignore = "length headers with leading zeros or -0 are accepted"]
 fn length_headers_must_be_canonical_integers() {
     for wire in [
         &b"*01\r\n$4\r\nPING\r\n"[..],
