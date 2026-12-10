@@ -9,10 +9,24 @@
 //! # Running
 //!
 //! ```text
-//! docker run --rm -d --name larder-ref-compat -p 6406:6379 redis:8-alpine
+//! docker run --rm -d --name larder-ref-compat -p 6406:6379 redis:8.12.2
 //! LARDER_COMPAT_REDIS=127.0.0.1:6406 cargo test --test compat -- --nocapture
 //! docker stop larder-ref-compat
 //! ```
+//!
+//! The reference is Redis 8.12.2 as built in the official Debian image
+//! (`redis:8.12.2`, glibc). The tag is exact on purpose: `redis:8` and
+//! `redis:8-alpine` move with every release. The Debian build is the reference
+//! because glibc is what most deployments run. The Alpine image
+//! (`redis:8.12.2-alpine`, musl) is the same Redis version, and every script
+//! line gets the same reply from both (checked on linux/arm64 with
+//! `LARDER_COMPAT_TARGET`), so no line needs an annotation for the libc. The
+//! two builds do differ outside the scripts, in sorted-set scores written as
+//! hexadecimal floats: musl turns one that overflows a double into `inf` and
+//! many that underflow into `0`, where glibc rejects them with `ERR value is
+//! not a valid float`, and musl can round a subnormal one the wrong way
+//! (`0xFcA8acdAfp-1079`). Do not add such scores to a script without checking
+//! it against both images.
 //!
 //! * `LARDER_COMPAT_REDIS` is the address of the reference Redis. When it is
 //!   not set, the suite prints a notice and passes without comparing anything,
