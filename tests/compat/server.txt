@@ -1,0 +1,146 @@
+# Server commands: PING ECHO DBSIZE, then INFO SELECT CLIENT.
+# Syntax and annotations are described at the top of tests/compat.rs.
+#
+# Left out on purpose: SAVE, BGSAVE, SHUTDOWN, QUIT, CONFIG, DEBUG, MONITOR,
+# HELLO, SUBSCRIBE and CLIENT REPLY/KILL/PAUSE. They stop or reconfigure the
+# reference server, or change how replies are framed.
+
+# ---------------------------------------------------------------------------
+# Part 1: uses only PING ECHO DBSIZE SET DEL INCR EXPIRE.
+# ---------------------------------------------------------------------------
+
+# --- PING
+PING
+ping
+PiNg
+PING hello
+PING ""
+PING "two words"
+PING "\x00\xff\r\n"
+PING PONG
+PING a b
+PING a b c
+
+# --- ECHO
+ECHO hello
+echo hello
+ECHO ""
+ECHO "two  words"
+ECHO "\x00\x01\xfe\xff"
+ECHO "line1\r\nline2"
+ECHO "+OK"
+ECHO "-ERR not an error"
+ECHO ":1"
+ECHO "$-1"
+ECHO héllo
+ECHO 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789
+ECHO
+ECHO a b
+
+# --- DBSIZE
+DBSIZE
+SET a 1
+DBSIZE
+SET b 2
+SET a 3
+DBSIZE
+INCR c
+DBSIZE
+DEL a
+DBSIZE
+DEL a b c
+DBSIZE
+SET d v
+EXPIRE d 0
+DBSIZE
+SET e v
+EXPIRE e 100
+DBSIZE
+DEL e
+dbsize
+DBSIZE extra
+DBSIZE a b
+
+# ---------------------------------------------------------------------------
+# Part 2: INFO SELECT CLIENT
+# ---------------------------------------------------------------------------
+
+# --- INFO: the text differs by design, only the reply type is compared
+@type INFO
+@type info
+@type INFO server
+@type INFO SERVER
+@type INFO clients
+@type INFO memory
+@type INFO stats
+@type INFO replication
+@type INFO keyspace
+@type INFO everything
+@type INFO all
+@type INFO default
+@type INFO server clients
+@type INFO nosuchsection
+
+# --- SELECT
+SELECT 0
+select 0
+SET in0 zero
+SELECT 1
+GET in0
+DBSIZE
+SET in1 one
+SELECT 0
+GET in1
+GET in0
+DBSIZE
+SELECT 15
+SELECT 16
+SELECT -1
+SELECT abc
+SELECT ""
+SELECT 1.5
+SELECT " 1"
+SELECT +1
+SELECT 9223372036854775807
+SELECT 9223372036854775808
+SELECT 0
+SELECT
+SELECT 0 1
+DBSIZE
+
+# --- CLIENT
+CLIENT GETNAME
+CLIENT SETNAME tester
+CLIENT GETNAME
+client getname
+CLIENT setname other
+CLIENT GETNAME
+CLIENT SETNAME "two words"
+CLIENT SETNAME "new\nline"
+CLIENT GETNAME
+CLIENT SETNAME ""
+CLIENT GETNAME
+CLIENT SETNAME
+CLIENT SETNAME a b
+CLIENT GETNAME extra
+@type CLIENT ID
+CLIENT ID extra
+@type CLIENT INFO
+@type CLIENT LIST
+CLIENT SETINFO lib-name compat
+CLIENT SETINFO lib-ver 1.0
+CLIENT SETINFO LIB-NAME compat
+CLIENT SETINFO bogus x
+CLIENT SETINFO lib-name "two words"
+CLIENT SETINFO lib-name
+CLIENT NO-EVICT on
+CLIENT NO-EVICT off
+CLIENT NO-EVICT maybe
+CLIENT NO-TOUCH on
+CLIENT NO-TOUCH off
+CLIENT UNPAUSE
+CLIENT GETREDIR
+@type CLIENT HELP
+CLIENT BOGUS
+CLIENT bogus a b
+CLIENT

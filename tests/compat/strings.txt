@@ -1,0 +1,385 @@
+# Strings: SET GET INCR DECR INCRBY DECRBY, then APPEND GETSET SETNX MGET MSET SETEX.
+# Syntax and annotations are described at the top of tests/compat.rs.
+
+# ---------------------------------------------------------------------------
+# Part 1: uses only SET GET INCR DECR INCRBY DECRBY EXISTS TTL PTTL.
+# ---------------------------------------------------------------------------
+
+# --- SET and GET: plain values
+GET missing
+SET k1 hello
+GET k1
+SET k1 world
+GET k1
+SET empty ""
+GET empty
+SET "" "value of the empty key"
+GET ""
+SET "key with spaces" "value  with  spaces"
+GET "key with spaces"
+SET bin "\x00\x01\xfe\xff"
+GET bin
+SET crlf "line1\r\nline2\r\n"
+GET crlf
+SET quote "say \"hi\" \\ bye"
+GET quote
+SET utf8 "héllo wörld"
+GET utf8
+SET num 12345
+GET num
+SET star *
+GET star
+set lower case
+get lower
+SeT mixed Case
+gEt mixed
+
+# --- SET NX / XX
+SET nx1 a NX
+SET nx1 b NX
+GET nx1
+SET xx1 a XX
+GET xx1
+EXISTS xx1
+SET nx1 c XX
+GET nx1
+SET nx2 a nx
+SET nx2 b xx
+GET nx2
+
+# --- SET with expiry
+SET e1 v EX 100
+TTL e1
+@within=200 PTTL e1
+SET e2 v PX 100000
+TTL e2
+@within=200 PTTL e2
+SET e3 v ex 100 nx
+TTL e3
+SET e3 w px 200000 xx
+TTL e3
+GET e3
+SET e4 v NX EX 100
+TTL e4
+SET e4 w NX EX 500
+TTL e4
+GET e4
+
+# --- SET drops an old expiry unless KEEPTTL is given
+SET e5 v EX 100
+SET e5 w
+TTL e5
+GET e5
+SET e6 v EX 100
+SET e6 w KEEPTTL
+TTL e6
+GET e6
+SET e7 v KEEPTTL
+TTL e7
+SET e8 v EX 100
+SET e8 w XX KEEPTTL
+TTL e8
+SET e9 v EX 100
+SET e9 w NX
+TTL e9
+
+# --- SET option errors: none of these may create or change the key
+SET bad1 v NX XX
+SET bad1 v XX NX
+SET bad1 v EX 10 PX 10
+SET bad1 v PX 10 EX 10
+SET bad1 v EX 10 KEEPTTL
+SET bad1 v KEEPTTL EX 10
+SET bad1 v EX
+SET bad1 v PX
+SET bad1 v EX abc
+SET bad1 v EX ""
+SET bad1 v EX 1.5
+SET bad1 v EX " 10"
+SET bad1 v EX +10
+SET bad1 v EX 0
+SET bad1 v PX 0
+SET bad1 v EX -1
+SET bad1 v PX -1
+SET bad1 v EX 9223372036854775807
+SET bad1 v PX 9223372036854775807
+SET bad1 v EX 9223372036854775808
+SET bad1 v EX 9223372036854776
+SET bad1 v BOGUS
+SET bad1 v 10
+SET bad1 v EX 10 extra
+SET bad1 v NX EX
+EXISTS bad1
+SET bad2 old
+SET bad2 new EX 0
+SET bad2 new BOGUS
+SET bad2 new NX XX
+GET bad2
+
+# --- SET repeated options
+SET rep1 v NX NX
+GET rep1
+SET rep2 v XX XX
+SET rep3 v EX 10 EX 20
+TTL rep3
+SET rep4 v KEEPTTL KEEPTTL
+GET rep4
+SET rep5 v PX 10000 PX 20000
+TTL rep5
+
+# --- SET arity
+SET
+SET onlykey
+GET
+GET a b
+
+# --- INCR DECR INCRBY DECRBY
+INCR c1
+INCR c1
+GET c1
+DECR c2
+DECR c2
+GET c2
+INCRBY c3 10
+INCRBY c3 -3
+INCRBY c3 0
+DECRBY c3 4
+DECRBY c3 -5
+GET c3
+INCRBY c4 -7
+DECRBY c5 -7
+DECRBY c6 7
+incr c1
+Decrby c1 1
+
+# --- values that are and are not integers
+SET s1 abc
+INCR s1
+DECR s1
+INCRBY s1 1
+DECRBY s1 1
+GET s1
+SET s2 " 5"
+INCR s2
+SET s3 "5 "
+INCR s3
+SET s4 +5
+INCR s4
+SET s5 05
+INCR s5
+SET s6 -0
+INCR s6
+SET s7 ""
+INCR s7
+SET s8 1.0
+INCR s8
+SET s9 0x10
+INCR s9
+SET s10 1e3
+INCR s10
+SET s11 -5
+INCR s11
+GET s11
+SET s12 0
+DECR s12
+SET s13 -
+INCR s13
+SET s14 "1\x00"
+INCR s14
+SET s15 "\t7"
+INCR s15
+SET s16 12345678901234567890
+INCR s16
+SET s17 00
+INCR s17
+SET s18 -05
+INCR s18
+SET s19 --5
+INCR s19
+
+# --- overflow
+SET max 9223372036854775807
+INCR max
+INCRBY max 1
+DECRBY max -1
+INCRBY max 0
+GET max
+DECR max
+INCR max
+SET min -9223372036854775808
+DECR min
+DECRBY min 1
+INCRBY min -1
+GET min
+INCR min
+DECR min
+SET zero 0
+DECRBY zero -9223372036854775808
+DECRBY newkey -9223372036854775808
+EXISTS newkey
+INCRBY zero -9223372036854775808
+GET zero
+SET zero 0
+INCRBY zero 9223372036854775807
+INCRBY zero 9223372036854775807
+SET pos 5
+INCRBY pos 9223372036854775807
+INCRBY pos 9223372036854775802
+INCRBY pos 1
+SET neg -5
+DECRBY neg 9223372036854775807
+INCRBY neg -9223372036854775803
+GET neg
+
+# --- bad increments must not create the key
+INCRBY b1 abc
+INCRBY b1 1.5
+INCRBY b1 ""
+INCRBY b1 " 1"
+INCRBY b1 "1 "
+INCRBY b1 +1
+INCRBY b1 01
+INCRBY b1 9223372036854775808
+INCRBY b1 -9223372036854775809
+DECRBY b1 abc
+DECRBY b1 9223372036854775808
+EXISTS b1
+INCRBY b2 -0
+GET b2
+
+# --- a bad increment on a non-integer value: which error comes first
+SET s20 abc
+INCRBY s20 xyz
+DECRBY s20 xyz
+
+# --- INCR keeps the expiry
+SET ct 10 EX 100
+INCR ct
+TTL ct
+DECRBY ct 3
+TTL ct
+GET ct
+
+# --- arity
+INCR
+INCR a b
+DECR
+DECR a b
+INCRBY
+INCRBY a
+INCRBY a 1 2
+DECRBY
+DECRBY a
+DECRBY a 1 2
+
+# --- newer SET options of the reference server
+SET g1 v GET
+SET g1 w GET
+GET g1
+SET g2 v EXAT 99999999999
+EXISTS g2
+SET g3 v PXAT 99999999999999
+EXISTS g3
+SET g4 v NX GET
+SET g4 w NX GET
+GET g4
+
+# ---------------------------------------------------------------------------
+# Part 2: APPEND GETSET SETNX MGET MSET SETEX
+# ---------------------------------------------------------------------------
+
+# --- APPEND
+APPEND a1 hello
+APPEND a1 " world"
+GET a1
+APPEND a1 ""
+GET a1
+APPEND a2 ""
+EXISTS a2
+GET a2
+APPEND a3 "\x00\xff"
+APPEND a3 "\r\n"
+GET a3
+SET a4 10
+APPEND a4 5
+INCR a4
+SET a5 v EX 100
+APPEND a5 w
+TTL a5
+APPEND
+APPEND a1
+APPEND a1 b c
+
+# --- GETSET
+GETSET gs1 first
+GETSET gs1 second
+GET gs1
+GETSET gs1 ""
+GET gs1
+SET gs2 v EX 100
+GETSET gs2 w
+TTL gs2
+GETSET
+GETSET gs1
+GETSET gs1 a b
+
+# --- SETNX
+SETNX sn1 a
+SETNX sn1 b
+GET sn1
+SETNX sn2 ""
+GET sn2
+SET sn3 v EX 100
+SETNX sn3 w
+TTL sn3
+SETNX
+SETNX sn1
+SETNX sn1 a b
+
+# --- MSET / MGET
+MSET m1 a m2 b m3 c
+MGET m1 m2 m3
+MGET m1 nope m3 nope
+MGET nope
+MGET m1 m1 m1
+MSET m1 x m1 y
+GET m1
+MSET m4 "" "" e
+MGET m4 ""
+SET m5 v EX 100
+MSET m5 w
+TTL m5
+MSET m6 a m7
+EXISTS m6 m7
+MSET
+MSET m6
+MSET m6 a m7 b m8
+MGET
+
+# --- SETEX
+SETEX sx1 100 v
+GET sx1
+TTL sx1
+SETEX sx1 200 w
+TTL sx1
+GET sx1
+SETEX sx2 0 v
+SETEX sx2 -1 v
+SETEX sx2 abc v
+SETEX sx2 1.5 v
+SETEX sx2 "" v
+SETEX sx2 9223372036854775807 v
+SETEX sx2 9223372036854776 v
+EXISTS sx2
+SET sx3 old
+SETEX sx3 0 new
+GET sx3
+TTL sx3
+SETEX sx4 100 ""
+GET sx4
+SETEX
+SETEX sx1
+SETEX sx1 10
+SETEX sx1 10 v extra
+setex sx5 100 v
+TTL sx5

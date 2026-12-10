@@ -1,0 +1,308 @@
+# Lists: LPUSH RPUSH LPOP RPOP LRANGE LLEN LINDEX LSET LTRIM.
+# Syntax and annotations are described at the top of tests/compat.rs.
+
+# --- missing key
+LPOP missing
+RPOP missing
+LPOP missing 2
+RPOP missing 2
+LPOP missing 0
+LRANGE missing 0 -1
+LLEN missing
+LINDEX missing 0
+LSET missing 0 v
+LTRIM missing 0 -1
+EXISTS missing
+
+# --- LPUSH / RPUSH
+LPUSH l1 a
+LPUSH l1 b c
+LRANGE l1 0 -1
+RPUSH l2 a
+RPUSH l2 b c
+LRANGE l2 0 -1
+LPUSH l2 z
+RPUSH l2 "" "two words" "\x00\xff\r\n"
+LRANGE l2 0 -1
+RPUSH l3 dup dup dup
+LRANGE l3 0 -1
+LLEN l3
+RPUSH "" v
+LRANGE "" 0 -1
+lpush l4 x
+rpush l4 y
+lrange l4 0 -1
+TYPE l1
+LPUSH
+LPUSH l5
+RPUSH
+RPUSH l5
+EXISTS l5
+
+# --- LLEN
+LLEN l1
+llen l1
+LLEN
+LLEN a b
+
+# --- LRANGE
+RPUSH r1 a b c d e
+LRANGE r1 0 -1
+LRANGE r1 0 0
+LRANGE r1 0 2
+LRANGE r1 1 3
+LRANGE r1 -1 -1
+LRANGE r1 -2 -1
+LRANGE r1 -3 2
+LRANGE r1 -100 100
+LRANGE r1 -100 -100
+LRANGE r1 -100 0
+LRANGE r1 100 200
+LRANGE r1 5 5
+LRANGE r1 4 4
+LRANGE r1 3 1
+LRANGE r1 -1 -2
+LRANGE r1 0 -6
+LRANGE r1 0 -5
+LRANGE r1 2 100
+LRANGE r1 0 4
+LRANGE r1 0 5
+LRANGE r1 -5 -5
+LRANGE r1 -6 -5
+LRANGE r1 9223372036854775807 9223372036854775807
+LRANGE r1 -9223372036854775808 9223372036854775807
+LRANGE r1 -9223372036854775808 -9223372036854775808
+LRANGE r1 0 9223372036854775808
+LRANGE r1 abc 1
+LRANGE r1 0 abc
+LRANGE r1 0 1.5
+LRANGE r1 "" 1
+LRANGE r1 " 0" 1
+LRANGE r1 +0 1
+LRANGE
+LRANGE r1
+LRANGE r1 0
+LRANGE r1 0 1 2
+
+# --- LINDEX
+LINDEX r1 0
+LINDEX r1 4
+LINDEX r1 5
+LINDEX r1 -1
+LINDEX r1 -5
+LINDEX r1 -6
+LINDEX r1 100
+LINDEX r1 -100
+LINDEX r1 9223372036854775807
+LINDEX r1 -9223372036854775808
+LINDEX r1 9223372036854775808
+LINDEX r1 abc
+LINDEX r1 1.0
+LINDEX r1 ""
+lindex r1 1
+LINDEX
+LINDEX r1
+LINDEX r1 0 1
+
+# --- LSET
+RPUSH s1 a b c
+LSET s1 0 A
+LSET s1 -1 C
+LSET s1 1 ""
+LRANGE s1 0 -1
+LSET s1 3 x
+LSET s1 -4 x
+LSET s1 100 x
+LSET s1 -100 x
+LSET s1 9223372036854775807 x
+LSET s1 -9223372036854775808 x
+LSET s1 abc x
+LSET s1 1.5 x
+LSET s1 "" x
+LSET s1 9223372036854775808 x
+LRANGE s1 0 -1
+LSET missing abc x
+LSET missing 0 x
+lset s1 2 last
+LRANGE s1 0 -1
+LSET
+LSET s1
+LSET s1 0
+LSET s1 0 a b
+
+# --- LPOP / RPOP
+RPUSH p1 a b c d e f g h
+LPOP p1
+RPOP p1
+LRANGE p1 0 -1
+LPOP p1 2
+RPOP p1 2
+LRANGE p1 0 -1
+LPOP p1 0
+RPOP p1 0
+LPOP p1 100
+EXISTS p1
+TYPE p1
+LLEN p1
+RPUSH p2 a b c
+RPOP p2 100
+EXISTS p2
+RPUSH p3 only
+LPOP p3
+EXISTS p3
+RPUSH p4 only
+RPOP p4
+EXISTS p4
+DBSIZE
+RPUSH p5 a b c
+LPOP p5 -1
+RPOP p5 -1
+LPOP p5 abc
+RPOP p5 abc
+LPOP p5 1.5
+LPOP p5 ""
+LPOP p5 9223372036854775807
+RPUSH p5 a b c
+RPOP p5 9223372036854775808
+LPOP missing -1
+LPOP missing abc
+RPOP missing -1
+LPOP p5 1
+RPOP p5 1
+lpop p5
+rpop p5
+LPOP
+RPOP
+LPOP p5 1 2
+RPOP p5 1 2
+RPUSH p6 a
+LPOP p6 0
+EXISTS p6
+
+# --- LTRIM
+RPUSH t1 a b c d e f g
+LTRIM t1 0 -1
+LRANGE t1 0 -1
+LTRIM t1 1 -2
+LRANGE t1 0 -1
+LTRIM t1 -3 -1
+LRANGE t1 0 -1
+LTRIM t1 0 100
+LRANGE t1 0 -1
+LTRIM t1 -100 1
+LRANGE t1 0 -1
+LTRIM t1 0 0
+LRANGE t1 0 -1
+LTRIM t1 1 0
+EXISTS t1
+TYPE t1
+RPUSH t2 a b c
+LTRIM t2 5 10
+EXISTS t2
+RPUSH t3 a b c
+LTRIM t3 -1 -2
+EXISTS t3
+RPUSH t4 a b c
+LTRIM t4 2 1
+EXISTS t4
+RPUSH t5 a b c
+LTRIM t5 -100 -50
+EXISTS t5
+RPUSH t6 a b c
+LTRIM t6 abc 1
+LTRIM t6 0 abc
+LTRIM t6 0 1.5
+LTRIM t6 "" 1
+LTRIM t6 0 9223372036854775808
+LRANGE t6 0 -1
+LTRIM t6 -9223372036854775808 9223372036854775807
+LRANGE t6 0 -1
+LTRIM t6 9223372036854775807 9223372036854775807
+EXISTS t6
+LTRIM missing abc 1
+ltrim t1 0 -1
+LTRIM
+LTRIM t6
+LTRIM t6 0
+LTRIM t6 0 1 2
+DBSIZE
+
+# --- a longer list
+RPUSH big 00 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29
+LLEN big
+LRANGE big 0 -1
+LRANGE big 10 19
+LRANGE big -5 -1
+LINDEX big 15
+LINDEX big -15
+LSET big 15 fifteen
+LTRIM big 10 -10
+LRANGE big 0 -1
+LPOP big 3
+RPOP big 3
+LRANGE big 0 -1
+
+# --- wrong type: every list command on a string, nothing changes
+SET str v
+LPUSH str a
+RPUSH str a
+LPOP str
+RPOP str
+LPOP str 2
+LRANGE str 0 -1
+LLEN str
+LINDEX str 0
+LSET str 0 x
+LTRIM str 0 -1
+GET str
+TYPE str
+HSET hsh f v
+LPUSH hsh a
+LRANGE hsh 0 -1
+SADD set a
+LLEN set
+ZADD zs 1 a
+LPOP zs
+
+# --- which error comes first: wrong type or a bad argument
+LRANGE str abc def
+LINDEX str abc
+LSET str abc x
+LTRIM str abc def
+LPOP str abc
+LPOP str -1
+
+# --- other commands on a list
+RPUSH o1 a
+GET o1
+INCR o1
+SET o1 replaced
+TYPE o1
+RPUSH o2 a
+DEL o2
+EXISTS o2
+RPUSH o2 b
+LRANGE o2 0 -1
+
+# --- expiry is kept by updates and gone with the key
+RPUSH e1 a
+EXPIRE e1 100
+RPUSH e1 b
+LPUSH e1 c
+TTL e1
+LSET e1 0 x
+LTRIM e1 0 1
+LPOP e1
+TTL e1
+LPOP e1
+TTL e1
+RPUSH e1 new
+TTL e1
+RPUSH e2 a
+PEXPIRE e2 50
+@sleep 150
+LRANGE e2 0 -1
+LLEN e2
+RPUSH e2 b
+LRANGE e2 0 -1
+TTL e2

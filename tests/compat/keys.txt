@@ -1,0 +1,424 @@
+# Keys and expiry: DEL EXISTS EXPIRE PEXPIRE TTL PTTL PERSIST, then KEYS SCAN
+# TYPE RENAME FLUSHDB FLUSHALL.
+# Syntax and annotations are described at the top of tests/compat.rs.
+
+# ---------------------------------------------------------------------------
+# Part 1: uses only SET GET DEL EXISTS EXPIRE PEXPIRE TTL PTTL PERSIST INCR.
+# ---------------------------------------------------------------------------
+
+# --- DEL
+DEL missing
+SET d1 v
+DEL d1
+DEL d1
+GET d1
+SET d2 v
+SET d3 v
+DEL d2 missing d3
+SET d4 v
+DEL d4 d4 d4
+SET "" v
+DEL ""
+SET "d 5" v
+DEL "d 5"
+del missing
+DEL
+
+# --- EXISTS
+EXISTS missing
+SET x1 v
+EXISTS x1
+EXISTS x1 x1 x1
+EXISTS x1 missing x1
+SET x2 ""
+EXISTS x2
+EXISTS x1 x2 missing
+exists x1
+EXISTS
+
+# --- TTL / PTTL without an expiry
+TTL missing
+PTTL missing
+SET t1 v
+TTL t1
+PTTL t1
+TTL
+TTL a b
+PTTL
+PTTL a b
+
+# --- EXPIRE
+EXPIRE missing 100
+SET x3 v
+EXPIRE x3 100
+TTL x3
+@within=200 PTTL x3
+EXPIRE x3 200
+TTL x3
+EXPIRE x3 1000000000
+TTL x3
+expire x3 50
+ttl x3
+
+# --- PEXPIRE
+PEXPIRE missing 100
+SET x4 v
+PEXPIRE x4 100000
+TTL x4
+@within=200 PTTL x4
+PEXPIRE x4 5000000
+TTL x4
+pexpire x4 100000
+pttl missing
+
+# --- TTL rounds: 1700 ms is 2 s, 1300 ms is 1 s, 400 ms is 0 s
+SET r1 v
+PEXPIRE r1 1700
+TTL r1
+SET r2 v
+PEXPIRE r2 1300
+TTL r2
+SET r3 v
+PEXPIRE r3 2300
+TTL r3
+SET r4 v
+PEXPIRE r4 300
+TTL r4
+@within=200 PTTL r4
+
+# --- zero and negative times delete the key
+SET z1 v
+EXPIRE z1 0
+EXISTS z1
+GET z1
+TTL z1
+SET z2 v
+EXPIRE z2 -1
+EXISTS z2
+SET z3 v
+PEXPIRE z3 0
+EXISTS z3
+SET z4 v
+PEXPIRE z4 -100
+EXISTS z4
+EXPIRE missing 0
+EXPIRE missing -1
+SET z5 v
+EXPIRE z5 -9223372036854775808
+EXISTS z5
+SET z6 v
+PEXPIRE z6 -9223372036854775808
+EXISTS z6
+SET z7 v
+EXPIRE z7 -9223372036854775807
+EXISTS z7
+
+# --- bad and huge times change nothing
+SET b1 v
+EXPIRE b1 abc
+EXPIRE b1 ""
+EXPIRE b1 1.5
+EXPIRE b1 " 10"
+EXPIRE b1 "10 "
+EXPIRE b1 +10
+EXPIRE b1 010
+EXPIRE b1 9223372036854775807
+EXPIRE b1 9223372036854775808
+EXPIRE b1 9223372036854776
+EXPIRE b1 9223372036854775
+EXPIRE b1 9223370000000000
+PEXPIRE b1 abc
+PEXPIRE b1 ""
+PEXPIRE b1 1.5
+PEXPIRE b1 9223372036854775807
+PEXPIRE b1 9223372036854775808
+PEXPIRE b1 9223370000000000000
+TTL b1
+EXISTS b1
+EXPIRE missing abc
+PEXPIRE missing abc
+EXPIRE missing 9223372036854775807
+
+# --- very long but valid times
+SET h1 v
+EXPIRE h1 9000000000
+TTL h1
+SET h2 v
+PEXPIRE h2 9000000000000
+TTL h2
+SET h3 v
+EXPIRE h3 2147483648
+TTL h3
+
+# --- PERSIST
+PERSIST missing
+SET p1 v
+PERSIST p1
+EXPIRE p1 100
+PERSIST p1
+TTL p1
+PERSIST p1
+GET p1
+persist p1
+PERSIST
+PERSIST a b
+
+# --- EXPIRE arity
+EXPIRE
+EXPIRE k
+PEXPIRE
+PEXPIRE k
+
+# --- EXPIRE options of the reference server
+SET o1 v
+EXPIRE o1 100 XX
+TTL o1
+EXPIRE o1 100 NX
+TTL o1
+EXPIRE o1 200 NX
+TTL o1
+EXPIRE o1 300 XX
+TTL o1
+EXPIRE o1 200 GT
+TTL o1
+EXPIRE o1 400 GT
+TTL o1
+EXPIRE o1 500 LT
+TTL o1
+EXPIRE o1 50 LT
+TTL o1
+SET o2 v
+EXPIRE o2 100 GT
+TTL o2
+EXPIRE o2 100 LT
+TTL o2
+EXPIRE o2 100 nx
+EXPIRE o2 100 NX XX
+EXPIRE o2 100 GT LT
+EXPIRE o2 100 NX GT
+EXPIRE o2 100 BOGUS
+EXPIRE o2 100 XX GT
+EXPIRE o2 100 NX extra more
+PEXPIRE o2 100000 NX
+PEXPIRE o2 200000 GT
+TTL o2
+PEXPIRE o2 100000 BOGUS
+
+# --- keys really expire
+SET q1 v PX 60
+SET q2 v
+PEXPIRE q2 60
+SET q3 5 PX 60
+SET q4 v PX 60
+SET q5 v PX 60
+SET q6 v
+@sleep 200
+GET q1
+EXISTS q1
+TTL q1
+PTTL q1
+GET q2
+EXISTS q1 q2 q6
+INCR q3
+TTL q3
+DEL q4
+EXPIRE q5 100
+PERSIST q5
+SET q1 again NX
+SET q2 again XX
+
+# ---------------------------------------------------------------------------
+# Part 2: KEYS SCAN TYPE RENAME FLUSHDB FLUSHALL
+# ---------------------------------------------------------------------------
+
+FLUSHALL
+DBSIZE
+@unordered KEYS *
+SCAN 0
+
+# --- TYPE
+TYPE missing
+SET ty1 v
+TYPE ty1
+LPUSH ty2 a
+TYPE ty2
+HSET ty3 f v
+TYPE ty3
+SADD ty4 a
+TYPE ty4
+ZADD ty5 1 a
+TYPE ty5
+SET ty6 10
+TYPE ty6
+type ty1
+TYPE
+TYPE a b
+FLUSHALL
+
+# --- KEYS
+SET hello 1
+SET hallo 2
+SET hxllo 3
+SET hllo 4
+SET heeeello 5
+SET world 6
+SET "with space" 7
+SET "" 8
+SET "h*llo" 9
+SET "h?llo" 10
+SET "h[llo" 11
+SET HELLO 12
+@unordered KEYS *
+@unordered KEYS h?llo
+@unordered KEYS h*llo
+@unordered KEYS h[ae]llo
+@unordered KEYS h[^e]llo
+@unordered KEYS h[!e]llo
+@unordered KEYS h[a-b]llo
+@unordered KEYS h[b-a]llo
+@unordered KEYS h\*llo
+@unordered KEYS h\?llo
+@unordered KEYS h\[llo
+@unordered KEYS "h[\\[]llo"
+@unordered KEYS hello
+@unordered KEYS HELLO
+@unordered KEYS nomatch
+@unordered KEYS ""
+@unordered KEYS "with*"
+@unordered KEYS "* *"
+@unordered KEYS **
+@unordered KEYS *o
+@unordered KEYS h*
+@unordered KEYS *l*l*
+@unordered KEYS ?
+@unordered KEYS ?????
+@unordered KEYS h[
+@unordered KEYS h[a
+@unordered KEYS h[]llo
+@unordered KEYS "h\\"
+@unordered KEYS [a-z]*
+@unordered KEYS [h]ello
+@unordered keys w*
+KEYS
+KEYS a b
+
+# --- KEYS does not show expired keys
+SET gone v PX 50
+@sleep 150
+@unordered KEYS gone
+@unordered KEYS g*
+FLUSHALL
+
+# --- SCAN (a COUNT far above the key count returns everything at once)
+SCAN 0
+SCAN 0 COUNT 1000
+SET s1 1
+SET s2 2
+SET s3 3
+SET t1 4
+LPUSH s4 a
+HSET s5 f v
+@unordered SCAN 0 COUNT 1000
+@unordered SCAN 0 MATCH s* COUNT 1000
+@unordered SCAN 0 COUNT 1000 MATCH s*
+@unordered SCAN 0 MATCH nomatch COUNT 1000
+@unordered SCAN 0 MATCH s[12] COUNT 1000
+@unordered SCAN 0 COUNT 1000 TYPE string
+@unordered SCAN 0 COUNT 1000 TYPE list
+@unordered SCAN 0 COUNT 1000 TYPE hash
+@unordered SCAN 0 COUNT 1000 TYPE zset
+@unordered SCAN 0 COUNT 1000 TYPE nosuchtype
+@unordered SCAN 0 MATCH s* COUNT 1000 TYPE string
+@unordered scan 0 match s* count 1000
+@type SCAN 0 COUNT 1
+SCAN
+SCAN abc
+SCAN -1
+SCAN 0 COUNT
+SCAN 0 COUNT 0
+SCAN 0 COUNT -1
+SCAN 0 COUNT abc
+SCAN 0 MATCH
+SCAN 0 BOGUS
+SCAN 0 BOGUS x
+SCAN 0 TYPE
+SCAN "" COUNT 10
+SCAN 18446744073709551616
+FLUSHALL
+
+# --- RENAME
+RENAME missing other
+SET rn1 v
+RENAME rn1 rn2
+GET rn1
+GET rn2
+EXISTS rn1 rn2
+SET rn3 old
+RENAME rn2 rn3
+GET rn3
+EXISTS rn2
+RENAME rn3 rn3
+GET rn3
+RENAME missing missing
+SET rn4 v EX 100
+RENAME rn4 rn5
+TTL rn5
+TTL rn4
+SET rn6 v EX 100
+SET rn7 w
+RENAME rn7 rn6
+TTL rn6
+GET rn6
+SET rn8 v EX 100
+RENAME rn8 rn8
+TTL rn8
+LPUSH rn9 a b
+RENAME rn9 rn10
+TYPE rn10
+LRANGE rn10 0 -1
+SET rn11 str
+RENAME rn10 rn11
+TYPE rn11
+SET "" emptyname
+RENAME "" rn12
+GET rn12
+RENAME rn12 ""
+GET ""
+DBSIZE
+rename rn3 rn13
+RENAME
+RENAME a
+RENAME a b c
+
+# --- FLUSHDB / FLUSHALL
+SET f1 v
+SET f2 v EX 100
+LPUSH f3 a
+FLUSHDB
+DBSIZE
+GET f1
+EXISTS f1 f2 f3
+FLUSHDB
+SET f4 v
+FLUSHALL
+DBSIZE
+EXISTS f4
+SET f5 v
+FLUSHDB ASYNC
+DBSIZE
+SET f5 v
+FLUSHDB SYNC
+DBSIZE
+SET f5 v
+FLUSHALL ASYNC
+DBSIZE
+SET f5 v
+FLUSHALL SYNC
+DBSIZE
+flushdb
+flushall
+FLUSHDB BOGUS
+FLUSHALL BOGUS
+FLUSHDB ASYNC SYNC
+FLUSHALL ASYNC SYNC
+DBSIZE

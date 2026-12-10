@@ -1,0 +1,307 @@
+# Errors that cut across families: unknown commands, argument counts for the
+# whole P1 list, and commands on a key of another type.
+# Syntax and annotations are described at the top of tests/compat.rs.
+
+# ---------------------------------------------------------------------------
+# Part 1: uses only commands LarderDB had from the start.
+# ---------------------------------------------------------------------------
+
+# --- unknown commands
+NOSUCHCOMMAND
+nosuchcommand
+NoSuchCommand
+NOSUCHCOMMAND a
+NOSUCHCOMMAND a b c
+NOSUCHCOMMAND ""
+NOSUCHCOMMAND "two words" x
+NOSUCHCOMMAND "it's" "say \"hi\""
+NOSUCHCOMMAND "\x00\xff" "new\r\nline"
+NOSUCHCOMMAND héllo
+NOSUCHCOMMAND a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 a39 a40
+NOSUCHCOMMAND 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789
+NOSUCHCOMMAND short 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789 after
+A_VERY_LONG_COMMAND_NAME_0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789 x
+""
+"" a b
+" "
+"GET " k
+" GET" k
+"two words"
+"new\r\nline" x
+"\x00"
+"it's" x
+"@" x
+GETT k
+GE k
+SET_ k v
+123
+-1
+*
+?
+
+# --- the command name is case-insensitive, arguments are not
+SET Key v
+GET key
+GET Key
+get Key
+GeT Key
+set k v Ex 100
+TTL k
+
+# --- argument counts
+PING a b
+ECHO
+ECHO a b
+SET
+SET k
+GET
+GET a b
+DEL
+EXISTS
+INCR
+INCR a b
+DECR
+DECR a b
+INCRBY
+INCRBY a
+INCRBY a 1 2
+DECRBY
+DECRBY a
+DECRBY a 1 2
+EXPIRE
+EXPIRE a
+PEXPIRE
+PEXPIRE a
+TTL
+TTL a b
+PTTL
+PTTL a b
+PERSIST
+PERSIST a b
+DBSIZE a
+
+# --- the argument count is checked before the arguments themselves
+INCRBY k notanumber extra
+EXPIRE
+TTL k k
+set
+get
+incrby a
+expire a
+
+# --- an error changes nothing and the connection stays usable
+SET n 10
+INCRBY n abc
+INCR n extra
+NOSUCHCOMMAND n
+GET n
+PING
+
+# ---------------------------------------------------------------------------
+# Part 2: needs the rest of the P1 commands.
+# ---------------------------------------------------------------------------
+
+# --- argument counts, no arguments at all
+KEYS
+SCAN
+FLUSHDB extra extra
+FLUSHALL extra extra
+TYPE
+RENAME
+APPEND
+GETSET
+SETNX
+MGET
+MSET
+SETEX
+HSET
+HGET
+HMSET
+HMGET
+HDEL
+HGETALL
+HLEN
+HEXISTS
+HINCRBY
+HKEYS
+HVALS
+LPUSH
+RPUSH
+LPOP
+RPOP
+LRANGE
+LLEN
+LINDEX
+LSET
+LTRIM
+SADD
+SREM
+SMEMBERS
+SISMEMBER
+SCARD
+SPOP
+SRANDMEMBER
+SUNION
+SINTER
+SDIFF
+ZADD
+ZREM
+ZRANGE
+ZREVRANGE
+ZSCORE
+ZCARD
+ZRANK
+ZINCRBY
+ZRANGEBYSCORE
+SELECT
+CLIENT
+
+# --- argument counts, lower case and one argument too few
+type
+rename a
+append a
+getset a
+setnx a
+mset a
+setex a 1
+hset a f
+hget a
+hmset a f
+hmget a
+hdel a
+hexists a
+hincrby a f
+lpush a
+rpush a
+lrange a 0
+lindex a
+lset a 0
+ltrim a 0
+sadd a
+srem a
+sismember a
+zadd a 1
+zrem a
+zrange a 0
+zrevrange a 0
+zscore a
+zrank a
+zincrby a 1
+zrangebyscore a 0
+
+# --- argument counts, one argument too many
+TYPE a b
+RENAME a b c
+APPEND a b c
+GETSET a b c
+SETNX a b c
+SETEX a 1 b c
+HGET a f g
+HGETALL a b
+HLEN a b
+HEXISTS a f g
+HINCRBY a f 1 2
+HKEYS a b
+HVALS a b
+LLEN a b
+LINDEX a 0 1
+LSET a 0 v w
+LTRIM a 0 1 2
+LRANGE a 0 1 2
+SMEMBERS a b
+SISMEMBER a b c
+SCARD a b
+ZSCORE a b c
+ZCARD a b
+ZINCRBY a 1 b c
+
+# --- string commands on other types
+RPUSH lst a b
+HSET hsh f v
+SADD set a
+ZADD zs 1 a
+GET lst
+GET hsh
+GET set
+GET zs
+INCR lst
+DECR hsh
+INCRBY set 1
+DECRBY zs 1
+INCRBY lst abc
+APPEND lst x
+GETSET lst x
+TYPE lst
+SETNX lst x
+MGET lst hsh set zs
+SET lst x NX
+TYPE lst
+SET lst x GET
+TYPE lst
+SET hsh x XX
+TYPE hsh
+SETEX set 100 x
+TYPE set
+TTL set
+MSET zs x
+TYPE zs
+
+# --- key commands work on every type
+RPUSH k1 a
+HSET k2 f v
+SADD k3 a
+ZADD k4 1 a
+EXISTS k1 k2 k3 k4
+TYPE k1
+TYPE k2
+TYPE k3
+TYPE k4
+EXPIRE k1 100
+PEXPIRE k2 100000
+TTL k1
+TTL k2
+TTL k3
+PTTL k4
+PERSIST k1
+PERSIST k3
+TTL k1
+RENAME k1 k5
+TYPE k5
+RENAME k2 k3
+TYPE k3
+TTL k3
+@unordered KEYS k*
+DEL k3 k4 k5
+EXISTS k1 k2 k3 k4 k5
+
+# --- every family against every other type
+RPUSH wl a
+HSET wh f v
+SADD ws a
+ZADD wz 1 a
+SET wstr v
+HGET wl f
+HGET ws f
+HGET wz f
+LLEN wh
+LLEN ws
+LLEN wz
+SCARD wl
+SCARD wh
+SCARD wz
+ZCARD wl
+ZCARD wh
+ZCARD ws
+HSET wstr f v
+LPUSH wstr a
+SADD wstr a
+ZADD wstr 1 a
+SUNION ws wl
+SINTER ws wh
+SDIFF ws wz
+TYPE wl
+TYPE wh
+TYPE ws
+TYPE wz
+TYPE wstr
+DBSIZE
