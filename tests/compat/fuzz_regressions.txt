@@ -1,0 +1,53 @@
+# Differences from Redis 8.12.2 found by randomised differential testing.
+# Each block is the shortest sequence that reproduces one difference from an
+# empty database. Lines marked DIFFERS mismatch until the defect is fixed.
+
+# --- 1. SET does not know the conditional options IFEQ / IFNE (Redis 8.4+).
+# DIFFERS on the three SET lines with a comparison value, and on the final GET.
+FLUSHALL
+SET fz:s v
+SET fz:s w IFEQ v
+SET fz:s x IFNE w
+SET fz:s y IFNE w GET
+SET fz:s z IFEQ
+GET fz:s
+SET fz:missing v IFEQ v
+EXISTS fz:missing
+
+# --- 2. A score of negative zero is printed as "0". Redis keeps the sign once
+# the sorted set is no longer small (a member longer than 64 bytes forces
+# that), and then prints "-0" for every later -0 score in that set too.
+# DIFFERS on ZSCORE and both ZRANGE lines.
+FLUSHALL
+ZADD fz:z -0 LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL
+ZSCORE fz:z LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL
+ZRANGE fz:z 0 -1 WITHSCORES
+ZADD fz:z -0.0 a
+ZRANGE fz:z 0 -1 WITHSCORES
+# A small set prints "0" on both servers (must keep matching).
+ZADD fz:small -0 a
+ZSCORE fz:small a
+
+# --- 3. EXPIRE / PEXPIRE "Unsupported option" error echoes the option raw.
+# Redis drops trailing CR/LF and stops at the first NUL byte.
+# DIFFERS on the first, second, fourth and fifth EXPIRE lines.
+FLUSHALL
+SET fz:e v
+EXPIRE fz:e 100 "k\r\n"
+EXPIRE fz:e 100 "a\nb\n"
+EXPIRE fz:e 100 "a\r\nb"
+EXPIRE fz:e 100 "\x00\xff"
+PEXPIRE fz:e 100000 LT "ab\x00cd"
+TTL fz:e
+
+# --- 4. CLIENT SETINFO: the "cannot contain spaces" error names the attribute
+# in lower case; Redis repeats it as the client wrote it. DIFFERS on both.
+CLIENT SETINFO LIB-NAME "a b"
+CLIENT SETINFO Lib-Ver "\x7f"
+
+# --- 5. CLIENT SETNAME / SETINFO: Redis validates the value only up to its
+# first NUL byte, so these are accepted there. DIFFERS on all three.
+CLIENT SETNAME "\x00"
+CLIENT SETNAME "a\x00 b"
+CLIENT SETINFO lib-name "a\x00 b"
+CLIENT SETNAME ""
