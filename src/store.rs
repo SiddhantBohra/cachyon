@@ -202,11 +202,13 @@ impl Shard {
 
     /// `key`'s hash in the table.
     fn hash_of(&self, key: &[u8]) -> u32 {
-        table_hash(if key.len() == self.memo.len && key == &self.memo.bytes[..key.len()] {
-            self.memo.hash
-        } else {
-            self.hasher.hash_one(key)
-        })
+        table_hash(
+            if key.len() == self.memo.len && key == &self.memo.bytes[..key.len()] {
+                self.memo.hash
+            } else {
+                self.hasher.hash_one(key)
+            },
+        )
     }
 
     /// `key`'s table hash, and its slot if it is present (live or not).
@@ -238,7 +240,8 @@ impl Shard {
     fn rebuild(&mut self, at: usize, f: impl FnOnce(Block) -> Block) {
         let old = expiry_entry(self.table.block(at));
         self.table.map_block(at, f);
-        self.expiries.replace(old, expiry_entry(self.table.block(at)));
+        self.expiries
+            .replace(old, expiry_entry(self.table.block(at)));
     }
 
     /// Make the block in slot `at` hold a boxed [`Value`] (see
@@ -438,7 +441,8 @@ impl Shard {
     /// Every live key with its value, in no particular order. Expired keys
     /// are skipped but not reclaimed.
     pub fn iter_live(&self, now: u64) -> impl Iterator<Item = (&[u8], ValueRef<'_>)> {
-        self.iter_live_hashed(now).map(|(_, key, value)| (key, value))
+        self.iter_live_hashed(now)
+            .map(|(_, key, value)| (key, value))
     }
 
     /// Like [`Shard::iter_live`], with each key's table hash.
@@ -549,7 +553,10 @@ impl Store {
             .into_iter()
             .map(|i| (i, self.shards[i].lock()))
             .collect();
-        Locked { store: self, guards }
+        Locked {
+            store: self,
+            guards,
+        }
     }
 
     /// Total keys held, including expired keys not yet reclaimed. Each shard
@@ -607,18 +614,15 @@ impl Store {
                 return removed;
             }
         }
-        self.sweep_start.store((start + 1) % count, Ordering::Relaxed);
+        self.sweep_start
+            .store((start + 1) % count, Ordering::Relaxed);
         removed
     }
 
     /// Every live key for which `keep` returns true, as one point-in-time
     /// snapshot (all shards are locked for the duration). The order is
     /// unspecified. `keep` must not touch the store.
-    pub fn keys(
-        &self,
-        now: u64,
-        mut keep: impl FnMut(&[u8], ValueRef<'_>) -> bool,
-    ) -> Vec<Bytes> {
+    pub fn keys(&self, now: u64, mut keep: impl FnMut(&[u8], ValueRef<'_>) -> bool) -> Vec<Bytes> {
         let mut all = self.lock_all();
         let mut keys = Vec::new();
         for shard in all.shards_mut() {
@@ -636,7 +640,10 @@ impl Store {
     pub fn key_counts(&self, now: u64) -> (usize, usize) {
         let mut all = self.lock_all();
         all.shards_mut().fold((0, 0), |(keys, expiring), shard| {
-            (keys + shard.live_len(now), expiring + shard.expiring_len(now))
+            (
+                keys + shard.live_len(now),
+                expiring + shard.expiring_len(now),
+            )
         })
     }
 
@@ -735,7 +742,8 @@ impl Store {
             };
             budget = budget.saturating_sub(candidates.len());
             for (position, block) in candidates {
-                if stop_after.is_none_or(|last| position <= last) && keep(block.key(), block.value())
+                if stop_after.is_none_or(|last| position <= last)
+                    && keep(block.key(), block.value())
                 {
                     found.push(Bytes::copy_from_slice(block.key()));
                 }
@@ -803,6 +811,151 @@ mod tests {
 
     fn k(text: &'static str) -> Bytes {
         Bytes::from_static(text.as_bytes())
+    }
+
+    impl Shard {
+        /// Check that `expiries` lists exactly the blocks with an expiry.
+        fn check_expiries(&self) {
+            let listed: BTreeSet<(u64, BlockAddr)> = self
+                .table
+                .iter()
+                .filter_map(|(_, block)| expiry_entry(block))
+                .collect();
+            assert_eq!(listed, self.expiries.order);
+            assert_eq!(
+                self.expiries.counts.values().sum::<usize>(),
+                self.expiries.len()
+            );
+        }
+    }
+
+    /// A shard against a plain map of (value, expiry), through every kind of
+    /// change: strings inline and boxed, collections, expiries added,
+    /// changed between sizes and removed, values lent mutably, lazy expiry
+    /// and sweeping.
+    #[test]
+    fn shard_matches_a_model() {
+        use std::collections::HashMap;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rng = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let store = Store::new(1);
+        let mut shard = store.lock(b"");
+        let mut model: HashMap<Vec<u8>, (Value, Option<u64>)> = HashMap::new();
+        let mut now = 1_000u64;
+        for step in 0..30_000u64 {
+            let key = format!("key{}", rng(400)).into_bytes();
+            // The model forgets a key whose time has come, as the shard does
+            // when the key is next touched.
+            if model
+                .get(&key)
+                .is_some_and(|(_, at)| at.is_some_and(|at| at <= now))
+            {
+                model.remove(&key);
+            }
+            let expiry = match rng(6) {
+                0 => Some(now + 1 + rng(40)),
+                1 => Some(u64::MAX - 1),
+                _ => None,
+            };
+            match rng(12) {
+                0..=3 => {
+                    let len = [0, 3, 32, 300, INLINE_MAX, INLINE_MAX + 1][rng(6) as usize];
+                    let value = Bytes::from(vec![b'a' + (step % 26) as u8; len]);
+                    if rng(2) == 0 {
+                        shard.set_string(&key, &value, expiry);
+                    } else {
+                        shard.set(&key, Value::String(value.clone()), expiry);
+                    }
+                    model.insert(key, (Value::String(value), expiry));
+                }
+                4 => {
+                    let list = Value::List([Bytes::from("x")].into());
+                    shard.set(&key, list.clone(), expiry);
+                    model.insert(key, (list, expiry));
+                }
+                5 => {
+                    let live = model.contains_key(&key);
+                    assert_eq!(shard.set_expiry(&key, expiry, now), live);
+                    if let Some((_, at)) = model.get_mut(&key) {
+                        *at = expiry;
+                    }
+                }
+                6 => match (shard.get_mut(&key, now), model.get_mut(&key)) {
+                    (None, None) => {}
+                    (Some(Value::String(text)), Some((Value::String(expected), _))) => {
+                        let mut longer = text.to_vec();
+                        longer.push(b'!');
+                        *text = Bytes::from(longer);
+                        *expected = text.clone();
+                    }
+                    (Some(Value::List(items)), Some((Value::List(expected), _))) => {
+                        items.push_back(Bytes::from("y"));
+                        expected.push_back(Bytes::from("y"));
+                    }
+                    (found, expected) => panic!("{found:?} != {expected:?}"),
+                },
+                7 => {
+                    let made =
+                        shard.get_or_insert_with(&key, now, || Value::List(Default::default()));
+                    let (expected, _) = model
+                        .entry(key)
+                        .or_insert((Value::List(Default::default()), None));
+                    assert_eq!(made, expected);
+                }
+                8 => {
+                    let removed = if rng(2) == 0 {
+                        shard.remove(&key, now)
+                    } else {
+                        shard.delete(&key, now).then(|| model[&key].0.clone())
+                    };
+                    assert_eq!(removed, model.remove(&key).map(|(value, _)| value));
+                }
+                9 => {
+                    shard.sweep(now, rng(20) as usize);
+                }
+                _ => {
+                    let expected = model.get(&key);
+                    assert_eq!(
+                        shard.get(&key, now),
+                        expected.map(|(value, _)| value.view())
+                    );
+                    assert_eq!(shard.expiry(&key, now), expected.map(|(_, at)| *at));
+                }
+            }
+            now += rng(3);
+            let live: Vec<_> = model
+                .iter()
+                .filter(|(_, (_, at))| at.is_none_or(|at| at > now))
+                .collect();
+            assert_eq!(shard.live_len(now), live.len());
+            assert_eq!(
+                shard.expiring_len(now),
+                live.iter().filter(|(_, (_, at))| at.is_some()).count()
+            );
+            if step % 1_000 == 0 {
+                shard.check_expiries();
+                let mut seen: Vec<_> = shard
+                    .iter_live(now)
+                    .map(|(key, value)| (key.to_vec(), value.to_value()))
+                    .collect();
+                seen.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut expected: Vec<_> = live
+                    .iter()
+                    .map(|(key, (value, _))| ((*key).clone(), value.clone()))
+                    .collect();
+                expected.sort_by(|a, b| a.0.cmp(&b.0));
+                assert_eq!(seen, expected);
+            }
+        }
+        shard.check_expiries();
+        shard.clear();
+        shard.check_expiries();
+        assert!(shard.is_empty());
     }
 
     #[test]
@@ -916,7 +1069,9 @@ mod tests {
             let store = Store::new(shards);
             for i in 0..20_000u32 {
                 let key = Bytes::from(format!("e{i}"));
-                store.lock(&key).set(&key, s("v"), Some(10 + u64::from(i % 7)));
+                store
+                    .lock(&key)
+                    .set(&key, s("v"), Some(10 + u64::from(i % 7)));
             }
             fill(&store, "keep", 100);
             assert_eq!(store.key_counts(16), (100, 0));
@@ -945,7 +1100,9 @@ mod tests {
         let longer = Bytes::from(vec![b'x'; MEMO_MAX + 2]);
         let keys = [k("a"), k("b"), k(""), long.clone(), longer.clone()];
         for key in &keys {
-            store.lock(b"unrelated").set(key, Value::String(key.clone()), None);
+            store
+                .lock(b"unrelated")
+                .set(key, Value::String(key.clone()), None);
         }
         for locked in &keys {
             let mut shard = store.lock(locked);
@@ -996,7 +1153,10 @@ mod tests {
         assert_eq!(shard.sweep(10, 2), 2);
         assert!(!shard.contains(b"k2", 25));
         assert_eq!((shard.live_len(30), shard.expiring_len(30)), (3, 1));
-        assert_eq!(shard.expiries.counts.values().sum::<usize>(), shard.expiries.len());
+        assert_eq!(
+            shard.expiries.counts.values().sum::<usize>(),
+            shard.expiries.len()
+        );
         shard.clear();
         assert!(shard.expiries.counts.is_empty());
     }
@@ -1087,8 +1247,14 @@ mod tests {
         keys.sort();
         assert_eq!(keys.len(), 6);
         assert!(keys.contains(&k("later")) && !keys.contains(&k("soon")));
-        assert_eq!(store.keys(100, |key, _| key.starts_with(b"la")), vec![k("later")]);
-        assert_eq!(store.keys(100, |_, value| value != s("v").view()), Vec::<Bytes>::new());
+        assert_eq!(
+            store.keys(100, |key, _| key.starts_with(b"la")),
+            vec![k("later")]
+        );
+        assert_eq!(
+            store.keys(100, |_, value| value != s("v").view()),
+            Vec::<Bytes>::new()
+        );
 
         let shard = store.lock(b"soon");
         assert!(shard.iter_live(99).any(|(key, _)| key == b"soon"));
@@ -1142,7 +1308,9 @@ mod tests {
         let store = Store::new(4);
         fill(&store, "key", 20);
         store.lock(b"gone").set(b"gone", s("v"), Some(50));
-        store.lock(b"list").set(b"list", Value::List(Default::default()), None);
+        store
+            .lock(b"list")
+            .set(b"list", Value::List(Default::default()), None);
         assert_eq!(scan_all(&store, 3, 50).len(), 21);
         assert!(!scan_all(&store, 3, 50).contains(&k("gone")));
         assert!(scan_all(&store, 3, 49).contains(&k("gone")));
