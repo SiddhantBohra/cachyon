@@ -1,14 +1,18 @@
 //! The TCP server: accepts connections and runs each client's commands.
 
 use crate::engine::Engine;
-use crate::resp::{parse_command, ParseError, Resp};
+use crate::resp::{CommandParser, ParseError, Resp};
 use crate::store::now_ms;
 use bytes::{Buf, BytesMut};
+use std::future::Future;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 /// Replies are flushed once this many bytes are waiting, so a long pipeline
 /// cannot grow the reply buffer without bound.
@@ -18,26 +22,124 @@ const FLUSH_AT: usize = 64 * 1024;
 const SWEEP_LIMIT: usize = 1_000;
 const SWEEP_EVERY: Duration = Duration::from_millis(100);
 
+/// Default limit on connected clients (as in Redis).
+pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
+/// Default time connections get to finish their work at shutdown.
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Sent, as Redis does, to a client that connects while `max_clients` are
+/// already connected; the connection is then closed.
+const MAX_CLIENTS_REPLY: &[u8] = b"-ERR max number of clients reached\r\n";
+
+/// How a server runs.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Most clients connected at once; further clients are refused.
+    pub max_clients: usize,
+    /// At shutdown, how long connections may take to finish the command they
+    /// are running and send their pending replies before they are dropped.
+    pub shutdown_grace: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            max_clients: DEFAULT_MAX_CLIENTS,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+        }
+    }
+}
+
 /// Accept connections on `listener` forever, running commands on `engine`.
 pub async fn serve(listener: TcpListener, engine: Arc<Engine>) -> io::Result<()> {
+    serve_until(listener, engine, Options::default(), std::future::pending()).await
+}
+
+/// Accept connections on `listener`, running commands on `engine`, until
+/// `shutdown` completes. Then stop accepting, let every connection finish the
+/// command it is running and send the replies it owes (for at most
+/// `options.shutdown_grace`), close them all and return.
+pub async fn serve_until(
+    listener: TcpListener,
+    engine: Arc<Engine>,
+    options: Options,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let clients = Arc::new(AtomicUsize::new(0));
+    let mut connections = JoinSet::new();
+    tokio::pin!(shutdown);
     loop {
-        let (socket, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                // Usually a per-connection failure or a file-descriptor limit;
-                // back off briefly instead of spinning or giving up.
-                tracing::warn!(%error, "accept failed");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
+        tokio::select! {
+            () = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let (socket, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // Usually a per-connection failure or a file-descriptor
+                        // limit; back off briefly instead of spinning or giving up.
+                        tracing::warn!(%error, "accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Some(slot) = ClientSlot::claim(&clients, options.max_clients) else {
+                    tracing::debug!(%peer, "refusing client: max number of clients reached");
+                    connections.spawn(refuse(socket));
+                    continue;
+                };
+                let engine = Arc::clone(&engine);
+                let stop = stop_rx.clone();
+                connections.spawn(async move {
+                    let _slot = slot;
+                    if let Err(error) = handle(socket, &engine, stop).await {
+                        tracing::debug!(%peer, %error, "connection ended with an error");
+                    }
+                });
             }
-        };
-        let engine = Arc::clone(&engine);
-        tokio::spawn(async move {
-            if let Err(error) = handle(socket, &engine).await {
-                tracing::debug!(%peer, %error, "connection ended with an error");
-            }
-        });
+            // Reap finished connections so the set does not grow.
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
     }
+
+    drop(listener);
+    stop_tx.send_replace(true);
+    let finish = async { while connections.join_next().await.is_some() {} };
+    if tokio::time::timeout(options.shutdown_grace, finish).await.is_err() {
+        tracing::warn!(
+            connections = connections.len(),
+            "closing connections that did not finish in time"
+        );
+        connections.shutdown().await;
+    }
+    Ok(())
+}
+
+/// One place in the `max_clients` budget, given back when dropped.
+struct ClientSlot(Arc<AtomicUsize>);
+
+impl ClientSlot {
+    fn claim(clients: &Arc<AtomicUsize>, max: usize) -> Option<ClientSlot> {
+        clients
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
+            .ok()
+            .map(|_| ClientSlot(Arc::clone(clients)))
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Tell a client over the `max_clients` limit why it is being closed.
+async fn refuse(mut socket: TcpStream) {
+    let reply = async {
+        socket.write_all(MAX_CLIENTS_REPLY).await?;
+        socket.shutdown().await
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(1), reply).await;
 }
 
 /// Reclaim expired keys in the background, forever.
@@ -49,17 +151,31 @@ pub async fn sweep_expired(engine: Arc<Engine>) {
     }
 }
 
-async fn handle(mut socket: TcpStream, engine: &Engine) -> io::Result<()> {
+async fn handle(
+    mut socket: TcpStream,
+    engine: &Engine,
+    mut stop: watch::Receiver<bool>,
+) -> io::Result<()> {
     socket.set_nodelay(true)?;
+    // The parser keeps its place between reads and consumes each argument as
+    // soon as it is complete, so `input` only ever holds the unfinished part
+    // of one command plus whatever follows it.
+    let mut parser = CommandParser::new();
     let mut input = BytesMut::with_capacity(16 * 1024);
     let mut output = BytesMut::with_capacity(16 * 1024);
     loop {
         // Run every complete command already received, then send the replies
         // together: a pipelined batch costs one write.
         loop {
-            match parse_command(&input) {
-                Ok((args, used)) => {
+            // At shutdown, finish only the command that was running.
+            if *stop.borrow() {
+                socket.write_all(&output).await?;
+                return Ok(());
+            }
+            match parser.parse(&input) {
+                Ok((command, used)) => {
                     input.advance(used);
+                    let Some(args) = command else { break };
                     let Some(name) = args.first() else { continue };
                     if name.eq_ignore_ascii_case(b"QUIT") {
                         Resp::ok().encode(&mut output);
@@ -84,8 +200,15 @@ async fn handle(mut socket: TcpStream, engine: &Engine) -> io::Result<()> {
             socket.write_all(&output).await?;
             output.clear();
         }
-        if socket.read_buf(&mut input).await? == 0 {
-            return Ok(());
+        tokio::select! {
+            read = socket.read_buf(&mut input) => {
+                if read? == 0 {
+                    return Ok(());
+                }
+            }
+            // Shutting down while waiting for a client: nothing is running
+            // and every reply has been sent.
+            _ = stop.wait_for(|&stopping| stopping) => return Ok(()),
         }
     }
 }

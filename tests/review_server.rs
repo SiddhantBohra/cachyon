@@ -205,7 +205,6 @@ async fn trickle_cost(addr: SocketAddr, buffered_args: usize) -> Duration {
 /// connections sending one byte every 20 ms pinned 8 cores and raised another
 /// client's PING latency from 0.05 ms to 100 ms (p50). Redis: 0.15 ms.
 #[tokio::test]
-#[ignore = "every read re-parses the whole buffered command: cost per byte grows with the buffer"]
 async fn cost_of_one_more_byte_does_not_grow_with_the_buffered_command() {
     let addr = start_server(4).await;
     let small = trickle_cost(addr, 10_000).await;
