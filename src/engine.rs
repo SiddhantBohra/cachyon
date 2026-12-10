@@ -85,43 +85,90 @@ impl Engine {
         }
     }
 
-    /// `SET key value [NX|XX] [EX seconds|PX milliseconds|KEEPTTL]`
+    /// `SET key value [NX|XX] [GET] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]`
     fn set(&self, args: &[Bytes], now: u64) -> Reply {
         let [key, value, options @ ..] = args else {
             return Err(wrong_arity("set"));
         };
-        let mut only_if: Option<bool> = None; // Some(true) = XX, Some(false) = NX
-        let mut expires_at: Option<u64> = None;
-        let mut keep_ttl = false;
+        #[derive(PartialEq, Clone, Copy)]
+        enum Expire {
+            Ex,
+            Px,
+            ExAt,
+            PxAt,
+        }
+        let (mut nx, mut xx, mut get, mut keep_ttl) = (false, false, false, false);
+        let mut expire: Option<(Expire, &Bytes)> = None;
+        // As in Redis, an option may be repeated (the last expiry wins) but
+        // conflicting options are a syntax error, and every option is checked
+        // before any expiry value is.
         let mut options = options.iter();
         while let Some(option) = options.next() {
-            match option.to_ascii_uppercase().as_slice() {
-                b"NX" if only_if.is_none() => only_if = Some(false),
-                b"XX" if only_if.is_none() => only_if = Some(true),
-                b"KEEPTTL" if expires_at.is_none() && !keep_ttl => keep_ttl = true,
-                unit @ (b"EX" | b"PX") if expires_at.is_none() && !keep_ttl => {
-                    let amount = options.next().ok_or_else(|| Resp::error(SYNTAX))?;
-                    let amount = parse_i64(amount).ok_or_else(|| Resp::error(NOT_INTEGER))?;
-                    let scale = if unit == b"EX" { 1000 } else { 1 };
-                    let deadline = deadline(amount, scale, now).filter(|_| amount > 0);
-                    expires_at = Some(deadline.ok_or_else(|| invalid_expire("set"))?);
+            let kind = match option.to_ascii_uppercase().as_slice() {
+                b"NX" if !xx => {
+                    nx = true;
+                    continue;
                 }
+                b"XX" if !nx => {
+                    xx = true;
+                    continue;
+                }
+                b"GET" => {
+                    get = true;
+                    continue;
+                }
+                b"KEEPTTL" if expire.is_none() => {
+                    keep_ttl = true;
+                    continue;
+                }
+                b"EX" => Expire::Ex,
+                b"PX" => Expire::Px,
+                b"EXAT" => Expire::ExAt,
+                b"PXAT" => Expire::PxAt,
+                _ => return Err(Resp::error(SYNTAX)),
+            };
+            let same_kind = expire.is_none_or(|(old, _)| old == kind);
+            match options.next() {
+                Some(amount) if same_kind && !keep_ttl => expire = Some((kind, amount)),
                 _ => return Err(Resp::error(SYNTAX)),
             }
         }
+        let mut expires_at = None;
+        if let Some((kind, amount)) = expire {
+            let amount = parse_i64(amount).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+            let at = match kind {
+                Expire::Ex => deadline(amount, 1000, now),
+                Expire::Px => deadline(amount, 1, now),
+                Expire::ExAt => amount.checked_mul(1000).and_then(|ms| u64::try_from(ms).ok()),
+                Expire::PxAt => u64::try_from(amount).ok(),
+            };
+            expires_at = Some(at.filter(|_| amount > 0).ok_or_else(|| invalid_expire("set"))?);
+        }
 
         let mut shard = self.store.lock(key);
+        let old = match shard.get(key, now) {
+            Some(Value::String(old)) if get => Some(Resp::Bulk(old.clone())),
+            Some(_) if get => return Err(Resp::error(WRONG_TYPE)),
+            _ => None,
+        };
         let existing = shard.expiry(key, now);
-        match only_if {
-            Some(true) if existing.is_none() => return Ok(Resp::Null),
-            Some(false) if existing.is_some() => return Ok(Resp::Null),
-            _ => {}
+        // What a SET that did not happen, or a SET ... GET, replies with.
+        let unset_reply = old.clone().unwrap_or(Resp::Null);
+        if (xx && existing.is_none()) || (nx && existing.is_some()) {
+            return Ok(unset_reply);
         }
         if keep_ttl {
             expires_at = existing.flatten();
         }
-        shard.set(key.clone(), Value::String(value.clone()), expires_at);
-        Ok(Resp::ok())
+        match expires_at {
+            // An absolute time already reached: the key is set and expires at
+            // once, which is the same as deleting it.
+            Some(at) if at <= now => {
+                shard.remove(key, now);
+            }
+            _ => shard.set(key.clone(), Value::String(value.clone()), expires_at),
+        }
+        Ok(if get { unset_reply } else { Resp::ok() })
     }
 
     fn get(&self, args: &[Bytes], now: u64) -> Reply {
@@ -204,20 +251,69 @@ impl Engine {
         Ok(Resp::Integer(next))
     }
 
-    /// EXPIRE (`scale` 1000) and PEXPIRE (`scale` 1).
+    /// EXPIRE (`scale` 1000) and PEXPIRE (`scale` 1):
+    /// `EXPIRE key amount [NX|XX|GT|LT]`.
     fn expire(&self, name: &str, args: &[Bytes], scale: i64, now: u64) -> Reply {
-        let [key, amount] = args else {
+        let [key, amount, options @ ..] = args else {
             return Err(wrong_arity(name));
         };
-        let amount = parse_i64(amount).ok_or_else(|| Resp::error(NOT_INTEGER))?;
-        let mut shard = self.store.lock(key);
-        if amount <= 0 {
-            // A deadline in the past deletes the key at once.
-            let existed = shard.remove(key, now).is_some();
-            return Ok(Resp::Integer(existed as i64));
+        let (mut nx, mut xx, mut gt, mut lt) = (false, false, false, false);
+        for option in options {
+            match option.to_ascii_uppercase().as_slice() {
+                b"NX" => nx = true,
+                b"XX" => xx = true,
+                b"GT" => gt = true,
+                b"LT" => lt = true,
+                _ => {
+                    let mut message = b"ERR Unsupported option ".to_vec();
+                    message.extend_from_slice(option);
+                    return Err(error_from_bytes(&message));
+                }
+            }
         }
-        let deadline = deadline(amount, scale, now).ok_or_else(|| invalid_expire(name))?;
-        Ok(Resp::Integer(shard.set_expiry(key, Some(deadline), now) as i64))
+        if nx && (xx || gt || lt) {
+            return Err(Resp::error(
+                "ERR NX and XX, GT or LT options at the same time are not compatible",
+            ));
+        }
+        if gt && lt {
+            return Err(Resp::error(
+                "ERR GT and LT options at the same time are not compatible",
+            ));
+        }
+        let amount = parse_i64(amount).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+        // The target time may lie in the past (which deletes the key), but
+        // must be computable without overflow.
+        let target = amount
+            .checked_mul(scale)
+            .and_then(|millis| i64::try_from(now).ok()?.checked_add(millis))
+            .ok_or_else(|| invalid_expire(name))?;
+
+        let mut shard = self.store.lock(key);
+        let Some(current) = shard.expiry(key, now) else {
+            return Ok(Resp::Integer(0));
+        };
+        // A key with no expiry counts as living for ever, so GT never applies
+        // to it and LT always does.
+        let blocked = match current {
+            None => xx || gt,
+            Some(at) => {
+                let at = i64::try_from(at).unwrap_or(i64::MAX);
+                nx || (gt && target <= at) || (lt && target >= at)
+            }
+        };
+        if blocked {
+            return Ok(Resp::Integer(0));
+        }
+        match u64::try_from(target) {
+            Ok(at) if at > now => {
+                shard.set_expiry(key, Some(at), now);
+            }
+            _ => {
+                shard.remove(key, now);
+            }
+        }
+        Ok(Resp::Integer(1))
     }
 
     /// TTL (`scale` 1000) and PTTL (`scale` 1): -2 for a missing key, -1 for a
@@ -287,15 +383,43 @@ pub(crate) fn invalid_expire(name: &str) -> Resp {
     Resp::error(format!("ERR invalid expire time in '{name}' command"))
 }
 
+/// An error reply from raw bytes, which need not be UTF-8. CR and LF are
+/// replaced with spaces so the reply stays one line.
+fn error_from_bytes(message: &[u8]) -> Resp {
+    let clean: Vec<u8> = message
+        .iter()
+        .map(|&b| if b == b'\r' || b == b'\n' { b' ' } else { b })
+        .collect();
+    Resp::Error(Bytes::from(clean))
+}
+
+/// Redis's "unknown command" error, reproduced byte for byte because clients
+/// and tests match on it: the name is cut at 128 bytes, arguments are listed
+/// until the list reaches 128 bytes, and each is cut at its first NUL.
 fn unknown_command(name: &[u8], args: &[Bytes]) -> Resp {
-    let mut message = format!(
-        "ERR unknown command '{}', with args beginning with: ",
-        String::from_utf8_lossy(name)
-    );
-    for arg in args.iter().take(8) {
-        message.push_str(&format!("'{}' ", String::from_utf8_lossy(arg)));
+    const LIMIT: usize = 128;
+    fn c_str(bytes: &[u8], limit: usize) -> &[u8] {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        &bytes[..end.min(limit)]
     }
-    Resp::error(message)
+    let mut message = b"ERR unknown command '".to_vec();
+    message.extend_from_slice(c_str(name, LIMIT));
+    message.push(b'\'');
+    if !args.is_empty() {
+        message.extend_from_slice(b", with args beginning with: ");
+        let mut listed = Vec::new();
+        for arg in args {
+            if listed.len() >= LIMIT {
+                break;
+            }
+            let room = LIMIT - listed.len();
+            listed.push(b'\'');
+            listed.extend_from_slice(c_str(arg, room));
+            listed.extend_from_slice(b"' ");
+        }
+        message.extend_from_slice(&listed);
+    }
+    error_from_bytes(&message)
 }
 
 #[cfg(test)]
@@ -383,6 +507,10 @@ mod tests {
         assert!(is_error(&run(&e, "SET k v EX"), "ERR syntax error"));
         assert!(is_error(&run(&e, "SET k v BOGUS"), "ERR syntax error"));
         assert!(is_error(&run(&e, "SET k v NX XX"), "ERR syntax error"));
+        assert!(is_error(&run(&e, "SET k v KEEPTTL EX 1"), "ERR syntax error"));
+        assert!(is_error(&run(&e, "SET k v EX 1 EXAT 99999999999"), "ERR syntax error"));
+        // Options are all checked before the expiry value is.
+        assert!(is_error(&run(&e, "SET k v EX abc BOGUS"), "ERR syntax error"));
         assert!(is_error(&run(&e, "SET k v EX 1 PX 1"), "ERR syntax error"));
         assert!(is_error(&run(&e, "SET k v EX 1 KEEPTTL"), "ERR syntax error"));
         assert!(is_error(&run(&e, "SET k v EX abc"), NOT_INTEGER));
@@ -394,6 +522,106 @@ mod tests {
         ));
         // A rejected SET leaves the old value alone.
         assert_eq!(run(&e, "GET k"), bulk("z"));
+    }
+
+    #[test]
+    fn set_repeated_options_get_and_absolute_expiry() {
+        let e = engine();
+        assert_eq!(run(&e, "SET a v NX NX"), Resp::ok());
+        assert_eq!(run(&e, "SET b v XX XX"), Resp::Null);
+        assert_eq!(run(&e, "SET a v EX 10 EX 20"), Resp::ok());
+        assert_eq!(run(&e, "TTL a"), Resp::Integer(20));
+        assert_eq!(run(&e, "SET a v KEEPTTL KEEPTTL"), Resp::ok());
+        assert_eq!(run(&e, "TTL a"), Resp::Integer(20));
+
+        assert_eq!(run(&e, "SET g v GET"), Resp::Null);
+        assert_eq!(run(&e, "SET g w GET"), bulk("v"));
+        assert_eq!(run(&e, "SET g x NX GET"), bulk("w"));
+        assert_eq!(run(&e, "GET g"), bulk("w"));
+        assert_eq!(run(&e, "SET fresh x XX GET"), Resp::Null);
+        assert_eq!(run(&e, "EXISTS fresh"), Resp::Integer(0));
+        assert_eq!(run(&e, "SET fresh x NX GET"), Resp::Null);
+        assert_eq!(run(&e, "GET fresh"), bulk("x"));
+
+        // `run` executes at time 1_000_000 ms, that is 1000 s.
+        assert_eq!(run(&e, "SET t v EXAT 1100"), Resp::ok());
+        assert_eq!(run(&e, "TTL t"), Resp::Integer(100));
+        assert_eq!(run(&e, "SET t v PXAT 1000500"), Resp::ok());
+        assert_eq!(run(&e, "PTTL t"), Resp::Integer(500));
+        assert_eq!(run(&e, "SET t v EXAT 5"), Resp::ok());
+        assert_eq!(run(&e, "EXISTS t"), Resp::Integer(0));
+        assert!(is_error(&run(&e, "SET t v EXAT 0"), "ERR invalid expire time in 'set'"));
+        assert!(is_error(
+            &run(&e, "SET t v EXAT 9223372036854775807"),
+            "ERR invalid expire time in 'set'"
+        ));
+    }
+
+    #[test]
+    fn expire_options() {
+        let e = engine();
+        run(&e, "SET k v");
+        assert_eq!(run(&e, "EXPIRE k 100 XX"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXPIRE k 100 GT"), Resp::Integer(0));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(-1));
+        assert_eq!(run(&e, "EXPIRE k 100 LT"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXPIRE k 200 NX"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXPIRE k 200 LT"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXPIRE k 100 GT"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXPIRE k 200 gt"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXPIRE k 50 XX LT"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(50));
+        assert_eq!(run(&e, "PERSIST k"), Resp::Integer(1));
+        assert_eq!(run(&e, "PEXPIRE k 1500 NX"), Resp::Integer(1));
+        assert_eq!(run(&e, "PTTL k"), Resp::Integer(1_500));
+        assert_eq!(run(&e, "EXPIRE missing 10 NX"), Resp::Integer(0));
+
+        assert_eq!(
+            run(&e, "EXPIRE k 100 NX XX"),
+            Resp::error("ERR NX and XX, GT or LT options at the same time are not compatible")
+        );
+        assert_eq!(
+            run(&e, "EXPIRE k 100 GT LT"),
+            Resp::error("ERR GT and LT options at the same time are not compatible")
+        );
+        assert_eq!(
+            run(&e, "EXPIRE k 100 BOGUS"),
+            Resp::error("ERR Unsupported option BOGUS")
+        );
+        assert_eq!(run(&e, "PTTL k"), Resp::Integer(1_500));
+    }
+
+    #[test]
+    fn unknown_command_text_matches_redis() {
+        let e = engine();
+        assert_eq!(run(&e, "NOPE"), Resp::error("ERR unknown command 'NOPE'"));
+        let long = "x".repeat(160);
+        assert_eq!(
+            run(&e, &format!("NOPE short {long} after")),
+            Resp::error(format!(
+                "ERR unknown command 'NOPE', with args beginning with: 'short' '{}' ",
+                "x".repeat(120)
+            ))
+        );
+        assert_eq!(
+            run(&e, &format!("{long} a")),
+            Resp::error(format!(
+                "ERR unknown command '{}', with args beginning with: 'a' ",
+                "x".repeat(128)
+            ))
+        );
+        let reply = e.execute(&[
+            Bytes::from_static(b"NOPE"),
+            Bytes::from_static(b"\xff\xfe"),
+            Bytes::from_static(b"a\0b"),
+            Bytes::from_static(b"new\r\nline"),
+        ]);
+        assert_eq!(
+            reply,
+            Resp::Error(Bytes::from_static(
+                b"ERR unknown command 'NOPE', with args beginning with: '\xff\xfe' 'a' 'new  line' "
+            ))
+        );
     }
 
     #[test]
@@ -443,6 +671,15 @@ mod tests {
             "ERR invalid expire time in 'pexpire'"
         ));
         assert!(is_error(&run(&e, "EXPIRE k"), "ERR wrong number of arguments for 'expire'"));
+        // A negative time that overflows is an error and leaves the key alone.
+        assert!(is_error(
+            &run(&e, "EXPIRE k -9223372036854775808"),
+            "ERR invalid expire time in 'expire'"
+        ));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(1));
+        run(&e, "SET gone v");
+        assert_eq!(run(&e, "PEXPIRE gone -9223372036854775807"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS gone"), Resp::Integer(0));
         assert_eq!(run(&e, "TTL k"), Resp::Integer(-1));
     }
 
