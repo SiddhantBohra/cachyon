@@ -629,6 +629,7 @@ async fn replies_match_redis() {
     let mut summary = String::new();
     let mut by_command: BTreeMap<String, usize> = BTreeMap::new();
     let mut total = 0;
+    let mut ran = 0;
     for (name, lines) in load_scripts() {
         let stem = name.trim_end_matches(".txt");
         if only
@@ -637,6 +638,7 @@ async fn replies_match_redis() {
         {
             continue;
         }
+        ran += 1;
         let mut redis = flushed(&redis_addr).await;
         let mut larder = match &target {
             Some(addr) => flushed(addr).await,
@@ -675,6 +677,7 @@ async fn replies_match_redis() {
             counts.join(", ")
         ));
     }
+    assert!(ran > 0, "compat: no script matches {ONLY_ENV}");
     assert!(
         total == 0,
         "{total} replies differ from Redis (details above)\n{summary}"
