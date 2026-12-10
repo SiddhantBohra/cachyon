@@ -16,7 +16,7 @@ use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
 use std::borrow::Borrow;
 use std::collections::hash_map::{Entry as MapEntry, RandomState};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -79,7 +79,7 @@ impl Entry {
     }
 
     fn expired(&self, now: u64) -> bool {
-        self.expiry <= now
+        self.expiry != NEVER && self.expiry <= now
     }
 }
 
@@ -586,8 +586,8 @@ impl Deref for PaddedShard {
 pub struct Store {
     shards: Box<[PaddedShard]>,
     hasher: RandomState,
-    /// The shard the next [`Store::sweep`] starts from, so that when the time
-    /// budget runs out the same shards are not always the ones left behind.
+    /// The shard the next [`Store::sweep`] starts from: where the last one
+    /// ran out of time, so every shard gets its turn.
     sweep_start: AtomicUsize,
 }
 
@@ -679,39 +679,38 @@ impl Store {
     ///
     /// A shard's lock is held for one batch at a time and released fairly
     /// between batches (a waiting client gets it before the next batch), and
-    /// the removed values are freed after the lock is released, so clients
+    /// the removed keys are freed after the lock is released, so clients
     /// wait at most about one batch. The shards are visited in turn, one
-    /// batch each, starting from a different shard on each call. At least
-    /// one batch per shard is attempted on every call, whatever the budget.
+    /// batch each; the budget is checked after every batch, and when it runs
+    /// out the next call resumes with the next shard in line. At least one
+    /// batch is swept per call.
     pub fn sweep(&self, now: u64, batch: usize) -> usize {
         if batch == 0 {
             return 0;
         }
         let deadline = Instant::now() + SWEEP_TIME_BUDGET;
         let count = self.shards.len();
-        let start = self.sweep_start.fetch_add(1, Ordering::Relaxed) % count;
+        let start = self.sweep_start.load(Ordering::Relaxed) % count;
         // Shards that may still hold expired keys, in visiting order.
-        let mut pending: Vec<usize> = (0..count).map(|i| (start + i) % count).collect();
+        let mut pending: VecDeque<usize> = (0..count).map(|i| (start + i) % count).collect();
         let mut garbage = Vec::with_capacity(batch.min(4_096));
         let mut removed = 0;
-        let mut first_round = true;
-        while !pending.is_empty() {
-            pending.retain(|&index| {
-                if !first_round && Instant::now() >= deadline {
-                    return false;
-                }
-                let mut shard = self.shards[index].lock();
-                let swept = shard.sweep_into(now, batch, &mut garbage);
-                MutexGuard::unlock_fair(shard);
-                garbage.clear();
-                removed += swept;
-                swept == batch
-            });
-            first_round = false;
+        while let Some(index) = pending.pop_front() {
+            let mut shard = self.shards[index].lock();
+            let swept = shard.sweep_into(now, batch, &mut garbage);
+            MutexGuard::unlock_fair(shard);
+            garbage.clear();
+            removed += swept;
+            if swept == batch {
+                pending.push_back(index);
+            }
             if Instant::now() >= deadline {
-                break;
+                let next = pending.front().copied().unwrap_or((index + 1) % count);
+                self.sweep_start.store(next, Ordering::Relaxed);
+                return removed;
             }
         }
+        self.sweep_start.store((start + 1) % count, Ordering::Relaxed);
         removed
     }
 
@@ -1061,6 +1060,10 @@ mod tests {
         assert!(shard.set_expiry(b"a", Some(u64::MAX), 0));
         assert_eq!(shard.expiry(b"a", 0), Some(Some(u64::MAX - 1)));
         assert_eq!(shard.expiring_len(0), 1);
+        // A key without an expiry never expires, whatever the clock says.
+        shard.set(k("p"), s("1"), None);
+        assert!(shard.contains(b"p", u64::MAX));
+        assert_eq!(shard.expiry(b"p", u64::MAX), Some(None));
     }
 
     #[test]
