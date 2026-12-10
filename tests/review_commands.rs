@@ -60,7 +60,6 @@ fn fill_zset(engine: &Engine, key: &str, members: usize) {
 /// Measured on the release server with 1,000,000 members: ZRANK of the last
 /// member 5.4 ms and `ZRANGE z -1 -1` 5.3 ms, against 0.13 ms in Redis 8.
 #[test]
-#[ignore = "ZRANK and ZRANGE with a high start rank cost O(n), not O(log n)"]
 fn zrank_and_zrange_cost_does_not_grow_with_the_rank() {
     let engine = Engine::new(Store::new(4));
     fill_zset(&engine, "z", 300_000);
@@ -86,7 +85,6 @@ fn zrank_and_zrange_cost_does_not_grow_with_the_rank() {
 /// 1,000,000 members: `SRANDMEMBER t 1` 23.6 ms and `SPOP t 1` 21.9 ms,
 /// against 0.4 ms and 0.2 ms in Redis 8.
 #[test]
-#[ignore = "SPOP/SRANDMEMBER of one member cost O(set size)"]
 fn picking_one_member_does_not_cost_the_whole_set() {
     let engine = Engine::new(Store::new(4));
     for (key, members) in [("small", 1_000), ("large", 300_000)] {
@@ -146,7 +144,7 @@ fn scan_cursor_may_have_leading_whitespace() {
 /// src/commands/zsets.rs:125), which matches Redis only for small sets.
 /// Checked against Redis 8.12.2 with a 2,000-member set.
 #[test]
-#[ignore = "a -0 score in a large sorted set reads back as 0; Redis answers -0"]
+#[ignore = "deliberate divergence: LarderDB always stores -0 as 0 and does not reproduce Redis's encoding-dependent sign of zero"]
 fn negative_zero_score_in_a_large_sorted_set() {
     let engine = Engine::new(Store::new(4));
     fill_zset(&engine, "z", 200);

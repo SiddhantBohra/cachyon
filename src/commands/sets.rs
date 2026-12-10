@@ -3,9 +3,8 @@
 use crate::engine::{parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
 use crate::resp::Resp;
 use crate::store::{Shard, Store};
-use crate::value::Value;
+use crate::value::{Set, Value};
 use bytes::Bytes;
-use rand::seq::IteratorRandom;
 use rand::Rng;
 use std::collections::HashSet;
 
@@ -36,7 +35,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
 
 /// The set under `key`: `None` if the key is missing, an error if it holds
 /// another type.
-fn read_set<'a>(shard: &'a mut Shard, key: &[u8], now: u64) -> Result<Option<&'a HashSet<Bytes>>, Resp> {
+fn read_set<'a>(shard: &'a mut Shard, key: &[u8], now: u64) -> Result<Option<&'a Set>, Resp> {
     match shard.get(key, now) {
         None => Ok(None),
         Some(Value::Set(set)) => Ok(Some(set)),
@@ -49,7 +48,7 @@ fn write_set<'a>(
     shard: &'a mut Shard,
     key: &[u8],
     now: u64,
-) -> Result<Option<&'a mut HashSet<Bytes>>, Resp> {
+) -> Result<Option<&'a mut Set>, Resp> {
     match shard.get_mut(key, now) {
         None => Ok(None),
         Some(Value::Set(set)) => Ok(Some(set)),
@@ -69,7 +68,7 @@ fn sadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
     // Check the type before creating anything, so a wrong-type key is left
     // alone.
     read_set(&mut shard, key, now)?;
-    let Value::Set(set) = shard.get_or_insert_with(key, now, || Value::Set(HashSet::new())) else {
+    let Value::Set(set) = shard.get_or_insert_with(key, now, || Value::Set(Set::new())) else {
         return Err(Resp::error(WRONG_TYPE));
     };
     let added = members
@@ -122,7 +121,7 @@ fn scard(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Err(wrong_arity("scard"));
     };
     let mut shard = store.lock(key);
-    let len = read_set(&mut shard, key, now)?.map_or(0, HashSet::len);
+    let len = read_set(&mut shard, key, now)?.map_or(0, Set::len);
     Ok(Resp::Integer(len as i64))
 }
 
@@ -147,10 +146,8 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut rng = rand::thread_rng();
     let Some(count) = count else {
-        let member = set.iter().choose(&mut rng).cloned();
-        if let Some(member) = &member {
-            set.remove(member);
-        }
+        // A stored set is never empty, but do not rely on it for the index.
+        let member = (!set.is_empty()).then(|| set.swap_remove(rng.gen_range(0..set.len())));
         shard.remove_if_empty(key);
         return Ok(member.map_or(Resp::Null, Resp::Bulk));
     };
@@ -160,10 +157,11 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
         shard.remove(key, now);
         return Ok(Resp::bulk_array(all));
     }
-    let popped: Vec<Bytes> = set.iter().cloned().choose_multiple(&mut rng, count);
-    for member in &popped {
-        set.remove(member);
-    }
+    // Drawing without replacement, one uniform pick at a time, gives every
+    // subset of `count` members the same chance, in O(count).
+    let popped: Vec<Bytes> = (0..count)
+        .map(|_| set.swap_remove(rng.gen_range(0..set.len())))
+        .collect();
     Ok(Resp::bulk_array(popped))
 }
 
@@ -186,30 +184,36 @@ fn srandmember(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let mut shard = store.lock(key);
     let set = read_set(&mut shard, key, now)?;
     let mut rng = rand::thread_rng();
-    let Some(count) = count else {
-        let member = set.and_then(|set| set.iter().choose(&mut rng));
-        return Ok(member.map_or(Resp::Null, |member| Resp::Bulk(member.clone())));
+    let set = set.filter(|set| !set.is_empty());
+    // One uniformly chosen member; the set is not empty.
+    let pick = |set: &Set, rng: &mut rand::rngs::ThreadRng| {
+        Resp::Bulk(set.get(rng.gen_range(0..set.len())).cloned().unwrap_or_default())
     };
-    let Some(set) = set.filter(|set| !set.is_empty()) else {
+    let Some(count) = count else {
+        return Ok(set.map_or(Resp::Null, |set| pick(set, &mut rng)));
+    };
+    let Some(set) = set else {
         return Ok(Resp::Array(Vec::new()));
     };
     if count >= 0 {
-        let wanted = usize::try_from(count).unwrap_or(usize::MAX).min(set.len());
-        let chosen = set.iter().cloned().choose_multiple(&mut rng, wanted);
-        return Ok(Resp::bulk_array(chosen));
+        let wanted = usize::try_from(count).unwrap_or(usize::MAX);
+        if wanted >= set.len() {
+            return Ok(Resp::bulk_array(set.iter().cloned()));
+        }
+        // Distinct positions, uniformly: O(wanted) expected, unless `wanted`
+        // is a large fraction of the set.
+        let chosen = rand::seq::index::sample(&mut rng, set.len(), wanted);
+        return Ok(Resp::bulk_array(
+            chosen.into_iter().filter_map(|position| set.get(position).cloned()),
+        ));
     }
-    // With repeats: draw independently from a snapshot of the members. Unlike
-    // Redis, refuse a count no reply could reasonably hold: building billions
-    // of elements under the shard lock would exhaust memory.
+    // With repeats: independent uniform draws. Unlike Redis, refuse a count
+    // no reply could reasonably hold: building billions of elements under
+    // the shard lock would exhaust memory.
     if count.unsigned_abs() > MAX_REPEATED_MEMBERS {
         return Err(Resp::error(REPEAT_COUNT_TOO_LARGE));
     }
-    let members: Vec<&Bytes> = set.iter().collect();
-    let mut chosen = Vec::new();
-    for _ in 0..count.unsigned_abs() {
-        chosen.push(Resp::Bulk(members[rng.gen_range(0..members.len())].clone()));
-    }
-    Ok(Resp::Array(chosen))
+    Ok(Resp::Array((0..count.unsigned_abs()).map(|_| pick(set, &mut rng)).collect()))
 }
 
 enum Combine {
@@ -232,7 +236,9 @@ fn combine(store: &Store, name: &str, how: Combine, keys: &[Bytes], now: u64) ->
     }
     let mut keys = keys.iter();
     let mut result: HashSet<Bytes> = match keys.next() {
-        Some(first) => read_set(locked.shard(first), first, now)?.cloned().unwrap_or_default(),
+        Some(first) => read_set(locked.shard(first), first, now)?
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default(),
         None => HashSet::new(),
     };
     for key in keys {

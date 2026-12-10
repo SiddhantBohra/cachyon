@@ -257,11 +257,13 @@ fn zrange(name: &str, reverse: bool, store: &Store, args: &[Bytes], now: u64) ->
     if start > stop || start >= len {
         return Ok(Resp::Array(Vec::new()));
     }
-    let (skip, take) = (start as usize, (stop - start + 1) as usize);
+    let (start, stop) = (start as usize, stop as usize);
     Ok(if reverse {
-        range_reply(zset.iter().rev().skip(skip).take(take), with_scores)
+        // Ranks counted from the end, as ascending ranks.
+        let len = len as usize;
+        range_reply(zset.range(len - 1 - stop, len - start).rev(), with_scores)
     } else {
-        range_reply(zset.iter().skip(skip).take(take), with_scores)
+        range_reply(zset.range(start, stop + 1), with_scores)
     })
 }
 
@@ -310,12 +312,16 @@ fn zrangebyscore(store: &Store, args: &[Bytes], now: u64) -> Reply {
             usize::try_from(count).unwrap_or(usize::MAX),
         ),
     };
-    // `ZSet` has no lookup by score, so this walks the set from its start.
-    let in_range = zset
-        .iter()
-        .skip_while(|&(_, score)| score < min.score || (min.exclusive && score == min.score))
-        .take_while(|&(_, score)| score < max.score || (!max.exclusive && score == max.score));
-    Ok(range_reply(in_range.skip(skip).take(take), with_scores))
+    // The members in range are those ranked from `first` up to `end`; both
+    // are found by score in O(log n).
+    let first = zset.count_below(min.score, min.exclusive);
+    let end = zset.count_below(max.score, !max.exclusive);
+    if first >= end {
+        return Ok(Resp::Array(Vec::new()));
+    }
+    let start = first.saturating_add(skip).min(end);
+    let stop = start.saturating_add(take).min(end);
+    Ok(range_reply(zset.range(start, stop), with_scores))
 }
 
 // ---------------------------------------------------------------------------
