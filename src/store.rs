@@ -179,6 +179,31 @@ impl Shard {
         }
         removed
     }
+
+    /// Every live key with its value, in no particular order. Expired keys
+    /// are skipped but not reclaimed.
+    pub fn iter_live(&self, now: u64) -> impl Iterator<Item = (&Bytes, &Value)> {
+        self.map
+            .iter()
+            .filter(move |(_, entry)| entry.expires_at.is_none_or(|at| at > now))
+            .map(|(key, entry)| (key, &entry.value))
+    }
+
+    /// Number of keys whose expiry time has been reached but which have not
+    /// been reclaimed yet.
+    fn expired_len(&self, now: u64) -> usize {
+        self.expiries.iter().take_while(|(at, _)| *at <= now).count()
+    }
+
+    /// Number of live keys (unlike [`Shard::len`], expired keys do not count).
+    pub fn live_len(&self, now: u64) -> usize {
+        self.map.len() - self.expired_len(now)
+    }
+
+    /// Number of live keys that have an expiry.
+    pub fn expiring_len(&self, now: u64) -> usize {
+        self.expiries.len() - self.expired_len(now)
+    }
 }
 
 /// The whole key space.
@@ -264,6 +289,143 @@ impl Store {
             .iter()
             .map(|s| s.lock().sweep(now, limit_per_shard))
             .sum()
+    }
+
+    /// Every live key for which `keep` returns true, as one point-in-time
+    /// snapshot (all shards are locked for the duration). The order is
+    /// unspecified. `keep` must not touch the store.
+    pub fn keys(&self, now: u64, mut keep: impl FnMut(&Bytes, &Value) -> bool) -> Vec<Bytes> {
+        let mut all = self.lock_all();
+        let mut keys = Vec::new();
+        for shard in all.shards_mut() {
+            for (key, value) in shard.iter_live(now) {
+                if keep(key, value) {
+                    keys.push(key.clone());
+                }
+            }
+        }
+        keys
+    }
+
+    /// `(live keys, live keys with an expiry)` as one point-in-time snapshot.
+    /// Unlike [`Store::len`], expired keys awaiting reclamation do not count.
+    pub fn key_counts(&self, now: u64) -> (usize, usize) {
+        let mut all = self.lock_all();
+        all.shards_mut().fold((0, 0), |(keys, expiring), shard| {
+            (keys + shard.live_len(now), expiring + shard.expiring_len(now))
+        })
+    }
+
+    /// Number of low cursor bits that hold the position within a shard; the
+    /// bits above them hold the shard index.
+    fn scan_position_bits(&self) -> u32 {
+        let shard_bits = u64::BITS - (self.shards.len() as u64 - 1).leading_zeros();
+        u64::BITS - shard_bits
+    }
+
+    /// One step of an incremental walk over the key space (`SCAN`).
+    ///
+    /// Start with cursor 0 and pass each returned cursor to the next call; a
+    /// returned cursor of 0 means the walk is complete. Each call examines
+    /// about `budget` live keys (at least one) and returns those for which
+    /// `keep` is true, so a call may return fewer keys than `budget`, or
+    /// none, without the walk being over. `keep` must not touch the store.
+    ///
+    /// # Design
+    ///
+    /// Every key has a fixed place in a total order: first its shard index,
+    /// then its *position*, which is the high bits of the same hash that
+    /// picks its shard. The hasher never changes during the store's lifetime
+    /// and no map layout is involved, so a key's place does not move when
+    /// other keys are added or removed or when a map resizes. A cursor is
+    /// simply the first place not yet visited (shard index in the high bits,
+    /// position in the low bits), and each call returns the next keys in
+    /// order from there, locking one shard at a time. Keys that share a
+    /// position (a hash collision in the kept bits) are always returned in
+    /// the same call, so a cursor never points into the middle of such a
+    /// group.
+    ///
+    /// Guarantees: a key that is live from the first call of a walk to the
+    /// last is returned exactly once; a walk always terminates with cursor 0
+    /// provided the number of keys stays bounded; any `u64` is accepted as a
+    /// cursor (one that names a shard that does not exist ends the walk).
+    ///
+    /// # Weaknesses
+    ///
+    /// - A shard keeps no index by position, so each call reads the whole
+    ///   shard it resumes in: a call costs O(keys in that shard) while
+    ///   holding that shard's lock, and a complete walk costs
+    ///   O(n²/(budget·shards)) rather than Redis's O(n). An ordered
+    ///   per-shard index would fix this but means changing how `Shard`
+    ///   stores its keys.
+    /// - The walk is not a snapshot. A key added, deleted or expiring during
+    ///   the walk may or may not be returned. A key deleted and re-created
+    ///   during the walk, or renamed, may be returned twice or (for a rename,
+    ///   under its new name) not at all, as in Redis.
+    /// - Cursors are only meaningful for the store that issued them: the
+    ///   hasher is seeded randomly per store, so a cursor carried over a
+    ///   restart resumes at an arbitrary place.
+    pub fn scan(
+        &self,
+        cursor: u64,
+        budget: usize,
+        now: u64,
+        mut keep: impl FnMut(&Bytes, &Value) -> bool,
+    ) -> (u64, Vec<Bytes>) {
+        let position_bits = self.scan_position_bits();
+        // With a single shard the position is the whole hash, and shifting a
+        // u64 by 64 is not allowed, hence the checked shifts.
+        let max_position = u64::MAX.checked_shr(u64::BITS - position_bits).unwrap_or(0);
+        let position_of = |key: &[u8]| self.hasher.hash_one(key) >> (u64::BITS - position_bits);
+        let encode = |shard: usize, position: u64| {
+            (shard as u64).checked_shl(position_bits).unwrap_or(0) | position
+        };
+
+        let mut index = cursor.checked_shr(position_bits).unwrap_or(0);
+        let mut from = cursor & max_position;
+        let mut budget = budget.max(1);
+        let mut found = Vec::new();
+        while index < self.shards.len() as u64 {
+            let shard = self.shards[index as usize].lock();
+            let mut candidates: Vec<(u64, &Bytes, &Value)> = shard
+                .iter_live(now)
+                .map(|(key, value)| (position_of(key), key, value))
+                .filter(|(position, _, _)| *position >= from)
+                .collect();
+            // If the rest of this shard is more than the budget allows, stop
+            // after the position of the budget-th key (taking the whole group
+            // of keys at that position).
+            let stop_after = if candidates.len() > budget {
+                let (_, nth, _) = candidates.select_nth_unstable_by_key(budget - 1, |c| c.0);
+                Some(nth.0)
+            } else {
+                None
+            };
+            budget = budget.saturating_sub(candidates.len());
+            for (position, key, value) in candidates {
+                if stop_after.is_none_or(|last| position <= last) && keep(key, value) {
+                    found.push(key.clone());
+                }
+            }
+            match stop_after {
+                Some(last) if last < max_position => {
+                    return (encode(index as usize, last + 1), found);
+                }
+                _ => {
+                    index += 1;
+                    from = 0;
+                }
+            }
+            if budget == 0 {
+                break;
+            }
+        }
+        if index < self.shards.len() as u64 {
+            // `index` is at least 1 here, so this cursor is never 0.
+            (encode(index as usize, 0), found)
+        } else {
+            (0, found)
+        }
     }
 }
 
@@ -451,5 +613,206 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(store.len(), 16);
+    }
+
+    fn fill(store: &Store, prefix: &str, count: usize) -> Vec<Bytes> {
+        (0..count)
+            .map(|i| {
+                let key = Bytes::from(format!("{prefix}{i}"));
+                store.lock(&key).set(key.clone(), s("v"), None);
+                key
+            })
+            .collect()
+    }
+
+    /// Walk the whole key space and return every key seen, duplicates
+    /// included.
+    fn scan_all(store: &Store, budget: usize, now: u64) -> Vec<Bytes> {
+        let mut seen = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let (next, keys) = store.scan(cursor, budget, now, |_, _| true);
+            seen.extend(keys);
+            if next == 0 {
+                return seen;
+            }
+            cursor = next;
+        }
+    }
+
+    #[test]
+    fn live_iteration_and_counts_skip_expired_keys() {
+        let store = Store::new(4);
+        fill(&store, "plain", 5);
+        store.lock(b"soon").set(k("soon"), s("v"), Some(100));
+        store.lock(b"later").set(k("later"), s("v"), Some(200));
+
+        assert_eq!(store.key_counts(99), (7, 2));
+        assert_eq!(store.key_counts(100), (6, 1));
+        assert_eq!(store.key_counts(200), (5, 0));
+        // Nothing was reclaimed by counting.
+        assert_eq!(store.len(), 7);
+
+        let mut keys = store.keys(100, |_, _| true);
+        keys.sort();
+        assert_eq!(keys.len(), 6);
+        assert!(keys.contains(&k("later")) && !keys.contains(&k("soon")));
+        assert_eq!(store.keys(100, |key, _| key.starts_with(b"la")), vec![k("later")]);
+        assert_eq!(store.keys(100, |_, value| *value != s("v")), Vec::<Bytes>::new());
+
+        let shard = store.lock(b"soon");
+        assert!(shard.iter_live(99).any(|(key, _)| key == &k("soon")));
+        assert!(!shard.iter_live(100).any(|(key, _)| key == &k("soon")));
+    }
+
+    #[test]
+    fn scan_returns_every_key_exactly_once_for_any_budget_and_shard_count() {
+        for shards in [1, 2, 3, 4, 7, 16] {
+            let store = Store::new(shards);
+            let mut expected = fill(&store, "key", 300);
+            expected.sort();
+            for budget in [0, 1, 2, 7, 10, 299, 300, 301, 10_000] {
+                let mut seen = scan_all(&store, budget, 0);
+                seen.sort();
+                assert_eq!(seen, expected, "shards={shards} budget={budget}");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_of_an_empty_store_ends_at_once() {
+        for shards in [1, 4] {
+            let store = Store::new(shards);
+            assert_eq!(store.scan(0, 10, 0, |_, _| true), (0, Vec::new()));
+        }
+    }
+
+    #[test]
+    fn scan_respects_the_budget_and_never_hands_out_cursor_zero_early() {
+        let store = Store::new(4);
+        fill(&store, "key", 100);
+        let mut cursor = 0;
+        let mut calls = 0;
+        loop {
+            let (next, keys) = store.scan(cursor, 10, 0, |_, _| true);
+            // Only a collision in the position bits could exceed the budget.
+            assert!(keys.len() <= 10);
+            calls += 1;
+            if next == 0 {
+                break;
+            }
+            assert_ne!(next, cursor);
+            cursor = next;
+        }
+        assert!((10..=14).contains(&calls), "{calls} calls");
+    }
+
+    #[test]
+    fn scan_skips_expired_keys_and_applies_the_filter() {
+        let store = Store::new(4);
+        fill(&store, "key", 20);
+        store.lock(b"gone").set(k("gone"), s("v"), Some(50));
+        store.lock(b"list").set(k("list"), Value::List(Default::default()), None);
+        assert_eq!(scan_all(&store, 3, 50).len(), 21);
+        assert!(!scan_all(&store, 3, 50).contains(&k("gone")));
+        assert!(scan_all(&store, 3, 49).contains(&k("gone")));
+
+        let mut seen = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let (next, keys) =
+                store.scan(cursor, 3, 50, |_, value| matches!(value, Value::List(_)));
+            seen.extend(keys);
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        assert_eq!(seen, vec![k("list")]);
+    }
+
+    #[test]
+    fn scan_accepts_any_cursor() {
+        let store = Store::new(3);
+        fill(&store, "key", 50);
+        // Shard index 3 does not exist in a three-shard store.
+        assert_eq!(store.scan(u64::MAX, 10, 0, |_, _| true), (0, Vec::new()));
+        for cursor in [1, 12345, u64::MAX / 2, u64::MAX - 1] {
+            let (next, keys) = store.scan(cursor, 1000, 0, |_, _| true);
+            assert_eq!(next, 0);
+            assert!(keys.len() <= 50);
+        }
+    }
+
+    #[test]
+    fn scan_sees_stable_keys_exactly_once_while_other_keys_come_and_go() {
+        for shards in [1, 4] {
+            let store = Store::new(shards);
+            let mut stable = fill(&store, "stable", 200);
+            stable.sort();
+            let mut seen = Vec::new();
+            let mut cursor = 0;
+            let mut round = 0;
+            loop {
+                let (next, keys) = store.scan(cursor, 1, 0, |_, _| true);
+                seen.extend(keys.into_iter().filter(|key| key.starts_with(b"stable")));
+                if next == 0 {
+                    break;
+                }
+                cursor = next;
+                // Between calls: add a batch of keys (enough in total to make
+                // the maps resize several times) and delete an older batch.
+                fill(&store, &format!("churn{round}-"), 25);
+                if round >= 2 {
+                    for i in 0..25 {
+                        let key = format!("churn{}-{i}", round - 2);
+                        store.lock(key.as_bytes()).remove(key.as_bytes(), 0);
+                    }
+                }
+                round += 1;
+            }
+            assert!(round >= 200);
+            seen.sort();
+            assert_eq!(seen, stable, "shards={shards}");
+        }
+    }
+
+    #[test]
+    fn scan_under_concurrent_writers_still_returns_stable_keys_once() {
+        let store = Arc::new(Store::new(4));
+        let mut stable = fill(&store, "stable", 500);
+        stable.sort();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|t| {
+                let store = Arc::clone(&store);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut i = 0u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let key = Bytes::from(format!("w{t}-{}", i % 2_000));
+                        let mut shard = store.lock(&key);
+                        if i.is_multiple_of(3) {
+                            shard.remove(&key, 0);
+                        } else {
+                            shard.set(key.clone(), s("v"), None);
+                        }
+                        i += 1;
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..20 {
+            let mut seen: Vec<Bytes> = scan_all(&store, 16, 0)
+                .into_iter()
+                .filter(|key| key.starts_with(b"stable"))
+                .collect();
+            seen.sort();
+            assert_eq!(seen, stable);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for writer in writers {
+            writer.join().unwrap();
+        }
     }
 }
