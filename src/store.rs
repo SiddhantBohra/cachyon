@@ -21,11 +21,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The longest one call of [`Store::sweep`] keeps reclaiming expired keys.
-/// Like Redis's active expire cycle (25% of each 100 ms tick), this bounds
-/// the work done per call while letting a large backlog clear in a few
-/// ticks; it is kept well under Redis's figure because the sweep runs on a
-/// thread that also serves clients.
-pub const SWEEP_TIME_BUDGET: Duration = Duration::from_millis(10);
+/// As in Redis's active expire cycle (at most 25% of each 100 ms tick), this
+/// bounds the work done per call while letting a large backlog clear in a
+/// few ticks. Unlike Redis, the sweep blocks only the thread it runs on and
+/// one shard at a time, for one batch.
+pub const SWEEP_TIME_BUDGET: Duration = Duration::from_millis(25);
 
 /// Wall-clock milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
