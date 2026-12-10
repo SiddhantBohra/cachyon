@@ -90,7 +90,7 @@ fn srem(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let Some(set) = write_set(&mut shard, key, now)? else {
         return Ok(Resp::Integer(0));
     };
-    let removed = members.iter().filter(|member| set.remove(*member)).count();
+    let removed = members.iter().filter(|member| set.remove(member)).count();
     shard.remove_if_empty(key);
     Ok(Resp::Integer(removed as i64))
 }
