@@ -1,0 +1,284 @@
+# Sets: SADD SREM SMEMBERS SISMEMBER SCARD SPOP SRANDMEMBER SUNION SINTER SDIFF.
+# Syntax and annotations are described at the top of tests/compat.rs.
+#
+# Member order is never compared (@unordered). Where a command picks members at
+# random its reply is not compared (@skip), and the lines after it only look at
+# things that do not depend on which members were picked.
+
+# --- missing key
+SREM missing a
+SMEMBERS missing
+SISMEMBER missing a
+SCARD missing
+SPOP missing
+SPOP missing 3
+SPOP missing 0
+SRANDMEMBER missing
+SRANDMEMBER missing 3
+SRANDMEMBER missing -3
+SRANDMEMBER missing 0
+SUNION missing
+SINTER missing
+SDIFF missing
+SUNION missing missing2
+SINTER missing missing2
+SDIFF missing missing2
+EXISTS missing
+
+# --- SADD
+SADD s1 a
+SADD s1 a
+SADD s1 b c
+SADD s1 a b c d
+SADD s1 e e e
+@unordered SMEMBERS s1
+SCARD s1
+SADD s2 "" "two words" "\x00\xff\r\n"
+@unordered SMEMBERS s2
+SADD "" v
+@unordered SMEMBERS ""
+SADD s3 A a
+SCARD s3
+sadd s3 b
+TYPE s1
+SADD
+SADD s4
+EXISTS s4
+
+# --- integer-looking members
+SADD n1 3 1 2
+@unordered SMEMBERS n1
+SADD n1 01 +1 -0 0 " 1" 1.0
+@unordered SMEMBERS n1
+SCARD n1
+SISMEMBER n1 1
+SISMEMBER n1 01
+SISMEMBER n1 001
+SADD n2 9223372036854775807 -9223372036854775808 9223372036854775808
+@unordered SMEMBERS n2
+SADD n3 1 2 3 x
+@unordered SMEMBERS n3
+
+# --- SISMEMBER / SCARD
+SISMEMBER s1 a
+SISMEMBER s1 nope
+SISMEMBER s1 ""
+SISMEMBER s2 ""
+sismember s1 a
+SISMEMBER
+SISMEMBER s1
+SISMEMBER s1 a b
+SCARD s1
+scard s1
+SCARD
+SCARD a b
+SMEMBERS
+SMEMBERS a b
+@unordered smembers s1
+
+# --- SREM
+SADD r1 a b c d e
+SREM r1 a
+SREM r1 a
+SREM r1 b nope c
+SREM r1 d d d
+@unordered SMEMBERS r1
+SREM r1 e
+EXISTS r1
+TYPE r1
+SCARD r1
+SADD r2 a
+SREM r2 nope
+EXISTS r2
+SREM r2 a a
+EXISTS r2
+DBSIZE
+srem r2 a
+SREM
+SREM r2
+
+# --- SPOP
+SADD p1 only
+SPOP p1
+EXISTS p1
+SADD p2 a b c d e
+@skip SPOP p2
+SCARD p2
+@skip SPOP p2 2
+SCARD p2
+SPOP p2 0
+SCARD p2
+@skip SPOP p2 100
+EXISTS p2
+SADD p3 a b c
+@unordered SPOP p3 3
+EXISTS p3
+SADD p4 a b c
+SPOP p4 -1
+SPOP p4 abc
+SPOP p4 1.5
+SPOP p4 ""
+SPOP p4 9223372036854775808
+SCARD p4
+@unordered SPOP p4 9223372036854775807
+EXISTS p4
+SPOP missing -1
+SPOP missing abc
+SADD p5 a
+spop p5
+SPOP
+SPOP p5 1 2
+SADD p6 a a a
+SPOP p6
+SPOP p6
+DBSIZE
+
+# --- SRANDMEMBER
+SADD m1 only
+SRANDMEMBER m1
+SRANDMEMBER m1 1
+SRANDMEMBER m1 5
+SRANDMEMBER m1 -1
+SRANDMEMBER m1 -3
+SRANDMEMBER m1 0
+SCARD m1
+SADD m2 a b c d e
+@skip SRANDMEMBER m2
+@type SRANDMEMBER m2
+@skip SRANDMEMBER m2 2
+@type SRANDMEMBER m2 2
+@unordered SRANDMEMBER m2 5
+@unordered SRANDMEMBER m2 100
+@skip SRANDMEMBER m2 -3
+@type SRANDMEMBER m2 -8
+SRANDMEMBER m2 0
+SRANDMEMBER m2 -0
+SCARD m2
+SRANDMEMBER m2 abc
+SRANDMEMBER m2 1.5
+SRANDMEMBER m2 ""
+SRANDMEMBER m2 9223372036854775808
+@unordered SRANDMEMBER m2 9223372036854775807
+SRANDMEMBER m2 -9223372036854775808
+SRANDMEMBER missing abc
+@type srandmember m2
+SRANDMEMBER
+SRANDMEMBER m2 1 2
+
+# --- SUNION / SINTER / SDIFF
+SADD u1 a b c d
+SADD u2 c d e
+SADD u3 d f
+@unordered SUNION u1
+@unordered SUNION u1 u2
+@unordered SUNION u1 u2 u3
+@unordered SUNION u1 missing
+@unordered SUNION missing u1
+@unordered SUNION u1 u1
+@unordered SINTER u1
+@unordered SINTER u1 u2
+@unordered SINTER u1 u2 u3
+@unordered SINTER u1 missing
+@unordered SINTER missing u1
+@unordered SINTER u1 u1
+@unordered SINTER u2 u3 u1
+@unordered SDIFF u1
+@unordered SDIFF u1 u2
+@unordered SDIFF u1 u2 u3
+@unordered SDIFF u2 u1
+@unordered SDIFF u3 u1 u2
+@unordered SDIFF u1 missing
+@unordered SDIFF missing u1
+@unordered SDIFF u1 u1
+@unordered SDIFF u1 u2 u1
+@unordered sunion u1 u2
+@unordered sinter u1 u2
+@unordered sdiff u1 u2
+SUNION
+SINTER
+SDIFF
+SCARD u1
+SCARD u2
+
+# --- a larger set
+SADD big m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21 m22 m23 m24 m25
+SCARD big
+@unordered SMEMBERS big
+SADD big2 m20 m21 m22 m23 m24 m25 m26 m27
+@unordered SINTER big big2
+@unordered SDIFF big2 big
+@unordered SUNION big big2
+@skip SPOP big 10
+SCARD big
+@skip SRANDMEMBER big 10
+SCARD big
+
+# --- wrong type: every set command on a string, nothing changes
+SET str v
+SADD str a
+SREM str a
+SMEMBERS str
+SISMEMBER str a
+SCARD str
+SPOP str
+SPOP str 2
+SRANDMEMBER str
+SRANDMEMBER str 2
+SUNION str
+SINTER str
+SDIFF str
+SUNION u1 str
+SINTER u1 str
+SDIFF u1 str
+SUNION str u1
+SINTER str u1
+SDIFF str u1
+SINTER missing str
+SINTER str missing
+SDIFF missing str
+GET str
+TYPE str
+LPUSH lst a
+SADD lst a
+SMEMBERS lst
+HSET hsh f v
+SCARD hsh
+ZADD zs 1 a
+SISMEMBER zs a
+
+# --- which error comes first: wrong type or a bad argument
+SPOP str abc
+SPOP str -1
+SRANDMEMBER str abc
+
+# --- other commands on a set
+SADD o1 a
+GET o1
+INCR o1
+SET o1 replaced
+TYPE o1
+SADD o2 a
+DEL o2
+EXISTS o2
+SADD o2 b
+@unordered SMEMBERS o2
+
+# --- expiry is kept by updates and gone with the key
+SADD e1 a
+EXPIRE e1 100
+SADD e1 b
+SREM e1 a
+TTL e1
+SREM e1 b
+TTL e1
+SADD e1 new
+TTL e1
+SADD e2 a
+PEXPIRE e2 50
+@sleep 150
+@unordered SMEMBERS e2
+SCARD e2
+SISMEMBER e2 a
+SADD e2 b
+@unordered SMEMBERS e2
+TTL e2

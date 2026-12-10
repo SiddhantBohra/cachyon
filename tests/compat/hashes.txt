@@ -1,0 +1,228 @@
+# Hashes: HSET HGET HMSET HMGET HDEL HGETALL HLEN HEXISTS HINCRBY HKEYS HVALS.
+# Syntax and annotations are described at the top of tests/compat.rs.
+
+# --- missing key
+HGET missing f
+HMGET missing f g
+HDEL missing f
+HGETALL missing
+HLEN missing
+HEXISTS missing f
+HKEYS missing
+HVALS missing
+EXISTS missing
+
+# --- HSET / HGET
+HSET h1 f1 v1
+HSET h1 f1 v1
+HSET h1 f1 changed
+HGET h1 f1
+HGET h1 nope
+HSET h1 f2 v2 f3 v3
+HSET h1 f2 new f4 v4
+HSET h1 f5 a f5 b
+HGET h1 f5
+HLEN h1
+HSET h2 "" ""
+HGET h2 ""
+HSET h2 "field with spaces" "value  with  spaces"
+HGET h2 "field with spaces"
+HSET h2 bin "\x00\xff\r\n"
+HGET h2 bin
+HSET "" f v
+HGET "" f
+hset h3 F v
+hget h3 F
+HGET h3 f
+TYPE h1
+
+# --- HSET arity
+HSET
+HSET h4
+HSET h4 f
+HSET h4 f v g
+HSET h4 f v g w x
+EXISTS h4
+HGET
+HGET h1
+HGET h1 f1 f2
+
+# --- HMSET / HMGET
+HMSET hm1 a 1 b 2 c 3
+HMSET hm1 a 10
+HMSET hm1 d 4 d 5
+HMGET hm1 a b c d
+HMGET hm1 a nope c nope
+HMGET hm1 nope
+HMGET hm1 a a a
+HMGET hm1 ""
+hmset hm1 e 5
+hmget hm1 e
+HMSET
+HMSET hm2
+HMSET hm2 f
+HMSET hm2 f v g
+EXISTS hm2
+HMGET
+HMGET hm1
+
+# --- HDEL
+HSET hd1 a 1 b 2 c 3 d 4
+HDEL hd1 a
+HDEL hd1 a
+HDEL hd1 b nope c
+HDEL hd1 d d d
+EXISTS hd1
+TYPE hd1
+HLEN hd1
+HSET hd2 a 1
+HDEL hd2 nope
+EXISTS hd2
+HDEL hd2 a a
+EXISTS hd2
+DBSIZE
+hdel hd2 a
+HDEL
+HDEL hd2
+
+# --- HGETALL / HKEYS / HVALS / HLEN
+HSET ha1 one 1
+HGETALL ha1
+HKEYS ha1
+HVALS ha1
+HSET ha1 two 2 three 3 four 2
+@pairs HGETALL ha1
+@unordered HKEYS ha1
+@unordered HVALS ha1
+HLEN ha1
+@pairs hgetall ha1
+@unordered hkeys ha1
+@unordered hvals ha1
+hlen ha1
+HGETALL
+HGETALL a b
+HKEYS
+HKEYS a b
+HVALS
+HVALS a b
+HLEN
+HLEN a b
+
+# --- HEXISTS
+HEXISTS ha1 one
+HEXISTS ha1 nope
+HEXISTS ha1 ""
+hexists ha1 two
+HEXISTS
+HEXISTS ha1
+HEXISTS ha1 a b
+
+# --- HINCRBY
+HINCRBY hi1 n 5
+HINCRBY hi1 n -8
+HINCRBY hi1 n 0
+HGET hi1 n
+HINCRBY hi1 other -1
+HLEN hi1
+HSET hi1 text abc
+HINCRBY hi1 text 1
+HGET hi1 text
+HSET hi1 spaced " 5"
+HINCRBY hi1 spaced 1
+HSET hi1 plus +5
+HINCRBY hi1 plus 1
+HSET hi1 float 1.5
+HINCRBY hi1 float 1
+HSET hi1 empty ""
+HINCRBY hi1 empty 1
+HSET hi1 padded 007
+HINCRBY hi1 padded 1
+HSET hi1 max 9223372036854775807
+HINCRBY hi1 max 1
+HINCRBY hi1 max 0
+HINCRBY hi1 max -1
+HSET hi1 min -9223372036854775808
+HINCRBY hi1 min -1
+HINCRBY hi1 min 1
+HINCRBY hi1 n abc
+HINCRBY hi1 n 1.5
+HINCRBY hi1 n ""
+HINCRBY hi1 n 9223372036854775808
+HINCRBY hi2 n abc
+EXISTS hi2
+HINCRBY hi1 text abc
+hincrby hi1 n 1
+HINCRBY
+HINCRBY hi1
+HINCRBY hi1 n
+HINCRBY hi1 n 1 2
+
+# --- a large hash
+HSET big f01 1 f02 2 f03 3 f04 4 f05 5 f06 6 f07 7 f08 8 f09 9 f10 10 f11 11 f12 12 f13 13 f14 14 f15 15 f16 16 f17 17 f18 18 f19 19 f20 20
+HLEN big
+@pairs HGETALL big
+@unordered HKEYS big
+@unordered HVALS big
+HDEL big f01 f02 f03 f04 f05 f06 f07 f08 f09 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19
+@pairs HGETALL big
+
+# --- wrong type: every hash command on a string, nothing changes
+SET str v
+HSET str f v
+HGET str f
+HMSET str f v
+HMGET str f
+HDEL str f
+HGETALL str
+HLEN str
+HEXISTS str f
+HINCRBY str f 1
+HKEYS str
+HVALS str
+GET str
+TYPE str
+LPUSH lst a
+HSET lst f v
+HGETALL lst
+SADD set a
+HGET set a
+ZADD zs 1 a
+HLEN zs
+
+# --- which error comes first: wrong type or a bad argument
+HINCRBY str f abc
+HSET str f
+
+# --- other commands on a hash
+HSET h9 f v
+GET h9
+INCR h9
+SET h9 replaced
+TYPE h9
+GET h9
+HSET h10 f v
+DEL h10
+EXISTS h10
+HSET h10 g w
+HGETALL h10
+
+# --- expiry is kept by updates and gone with the key
+HSET he1 f v
+EXPIRE he1 100
+HSET he1 g w
+TTL he1
+HINCRBY he1 n 1
+TTL he1
+HDEL he1 f g n
+TTL he1
+HSET he1 f v
+TTL he1
+HSET he2 f v
+PEXPIRE he2 50
+@sleep 150
+HGET he2 f
+HGETALL he2
+HLEN he2
+HSET he2 g w
+HGETALL he2
+TTL he2
