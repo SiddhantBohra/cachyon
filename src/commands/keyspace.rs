@@ -290,7 +290,7 @@ fn select(args: &[Bytes]) -> Reply {
     match parse_i64(index) {
         Some(0) => Ok(Resp::ok()),
         Some(_) => Err(Resp::error("ERR DB index is out of range")),
-        None => Err(Resp::error("ERR invalid DB index")),
+        None => Err(Resp::error("ERR value is not an integer or out of range")),
     }
 }
 
@@ -1253,7 +1253,7 @@ mod tests {
         for index in ["abc", "1.5", "99999999999999999999"] {
             assert_eq!(
                 run(&e, &format!("SELECT {index}")),
-                Resp::error("ERR invalid DB index"),
+                Resp::error("ERR value is not an integer or out of range"),
                 "{index}"
             );
         }
