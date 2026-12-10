@@ -1,11 +1,12 @@
 //! Remaining string, key-space and server commands.
 //!
-//! Strings: APPEND, GETSET, SETNX, SETEX, MGET, MSET.
+//! Strings: APPEND, GETSET, SETNX, SETEX, MGET, MSET, DIGEST.
 //! Key space: TYPE, RENAME, KEYS, SCAN, FLUSHDB, FLUSHALL.
 //! Server: SELECT, INFO, CLIENT.
 
 use crate::engine::{
-    deadline, invalid_expire, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE,
+    c_str, deadline, error_from_bytes, invalid_expire, parse_i64, wrong_arity, Reply, NOT_INTEGER,
+    SYNTAX, WRONG_TYPE,
 };
 use crate::resp::Resp;
 use crate::store::Store;
@@ -28,6 +29,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"SETEX" => setex(store, args, now),
         b"MGET" => mget(store, args, now),
         b"MSET" => mset(store, args),
+        b"DIGEST" => digest_cmd(store, args, now),
         b"TYPE" => type_cmd(store, args, now),
         b"RENAME" => rename(store, args, now),
         b"KEYS" => keys(store, args, now),
@@ -58,10 +60,21 @@ fn append(store: &Store, args: &[Bytes], now: u64) -> Reply {
                 ));
             }
             if !suffix.is_empty() {
-                let mut joined = BytesMut::with_capacity(length);
-                joined.extend_from_slice(current);
-                joined.extend_from_slice(suffix);
-                *current = joined.freeze();
+                // Grow the existing buffer in place when this is its only
+                // handle; `BytesMut` grows geometrically, so a run of appends
+                // costs amortised O(appended bytes). A value also held
+                // elsewhere (by a reply not yet written, say) is never
+                // mutated: it is copied instead.
+                let mut buffer = match std::mem::take(current).try_into_mut() {
+                    Ok(buffer) => buffer,
+                    Err(shared) => {
+                        let mut copy = BytesMut::with_capacity(length);
+                        copy.extend_from_slice(&shared);
+                        copy
+                    }
+                };
+                buffer.extend_from_slice(suffix);
+                *current = buffer.freeze();
             }
             length
         }
@@ -133,6 +146,34 @@ fn mget(store: &Store, keys: &[Bytes], now: u64) -> Reply {
         })
         .collect();
     Ok(Resp::Array(values))
+}
+
+/// `DIGEST key`: the digest SET's IFDEQ and IFDNE compare with, or null for a
+/// missing key.
+fn digest_cmd(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key] = args else {
+        return Err(wrong_arity("digest"));
+    };
+    match store.lock(key).get(key, now) {
+        None => Ok(Resp::Null),
+        Some(Value::String(value)) => Ok(Resp::Bulk(Bytes::copy_from_slice(&digest(value)))),
+        Some(_) => Err(Resp::error(WRONG_TYPE)),
+    }
+}
+
+/// Length of a [`digest`].
+pub(crate) const DIGEST_LEN: usize = 16;
+
+/// Redis's digest of a string value: its XXH3 64-bit hash (seed 0) as 16
+/// lower-case hexadecimal digits.
+pub(crate) fn digest(value: &[u8]) -> [u8; DIGEST_LEN] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let hash = xxh3::hash64(value);
+    let mut text = [0; DIGEST_LEN];
+    for (i, digit) in text.iter_mut().enumerate() {
+        *digit = HEX[(hash >> (60 - 4 * i) & 0xf) as usize];
+    }
+    text
 }
 
 /// `MSET key value [key value ...]`: all keys are set in one atomic step.
@@ -234,7 +275,7 @@ fn scan(store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [option, value] = option else {
             return Err(Resp::error(SYNTAX));
         };
-        match option.to_ascii_uppercase().as_slice() {
+        match c_str(option).to_ascii_uppercase().as_slice() {
             b"MATCH" => pattern = Some(value),
             b"COUNT" => {
                 let value = parse_i64(value).ok_or_else(|| Resp::error(NOT_INTEGER))?;
@@ -244,7 +285,7 @@ fn scan(store: &Store, args: &[Bytes], now: u64) -> Reply {
                 count = usize::try_from(value).unwrap_or(usize::MAX);
             }
             // An unknown type name is not an error; it simply matches nothing.
-            b"TYPE" => type_name = Some(value.to_ascii_lowercase()),
+            b"TYPE" => type_name = Some(c_str(value).to_ascii_lowercase()),
             _ => return Err(Resp::error(SYNTAX)),
         }
     }
@@ -261,10 +302,33 @@ fn scan(store: &Store, args: &[Bytes], now: u64) -> Reply {
     ]))
 }
 
-/// A SCAN cursor: an unsigned 64-bit decimal number. Like Redis, a leading
-/// `+` and leading zeros are tolerated.
+/// A SCAN cursor, read as Redis's `string2ull` reads it. The text is a C
+/// string (it ends at the first NUL). A canonical integer (see [`parse_i64`])
+/// must not be negative; anything else goes to `strtoull`, which skips
+/// leading white space, takes an optional sign and then decimal digits up to
+/// the end, refuses a magnitude above `u64::MAX`, and wraps a negative value
+/// modulo 2^64. So `-1` is refused but `-01`, ` 7` and `+7` are accepted.
 fn parse_cursor(text: &[u8]) -> Option<u64> {
-    std::str::from_utf8(text).ok()?.parse().ok()
+    let text = c_str(text);
+    if let Some(value) = parse_i64(text) {
+        return u64::try_from(value).ok();
+    }
+    let start = text
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))?;
+    let text = &text[start..];
+    let (negative, digits) = match text {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, text),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let magnitude = digits.iter().try_fold(0u64, |value, &digit| {
+        value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+    })?;
+    Some(if negative { magnitude.wrapping_neg() } else { magnitude })
 }
 
 /// `FLUSHDB [ASYNC|SYNC]` and `FLUSHALL [ASYNC|SYNC]`. There is one database
@@ -273,7 +337,9 @@ fn parse_cursor(text: &[u8]) -> Option<u64> {
 fn flush(store: &Store, args: &[Bytes]) -> Reply {
     match args {
         [] => {}
-        [mode] if mode.eq_ignore_ascii_case(b"ASYNC") || mode.eq_ignore_ascii_case(b"SYNC") => {}
+        [mode]
+            if c_str(mode).eq_ignore_ascii_case(b"ASYNC")
+                || c_str(mode).eq_ignore_ascii_case(b"SYNC") => {}
         _ => return Err(Resp::error(SYNTAX)),
     }
     store.clear();
@@ -345,7 +411,7 @@ fn client(args: &[Bytes]) -> Reply {
     };
     match (subcommand.to_ascii_uppercase().as_slice(), rest) {
         (b"SETNAME", [name]) => {
-            if !is_plain_token(name) {
+            if !is_plain_token(c_str(name)) {
                 return Err(Resp::error(
                     "ERR Client names cannot contain spaces, newlines or special characters.",
                 ));
@@ -356,30 +422,35 @@ fn client(args: &[Bytes]) -> Reply {
         (b"GETNAME", []) => Ok(Resp::Null),
         (b"GETNAME", _) => Err(wrong_arity("client|getname")),
         (b"SETINFO", [attribute, value]) => {
-            let attribute = match attribute.to_ascii_lowercase().as_slice() {
-                b"lib-name" => "lib-name",
-                b"lib-ver" => "lib-ver",
-                _ => {
-                    return Err(Resp::error(format!(
-                        "ERR Unrecognized option '{}'",
-                        String::from_utf8_lossy(attribute)
-                    )))
-                }
-            };
-            if !is_plain_token(value) {
-                return Err(Resp::error(format!(
-                    "ERR {attribute} cannot contain spaces, newlines or special characters."
-                )));
+            // Redis reads both as C strings and repeats the attribute as the
+            // client spelled it.
+            let attribute = c_str(attribute);
+            if !attribute.eq_ignore_ascii_case(b"lib-name")
+                && !attribute.eq_ignore_ascii_case(b"lib-ver")
+            {
+                let message = [b"ERR Unrecognized option '", attribute, b"'"].concat();
+                return Err(error_from_bytes(&message));
+            }
+            if !is_plain_token(c_str(value)) {
+                let message = [
+                    b"ERR ",
+                    attribute,
+                    b" cannot contain spaces, newlines or special characters.",
+                ]
+                .concat();
+                return Err(error_from_bytes(&message));
             }
             Ok(Resp::ok())
         }
         (b"SETINFO", _) => Err(wrong_arity("client|setinfo")),
         (b"ID", []) => Ok(Resp::Integer(1)),
         (b"ID", _) => Err(wrong_arity("client|id")),
-        _ => Err(Resp::error(format!(
-            "ERR unknown subcommand '{}'. Try CLIENT HELP.",
-            String::from_utf8_lossy(subcommand)
-        ))),
+        _ => {
+            let name = c_str(subcommand);
+            let name = &name[..name.len().min(128)];
+            let message = [b"ERR unknown subcommand '", name, b"'. Try CLIENT HELP."].concat();
+            Err(error_from_bytes(&message))
+        }
     }
 }
 
@@ -496,6 +567,195 @@ fn match_class(pattern: &[u8], mut i: usize, byte: u8) -> (bool, usize) {
         }
     };
     (matched != negated, end)
+}
+
+// ------------------------------------------------------------------- xxh3
+
+/// XXH3, 64-bit variant, seed 0 and the default secret: the hash Redis's
+/// DIGEST uses (`XXH3_64bits` in xxHash 0.8). A plain scalar port of the
+/// reference implementation.
+mod xxh3 {
+    const SECRET: [u8; 192] = [
+        0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
+        0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+        0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+        0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+        0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3,
+        0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+        0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d,
+        0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+        0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb,
+        0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+        0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce,
+        0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
+    ];
+
+    const PRIME32_1: u64 = 0x9E37_79B1;
+    const PRIME32_2: u64 = 0x85EB_CA77;
+    const PRIME32_3: u64 = 0xC2B2_AE3D;
+    const PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
+    const PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const PRIME64_3: u64 = 0x1656_67B1_9E37_79F9;
+    const PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63;
+    const PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5;
+    const PRIME_MX1: u64 = 0x1656_6791_9E37_79F9;
+    const PRIME_MX2: u64 = 0x9FB2_1C65_1E98_DF25;
+
+    /// Where the 129..=240 byte case reads the secret for its last 16 bytes
+    /// (`XXH3_SECRET_SIZE_MIN - XXH3_MIDSIZE_LASTOFFSET`).
+    const MIDSIZE_LAST_SECRET: usize = 136 - 17;
+    const STRIPE_LEN: usize = 64;
+    const SECRET_CONSUME_RATE: usize = 8;
+    const STRIPES_PER_BLOCK: usize = (SECRET.len() - STRIPE_LEN) / SECRET_CONSUME_RATE;
+    const BLOCK_LEN: usize = STRIPE_LEN * STRIPES_PER_BLOCK;
+
+    fn read32(bytes: &[u8], at: usize) -> u64 {
+        u64::from(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+    }
+
+    fn read64(bytes: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+    }
+
+    /// The 128-bit product of `a` and `b`, folded to 64 bits.
+    fn mul128_fold64(a: u64, b: u64) -> u64 {
+        let product = u128::from(a) * u128::from(b);
+        (product as u64) ^ ((product >> 64) as u64)
+    }
+
+    fn xxh64_avalanche(mut h: u64) -> u64 {
+        h ^= h >> 33;
+        h = h.wrapping_mul(PRIME64_2);
+        h ^= h >> 29;
+        h = h.wrapping_mul(PRIME64_3);
+        h ^ (h >> 32)
+    }
+
+    fn avalanche(mut h: u64) -> u64 {
+        h ^= h >> 37;
+        h = h.wrapping_mul(PRIME_MX1);
+        h ^ (h >> 32)
+    }
+
+    fn rrmxmx(mut h: u64, len: u64) -> u64 {
+        h ^= h.rotate_left(49) ^ h.rotate_left(24);
+        h = h.wrapping_mul(PRIME_MX2);
+        h ^= (h >> 35).wrapping_add(len);
+        h = h.wrapping_mul(PRIME_MX2);
+        h ^ (h >> 28)
+    }
+
+    fn mix16(input: &[u8], at: usize, secret_at: usize) -> u64 {
+        mul128_fold64(
+            read64(input, at) ^ read64(&SECRET, secret_at),
+            read64(input, at + 8) ^ read64(&SECRET, secret_at + 8),
+        )
+    }
+
+    pub fn hash64(input: &[u8]) -> u64 {
+        let len = input.len();
+        let len64 = len as u64;
+        match len {
+            0 => xxh64_avalanche(read64(&SECRET, 56) ^ read64(&SECRET, 64)),
+            1..=3 => {
+                let combined = (u64::from(input[0]) << 16)
+                    | (u64::from(input[len >> 1]) << 24)
+                    | u64::from(input[len - 1])
+                    | (len64 << 8);
+                let flip = read32(&SECRET, 0) ^ read32(&SECRET, 4);
+                xxh64_avalanche(combined ^ flip)
+            }
+            4..=8 => {
+                let flip = read64(&SECRET, 8) ^ read64(&SECRET, 16);
+                let joined = read32(input, len - 4).wrapping_add(read32(input, 0) << 32);
+                rrmxmx(joined ^ flip, len64)
+            }
+            9..=16 => {
+                let flip1 = read64(&SECRET, 24) ^ read64(&SECRET, 32);
+                let flip2 = read64(&SECRET, 40) ^ read64(&SECRET, 48);
+                let lo = read64(input, 0) ^ flip1;
+                let hi = read64(input, len - 8) ^ flip2;
+                let acc = len64
+                    .wrapping_add(lo.swap_bytes())
+                    .wrapping_add(hi)
+                    .wrapping_add(mul128_fold64(lo, hi));
+                avalanche(acc)
+            }
+            17..=128 => {
+                let mut acc = len64.wrapping_mul(PRIME64_1);
+                let rounds = (len - 1) / 32;
+                for i in (0..=rounds).rev() {
+                    acc = acc
+                        .wrapping_add(mix16(input, 16 * i, 32 * i))
+                        .wrapping_add(mix16(input, len - 16 * (i + 1), 32 * i + 16));
+                }
+                avalanche(acc)
+            }
+            129..=240 => {
+                let mut acc = len64.wrapping_mul(PRIME64_1);
+                for i in 0..8 {
+                    acc = acc.wrapping_add(mix16(input, 16 * i, 16 * i));
+                }
+                acc = avalanche(acc);
+                for i in 8..len / 16 {
+                    acc = acc.wrapping_add(mix16(input, 16 * i, 16 * (i - 8) + 3));
+                }
+                acc = acc.wrapping_add(mix16(input, len - 16, MIDSIZE_LAST_SECRET));
+                avalanche(acc)
+            }
+            _ => hash_long(input),
+        }
+    }
+
+    fn accumulate_stripe(acc: &mut [u64; 8], input: &[u8], at: usize, secret_at: usize) {
+        for i in 0..8 {
+            let value = read64(input, at + 8 * i);
+            let key = value ^ read64(&SECRET, secret_at + 8 * i);
+            acc[i ^ 1] = acc[i ^ 1].wrapping_add(value);
+            acc[i] = acc[i].wrapping_add((key & 0xFFFF_FFFF).wrapping_mul(key >> 32));
+        }
+    }
+
+    fn scramble(acc: &mut [u64; 8]) {
+        let secret_at = SECRET.len() - STRIPE_LEN;
+        for (i, lane) in acc.iter_mut().enumerate() {
+            let mut value = *lane;
+            value ^= value >> 47;
+            value ^= read64(&SECRET, secret_at + 8 * i);
+            *lane = value.wrapping_mul(PRIME32_1);
+        }
+    }
+
+    fn hash_long(input: &[u8]) -> u64 {
+        let len = input.len();
+        let mut acc = [
+            PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1,
+        ];
+        let blocks = (len - 1) / BLOCK_LEN;
+        for block in 0..blocks {
+            for stripe in 0..STRIPES_PER_BLOCK {
+                let at = block * BLOCK_LEN + stripe * STRIPE_LEN;
+                accumulate_stripe(&mut acc, input, at, stripe * SECRET_CONSUME_RATE);
+            }
+            scramble(&mut acc);
+        }
+        let stripes = ((len - 1) - blocks * BLOCK_LEN) / STRIPE_LEN;
+        for stripe in 0..stripes {
+            let at = blocks * BLOCK_LEN + stripe * STRIPE_LEN;
+            accumulate_stripe(&mut acc, input, at, stripe * SECRET_CONSUME_RATE);
+        }
+        // The last stripe, which may overlap the previous one.
+        accumulate_stripe(&mut acc, input, len - STRIPE_LEN, SECRET.len() - STRIPE_LEN - 7);
+
+        let mut result = (len as u64).wrapping_mul(PRIME64_1);
+        for i in 0..4 {
+            result = result.wrapping_add(mul128_fold64(
+                acc[2 * i] ^ read64(&SECRET, 11 + 16 * i),
+                acc[2 * i + 1] ^ read64(&SECRET, 11 + 16 * i + 8),
+            ));
+        }
+        avalanche(result)
+    }
 }
 
 #[cfg(test)]
@@ -769,6 +1029,112 @@ mod tests {
 
         assert!(is_error(&run(&e, "APPEND k"), "ERR wrong number of arguments for 'append' command"));
         assert!(is_error(&run(&e, "APPEND k a b"), "ERR wrong number of arguments for 'append'"));
+    }
+
+    /// Run a command given as raw arguments at [`NOW`].
+    fn raw(e: &Engine, args: &[&[u8]]) -> Resp {
+        let args: Vec<Bytes> = args.iter().map(|arg| Bytes::copy_from_slice(arg)).collect();
+        e.execute_at(&args, NOW)
+    }
+
+    #[test]
+    fn append_never_changes_a_value_held_by_a_reply() {
+        let e = engine();
+        run(&e, "SET k abc");
+        run(&e, "APPEND k d");
+        // A GET reply shares the stored buffer until it is written out.
+        let held = run(&e, "GET k");
+        assert_eq!(run(&e, "APPEND k e"), Resp::Integer(5));
+        assert_eq!(held, bulk("abcd"));
+        let Resp::Bulk(held_bytes) = &held else { panic!() };
+        let again = run(&e, "GET k");
+        run(&e, "APPEND k f");
+        assert_eq!(held_bytes.as_ref(), b"abcd");
+        assert_eq!(again, bulk("abcde"));
+        assert_eq!(run(&e, "GET k"), bulk("abcdef"));
+        // So is an argument that was stored as is (here by SET).
+        let value = Bytes::from_static(b"xyz");
+        e.execute_at(&[Bytes::from("SET"), Bytes::from("s"), value.clone()], NOW);
+        run(&e, "APPEND s !");
+        assert_eq!(value.as_ref(), b"xyz");
+        assert_eq!(run(&e, "GET s"), bulk("xyz!"));
+    }
+
+    #[test]
+    fn append_grows_the_buffer_in_place() {
+        let e = engine();
+        for _ in 0..2_000 {
+            run(&e, "APPEND k abcdefgh");
+        }
+        let Some(Value::String(value)) = e.store().lock(b"k").get(b"k", NOW).cloned() else {
+            panic!("not a string");
+        };
+        assert_eq!(value.len(), 16_000);
+        assert!(value.chunks(8).all(|chunk| chunk == b"abcdefgh"));
+    }
+
+    #[test]
+    fn digest_is_xxh3_in_hex() {
+        let e = engine();
+        // Checked against Redis 8.12.2.
+        for (value, expected) in [("", "2d06800538d394c2"), ("hello", "9555e8555c62dcfd")] {
+            raw(&e, &[b"SET", b"k", value.as_bytes()]);
+            assert_eq!(run(&e, "DIGEST k"), bulk(expected), "{value:?}");
+        }
+        assert_eq!(run(&e, "DIGEST missing"), Resp::Null);
+        run(&e, "RPUSH l a");
+        assert!(is_error(&run(&e, "DIGEST l"), WRONG_TYPE));
+        assert!(is_error(&run(&e, "DIGEST"), "ERR wrong number of arguments for 'digest'"));
+        assert!(is_error(&run(&e, "DIGEST a b"), "ERR wrong number of arguments for 'digest'"));
+    }
+
+    const DIGEST_VECTORS: [(usize, &str); 34] = [
+        (1, "13e608bc156defed"),
+        (2, "1c9074b93943b86c"),
+        (3, "a9088dda485b481c"),
+        (4, "6d9253b16c8b1ed3"),
+        (5, "998620e10e3a4b37"),
+        (8, "60539db630471163"),
+        (9, "feff668361d723a8"),
+        (15, "9ec169f4a98231c1"),
+        (16, "b8c859b0f030b585"),
+        (17, "714a04408e79b80f"),
+        (31, "ed41ac283d0674b3"),
+        (32, "19ff4ee1d6ba1a55"),
+        (33, "3e44983ad21679c8"),
+        (64, "287eb1fa9e4be2c1"),
+        (65, "829218de4d798646"),
+        (96, "f084e7cfbc624743"),
+        (97, "1daa83271a8e7b7c"),
+        (127, "998fa0631fd78d0b"),
+        (128, "67425a03650261bf"),
+        (129, "c664bf3311c6abc4"),
+        (130, "a620cbbc569eeeab"),
+        (143, "8b313780705af3a7"),
+        (144, "606a17fa700bb932"),
+        (239, "1d861931c1f3cafa"),
+        (240, "64556dc6b462a6cf"),
+        (241, "8beadd3a8874fe17"),
+        (255, "b67b6637a76e6c39"),
+        (256, "3c38817f6d79c0da"),
+        (1023, "d26986a0b85dcc44"),
+        (1024, "9b81661c641c72b1"),
+        (1025, "806c2072ed713576"),
+        (2048, "abe604813ba62ed1"),
+        (4097, "a51ead018cadb378"),
+        (10000, "fcd0ecba1a48462d"),
+    ];
+
+    #[test]
+    fn digest_covers_every_xxh3_length_class() {
+        // Reference hashes from Redis 8.12.2 (DIGEST) of the bytes
+        // `i * 7 + 3` (mod 256) for i in 0..len: each length class of XXH3
+        // (1-3, 4-8, 9-16, 17-128, 129-240, long, several blocks) and its
+        // edges.
+        for (len, expected) in DIGEST_VECTORS {
+            let value: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+            assert_eq!(&digest(&value), expected.as_bytes(), "length {len}");
+        }
     }
 
     #[test]
@@ -1185,6 +1551,9 @@ mod tests {
         for bad in ["abc", "-1", "18446744073709551616", "1.5", "0x10"] {
             assert_eq!(run(&e, &format!("SCAN {bad}")), Resp::error("ERR invalid cursor"), "{bad}");
         }
+        for bad in [&b"0 "[..], b"", b" ", b"-", b"+-0", b"\x00", b"\xa00", b"-9223372036854775808"] {
+            assert_eq!(raw(&e, &[b"SCAN", bad]), Resp::error("ERR invalid cursor"), "{bad:?}");
+        }
         for bad in ["COUNT 0", "COUNT -1", "MATCH", "COUNT 5 MATCH", "TYPE", "BOGUS x", "k"] {
             assert_eq!(run(&e, &format!("SCAN 0 {bad}")), Resp::error("ERR syntax error"), "{bad}");
         }
@@ -1192,6 +1561,59 @@ mod tests {
         assert!(is_error(&run(&e, "SCAN 0 COUNT 1.5"), NOT_INTEGER));
         // The cursor is checked first.
         assert_eq!(run(&e, "SCAN abc COUNT 0"), Resp::error("ERR invalid cursor"));
+    }
+
+    #[test]
+    fn scan_cursor_is_read_like_strtoull() {
+        // Checked against Redis 8.12.2.
+        for (text, value) in [
+            (&b"0"[..], 0),
+            (b" 0", 0),
+            (b"\t\n\x0b\x0c\r 7", 7),
+            (b"0\x00zz", 0),
+            (b"+0", 0),
+            (b"-0", 0),
+            (b" -0", 0),
+            (b"007", 7),
+            (b" +5", 5),
+            (b"-01", u64::MAX),
+            (b"-9223372036854775809", 9223372036854775807),
+            (b"-9717045268021300630", 8729698805688250986),
+            (b"18446744073709551615", u64::MAX),
+            (b"-18446744073709551615", 1),
+        ] {
+            assert_eq!(parse_cursor(text), Some(value), "{text:?}");
+        }
+        for text in [
+            &b"-1"[..],
+            b"-9223372036854775808",
+            b"18446744073709551616",
+            b"-18446744073709551616",
+            b"0 ",
+            b"",
+            b" ",
+            b"-",
+            b"+",
+            b"+-0",
+            b"--1",
+            b"0x1",
+            b"1e3",
+            b"\x00",
+            b"\xa00",
+        ] {
+            assert_eq!(parse_cursor(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn scan_option_names_and_type_stop_at_nul() {
+        let e = engine();
+        run(&e, "SET k v");
+        let all = Resp::Array(vec![bulk("0"), bulks(&["k"])]);
+        assert_eq!(raw(&e, &[b"SCAN", b"0", b"count\x00x", b"5"]), all);
+        assert_eq!(raw(&e, &[b"SCAN", b"0", b"TYPE", b"STRING\x00x"]), all);
+        assert_eq!(raw(&e, &[b"FLUSHALL", b"sync\x00"]), Resp::ok());
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(0));
     }
 
     #[test]
@@ -1376,6 +1798,54 @@ mod tests {
         assert_eq!(
             run(&e, "CLIENT SETINFO bogus x"),
             Resp::error("ERR Unrecognized option 'bogus'")
+        );
+    }
+
+    /// Byte-exact error texts and NUL handling, checked against Redis 8.12.2.
+    #[test]
+    fn client_reads_arguments_as_c_strings() {
+        let e = engine();
+        // The attribute is repeated as the client spelled it.
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"SETINFO", b"LIB-NAME", b"a b"]),
+            Resp::error("ERR LIB-NAME cannot contain spaces, newlines or special characters.")
+        );
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"SETINFO", b"Lib-Ver", b"\x7f"]),
+            Resp::error("ERR Lib-Ver cannot contain spaces, newlines or special characters.")
+        );
+        // Values are validated only up to their first NUL.
+        for value in [&b"\x00"[..], b"a\x00 b", b"a\x00\xff"] {
+            assert_eq!(raw(&e, &[b"CLIENT", b"SETNAME", value]), Resp::ok(), "{value:?}");
+            assert_eq!(raw(&e, &[b"CLIENT", b"SETINFO", b"lib-ver", value]), Resp::ok());
+        }
+        assert_eq!(raw(&e, &[b"CLIENT", b"SETINFO", b"lib-name\x00zz", b"x"]), Resp::ok());
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"SETINFO", b"LIB-name\x00\xff", b"a b"]),
+            Resp::error("ERR LIB-name cannot contain spaces, newlines or special characters.")
+        );
+        // Raw bytes are echoed as they are, cut at NUL, CR and LF become
+        // spaces except at the end, where they are dropped.
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"SETINFO", b"bo\xff\r\nq\r\n", b"x"]),
+            Resp::Error(Bytes::from_static(b"ERR Unrecognized option 'bo\xff  q  '"))
+        );
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"SETINFO", b"bo\x00gus", b"x"]),
+            Resp::error("ERR Unrecognized option 'bo'")
+        );
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"SETNAME\x00x", b"foo"]),
+            Resp::error("ERR unknown subcommand 'SETNAME'. Try CLIENT HELP.")
+        );
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"\xff\r\n"]),
+            Resp::Error(Bytes::from_static(b"ERR unknown subcommand '\xff  '. Try CLIENT HELP."))
+        );
+        let long = "x".repeat(200);
+        assert_eq!(
+            run(&e, &format!("CLIENT {long}")),
+            Resp::error(format!("ERR unknown subcommand '{}'. Try CLIENT HELP.", &long[..128]))
         );
     }
 
