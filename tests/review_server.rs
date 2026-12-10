@@ -223,7 +223,6 @@ async fn cost_of_one_more_byte_does_not_grow_with_the_buffered_command() {
 /// (Redis: under 14 s), and `INFO keyspace` took up to 24 ms while the
 /// backlog lasted because it walks every unswept key under all shard locks.
 #[tokio::test]
-#[ignore = "sweeper reclaims a fixed 10,000 keys/s per shard regardless of backlog"]
 async fn sweeper_clears_a_burst_of_expired_keys_within_a_second() {
     let addr = start_server(1).await;
     let mut client = TcpStream::connect(addr).await.unwrap();
