@@ -92,8 +92,12 @@ pub async fn serve_until(
                 let stop = stop_rx.clone();
                 connections.spawn(async move {
                     let _slot = slot;
-                    if let Err(error) = handle(socket, &engine, stop).await {
-                        tracing::debug!(%peer, %error, "connection ended with an error");
+                    let mut socket = socket;
+                    match handle(&mut socket, &engine, stop).await {
+                        Ok(()) => close(socket).await,
+                        Err(error) => {
+                            tracing::debug!(%peer, %error, "connection ended with an error");
+                        }
                     }
                 });
             }
@@ -135,11 +139,35 @@ impl Drop for ClientSlot {
 
 /// Tell a client over the `max_clients` limit why it is being closed.
 async fn refuse(mut socket: TcpStream) {
-    let reply = async {
-        socket.write_all(MAX_CLIENTS_REPLY).await?;
-        socket.shutdown().await
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(1), reply).await;
+    let sent = tokio::time::timeout(LINGER, socket.write_all(MAX_CLIENTS_REPLY)).await;
+    if matches!(sent, Ok(Ok(()))) {
+        close(socket).await;
+    }
+}
+
+/// Longest the max-clients reply may take to send.
+const LINGER: Duration = Duration::from_secs(1);
+/// Most unread input discarded when closing a connection.
+const DISCARD_AT_CLOSE: usize = 1024 * 1024;
+
+/// Close a connection without losing the replies still on their way.
+///
+/// Closing a socket whose input has not all been read makes the kernel send
+/// RST instead of FIN, and the peer may then discard replies it has not read
+/// yet. So send FIN after the replies, and discard the input already received
+/// (without waiting for more) before closing.
+async fn close(mut socket: TcpStream) {
+    if socket.shutdown().await.is_err() {
+        return;
+    }
+    let mut sink = [0u8; 16 * 1024];
+    let mut discarded = 0;
+    while discarded < DISCARD_AT_CLOSE {
+        match socket.try_read(&mut sink) {
+            Ok(n) if n > 0 => discarded += n,
+            _ => break,
+        }
+    }
 }
 
 /// Reclaim expired keys in the background, forever.
@@ -151,8 +179,11 @@ pub async fn sweep_expired(engine: Arc<Engine>) {
     }
 }
 
+/// Serve one client until it disconnects, quits, breaks the protocol or the
+/// server shuts down. Returns `Ok` when the replies owed have all been
+/// written and the connection should be closed.
 async fn handle(
-    mut socket: TcpStream,
+    socket: &mut TcpStream,
     engine: &Engine,
     mut stop: watch::Receiver<bool>,
 ) -> io::Result<()> {
