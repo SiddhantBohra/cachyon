@@ -29,6 +29,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// one shard at a time, for one batch.
 pub const SWEEP_TIME_BUDGET: Duration = Duration::from_millis(25);
 
+/// Default shards per CPU core. With one shard per core, threads that pick
+/// shards at random collide on a lock often enough that throughput stops
+/// rising well before every core is busy (on an 11-core machine, the P0
+/// benchmark peaked at 6 threads and fell after); with 8 per core it keeps
+/// rising to the last core. Extra shards cost little: a few hundred bytes
+/// each, and one more lock for commands that lock every shard.
+pub const SHARDS_PER_CORE: usize = 8;
+
 /// Wall-clock milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -511,17 +519,17 @@ impl Shard {
         self.sweep_into(now, limit, &mut garbage)
     }
 
-    /// Like [`Shard::sweep`], but moves the removed entries into `garbage`
-    /// so the caller can free them after releasing the lock.
-    fn sweep_into(&mut self, now: u64, limit: usize, garbage: &mut Vec<Entry>) -> usize {
+    /// Like [`Shard::sweep`], but moves the removed keys and entries into
+    /// `garbage` so the caller can free them after releasing the lock.
+    fn sweep_into(&mut self, now: u64, limit: usize, garbage: &mut Vec<(Key, Entry)>) -> usize {
         let mut removed = 0;
         while removed < limit {
             let Some((hash, key)) = self.expiries.pop_expired(now) else {
                 break;
             };
             let probe = Probe { hash, bytes: &key };
-            if let Some(entry) = self.map.remove(probe.as_lookup()) {
-                garbage.push(entry);
+            if let Some(removed_entry) = self.map.remove_entry(probe.as_lookup()) {
+                garbage.push(removed_entry);
             }
             removed += 1;
         }
@@ -595,10 +603,10 @@ impl Store {
         }
     }
 
-    /// A store with one shard per available CPU core.
+    /// A store with [`SHARDS_PER_CORE`] shards per available CPU core.
     pub fn with_default_shards() -> Store {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Store::new(cores)
+        Store::new(cores * SHARDS_PER_CORE)
     }
 
     pub fn shard_count(&self) -> usize {

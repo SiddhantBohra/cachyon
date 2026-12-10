@@ -16,7 +16,8 @@
 //! * `global`  — N threads sharing one `Mutex<HashMap<Bytes, Bytes>>`. This
 //!   separates "more threads" from "sharding": it has the threads but not the
 //!   shards.
-//! * `sharded` — N threads on LarderDB's `Store` (one shard per CPU core).
+//! * `sharded` — N threads on LarderDB's `Store` with its default shard
+//!   count (`Store::with_default_shards`, as the server uses).
 //!   Unlike the two baselines it also pays for the expiry check and the
 //!   `Value` wrapper on every operation, because that is the real code path.
 //!
@@ -215,9 +216,10 @@ fn main() {
     );
     let value = Bytes::from_static(b"0123456789abcdef");
 
+    let shards = Store::with_default_shards().shard_count();
     println!(
         "{KEYS} keys, {OPS_PER_THREAD} ops per thread, median of {RUNS} runs, \
-         {cores} cores, {cores} shards"
+         {cores} cores, {shards} shards"
     );
 
     for set_percent in [10, 50] {
@@ -228,7 +230,7 @@ fn main() {
         let global = Arc::new(Global(Mutex::new(
             keys.iter().map(|k| (k.clone(), value.clone())).collect(),
         )));
-        let sharded = Arc::new(Sharded(Store::new(cores)));
+        let sharded = Arc::new(Sharded(Store::with_default_shards()));
         for key in keys.iter() {
             sharded.set(key, &value);
         }
