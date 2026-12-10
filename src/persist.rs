@@ -1,0 +1,1647 @@
+//! On-disk persistence primitives: a write-ahead log, replay, and snapshots.
+//!
+//! Nothing here knows about the engine. A *record* is one command, a non-empty
+//! list of byte strings, stored as a RESP array of bulk strings; a file is
+//! records back to back with nothing in between.
+//!
+//! # Pieces
+//!
+//! * [`Wal`] — an append-only log with one background writer thread and group
+//!   commit. [`Wal::submit`] fixes a record's position in the log and returns a
+//!   [`Ticket`]; [`Wal::wait`] blocks until that record is durable (under
+//!   [`FsyncPolicy::Always`]). [`Wal::append`] is the two together.
+//! * [`replay`] — read a file of records in order; [`truncate_to`] — cut a torn
+//!   tail off before appending again.
+//! * [`SnapshotWriter`] / [`load_snapshot`] — a file of records that appears
+//!   atomically (temp file, fsync, rename, directory fsync).
+//! * [`DataDir`] — the three above combined into the crash-safe "snapshot, then
+//!   drop the log records it covers" sequence described below. Most callers
+//!   want only this.
+//!
+//! # Ordering guarantee
+//!
+//! Records reach the file in the order `submit` accepted them, and each record
+//! is contiguous. If one `submit`/`append` call returned before another began,
+//! the first record precedes the second. Calls that overlap in time are ordered
+//! by which took the log's internal lock first; that order is arbitrary but is
+//! the same for the file and for the tickets (a smaller ticket is earlier in
+//! the file). A caller that needs log order to match the order in which it
+//! applied commands to its own state must therefore call `submit` while still
+//! holding whatever lock ordered the apply (for LarderDB: the shard lock), then
+//! release that lock and only then call `wait`, so the fsync is shared with
+//! other writers rather than serialised behind the lock.
+//!
+//! # Failure model
+//!
+//! The log is fail-stop. The first failed write or fsync poisons it for good:
+//! every caller waiting on a record that was not yet durable gets the error,
+//! and every later `submit`, `append`, `sync` and `rotate` gets it too. There
+//! is no retry, because after a failed fsync the kernel may have dropped the
+//! dirty pages and a second fsync can report success for data that is gone.
+//! A record whose append returned an error may or may not be in the file after
+//! a restart; a record whose append (or `wait`) returned `Ok` under `Always` is.
+//! Under `EverySec` an `Ok` means "accepted": up to about a second of accepted
+//! records can be lost to a power failure (not to a mere process crash once
+//! they are written, which happens immediately), and an I/O error is reported
+//! by whichever call comes next.
+//!
+//! # Snapshot + log: the crash-safe sequence
+//!
+//! Log records are commands, and commands such as `INCR` are not idempotent, so
+//! after a restart each one must be applied exactly once: never on top of a
+//! snapshot that already contains its effect. A single log file that is
+//! truncated after the snapshot is renamed cannot give that (a crash between
+//! the two steps replays the whole old log onto the new snapshot). Instead the
+//! log is a series of *generation* files, `wal-<generation>.log`, and the
+//! snapshot's header names the first generation that is **not** contained in
+//! it. That generation number is the marker; [`DataDir`] manages it and the
+//! caller never sees it.
+//!
+//! Taking a snapshot ([`DataDir::begin_snapshot`], [`Snapshot::write`],
+//! [`Snapshot::commit`]); `G` is the generation being appended to beforehand:
+//!
+//! 1. **Cut.** The log writer fsyncs `wal-G`, creates the empty `wal-(G+1)`,
+//!    fsyncs the directory, and from then on appends to `wal-(G+1)`. The cut is
+//!    queued like a record, so every record accepted before it is in a
+//!    generation `<= G` and every record accepted after is in `G+1`; none is
+//!    lost or duplicated. **The caller must make the snapshot contain exactly
+//!    the effects of the records accepted before the cut**: call
+//!    `begin_snapshot` while holding a lock that excludes all `submit` calls
+//!    (all shard locks), and capture or pin the state to dump before releasing
+//!    it. This module cannot check that.
+//! 2. **Write** the records to `snapshot.resp.tmp` with a header naming
+//!    generation `G+1` and a footer holding the record count, then fsync it.
+//! 3. **Publish**: rename it over `snapshot.resp`, fsync the directory.
+//! 4. **Discard**: delete every `wal-g` with `g <= G`.
+//!
+//! Startup ([`DataDir::open`]) does, in this order:
+//!
+//! * delete `snapshot.resp.tmp` if present (never read it);
+//! * load `snapshot.resp` if present and take `S` from its header (no
+//!   snapshot: `S = 0`); a snapshot without a valid header and footer is an
+//!   error, since a published snapshot is never partial;
+//! * delete every `wal-g` with `g < S`;
+//! * replay every `wal-g` with `g >= S` in ascending order. A torn final record
+//!   is accepted, and truncated away, only where a crash can leave one: in a
+//!   file that no later non-empty generation follows. Anything else is an error;
+//! * append to the highest generation present (or a new `wal-S`).
+//!
+//! What a crash at each point leaves, and why startup recovers it:
+//!
+//! | Crash                              | On disk                                 | Startup                                   |
+//! |------------------------------------|-----------------------------------------|-------------------------------------------|
+//! | before or during step 1            | old snapshot `S`, `wal-S..=G` (`G+1` may exist, empty) | old snapshot + all logs: full state |
+//! | during step 2                      | as above, plus a partial `.tmp`          | `.tmp` deleted; old snapshot + all logs   |
+//! | in step 3, rename not yet durable  | either the row above or the row below    | either is complete and correct            |
+//! | after step 3, before/during step 4 | new snapshot `G+1`, some `wal-g <= G`    | those logs deleted unread; new snapshot + `wal-(G+1)` |
+//! | after step 4                       | new snapshot `G+1`, `wal-(G+1)`          | new snapshot + `wal-(G+1)`                |
+//!
+//! A snapshot that fails or is dropped after step 1 leaves the log cut in two
+//! files; that is the first row, and the next snapshot simply covers both.
+//!
+//! # Limits
+//!
+//! Records carry no checksum (the format is plain RESP), so replay detects
+//! damage only when the bytes stop being valid RESP: a flipped bit inside a
+//! value, or the loss of a whole number of records, goes unnoticed. A tail of
+//! garbage that is not a valid RESP prefix (some file systems can leave one
+//! after power loss) is reported as corruption rather than repaired.
+
+use crate::resp::{self, ParseError, Resp};
+use bytes::{Bytes, BytesMut};
+use parking_lot::{Condvar, Mutex};
+use std::collections::VecDeque;
+use std::fmt;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// How long `EverySec` lets written records sit before fsyncing them.
+const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+/// `submit` blocks while more than this many bytes are waiting for the writer,
+/// so a slow disk slows clients down instead of growing the queue without bound.
+const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+/// How much `replay` reads at a time, at least.
+const READ_CHUNK: usize = 64 * 1024;
+
+const SNAPSHOT_FILE: &str = "snapshot.resp";
+const LOCK_FILE: &str = "LOCK";
+const SNAPSHOT_MAGIC: &[u8] = b"LARDERDB-SNAPSHOT";
+const SNAPSHOT_END: &[u8] = b"LARDERDB-SNAPSHOT-END";
+const SNAPSHOT_VERSION: &[u8] = b"1";
+
+// ---------------------------------------------------------------------------
+// Errors and small helpers
+// ---------------------------------------------------------------------------
+
+/// The payload of the [`io::ErrorKind::InvalidData`] errors this module returns
+/// when a file is not a valid sequence of records. Get it with [`corruption`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Corruption {
+    /// The damaged file.
+    pub path: PathBuf,
+    /// Offset of the first record that could not be read.
+    pub offset: u64,
+    /// What was wrong.
+    pub reason: String,
+}
+
+impl fmt::Display for Corruption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} is corrupt at byte {}: {}",
+            self.path.display(),
+            self.offset,
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for Corruption {}
+
+/// If `err` reports a corrupt file (as opposed to an I/O failure), say where.
+pub fn corruption(err: &io::Error) -> Option<&Corruption> {
+    err.get_ref()?.downcast_ref()
+}
+
+fn corrupt(path: &Path, offset: u64, reason: impl Into<String>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        Corruption {
+            path: path.to_path_buf(),
+            offset,
+            reason: reason.into(),
+        },
+    )
+}
+
+/// `io::Error` cannot be cloned; this keeps enough to hand the same failure to
+/// every caller that has to hear about it.
+#[derive(Debug, Clone)]
+struct Failure {
+    kind: io::ErrorKind,
+    message: String,
+}
+
+impl Failure {
+    fn of(err: &io::Error) -> Failure {
+        Failure {
+            kind: err.kind(),
+            message: err.to_string(),
+        }
+    }
+
+    fn to_error(&self) -> io::Error {
+        io::Error::new(
+            self.kind,
+            format!("write-ahead log failed: {}", self.message),
+        )
+    }
+}
+
+fn closed_error() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "write-ahead log is closed")
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Make a create, rename or delete inside `dir` durable.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        // Directories cannot be opened for syncing here; the rename itself is
+        // the best that can be done.
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// Encode one record, refusing anything `replay` would not read back.
+fn encode_record(record: &[Bytes], out: &mut BytesMut) -> io::Result<()> {
+    let bad = |msg: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, msg.to_string()));
+    if record.is_empty() {
+        return bad("a record needs at least one element");
+    }
+    if record.len() > resp::MAX_ARRAY_LEN {
+        return bad("a record has too many elements");
+    }
+    if record.iter().any(|part| part.len() > resp::MAX_BULK_LEN) {
+        return bad("a record element is too large");
+    }
+    Resp::bulk_array(record.iter().cloned()).encode(out);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Write-ahead log
+// ---------------------------------------------------------------------------
+
+/// When appended records are forced to disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsyncPolicy {
+    /// `append` returns only once the record is written and fsynced.
+    Always,
+    /// `append` returns once the record is queued; the writer writes it at once
+    /// and fsyncs about once a second.
+    EverySec,
+}
+
+/// A record's position in the log, from [`Wal::submit`]. Later records have
+/// larger tickets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ticket(u64);
+
+/// Counters for monitoring and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WalStats {
+    /// Records accepted since the log was opened.
+    pub records: u64,
+    /// Successful fsyncs of a log file since the log was opened.
+    pub fsyncs: u64,
+}
+
+/// Where the writer thread puts bytes. A trait so tests can inject failures.
+trait Sink: Send {
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()>;
+    fn sync(&mut self) -> io::Result<()>;
+}
+
+impl Sink for File {
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        Write::write_all(self, buf)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_data()
+    }
+}
+
+/// Creates the sink for a rotation target.
+type Opener = Box<dyn FnMut(&Path) -> io::Result<Box<dyn Sink>> + Send>;
+
+enum Item {
+    /// Encoded records; `last` is the ticket of the final one.
+    Data { bytes: Vec<u8>, last: u64 },
+    /// Switch to a new file once everything queued before this is durable.
+    Rotate {
+        path: PathBuf,
+        reply: mpsc::Sender<io::Result<()>>,
+    },
+}
+
+struct State {
+    queue: VecDeque<Item>,
+    queued_bytes: usize,
+    /// Ticket of the most recently accepted record.
+    accepted: u64,
+    /// Every record with a ticket up to this is written and fsynced.
+    durable: u64,
+    /// Someone called `sync` and wants everything up to this fsynced now.
+    sync_wanted: u64,
+    failed: Option<Failure>,
+    closing: bool,
+    path: PathBuf,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    /// Wakes the writer.
+    work: Condvar,
+    /// Wakes callers: durability advanced, queue drained, or the log failed.
+    done: Condvar,
+    policy: FsyncPolicy,
+    fsyncs: AtomicU64,
+}
+
+/// An append-only log of records. See the module documentation for ordering
+/// and failure rules.
+///
+/// Only one `Wal` may be open on a file at a time; [`DataDir`] enforces that
+/// with a lock file, a bare `Wal` does not. Opening does not inspect existing
+/// contents: if the file may end in a torn record, [`replay`] it and
+/// [`truncate_to`] the valid length first, or the next record will be glued to
+/// the torn one.
+pub struct Wal {
+    shared: Arc<Shared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Wal {
+    /// Open `path` for appending, creating it (durably) if it does not exist.
+    pub fn open(path: impl AsRef<Path>, policy: FsyncPolicy) -> io::Result<Wal> {
+        let path = path.as_ref();
+        let file = OpenOptions::new().append(true).create(true).open(path)?;
+        // The file may be new: without this a crash could lose the directory
+        // entry along with every fsynced record in it.
+        sync_dir(parent_dir(path))?;
+        let opener: Opener = Box::new(|new_path| {
+            let file = OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .open(new_path)?;
+            if let Err(e) = sync_dir(parent_dir(new_path)) {
+                let _ = fs::remove_file(new_path);
+                return Err(e);
+            }
+            Ok(Box::new(file) as Box<dyn Sink>)
+        });
+        Wal::start(path.to_path_buf(), Box::new(file), opener, policy)
+    }
+
+    fn start(
+        path: PathBuf,
+        sink: Box<dyn Sink>,
+        opener: Opener,
+        policy: FsyncPolicy,
+    ) -> io::Result<Wal> {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                queue: VecDeque::new(),
+                queued_bytes: 0,
+                accepted: 0,
+                durable: 0,
+                sync_wanted: 0,
+                failed: None,
+                closing: false,
+                path,
+            }),
+            work: Condvar::new(),
+            done: Condvar::new(),
+            policy,
+            fsyncs: AtomicU64::new(0),
+        });
+        let writer = Writer {
+            shared: Arc::clone(&shared),
+            sink,
+            opener,
+            written: 0,
+            synced: 0,
+            last_sync: Instant::now(),
+        };
+        let thread = thread::Builder::new()
+            .name("larder-wal".into())
+            .spawn(move || writer.run())?;
+        Ok(Wal {
+            shared,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    /// The fsync policy this log was opened with.
+    pub fn policy(&self) -> FsyncPolicy {
+        self.shared.policy
+    }
+
+    /// The file currently being appended to (it changes on [`Wal::rotate`]).
+    pub fn path(&self) -> PathBuf {
+        self.shared.state.lock().path.clone()
+    }
+
+    /// Counters since the log was opened.
+    pub fn stats(&self) -> WalStats {
+        WalStats {
+            records: self.shared.state.lock().accepted,
+            fsyncs: self.shared.fsyncs.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Queue one record and return its position. Does not wait for the disk
+    /// (it blocks only if the writer has fallen far behind). The record's place
+    /// in the log is fixed when this returns.
+    ///
+    /// Fails if the record is empty or too large to be read back, if the log
+    /// has failed, or if it is closed.
+    pub fn submit(&self, record: &[Bytes]) -> io::Result<Ticket> {
+        let mut encoded = BytesMut::new();
+        encode_record(record, &mut encoded)?;
+
+        let mut st = self.shared.state.lock();
+        loop {
+            if let Some(failure) = &st.failed {
+                return Err(failure.to_error());
+            }
+            if st.closing {
+                return Err(closed_error());
+            }
+            if st.queued_bytes < MAX_QUEUED_BYTES {
+                break;
+            }
+            self.shared.done.wait(&mut st);
+        }
+        st.accepted += 1;
+        let seq = st.accepted;
+        match st.queue.back_mut() {
+            Some(Item::Data { bytes, last }) => {
+                bytes.extend_from_slice(&encoded);
+                *last = seq;
+            }
+            _ => st.queue.push_back(Item::Data {
+                bytes: encoded.to_vec(),
+                last: seq,
+            }),
+        }
+        st.queued_bytes += encoded.len();
+        self.shared.work.notify_one();
+        Ok(Ticket(seq))
+    }
+
+    /// Under `Always`: block until the record behind `ticket` is written and
+    /// fsynced, or return the error that prevented it. Many waiters share one
+    /// fsync. Under `EverySec`: return at once, with an error only if the log
+    /// has failed and this record had not been fsynced.
+    pub fn wait(&self, ticket: Ticket) -> io::Result<()> {
+        let mut st = self.shared.state.lock();
+        loop {
+            if st.durable >= ticket.0 {
+                return Ok(());
+            }
+            if let Some(failure) = &st.failed {
+                return Err(failure.to_error());
+            }
+            if self.shared.policy == FsyncPolicy::EverySec {
+                return Ok(());
+            }
+            self.shared.done.wait(&mut st);
+        }
+    }
+
+    /// [`Wal::submit`] then [`Wal::wait`].
+    pub fn append(&self, record: &[Bytes]) -> io::Result<()> {
+        let ticket = self.submit(record)?;
+        self.wait(ticket)
+    }
+
+    /// Block until every record accepted so far is written and fsynced,
+    /// whatever the policy.
+    pub fn sync(&self) -> io::Result<()> {
+        let mut st = self.shared.state.lock();
+        let target = st.accepted;
+        st.sync_wanted = st.sync_wanted.max(target);
+        self.shared.work.notify_one();
+        loop {
+            if st.durable >= target {
+                return Ok(());
+            }
+            if let Some(failure) = &st.failed {
+                return Err(failure.to_error());
+            }
+            self.shared.done.wait(&mut st);
+        }
+    }
+
+    /// Atomically continue the log in a fresh file.
+    ///
+    /// Every record accepted before this call is written and fsynced to the
+    /// current file; `new_path` is then created (it must not exist), made
+    /// durable, and receives every record accepted afterwards. Records
+    /// submitted concurrently land wholly on one side or the other, in order.
+    /// Returns once the switch is done.
+    ///
+    /// If the new file cannot be created the log carries on in the current
+    /// file and only this call fails. If the current file cannot be fsynced
+    /// the log fails as a whole.
+    pub fn rotate(&self, new_path: impl AsRef<Path>) -> io::Result<()> {
+        let (reply, result) = mpsc::channel();
+        {
+            let mut st = self.shared.state.lock();
+            if let Some(failure) = &st.failed {
+                return Err(failure.to_error());
+            }
+            if st.closing {
+                return Err(closed_error());
+            }
+            st.queue.push_back(Item::Rotate {
+                path: new_path.as_ref().to_path_buf(),
+                reply,
+            });
+            self.shared.work.notify_one();
+        }
+        match result.recv() {
+            Ok(outcome) => outcome,
+            // The writer dropped the request: the log failed underneath it.
+            Err(_) => Err(match &self.shared.state.lock().failed {
+                Some(failure) => failure.to_error(),
+                None => closed_error(),
+            }),
+        }
+    }
+
+    /// Write and fsync everything accepted, stop the writer thread, and report
+    /// whether the log ever failed. Later appends are refused. Calling it again
+    /// is harmless; dropping the `Wal` does the same and logs the error.
+    pub fn close(&self) -> io::Result<()> {
+        {
+            let mut st = self.shared.state.lock();
+            st.closing = true;
+            self.shared.work.notify_all();
+            self.shared.done.notify_all();
+        }
+        {
+            // Held across the join so a second caller waits for the first.
+            let mut thread = self.thread.lock();
+            if let Some(handle) = thread.take() {
+                let _ = handle.join();
+            }
+        }
+        match &self.shared.state.lock().failed {
+            Some(failure) => Err(failure.to_error()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Wal {
+    fn drop(&mut self) {
+        if let Err(e) = self.close() {
+            tracing::error!("closing write-ahead log: {e}");
+        }
+    }
+}
+
+impl fmt::Debug for Wal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Wal")
+            .field("path", &self.path())
+            .field("policy", &self.shared.policy)
+            .finish()
+    }
+}
+
+struct Writer {
+    shared: Arc<Shared>,
+    sink: Box<dyn Sink>,
+    opener: Opener,
+    /// Ticket of the last record handed to the sink.
+    written: u64,
+    /// Ticket of the last record known to be fsynced.
+    synced: u64,
+    last_sync: Instant,
+}
+
+/// Marks the log failed if the writer thread dies without saying why, so that
+/// nobody waits for it for ever.
+struct ExitGuard {
+    shared: Arc<Shared>,
+    clean: bool,
+}
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        let dropped;
+        {
+            let mut st = self.shared.state.lock();
+            if !self.clean && st.failed.is_none() {
+                st.failed = Some(Failure {
+                    kind: io::ErrorKind::Other,
+                    message: "the log writer thread stopped unexpectedly".into(),
+                });
+            }
+            st.closing = true;
+            st.queued_bytes = 0;
+            dropped = std::mem::take(&mut st.queue);
+            self.shared.done.notify_all();
+        }
+        // Dropping queued rotations wakes their callers; do it unlocked.
+        drop(dropped);
+    }
+}
+
+impl Writer {
+    fn run(mut self) {
+        let mut guard = ExitGuard {
+            shared: Arc::clone(&self.shared),
+            clean: false,
+        };
+        while let Some((mut batch, force_sync)) = self.next_batch() {
+            if let Err(e) = self.process(&mut batch, force_sync) {
+                self.shared.state.lock().failed = Some(Failure::of(&e));
+                tracing::error!("write-ahead log stopped: {e}");
+                // `guard` wakes everyone; `batch` (and any rotation requests
+                // left in it) is dropped only after the failure is recorded.
+                return;
+            }
+        }
+        guard.clean = true;
+    }
+
+    /// Wait for something to do. Returns the queued items (possibly none, when
+    /// woken only to fsync) and whether an fsync is being demanded; `None`
+    /// when the log is closing and everything is durable.
+    fn next_batch(&mut self) -> Option<(VecDeque<Item>, bool)> {
+        let mut st = self.shared.state.lock();
+        loop {
+            if !st.queue.is_empty() {
+                break;
+            }
+            let dirty = self.written > self.synced;
+            if !dirty {
+                if st.closing {
+                    return None;
+                }
+                self.shared.work.wait(&mut st);
+                continue;
+            }
+            // Written but not fsynced: only `EverySec` idles in this state.
+            if st.closing || st.sync_wanted > self.synced {
+                break;
+            }
+            let due = self.last_sync + SYNC_INTERVAL;
+            if Instant::now() >= due {
+                break;
+            }
+            self.shared.work.wait_until(&mut st, due);
+        }
+        let force_sync = st.closing || st.sync_wanted > self.synced;
+        st.queued_bytes = 0;
+        let batch = std::mem::take(&mut st.queue);
+        // Callers held back by a full queue can go on.
+        self.shared.done.notify_all();
+        Some((batch, force_sync))
+    }
+
+    fn process(&mut self, batch: &mut VecDeque<Item>, force_sync: bool) -> io::Result<()> {
+        while let Some(item) = batch.pop_front() {
+            match item {
+                Item::Data { bytes, last } => {
+                    self.sink.write_all(&bytes)?;
+                    self.written = last;
+                }
+                Item::Rotate { path, reply } => {
+                    // The old file must be complete on disk before the new one
+                    // can be seen to exist: startup relies on that.
+                    if let Err(e) = self.sync_now() {
+                        let _ = reply.send(Err(Failure::of(&e).to_error()));
+                        return Err(e);
+                    }
+                    let outcome = (self.opener)(&path).map(|sink| {
+                        self.sink = sink;
+                        self.shared.state.lock().path = path;
+                    });
+                    let _ = reply.send(outcome);
+                }
+            }
+        }
+        let due = match self.shared.policy {
+            FsyncPolicy::Always => true,
+            FsyncPolicy::EverySec => force_sync || self.last_sync.elapsed() >= SYNC_INTERVAL,
+        };
+        if due {
+            self.sync_now()?;
+        }
+        Ok(())
+    }
+
+    fn sync_now(&mut self) -> io::Result<()> {
+        if self.written > self.synced {
+            self.sink.sync()?;
+            self.shared.fsyncs.fetch_add(1, Ordering::Relaxed);
+            self.synced = self.written;
+            self.shared.state.lock().durable = self.synced;
+            self.shared.done.notify_all();
+        }
+        self.last_sync = Instant::now();
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replay
+// ---------------------------------------------------------------------------
+
+/// What [`replay`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReplayReport {
+    /// Complete records read (and passed to the callback).
+    pub records: u64,
+    /// Length of the prefix of the file made of complete records.
+    pub valid_len: u64,
+    /// Length of the file.
+    pub file_len: u64,
+}
+
+impl ReplayReport {
+    /// Bytes of an incomplete final record after `valid_len`.
+    pub fn torn_bytes(&self) -> u64 {
+        self.file_len - self.valid_len
+    }
+
+    /// Whether the file ends in an incomplete record.
+    pub fn is_torn(&self) -> bool {
+        self.torn_bytes() > 0
+    }
+}
+
+/// Read the records in `path` in order, calling `apply` for each.
+///
+/// A missing file is an empty log. If the file ends partway through a record
+/// (the process died mid-write) replay stops there and says so in the report:
+/// `valid_len < file_len`; pass `valid_len` to [`truncate_to`] before appending
+/// to the file again. Bytes that are not a valid record or a valid prefix of
+/// one are an error ([`io::ErrorKind::InvalidData`], see [`corruption`]);
+/// records before the damage have already been applied by then. An error from
+/// `apply` stops replay and is returned as is.
+///
+/// The file is not modified, and is read in pieces rather than loaded whole
+/// (though one record must fit in memory).
+pub fn replay<F>(path: impl AsRef<Path>, mut apply: F) -> io::Result<ReplayReport>
+where
+    F: FnMut(Vec<Bytes>) -> io::Result<()>,
+{
+    let path = path.as_ref();
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReplayReport::default()),
+        Err(e) => return Err(e),
+    };
+
+    let mut buf: Vec<u8> = Vec::new();
+    let mut pos = 0; // start of the next record within `buf`
+    let mut offset = 0u64; // the same position within the file
+    let mut eof = false;
+    let mut records = 0u64;
+
+    loop {
+        let pending = &buf[pos..];
+        if !pending.is_empty() {
+            // `parse_command` also accepts the inline (telnet) form; a log
+            // never contains it, so anything not starting an array is damage.
+            if pending[0] != b'*' {
+                return Err(corrupt(path, offset, "record does not start with '*'"));
+            }
+            match resp::parse_command(pending) {
+                Ok((record, used)) => {
+                    if record.is_empty() {
+                        return Err(corrupt(path, offset, "empty record"));
+                    }
+                    apply(record)?;
+                    pos += used;
+                    offset += used as u64;
+                    records += 1;
+                    continue;
+                }
+                Err(ParseError::Invalid(reason)) => return Err(corrupt(path, offset, reason)),
+                Err(ParseError::Incomplete) => {}
+            }
+        }
+        if eof {
+            break;
+        }
+        // Need more bytes. Reading at least as much as is already buffered
+        // keeps re-parsing a large incomplete record cheap overall.
+        buf.drain(..pos);
+        pos = 0;
+        let have = buf.len();
+        buf.resize(have + have.max(READ_CHUNK), 0);
+        let got = loop {
+            match file.read(&mut buf[have..]) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        buf.truncate(have + got);
+        eof = got == 0;
+    }
+
+    Ok(ReplayReport {
+        records,
+        valid_len: offset,
+        file_len: offset + (buf.len() - pos) as u64,
+    })
+}
+
+/// Cut `path` down to `len` bytes and fsync it. Used to drop the torn tail
+/// that [`replay`] reported. Refuses to make the file longer.
+pub fn truncate_to(path: impl AsRef<Path>, len: u64) -> io::Result<()> {
+    let file = OpenOptions::new().write(true).open(path.as_ref())?;
+    let current = file.metadata()?.len();
+    if len > current {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot truncate a {current}-byte file to {len} bytes"),
+        ));
+    }
+    if len < current {
+        file.set_len(len)?;
+    }
+    file.sync_all()
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots
+// ---------------------------------------------------------------------------
+
+/// The temporary file a snapshot at `path` is built in (same directory, so the
+/// final rename is atomic).
+fn snapshot_tmp_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
+/// Writes a snapshot file that appears at its final path all at once.
+///
+/// Records go to `<path>.tmp`; [`commit`](SnapshotWriter::commit) fsyncs that
+/// file, renames it over `path` and fsyncs the directory. Until then `path` is
+/// untouched, and dropping the writer without committing removes the temporary
+/// file. A leftover temporary file from a crashed writer is overwritten. At
+/// most one writer per path may exist at a time ([`DataDir`] enforces this).
+///
+/// The file holds a header record, the caller's records, and a footer record;
+/// [`load_snapshot`] checks and strips the two. (Plain [`replay`] reads the
+/// file too, and yields them like any other record.)
+pub struct SnapshotWriter {
+    out: Option<BufWriter<File>>,
+    tmp: PathBuf,
+    path: PathBuf,
+    records: u64,
+    scratch: BytesMut,
+}
+
+impl SnapshotWriter {
+    /// Start a snapshot destined for `path`. `wal_generation` is stored in the
+    /// header and returned by [`load_snapshot`]: the first log generation whose
+    /// records are *not* reflected in this snapshot.
+    pub fn create(path: impl AsRef<Path>, wal_generation: u64) -> io::Result<SnapshotWriter> {
+        let path = path.as_ref().to_path_buf();
+        let tmp = snapshot_tmp_path(&path);
+        let file = File::create(&tmp)?;
+        let mut writer = SnapshotWriter {
+            out: Some(BufWriter::with_capacity(256 * 1024, file)),
+            tmp,
+            path,
+            records: 0,
+            scratch: BytesMut::new(),
+        };
+        writer.put(&[
+            Bytes::from_static(SNAPSHOT_MAGIC),
+            Bytes::from_static(SNAPSHOT_VERSION),
+            Bytes::from(wal_generation.to_string()),
+        ])?;
+        Ok(writer)
+    }
+
+    fn put(&mut self, record: &[Bytes]) -> io::Result<()> {
+        self.scratch.clear();
+        encode_record(record, &mut self.scratch)?;
+        match &mut self.out {
+            Some(out) => out.write_all(&self.scratch),
+            None => Err(closed_error()),
+        }
+    }
+
+    /// Add one record.
+    pub fn write(&mut self, record: &[Bytes]) -> io::Result<()> {
+        self.put(record)?;
+        self.records += 1;
+        Ok(())
+    }
+
+    /// Records written so far.
+    pub fn records(&self) -> u64 {
+        self.records
+    }
+
+    /// Finish the file and publish it at its final path. On error the previous
+    /// snapshot (if any) is still in place, with one exception: if the rename
+    /// happened but the directory fsync failed, the new file is in place but
+    /// could be replaced by the old one after a power failure.
+    pub fn commit(mut self) -> io::Result<()> {
+        self.put(&[
+            Bytes::from_static(SNAPSHOT_END),
+            Bytes::from(self.records.to_string()),
+        ])?;
+        let out = self.out.take().ok_or_else(closed_error)?;
+        let result = (|| {
+            let file = out.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&self.tmp, &self.path)?;
+            sync_dir(parent_dir(&self.path))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+        result
+    }
+}
+
+impl Drop for SnapshotWriter {
+    fn drop(&mut self) {
+        if self.out.take().is_some() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// What [`load_snapshot`] read from a snapshot's header and footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    /// The generation given to [`SnapshotWriter::create`].
+    pub wal_generation: u64,
+    /// Records in the snapshot (not counting header and footer).
+    pub records: u64,
+}
+
+/// Read the snapshot at `path`, calling `apply` for each record in order.
+/// Returns `None` if there is no snapshot.
+///
+/// A snapshot is published whole or not at all, so a missing header, a missing
+/// or mismatched footer, or a torn tail is corruption, not a crash artefact.
+/// That is only known at the end of the file: on error, discard whatever
+/// `apply` built.
+pub fn load_snapshot<F>(path: impl AsRef<Path>, mut apply: F) -> io::Result<Option<SnapshotInfo>>
+where
+    F: FnMut(Vec<Bytes>) -> io::Result<()>,
+{
+    let path = path.as_ref();
+    match fs::metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+
+    let mut generation: Option<u64> = None;
+    // The footer is recognised by being last, so every record is held back
+    // until the one after it arrives.
+    let mut held: Option<Vec<Bytes>> = None;
+    let mut applied = 0u64;
+    let report = replay(path, |record| {
+        if generation.is_none() {
+            generation = Some(
+                parse_header(&record)
+                    .ok_or_else(|| corrupt(path, 0, "missing or unsupported snapshot header"))?,
+            );
+            return Ok(());
+        }
+        if let Some(previous) = held.replace(record) {
+            apply(previous)?;
+            applied += 1;
+        }
+        Ok(())
+    })?;
+
+    if report.is_torn() {
+        return Err(corrupt(path, report.valid_len, "snapshot is truncated"));
+    }
+    let Some(wal_generation) = generation else {
+        return Err(corrupt(path, 0, "missing snapshot header"));
+    };
+    let footer = held.as_deref().and_then(parse_footer);
+    if footer != Some(applied) {
+        return Err(corrupt(
+            path,
+            report.valid_len,
+            "snapshot footer is missing or does not match its contents",
+        ));
+    }
+    Ok(Some(SnapshotInfo {
+        wal_generation,
+        records: applied,
+    }))
+}
+
+fn parse_decimal(bytes: &[u8]) -> Option<u64> {
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn parse_header(record: &[Bytes]) -> Option<u64> {
+    match record {
+        [magic, version, generation]
+            if magic.as_ref() == SNAPSHOT_MAGIC && version.as_ref() == SNAPSHOT_VERSION =>
+        {
+            parse_decimal(generation)
+        }
+        _ => None,
+    }
+}
+
+fn parse_footer(record: &[Bytes]) -> Option<u64> {
+    match record {
+        [magic, count] if magic.as_ref() == SNAPSHOT_END => parse_decimal(count),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Data directory: snapshot + generations of log
+// ---------------------------------------------------------------------------
+
+/// The snapshot file inside a data directory.
+pub fn snapshot_path(dir: impl AsRef<Path>) -> PathBuf {
+    dir.as_ref().join(SNAPSHOT_FILE)
+}
+
+/// The log file for `generation` inside a data directory.
+pub fn wal_path(dir: impl AsRef<Path>, generation: u64) -> PathBuf {
+    dir.as_ref().join(format!("wal-{generation:020}.log"))
+}
+
+fn parse_wal_name(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("wal-")?.strip_suffix(".log")?;
+    if digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()) {
+        digits.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Generations with a log file in `dir`, ascending.
+fn wal_generations(dir: &Path) -> io::Result<Vec<u64>> {
+    let mut generations = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        if let Some(generation) = entry?.file_name().to_str().and_then(parse_wal_name) {
+            generations.push(generation);
+        }
+    }
+    generations.sort_unstable();
+    Ok(generations)
+}
+
+/// Where a record handed to the [`DataDir::open`] callback came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The snapshot file. These come first.
+    Snapshot,
+    /// A log file. These come second, oldest first.
+    Wal,
+}
+
+/// What [`DataDir::open`] found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Recovery {
+    /// Records applied from the snapshot.
+    pub snapshot_records: u64,
+    /// Records applied from log files.
+    pub wal_records: u64,
+    /// Bytes of torn final record removed from the log.
+    pub truncated_bytes: u64,
+    /// The log generation now being appended to.
+    pub wal_generation: u64,
+}
+
+struct DirState {
+    /// Highest generation ever asked for, so a failed rotation's name is not
+    /// reused.
+    last_generation: u64,
+    snapshotting: bool,
+}
+
+struct DirInner {
+    dir: PathBuf,
+    wal: Wal,
+    state: Mutex<DirState>,
+    /// Held for its advisory lock.
+    _lock: File,
+}
+
+/// A directory holding one snapshot and the log generations that follow it.
+/// Implements the crash-safe sequence in the module documentation.
+pub struct DataDir {
+    inner: Arc<DirInner>,
+}
+
+impl DataDir {
+    /// Recover the directory's contents and open it for appending.
+    ///
+    /// Creates the directory if needed and takes an exclusive lock on it (a
+    /// second `open`, from this or another process, fails). Then `apply` is
+    /// called for every snapshot record and after that for every surviving log
+    /// record, in order, exactly once each. A torn final log record is
+    /// truncated away. Log files that the snapshot already covers are deleted.
+    ///
+    /// If this returns an error, whatever `apply` built is incomplete and must
+    /// be thrown away. An error from `apply` aborts recovery and is returned.
+    pub fn open<F>(
+        dir: impl AsRef<Path>,
+        policy: FsyncPolicy,
+        mut apply: F,
+    ) -> io::Result<(DataDir, Recovery)>
+    where
+        F: FnMut(Source, Vec<Bytes>) -> io::Result<()>,
+    {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(LOCK_FILE))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!("{} is in use by another instance", dir.display()),
+                ))
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+
+        let snapshot = snapshot_path(&dir);
+        match fs::remove_file(snapshot_tmp_path(&snapshot)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+
+        let mut recovery = Recovery::default();
+        let info = load_snapshot(&snapshot, |record| apply(Source::Snapshot, record))?;
+        let base = info.map_or(0, |i| i.wal_generation);
+        recovery.snapshot_records = info.map_or(0, |i| i.records);
+
+        let mut generations = wal_generations(&dir)?;
+        if info.is_none() && generations.first().is_some_and(|&first| first != 0) {
+            // Generation 0 is deleted only once a snapshot covering it is
+            // durable, so this is a snapshot that has gone missing.
+            return Err(corrupt(
+                &snapshot,
+                0,
+                "snapshot is missing but the log does not start at generation 0",
+            ));
+        }
+        let mut removed = false;
+        for &generation in generations.iter().filter(|&&g| g < base) {
+            fs::remove_file(wal_path(&dir, generation))?;
+            removed = true;
+        }
+        if removed {
+            sync_dir(&dir)?;
+        }
+        generations.retain(|&g| g >= base);
+
+        for (index, &generation) in generations.iter().enumerate() {
+            let path = wal_path(&dir, generation);
+            let report = replay(&path, |record| apply(Source::Wal, record))?;
+            recovery.wal_records += report.records;
+            if !report.is_torn() {
+                continue;
+            }
+            // A crash tears only the file being appended to. A later file may
+            // exist if a rotation had just created it (or failed to remove it),
+            // but then it is empty.
+            for &later in &generations[index + 1..] {
+                if fs::metadata(wal_path(&dir, later))?.len() != 0 {
+                    return Err(corrupt(
+                        &path,
+                        report.valid_len,
+                        "incomplete record in a log file that is followed by later records",
+                    ));
+                }
+            }
+            truncate_to(&path, report.valid_len)?;
+            recovery.truncated_bytes += report.torn_bytes();
+        }
+
+        let current = generations.last().copied().unwrap_or(base);
+        recovery.wal_generation = current;
+        let wal = Wal::open(wal_path(&dir, current), policy)?;
+        let inner = Arc::new(DirInner {
+            dir,
+            wal,
+            state: Mutex::new(DirState {
+                last_generation: current,
+                snapshotting: false,
+            }),
+            _lock: lock,
+        });
+        Ok((DataDir { inner }, recovery))
+    }
+
+    /// The directory.
+    pub fn path(&self) -> &Path {
+        &self.inner.dir
+    }
+
+    /// The log, for `submit` / `wait` / `append` / `sync`. Do not call
+    /// [`Wal::rotate`] on it yourself.
+    pub fn wal(&self) -> &Wal {
+        &self.inner.wal
+    }
+
+    /// Cut the log and start a snapshot of the state as of that cut (steps 1
+    /// and 2 of the module documentation).
+    ///
+    /// Call this while holding a lock that keeps every `submit` out, and
+    /// capture (or keep locked) the state to dump before letting writers back
+    /// in: the snapshot must hold exactly the effects of the records accepted
+    /// before this call. Writing the records and committing can then happen on
+    /// any thread. Only one snapshot can be in progress at a time.
+    ///
+    /// Blocks until the log written so far is fsynced. If it fails, or the
+    /// returned [`Snapshot`] is dropped or fails to commit, nothing is lost:
+    /// the old snapshot and all log files stay.
+    pub fn begin_snapshot(&self) -> io::Result<Snapshot> {
+        let mut st = self.inner.state.lock();
+        if st.snapshotting {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "a snapshot is already in progress",
+            ));
+        }
+        st.last_generation += 1;
+        let generation = st.last_generation;
+        self.inner.wal.rotate(wal_path(&self.inner.dir, generation))?;
+        let writer = SnapshotWriter::create(snapshot_path(&self.inner.dir), generation)?;
+        st.snapshotting = true;
+        Ok(Snapshot {
+            dir: Arc::clone(&self.inner),
+            writer: Some(writer),
+            generation,
+        })
+    }
+
+    /// Flush, fsync and close the log. See [`Wal::close`].
+    pub fn close(&self) -> io::Result<()> {
+        self.inner.wal.close()
+    }
+}
+
+impl fmt::Debug for DataDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataDir").field("dir", &self.inner.dir).finish()
+    }
+}
+
+/// A snapshot being written; from [`DataDir::begin_snapshot`]. Dropping it
+/// without [`commit`](Snapshot::commit) abandons it.
+pub struct Snapshot {
+    dir: Arc<DirInner>,
+    writer: Option<SnapshotWriter>,
+    generation: u64,
+}
+
+impl Snapshot {
+    /// Add one record.
+    pub fn write(&mut self, record: &[Bytes]) -> io::Result<()> {
+        match &mut self.writer {
+            Some(writer) => writer.write(record),
+            None => Err(closed_error()),
+        }
+    }
+
+    /// Publish the snapshot durably, then delete the log files it covers
+    /// (steps 3 and 4). An error means the snapshot was not published (or, if
+    /// only the final directory fsync failed, may not survive a power cut); in
+    /// both cases no log file has been deleted.
+    pub fn commit(mut self) -> io::Result<()> {
+        let writer = self.writer.take().ok_or_else(closed_error)?;
+        writer.commit()?;
+        // From here on the snapshot is durable and failures only leave files
+        // behind that the next startup removes.
+        let dir = &self.dir.dir;
+        match wal_generations(dir) {
+            Ok(generations) => {
+                for generation in generations.into_iter().filter(|&g| g < self.generation) {
+                    if let Err(e) = fs::remove_file(wal_path(dir, generation)) {
+                        tracing::warn!("removing log generation {generation}: {e}");
+                    }
+                }
+                if let Err(e) = sync_dir(dir) {
+                    tracing::warn!("syncing {}: {e}", dir.display());
+                }
+            }
+            Err(e) => tracing::warn!("listing {}: {e}", dir.display()),
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        // Remove the temporary file (if not committed) before letting the
+        // next snapshot start.
+        self.writer = None;
+        self.dir.state.lock().snapshotting = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests that need to inject I/O failures (the rest are in tests/persist.rs)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// What the fake disk has seen, and what it should do next.
+    #[derive(Default)]
+    struct Disk {
+        written: Mutex<Vec<u8>>,
+        /// Length of `written` at the last successful sync.
+        synced_len: AtomicU64,
+        syncs: AtomicU64,
+        fail_writes: AtomicBool,
+        fail_syncs: AtomicBool,
+        sync_delay_ms: AtomicU64,
+    }
+
+    struct FakeSink(Arc<Disk>);
+
+    impl Sink for FakeSink {
+        fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+            if self.0.fail_writes.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::StorageFull, "disk full"));
+            }
+            self.0.written.lock().extend_from_slice(buf);
+            Ok(())
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            let delay = self.0.sync_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                thread::sleep(Duration::from_millis(delay));
+            }
+            if self.0.fail_syncs.load(Ordering::SeqCst) {
+                return Err(io::Error::other("fsync failed"));
+            }
+            self.0.syncs.fetch_add(1, Ordering::SeqCst);
+            let len = self.0.written.lock().len() as u64;
+            self.0.synced_len.store(len, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A log on a fake disk. Rotation targets are fake disks too, pushed onto
+    /// the returned list; `fail_rotate` makes creating one fail.
+    struct Rig {
+        wal: Arc<Wal>,
+        disk: Arc<Disk>,
+        rotated: Arc<Mutex<Vec<Arc<Disk>>>>,
+        fail_rotate: Arc<AtomicBool>,
+    }
+
+    fn rig(policy: FsyncPolicy) -> Rig {
+        let disk = Arc::new(Disk::default());
+        let rotated = Arc::new(Mutex::new(Vec::new()));
+        let fail_rotate = Arc::new(AtomicBool::new(false));
+        let (list, fail) = (Arc::clone(&rotated), Arc::clone(&fail_rotate));
+        let opener: Opener = Box::new(move |_path| {
+            if fail.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read-only"));
+            }
+            let next = Arc::new(Disk::default());
+            list.lock().push(Arc::clone(&next));
+            Ok(Box::new(FakeSink(next)) as Box<dyn Sink>)
+        });
+        let wal = Wal::start(
+            PathBuf::from("fake"),
+            Box::new(FakeSink(Arc::clone(&disk))),
+            opener,
+            policy,
+        )
+        .unwrap();
+        Rig {
+            wal: Arc::new(wal),
+            disk,
+            rotated,
+            fail_rotate,
+        }
+    }
+
+    fn rec(parts: &[&str]) -> Vec<Bytes> {
+        parts.iter().map(|p| Bytes::copy_from_slice(p.as_bytes())).collect()
+    }
+
+    fn decode(bytes: &[u8]) -> Vec<Vec<Bytes>> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let (record, used) = resp::parse_command(&bytes[pos..]).unwrap();
+            out.push(record);
+            pos += used;
+        }
+        out
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn always_returns_only_after_the_record_is_synced() {
+        let r = rig(FsyncPolicy::Always);
+        for i in 0..20 {
+            r.wal.append(&rec(&["SET", "k", &i.to_string()])).unwrap();
+            let len = r.disk.written.lock().len() as u64;
+            assert_eq!(r.disk.synced_len.load(Ordering::SeqCst), len);
+            assert_eq!(decode(&r.disk.written.lock()).len(), i + 1);
+        }
+        assert_eq!(r.wal.stats(), WalStats { records: 20, fsyncs: 20 });
+    }
+
+    #[test]
+    fn concurrent_appenders_share_fsyncs() {
+        let r = rig(FsyncPolicy::Always);
+        r.disk.sync_delay_ms.store(5, Ordering::SeqCst);
+        let (threads, each) = (16, 25);
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let wal = Arc::clone(&r.wal);
+                thread::spawn(move || {
+                    for i in 0..each {
+                        wal.append(&rec(&["R", &t.to_string(), &i.to_string()])).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let total = (threads * each) as u64;
+        assert_eq!(decode(&r.disk.written.lock()).len() as u64, total);
+        let syncs = r.disk.syncs.load(Ordering::SeqCst);
+        // One fsync per record would be `total`; with every thread blocked on
+        // a 5 ms fsync, each fsync must carry several records.
+        assert!(syncs <= total / 4, "{syncs} fsyncs for {total} records");
+    }
+
+    #[test]
+    fn failed_fsync_fails_every_waiter_and_poisons_the_log() {
+        let r = rig(FsyncPolicy::Always);
+        r.wal.append(&rec(&["ok"])).unwrap();
+        r.disk.fail_syncs.store(true, Ordering::SeqCst);
+        r.disk.sync_delay_ms.store(50, Ordering::SeqCst);
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let wal = Arc::clone(&r.wal);
+                thread::spawn(move || wal.append(&rec(&["lost", &t.to_string()])))
+            })
+            .collect();
+        for h in handles {
+            let err = h.join().unwrap().unwrap_err();
+            assert!(err.to_string().contains("fsync failed"), "{err}");
+        }
+        // Even if the disk recovers, the log does not carry on.
+        r.disk.fail_syncs.store(false, Ordering::SeqCst);
+        let before = r.disk.written.lock().len();
+        assert!(r.wal.append(&rec(&["after"])).is_err());
+        assert!(r.wal.submit(&rec(&["after"])).is_err());
+        assert!(r.wal.sync().is_err());
+        assert!(r.wal.rotate("elsewhere").is_err());
+        assert!(r.wal.close().is_err());
+        assert_eq!(r.disk.written.lock().len(), before);
+        assert_eq!(r.disk.syncs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_write_is_reported_under_always() {
+        let r = rig(FsyncPolicy::Always);
+        r.disk.fail_writes.store(true, Ordering::SeqCst);
+        let err = r.wal.append(&rec(&["x"])).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert!(r.wal.append(&rec(&["y"])).is_err());
+        // A ticket that did become durable earlier still reports success.
+        let r = rig(FsyncPolicy::Always);
+        let ticket = r.wal.submit(&rec(&["x"])).unwrap();
+        r.wal.wait(ticket).unwrap();
+        r.disk.fail_writes.store(true, Ordering::SeqCst);
+        assert!(r.wal.append(&rec(&["y"])).is_err());
+        r.wal.wait(ticket).unwrap();
+    }
+
+    #[test]
+    fn everysec_returns_before_fsync_and_syncs_within_about_a_second() {
+        let r = rig(FsyncPolicy::EverySec);
+        let start = Instant::now();
+        for i in 0..100 {
+            r.wal.append(&rec(&["SET", "k", &i.to_string()])).unwrap();
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(r.disk.syncs.load(Ordering::SeqCst), 0);
+        // Written straight away, without waiting for the timer.
+        wait_until("records to be written", || decode(&r.disk.written.lock()).len() == 100);
+        assert!(start.elapsed() < Duration::from_millis(900));
+        assert_eq!(r.disk.syncs.load(Ordering::SeqCst), 0);
+        wait_until("the periodic fsync", || r.disk.syncs.load(Ordering::SeqCst) == 1);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(3000), "{elapsed:?}");
+        let len = r.disk.written.lock().len() as u64;
+        assert_eq!(r.disk.synced_len.load(Ordering::SeqCst), len);
+        // Nothing new: no more fsyncs.
+        thread::sleep(Duration::from_millis(1200));
+        assert_eq!(r.disk.syncs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn everysec_sync_and_close_force_an_fsync() {
+        let r = rig(FsyncPolicy::EverySec);
+        r.wal.append(&rec(&["a"])).unwrap();
+        r.wal.sync().unwrap();
+        assert_eq!(r.disk.syncs.load(Ordering::SeqCst), 1);
+        r.wal.append(&rec(&["b"])).unwrap();
+        r.wal.close().unwrap();
+        assert_eq!(r.disk.syncs.load(Ordering::SeqCst), 2);
+        let len = r.disk.written.lock().len() as u64;
+        assert_eq!(r.disk.synced_len.load(Ordering::SeqCst), len);
+        assert_eq!(decode(&r.disk.written.lock()), vec![rec(&["a"]), rec(&["b"])]);
+        // Closed: no more appends, and closing again is fine.
+        let err = r.wal.append(&rec(&["c"])).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        r.wal.close().unwrap();
+        r.wal.sync().unwrap();
+    }
+
+    #[test]
+    fn everysec_reports_a_write_error_to_later_appends() {
+        let r = rig(FsyncPolicy::EverySec);
+        r.disk.fail_writes.store(true, Ordering::SeqCst);
+        // Accepted before the writer has touched the disk.
+        let ticket = r.wal.submit(&rec(&["x"])).unwrap();
+        wait_until("the failure to surface", || r.wal.append(&rec(&["y"])).is_err());
+        let err = r.wal.append(&rec(&["z"])).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert!(r.wal.wait(ticket).is_err());
+        assert!(r.wal.sync().is_err());
+        assert!(r.wal.close().is_err());
+    }
+
+    #[test]
+    fn everysec_reports_an_fsync_error_to_later_appends() {
+        let r = rig(FsyncPolicy::EverySec);
+        r.disk.fail_syncs.store(true, Ordering::SeqCst);
+        r.wal.append(&rec(&["x"])).unwrap();
+        wait_until("the failure to surface", || r.wal.append(&rec(&["y"])).is_err());
+        assert!(r.wal.append(&rec(&["z"])).unwrap_err().to_string().contains("fsync failed"));
+    }
+
+    #[test]
+    fn rotation_syncs_the_old_file_and_splits_records_in_order() {
+        let r = rig(FsyncPolicy::EverySec);
+        r.wal.append(&rec(&["a"])).unwrap();
+        r.wal.append(&rec(&["b"])).unwrap();
+        r.wal.rotate("next").unwrap();
+        // The old file was fsynced as part of the switch, despite `EverySec`.
+        assert_eq!(decode(&r.disk.written.lock()), vec![rec(&["a"]), rec(&["b"])]);
+        let len = r.disk.written.lock().len() as u64;
+        assert_eq!(r.disk.synced_len.load(Ordering::SeqCst), len);
+        assert_eq!(r.wal.path(), PathBuf::from("next"));
+        r.wal.append(&rec(&["c"])).unwrap();
+        r.wal.close().unwrap();
+        let next = Arc::clone(&r.rotated.lock()[0]);
+        assert_eq!(decode(&next.written.lock()), vec![rec(&["c"])]);
+        assert_eq!(decode(&r.disk.written.lock()).len(), 2);
+    }
+
+    #[test]
+    fn rotation_that_cannot_create_the_file_leaves_the_log_working() {
+        let r = rig(FsyncPolicy::Always);
+        r.wal.append(&rec(&["a"])).unwrap();
+        r.fail_rotate.store(true, Ordering::SeqCst);
+        let err = r.wal.rotate("next").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(r.wal.path(), PathBuf::from("fake"));
+        r.wal.append(&rec(&["b"])).unwrap();
+        assert_eq!(decode(&r.disk.written.lock()), vec![rec(&["a"]), rec(&["b"])]);
+    }
+
+    #[test]
+    fn rotation_fails_the_log_if_the_old_file_cannot_be_synced() {
+        let r = rig(FsyncPolicy::EverySec);
+        r.wal.append(&rec(&["a"])).unwrap();
+        r.disk.fail_syncs.store(true, Ordering::SeqCst);
+        assert!(r.wal.rotate("next").unwrap_err().to_string().contains("fsync failed"));
+        assert!(r.rotated.lock().is_empty());
+        assert!(r.wal.append(&rec(&["b"])).is_err());
+    }
+
+    #[test]
+    fn invalid_records_are_refused_without_harming_the_log() {
+        let r = rig(FsyncPolicy::Always);
+        let err = r.wal.append(&[]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        r.wal.append(&rec(&["fine"])).unwrap();
+        assert_eq!(r.wal.stats().records, 1);
+    }
+
+    #[test]
+    fn wal_file_names_round_trip() {
+        let path = wal_path("d", 42);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(parse_wal_name(name), Some(42));
+        assert_eq!(parse_wal_name(&format!("wal-{:020}.log", u64::MAX)), Some(u64::MAX));
+        assert_eq!(parse_wal_name("wal-1.log"), None);
+        assert_eq!(parse_wal_name("snapshot.resp"), None);
+        assert_eq!(parse_wal_name("wal-0000000000000000000x.log"), None);
+    }
+}
