@@ -633,6 +633,128 @@ mod tests {
         ));
     }
 
+    /// Run a command given as raw arguments at time 1_000_000.
+    fn raw(engine: &Engine, args: &[&[u8]]) -> Resp {
+        let args: Vec<Bytes> = args.iter().map(|arg| Bytes::copy_from_slice(arg)).collect();
+        engine.execute_at(&args, 1_000_000)
+    }
+
+    /// SET's comparison conditions, checked against Redis 8.12.2.
+    #[test]
+    fn set_conditions() {
+        let e = engine();
+        run(&e, "SET k v");
+        assert_eq!(run(&e, "SET k w IFEQ v"), Resp::ok());
+        assert_eq!(run(&e, "SET k x IFNE w"), Resp::Null);
+        assert_eq!(run(&e, "SET k y IFNE v GET"), bulk("w"));
+        assert_eq!(run(&e, "SET k z IFEQ v GET"), bulk("y"));
+        assert_eq!(run(&e, "GET k"), bulk("y"));
+        assert_eq!(run(&e, "SET k z ifeq x IFEQ y"), Resp::ok());
+        // A missing key: IFEQ and IFDEQ do not set, IFNE and IFDNE do.
+        assert_eq!(run(&e, "SET m v IFEQ v"), Resp::Null);
+        assert_eq!(run(&e, "SET m v IFDEQ 2d06800538d394c2"), Resp::Null);
+        assert_eq!(run(&e, "EXISTS m"), Resp::Integer(0));
+        assert_eq!(run(&e, "SET m v IFNE v GET EX 100"), Resp::Null);
+        assert_eq!(run(&e, "TTL m"), Resp::Integer(100));
+        assert_eq!(run(&e, "SET n v IFDNE short"), Resp::ok());
+        // A successful conditional SET drops the expiry unless KEEPTTL.
+        assert_eq!(run(&e, "SET m w IFEQ v KEEPTTL"), Resp::ok());
+        assert_eq!(run(&e, "TTL m"), Resp::Integer(100));
+        assert_eq!(run(&e, "SET m x IFEQ w"), Resp::ok());
+        assert_eq!(run(&e, "TTL m"), Resp::Integer(-1));
+        // An absolute time in the past deletes the key, if the condition holds.
+        assert_eq!(run(&e, "SET m y IFEQ nope EXAT 1"), Resp::Null);
+        assert_eq!(run(&e, "SET m y IFEQ x EXAT 1"), Resp::ok());
+        assert_eq!(run(&e, "EXISTS m"), Resp::Integer(0));
+        // The comparison is binary: the value is not cut at a NUL.
+        assert_eq!(raw(&e, &[b"SET", b"b", b"a\0b"]), Resp::ok());
+        assert_eq!(raw(&e, &[b"SET", b"b", b"c", b"IFEQ", b"a"]), Resp::Null);
+        assert_eq!(raw(&e, &[b"SET", b"b", b"c", b"IFEQ\0x", b"a\0b"]), Resp::ok());
+
+        run(&e, "RPUSH l a");
+        for condition in ["IFEQ x", "IFNE x", "IFDEQ x", "IFDNE x", "IFNE x GET"] {
+            assert!(is_error(&run(&e, &format!("SET l v {condition}")), WRONG_TYPE), "{condition}");
+        }
+        assert_eq!(run(&e, "TYPE l"), Resp::simple("list"));
+    }
+
+    #[test]
+    fn set_digest_conditions() {
+        let e = engine();
+        run(&e, "SET k hello");
+        assert_eq!(run(&e, "SET k w IFDEQ 9555E8555C62DCFD"), Resp::ok());
+        run(&e, "SET k hello");
+        assert_eq!(run(&e, "SET k w IFDNE 9555e8555c62dcfd"), Resp::Null);
+        assert_eq!(run(&e, "SET k w IFDNE 9555e8555c62dcfe GET"), bulk("hello"));
+        // Only the length is checked; anything else is just a mismatch.
+        assert_eq!(run(&e, "SET k x IFDEQ g555e8555c62dcfd"), Resp::Null);
+        assert_eq!(run(&e, "SET k x IFDNE gggggggggggggggg"), Resp::ok());
+        let bad = Resp::error("ERR must be exactly 16 hexadecimal characters");
+        assert_eq!(run(&e, "SET k v IFDEQ abc"), bad);
+        assert_eq!(run(&e, "SET k v IFDNE 0123456789abcdef0"), bad);
+        assert_eq!(raw(&e, &[b"SET", b"k", b"v", b"IFDEQ", b""]), bad);
+        // Redis sends the old value and then this error; LarderDB one reply.
+        assert_eq!(run(&e, "SET k v IFDEQ abc GET"), bad);
+        assert_eq!(run(&e, "GET k"), bulk("x"));
+        // The expiry is checked first, the digest only against a string.
+        assert!(is_error(&run(&e, "SET k v IFDEQ zz EX abc"), NOT_INTEGER));
+        assert!(is_error(&run(&e, "SET k v EX 0 IFDEQ zz"), "ERR invalid expire time"));
+        run(&e, "RPUSH l a");
+        assert!(is_error(&run(&e, "SET l v IFDEQ zz"), WRONG_TYPE));
+    }
+
+    #[test]
+    fn set_condition_syntax() {
+        let e = engine();
+        run(&e, "SET k v");
+        for options in [
+            "IFEQ",
+            "IFEQ v NX",
+            "NX IFEQ v",
+            "XX IFNE v",
+            "IFEQ v IFNE w",
+            "IFDNE 0123456789abcdef IFDEQ 0123456789abcdef",
+            "IFEQ v KEEPTTL EX 1",
+            "IFEQ v BOGUS",
+        ] {
+            assert_eq!(run(&e, &format!("SET k w {options}")), Resp::error(SYNTAX), "{options}");
+        }
+        assert_eq!(run(&e, "GET k"), bulk("v"));
+        // Option names are C strings.
+        assert_eq!(raw(&e, &[b"SET", b"k", b"w", b"nx\0zz"]), Resp::Null);
+        assert_eq!(raw(&e, &[b"SET", b"t", b"w", b"EX\0", b"10"]), Resp::ok());
+        assert_eq!(run(&e, "TTL t"), Resp::Integer(10));
+    }
+
+    /// The "Unsupported option" text, byte for byte as Redis 8.12.2 sends it.
+    #[test]
+    fn expire_unsupported_option_text() {
+        let e = engine();
+        run(&e, "SET k v");
+        for (option, shown) in [
+            (&b"k\r\n"[..], &b"k"[..]),
+            (b"a\nb\n", b"a b"),
+            (b"a\r\nb", b"a  b"),
+            (b"\r\nab\r", b"  ab"),
+            (b"\r\n", b""),
+            (b"", b""),
+            (b"\0\xff", b""),
+            (b"ab\0cd", b"ab"),
+            (b"a\r\0\n", b"a"),
+            (b" a \t\n", b" a \t"),
+            (b"\xc3\xa9\xff", b"\xc3\xa9\xff"),
+        ] {
+            let mut expected = b"ERR Unsupported option ".to_vec();
+            expected.extend_from_slice(shown);
+            let expected = Resp::Error(Bytes::from(expected));
+            assert_eq!(raw(&e, &[b"EXPIRE", b"k", b"100", option]), expected, "{option:?}");
+            assert_eq!(raw(&e, &[b"PEXPIRE", b"k", b"100", b"LT", option]), expected);
+        }
+        // Option names are C strings too.
+        assert_eq!(raw(&e, &[b"EXPIRE", b"k", b"100", b"nx\0zz"]), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(100));
+    }
+
     #[test]
     fn expire_options() {
         let e = engine();

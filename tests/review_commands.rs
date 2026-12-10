@@ -111,7 +111,6 @@ fn picking_one_member_does_not_cost_the_whole_set() {
 /// string in place. Measured on the release server: one byte appended to a
 /// 64 MB value takes 2.6 ms, against 0.12 ms in Redis 8.
 #[test]
-#[ignore = "APPEND copies the whole existing value on every call"]
 fn append_does_not_copy_the_existing_value() {
     let engine = Engine::new(Store::new(4));
     run(&engine, &["SET", "small", &"x".repeat(1024)]);
@@ -130,7 +129,6 @@ fn append_does_not_copy_the_existing_value() {
 /// `SCAN " 0" COUNT 100` walks from the start; LarderDB answers
 /// `ERR invalid cursor` (`parse_cursor`, src/commands/keyspace.rs:266).
 #[test]
-#[ignore = "SCAN refuses a cursor with leading whitespace, which Redis accepts"]
 fn scan_cursor_may_have_leading_whitespace() {
     let engine = Engine::new(Store::new(4));
     run(&engine, &["SET", "k", "v"]);

@@ -1031,6 +1031,112 @@ mod tests {
         assert!(is_error(&run(&e, "APPEND k a b"), "ERR wrong number of arguments for 'append'"));
     }
 
+    /// Run a command given as raw arguments at [`NOW`].
+    fn raw(e: &Engine, args: &[&[u8]]) -> Resp {
+        let args: Vec<Bytes> = args.iter().map(|arg| Bytes::copy_from_slice(arg)).collect();
+        e.execute_at(&args, NOW)
+    }
+
+    #[test]
+    fn append_never_changes_a_value_held_by_a_reply() {
+        let e = engine();
+        run(&e, "SET k abc");
+        run(&e, "APPEND k d");
+        // A GET reply shares the stored buffer until it is written out.
+        let held = run(&e, "GET k");
+        assert_eq!(run(&e, "APPEND k e"), Resp::Integer(5));
+        assert_eq!(held, bulk("abcd"));
+        let Resp::Bulk(held_bytes) = &held else { panic!() };
+        let again = run(&e, "GET k");
+        run(&e, "APPEND k f");
+        assert_eq!(held_bytes.as_ref(), b"abcd");
+        assert_eq!(again, bulk("abcde"));
+        assert_eq!(run(&e, "GET k"), bulk("abcdef"));
+        // So is an argument that was stored as is (here by SET).
+        let value = Bytes::from_static(b"xyz");
+        e.execute_at(&[Bytes::from("SET"), Bytes::from("s"), value.clone()], NOW);
+        run(&e, "APPEND s !");
+        assert_eq!(value.as_ref(), b"xyz");
+        assert_eq!(run(&e, "GET s"), bulk("xyz!"));
+    }
+
+    #[test]
+    fn append_grows_the_buffer_in_place() {
+        let e = engine();
+        for _ in 0..2_000 {
+            run(&e, "APPEND k abcdefgh");
+        }
+        let Some(Value::String(value)) = e.store().lock(b"k").get(b"k", NOW).cloned() else {
+            panic!("not a string");
+        };
+        assert_eq!(value.len(), 16_000);
+        assert!(value.chunks(8).all(|chunk| chunk == b"abcdefgh"));
+    }
+
+    #[test]
+    fn digest_is_xxh3_in_hex() {
+        let e = engine();
+        // Checked against Redis 8.12.2.
+        for (value, expected) in [("", "2d06800538d394c2"), ("hello", "9555e8555c62dcfd")] {
+            raw(&e, &[b"SET", b"k", value.as_bytes()]);
+            assert_eq!(run(&e, "DIGEST k"), bulk(expected), "{value:?}");
+        }
+        assert_eq!(run(&e, "DIGEST missing"), Resp::Null);
+        run(&e, "RPUSH l a");
+        assert!(is_error(&run(&e, "DIGEST l"), WRONG_TYPE));
+        assert!(is_error(&run(&e, "DIGEST"), "ERR wrong number of arguments for 'digest'"));
+        assert!(is_error(&run(&e, "DIGEST a b"), "ERR wrong number of arguments for 'digest'"));
+    }
+
+    const DIGEST_VECTORS: [(usize, &str); 34] = [
+        (1, "13e608bc156defed"),
+        (2, "1c9074b93943b86c"),
+        (3, "a9088dda485b481c"),
+        (4, "6d9253b16c8b1ed3"),
+        (5, "998620e10e3a4b37"),
+        (8, "60539db630471163"),
+        (9, "feff668361d723a8"),
+        (15, "9ec169f4a98231c1"),
+        (16, "b8c859b0f030b585"),
+        (17, "714a04408e79b80f"),
+        (31, "ed41ac283d0674b3"),
+        (32, "19ff4ee1d6ba1a55"),
+        (33, "3e44983ad21679c8"),
+        (64, "287eb1fa9e4be2c1"),
+        (65, "829218de4d798646"),
+        (96, "f084e7cfbc624743"),
+        (97, "1daa83271a8e7b7c"),
+        (127, "998fa0631fd78d0b"),
+        (128, "67425a03650261bf"),
+        (129, "c664bf3311c6abc4"),
+        (130, "a620cbbc569eeeab"),
+        (143, "8b313780705af3a7"),
+        (144, "606a17fa700bb932"),
+        (239, "1d861931c1f3cafa"),
+        (240, "64556dc6b462a6cf"),
+        (241, "8beadd3a8874fe17"),
+        (255, "b67b6637a76e6c39"),
+        (256, "3c38817f6d79c0da"),
+        (1023, "d26986a0b85dcc44"),
+        (1024, "9b81661c641c72b1"),
+        (1025, "806c2072ed713576"),
+        (2048, "abe604813ba62ed1"),
+        (4097, "a51ead018cadb378"),
+        (10000, "fcd0ecba1a48462d"),
+    ];
+
+    #[test]
+    fn digest_covers_every_xxh3_length_class() {
+        // Reference hashes from Redis 8.12.2 (DIGEST) of the bytes
+        // `i * 7 + 3` (mod 256) for i in 0..len: each length class of XXH3
+        // (1-3, 4-8, 9-16, 17-128, 129-240, long, several blocks) and its
+        // edges.
+        for (len, expected) in DIGEST_VECTORS {
+            let value: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+            assert_eq!(&digest(&value), expected.as_bytes(), "length {len}");
+        }
+    }
+
     #[test]
     fn append_keeps_expiry_and_rejects_other_types() {
         let e = engine();
@@ -1445,6 +1551,9 @@ mod tests {
         for bad in ["abc", "-1", "18446744073709551616", "1.5", "0x10"] {
             assert_eq!(run(&e, &format!("SCAN {bad}")), Resp::error("ERR invalid cursor"), "{bad}");
         }
+        for bad in [&b"0 "[..], b"", b" ", b"-", b"+-0", b"\x00", b"\xa00", b"-9223372036854775808"] {
+            assert_eq!(raw(&e, &[b"SCAN", bad]), Resp::error("ERR invalid cursor"), "{bad:?}");
+        }
         for bad in ["COUNT 0", "COUNT -1", "MATCH", "COUNT 5 MATCH", "TYPE", "BOGUS x", "k"] {
             assert_eq!(run(&e, &format!("SCAN 0 {bad}")), Resp::error("ERR syntax error"), "{bad}");
         }
@@ -1452,6 +1561,59 @@ mod tests {
         assert!(is_error(&run(&e, "SCAN 0 COUNT 1.5"), NOT_INTEGER));
         // The cursor is checked first.
         assert_eq!(run(&e, "SCAN abc COUNT 0"), Resp::error("ERR invalid cursor"));
+    }
+
+    #[test]
+    fn scan_cursor_is_read_like_strtoull() {
+        // Checked against Redis 8.12.2.
+        for (text, value) in [
+            (&b"0"[..], 0),
+            (b" 0", 0),
+            (b"\t\n\x0b\x0c\r 7", 7),
+            (b"0\x00zz", 0),
+            (b"+0", 0),
+            (b"-0", 0),
+            (b" -0", 0),
+            (b"007", 7),
+            (b" +5", 5),
+            (b"-01", u64::MAX),
+            (b"-9223372036854775809", 9223372036854775807),
+            (b"-9717045268021300630", 8729698805688250986),
+            (b"18446744073709551615", u64::MAX),
+            (b"-18446744073709551615", 1),
+        ] {
+            assert_eq!(parse_cursor(text), Some(value), "{text:?}");
+        }
+        for text in [
+            &b"-1"[..],
+            b"-9223372036854775808",
+            b"18446744073709551616",
+            b"-18446744073709551616",
+            b"0 ",
+            b"",
+            b" ",
+            b"-",
+            b"+",
+            b"+-0",
+            b"--1",
+            b"0x1",
+            b"1e3",
+            b"\x00",
+            b"\xa00",
+        ] {
+            assert_eq!(parse_cursor(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn scan_option_names_and_type_stop_at_nul() {
+        let e = engine();
+        run(&e, "SET k v");
+        let all = Resp::Array(vec![bulk("0"), bulks(&["k"])]);
+        assert_eq!(raw(&e, &[b"SCAN", b"0", b"count\x00x", b"5"]), all);
+        assert_eq!(raw(&e, &[b"SCAN", b"0", b"TYPE", b"STRING\x00x"]), all);
+        assert_eq!(raw(&e, &[b"FLUSHALL", b"sync\x00"]), Resp::ok());
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(0));
     }
 
     #[test]
@@ -1636,6 +1798,54 @@ mod tests {
         assert_eq!(
             run(&e, "CLIENT SETINFO bogus x"),
             Resp::error("ERR Unrecognized option 'bogus'")
+        );
+    }
+
+    /// Byte-exact error texts and NUL handling, checked against Redis 8.12.2.
+    #[test]
+    fn client_reads_arguments_as_c_strings() {
+        let e = engine();
+        // The attribute is repeated as the client spelled it.
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"SETINFO", b"LIB-NAME", b"a b"]),
+            Resp::error("ERR LIB-NAME cannot contain spaces, newlines or special characters.")
+        );
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"SETINFO", b"Lib-Ver", b"\x7f"]),
+            Resp::error("ERR Lib-Ver cannot contain spaces, newlines or special characters.")
+        );
+        // Values are validated only up to their first NUL.
+        for value in [&b"\x00"[..], b"a\x00 b", b"a\x00\xff"] {
+            assert_eq!(raw(&e, &[b"CLIENT", b"SETNAME", value]), Resp::ok(), "{value:?}");
+            assert_eq!(raw(&e, &[b"CLIENT", b"SETINFO", b"lib-ver", value]), Resp::ok());
+        }
+        assert_eq!(raw(&e, &[b"CLIENT", b"SETINFO", b"lib-name\x00zz", b"x"]), Resp::ok());
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"SETINFO", b"LIB-name\x00\xff", b"a b"]),
+            Resp::error("ERR LIB-name cannot contain spaces, newlines or special characters.")
+        );
+        // Raw bytes are echoed as they are, cut at NUL, CR and LF become
+        // spaces except at the end, where they are dropped.
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"SETINFO", b"bo\xff\r\nq\r\n", b"x"]),
+            Resp::Error(Bytes::from_static(b"ERR Unrecognized option 'bo\xff  q  '"))
+        );
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"SETINFO", b"bo\x00gus", b"x"]),
+            Resp::error("ERR Unrecognized option 'bo'")
+        );
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"SETNAME\x00x", b"foo"]),
+            Resp::error("ERR unknown subcommand 'SETNAME'. Try CLIENT HELP.")
+        );
+        assert_eq!(
+            raw(&e, &[b"CLIENT", b"\xff\r\n"]),
+            Resp::Error(Bytes::from_static(b"ERR unknown subcommand '\xff  '. Try CLIENT HELP."))
+        );
+        let long = "x".repeat(200);
+        assert_eq!(
+            run(&e, &format!("CLIENT {long}")),
+            Resp::error(format!("ERR unknown subcommand '{}'. Try CLIENT HELP.", &long[..128]))
         );
     }
 
