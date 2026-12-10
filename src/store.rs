@@ -15,9 +15,17 @@ use crate::value::Value;
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::BuildHasher;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The longest one call of [`Store::sweep`] keeps reclaiming expired keys.
+/// Like Redis's active expire cycle (25% of each 100 ms tick), this bounds
+/// the work done per call while letting a large backlog clear in a few
+/// ticks; it is kept well under Redis's figure because the sweep runs on a
+/// thread that also serves clients.
+pub const SWEEP_TIME_BUDGET: Duration = Duration::from_millis(10);
 
 /// Wall-clock milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
@@ -32,13 +40,77 @@ struct Entry {
     expires_at: Option<u64>,
 }
 
+/// Every key of a shard that has an expiry, ordered soonest first, with the
+/// number of keys per expiry time so that "how many have expired by `now`"
+/// costs one step per distinct expiry time rather than one per key.
+#[derive(Default)]
+struct Expiries {
+    /// (expiry time, key).
+    order: BTreeSet<(u64, Bytes)>,
+    /// expiry time -> number of entries of `order` with that time.
+    counts: BTreeMap<u64, usize>,
+}
+
+impl Expiries {
+    fn insert(&mut self, at: u64, key: Bytes) {
+        if self.order.insert((at, key)) {
+            *self.counts.entry(at).or_insert(0) += 1;
+        }
+    }
+
+    fn remove(&mut self, at: u64, key: Bytes) {
+        if self.order.remove(&(at, key)) {
+            self.uncount(at);
+        }
+    }
+
+    fn uncount(&mut self, at: u64) {
+        if let Some(count) = self.counts.get_mut(&at) {
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(&at);
+            }
+        }
+    }
+
+    /// Remove and return the soonest entry if it has expired by `now`.
+    fn pop_expired(&mut self, now: u64) -> Option<Bytes> {
+        match self.order.first() {
+            Some((at, _)) if *at <= now => {}
+            _ => return None,
+        }
+        let (at, key) = self.order.pop_first()?;
+        self.uncount(at);
+        Some(key)
+    }
+
+    /// Number of entries whose expiry time has been reached by `now`.
+    fn expired_len(&self, now: u64) -> usize {
+        self.counts.range(..=now).map(|(_, count)| count).sum()
+    }
+
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.counts.clear();
+    }
+}
+
 /// One slice of the key space. Reached only through a lock on [`Store`].
 #[derive(Default)]
 pub struct Shard {
     map: HashMap<Bytes, Entry>,
-    /// (expiry time, key) for every key that has an expiry, soonest first.
-    /// Kept in step with `map` by the methods below.
-    expiries: BTreeSet<(u64, Bytes)>,
+    /// Every key that has an expiry. Kept in step with `map` by the methods
+    /// below.
+    expiries: Expiries,
 }
 
 impl Shard {
@@ -46,7 +118,7 @@ impl Shard {
     fn take(&mut self, key: &[u8]) -> Option<Entry> {
         let (stored_key, entry) = self.map.remove_entry(key)?;
         if let Some(at) = entry.expires_at {
-            self.expiries.remove(&(at, stored_key));
+            self.expiries.remove(at, stored_key);
         }
         Some(entry)
     }
@@ -80,7 +152,7 @@ impl Shard {
     pub fn set(&mut self, key: Bytes, value: Value, expires_at: Option<u64>) {
         self.take(&key);
         if let Some(at) = expires_at {
-            self.expiries.insert((at, key.clone()));
+            self.expiries.insert(at, key.clone());
         }
         self.map.insert(key, Entry { value, expires_at });
     }
@@ -139,10 +211,10 @@ impl Shard {
         let stored_key = stored_key.clone();
         let old = entry.expires_at;
         if let Some(at) = old {
-            self.expiries.remove(&(at, stored_key.clone()));
+            self.expiries.remove(at, stored_key.clone());
         }
         if let Some(at) = expires_at {
-            self.expiries.insert((at, stored_key));
+            self.expiries.insert(at, stored_key);
         }
         if let Some(entry) = self.map.get_mut(key) {
             entry.expires_at = expires_at;
@@ -166,16 +238,22 @@ impl Shard {
 
     /// Reclaim up to `limit` expired keys. Returns how many were removed.
     pub fn sweep(&mut self, now: u64, limit: usize) -> usize {
+        let mut garbage = Vec::new();
+        self.sweep_into(now, limit, &mut garbage)
+    }
+
+    /// Like [`Shard::sweep`], but moves the removed entries into `garbage`
+    /// so the caller can free them after releasing the lock.
+    fn sweep_into(&mut self, now: u64, limit: usize, garbage: &mut Vec<Entry>) -> usize {
         let mut removed = 0;
         while removed < limit {
-            match self.expiries.first() {
-                Some((at, _)) if *at <= now => {}
-                _ => break,
+            let Some(key) = self.expiries.pop_expired(now) else {
+                break;
+            };
+            if let Some(entry) = self.map.remove(&key) {
+                garbage.push(entry);
             }
-            if let Some((_, key)) = self.expiries.pop_first() {
-                self.map.remove(&key);
-                removed += 1;
-            }
+            removed += 1;
         }
         removed
     }
@@ -192,7 +270,7 @@ impl Shard {
     /// Number of keys whose expiry time has been reached but which have not
     /// been reclaimed yet.
     fn expired_len(&self, now: u64) -> usize {
-        self.expiries.iter().take_while(|(at, _)| *at <= now).count()
+        self.expiries.expired_len(now)
     }
 
     /// Number of live keys (unlike [`Shard::len`], expired keys do not count).
@@ -210,6 +288,9 @@ impl Shard {
 pub struct Store {
     shards: Box<[Mutex<Shard>]>,
     hasher: RandomState,
+    /// The shard the next [`Store::sweep`] starts from, so that when the time
+    /// budget runs out the same shards are not always the ones left behind.
+    sweep_start: AtomicUsize,
 }
 
 impl Store {
@@ -219,6 +300,7 @@ impl Store {
         Store {
             shards: (0..shards).map(|_| Mutex::new(Shard::default())).collect(),
             hasher: RandomState::new(),
+            sweep_start: AtomicUsize::new(0),
         }
     }
 
@@ -283,12 +365,46 @@ impl Store {
         }
     }
 
-    /// Reclaim up to `limit_per_shard` expired keys from each shard.
-    pub fn sweep(&self, now: u64, limit_per_shard: usize) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.lock().sweep(now, limit_per_shard))
-            .sum()
+    /// Reclaim expired keys, `batch` at a time per shard, until none are
+    /// left or [`SWEEP_TIME_BUDGET`] has been spent. Returns how many were
+    /// removed.
+    ///
+    /// A shard's lock is held for one batch at a time and released fairly
+    /// between batches (a waiting client gets it before the next batch), and
+    /// the removed values are freed after the lock is released, so clients
+    /// wait at most about one batch. The shards are visited in turn, one
+    /// batch each, starting from a different shard on each call. At least
+    /// one batch per shard is attempted on every call, whatever the budget.
+    pub fn sweep(&self, now: u64, batch: usize) -> usize {
+        if batch == 0 {
+            return 0;
+        }
+        let deadline = Instant::now() + SWEEP_TIME_BUDGET;
+        let count = self.shards.len();
+        let start = self.sweep_start.fetch_add(1, Ordering::Relaxed) % count;
+        // Shards that may still hold expired keys, in visiting order.
+        let mut pending: Vec<usize> = (0..count).map(|i| (start + i) % count).collect();
+        let mut garbage = Vec::with_capacity(batch.min(4_096));
+        let mut removed = 0;
+        let mut first_round = true;
+        while !pending.is_empty() {
+            pending.retain(|&index| {
+                if !first_round && Instant::now() >= deadline {
+                    return false;
+                }
+                let mut shard = self.shards[index].lock();
+                let swept = shard.sweep_into(now, batch, &mut garbage);
+                MutexGuard::unlock_fair(shard);
+                garbage.clear();
+                removed += swept;
+                swept == batch
+            });
+            first_round = false;
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        removed
     }
 
     /// Every live key for which `keep` returns true, as one point-in-time
@@ -563,12 +679,67 @@ mod tests {
             shard.set(k("d"), s("1"), None);
         }
         assert_eq!(store.sweep(5, 100), 0);
-        assert_eq!(store.sweep(25, 1), 1);
-        assert_eq!(store.sweep(25, 100), 1);
+        // A shard on its own stops at the limit.
+        assert_eq!(store.lock(b"").sweep(25, 1), 1);
+        assert_eq!(store.lock(b"").sweep(25, 100), 1);
         assert_eq!(store.len(), 2);
-        assert_eq!(store.sweep(1_000, 100), 1);
+        // The store treats the limit as a batch size and keeps going.
+        assert_eq!(store.sweep(1_000, 1), 1);
         assert_eq!(store.len(), 1);
         assert!(store.lock(b"d").contains(b"d", 1_000));
+        assert_eq!(store.sweep(1_000, 0), 0);
+    }
+
+    #[test]
+    fn sweep_clears_a_backlog_larger_than_one_batch_on_every_shard() {
+        for shards in [1, 3, 8] {
+            let store = Store::new(shards);
+            for i in 0..20_000u32 {
+                let key = Bytes::from(format!("e{i}"));
+                store.lock(&key).set(key.clone(), s("v"), Some(10 + u64::from(i % 7)));
+            }
+            fill(&store, "keep", 100);
+            assert_eq!(store.key_counts(16), (100, 0));
+            // One call goes well past one batch per shard (how far depends
+            // on the time budget and the machine).
+            let mut removed = store.sweep(16, 100);
+            assert!(removed > 100 * shards, "{removed} removed");
+            loop {
+                match store.sweep(16, 100) {
+                    0 => break,
+                    more => removed += more,
+                }
+            }
+            assert_eq!(removed, 20_000);
+            assert_eq!(store.len(), 100);
+            assert_eq!(store.sweep(16, 100), 0);
+        }
+    }
+
+    #[test]
+    fn expired_counts_follow_every_change_to_expiries() {
+        let store = Store::new(1);
+        let mut shard = store.lock(b"");
+        for (i, at) in [10, 10, 20, 30, 30, 30].into_iter().enumerate() {
+            shard.set(Bytes::from(format!("k{i}")), s("v"), Some(at));
+        }
+        shard.set(k("p"), s("v"), None);
+        assert_eq!((shard.live_len(9), shard.expiring_len(9)), (7, 6));
+        assert_eq!((shard.live_len(10), shard.expiring_len(10)), (5, 4));
+        assert_eq!((shard.live_len(30), shard.expiring_len(30)), (1, 0));
+        // Moving, clearing and overwriting expiries.
+        assert!(shard.set_expiry(b"k0", Some(40), 0));
+        assert!(shard.set_expiry(b"k3", None, 0));
+        shard.set(k("k4"), s("w"), Some(5));
+        assert_eq!((shard.live_len(9), shard.expiring_len(9)), (6, 4));
+        assert_eq!((shard.live_len(30), shard.expiring_len(30)), (3, 1));
+        // Sweeping and lazy expiry both uncount.
+        assert_eq!(shard.sweep(10, 2), 2);
+        assert!(!shard.contains(b"k2", 25));
+        assert_eq!((shard.live_len(30), shard.expiring_len(30)), (3, 1));
+        assert_eq!(shard.expiries.counts.values().sum::<usize>(), shard.expiries.len());
+        shard.clear();
+        assert!(shard.expiries.counts.is_empty());
     }
 
     #[test]
