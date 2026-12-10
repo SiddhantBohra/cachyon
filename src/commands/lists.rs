@@ -3,7 +3,7 @@
 use crate::engine::{parse_i64, wrong_arity, Reply, NOT_INTEGER, WRONG_TYPE};
 use crate::resp::Resp;
 use crate::store::Store;
-use crate::value::Value;
+use crate::value::{Value, ValueRef};
 use bytes::Bytes;
 use std::collections::VecDeque;
 
@@ -71,7 +71,7 @@ fn push(store: &Store, name: &str, args: &[Bytes], front: bool, now: u64) -> Rep
         return Err(wrong_arity(name));
     }
     let mut shard = store.lock(key);
-    if !matches!(shard.get(key, now), None | Some(Value::List(_))) {
+    if !matches!(shard.get(key, now), None | Some(ValueRef::List(_))) {
         return Err(Resp::error(WRONG_TYPE));
     }
     let Value::List(list) = shard.get_or_insert_with(key, now, || Value::List(VecDeque::new()))
@@ -145,7 +145,7 @@ fn lrange(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let mut shard = store.lock(key);
     let list = match shard.get(key, now) {
         None => return Ok(Resp::Array(Vec::new())),
-        Some(Value::List(list)) => list,
+        Some(ValueRef::List(list)) => list,
         Some(_) => return Err(Resp::error(WRONG_TYPE)),
     };
     let items = match clamp_range(start, stop, list.len()) {
@@ -162,7 +162,7 @@ fn llen(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     match store.lock(key).get(key, now) {
         None => Ok(Resp::Integer(0)),
-        Some(Value::List(list)) => Ok(Resp::Integer(list.len() as i64)),
+        Some(ValueRef::List(list)) => Ok(Resp::Integer(list.len() as i64)),
         Some(_) => Err(Resp::error(WRONG_TYPE)),
     }
 }
@@ -176,7 +176,7 @@ fn lindex(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let mut shard = store.lock(key);
     let list = match shard.get(key, now) {
         None => return Ok(Resp::Null),
-        Some(Value::List(list)) => list,
+        Some(ValueRef::List(list)) => list,
         Some(_) => return Err(Resp::error(WRONG_TYPE)),
     };
     let index = parse_index(index)?;

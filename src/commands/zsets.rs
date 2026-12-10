@@ -3,7 +3,7 @@
 use crate::engine::{parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
 use crate::resp::Resp;
 use crate::store::{Shard, Store};
-use crate::value::{Value, ZSet};
+use crate::value::{Value, ValueRef, ZSet};
 use bytes::Bytes;
 
 const NOT_FLOAT: &str = "ERR value is not a valid float";
@@ -32,7 +32,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
 fn read_zset<'a>(shard: &'a mut Shard, key: &[u8], now: u64) -> Result<Option<&'a ZSet>, Resp> {
     match shard.get(key, now) {
         None => Ok(None),
-        Some(Value::ZSet(zset)) => Ok(Some(zset)),
+        Some(ValueRef::ZSet(zset)) => Ok(Some(zset)),
         Some(_) => Err(Resp::error(WRONG_TYPE)),
     }
 }

@@ -3,7 +3,7 @@
 use crate::commands;
 use crate::resp::Resp;
 use crate::store::{now_ms, Store};
-use crate::value::Value;
+use crate::value::ValueRef;
 use bytes::Bytes;
 
 /// A command either produces a reply or fails with an error reply; using
@@ -180,7 +180,7 @@ impl Engine {
 
         let mut shard = self.store.lock(key);
         let current = match shard.get(key, now) {
-            Some(Value::String(current)) => Some(current.clone()),
+            Some(ValueRef::String(current)) => Some(Bytes::copy_from_slice(current)),
             Some(_) if get || condition.is_some() => return Err(Resp::error(WRONG_TYPE)),
             _ => None,
         };
@@ -217,7 +217,7 @@ impl Engine {
             Some(at) if at <= now => {
                 shard.remove(key, now);
             }
-            _ => shard.set(key.clone(), Value::String(value.clone()), expires_at),
+            _ => shard.set_string(key, value, expires_at),
         }
         Ok(if get { unset_reply } else { Resp::ok() })
     }
@@ -228,7 +228,7 @@ impl Engine {
         };
         match self.store.lock(key).get(key, now) {
             None => Ok(Resp::Null),
-            Some(Value::String(value)) => Ok(Resp::Bulk(value.clone())),
+            Some(ValueRef::String(value)) => Ok(Resp::Bulk(Bytes::copy_from_slice(value))),
             Some(_) => Err(Resp::error(WRONG_TYPE)),
         }
     }
@@ -240,7 +240,7 @@ impl Engine {
         let mut locked = self.store.lock_many(keys);
         let removed = keys
             .iter()
-            .filter(|key| locked.shard(key).remove(key, now).is_some())
+            .filter(|key| locked.shard(key).delete(key, now))
             .count();
         Ok(Resp::Integer(removed as i64))
     }
@@ -285,7 +285,7 @@ impl Engine {
         let mut shard = self.store.lock(key);
         let current = match shard.get(key, now) {
             None => 0,
-            Some(Value::String(text)) => {
+            Some(ValueRef::String(text)) => {
                 parse_i64(text).ok_or_else(|| Resp::error(NOT_INTEGER))?
             }
             Some(_) => return Err(Resp::error(WRONG_TYPE)),
@@ -293,12 +293,9 @@ impl Engine {
         let next = current
             .checked_add(delta)
             .ok_or_else(|| Resp::error("ERR increment or decrement would overflow"))?;
-        let text = Value::String(Bytes::from(next.to_string()));
-        // Replace the value in place so an existing expiry is kept.
-        match shard.get_mut(key, now) {
-            Some(slot) => *slot = text,
-            None => shard.set(key.clone(), text, None),
-        }
+        // An existing key keeps its expiry.
+        let expires_at = shard.expiry(key, now).flatten();
+        shard.set_string(key, &Bytes::from(next.to_string()), expires_at);
         Ok(Resp::Integer(next))
     }
 

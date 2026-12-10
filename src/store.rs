@@ -11,16 +11,18 @@
 //! missing everywhere (lazy expiry); [`Store::sweep`] reclaims the memory of
 //! expired keys nobody reads.
 
-use crate::value::Value;
+mod table;
+
+use crate::value::{Value, ValueRef};
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
-use std::borrow::Borrow;
-use std::collections::hash_map::{Entry as MapEntry, RandomState};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::BuildHasher;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use table::{table_hash, Block, BlockAddr, Payload, Table, INLINE_MAX};
 
 /// The longest one call of [`Store::sweep`] keeps reclaiming expired keys:
 /// 25 ms, as in Redis's active expire cycle (at most 25 ms of each 100 ms
@@ -47,177 +49,51 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-struct Entry {
-    value: Value,
-    /// The expiry time, or [`NEVER`]. Not an `Option<u64>`, which would take
-    /// 16 bytes: at 8 bytes, a key, its hash and its entry fill exactly one
-    /// 128-byte map bucket, so a lookup touches one cache line fewer.
-    expiry: u64,
-}
-
-/// [`Entry::expiry`] of a key that never expires.
-const NEVER: u64 = u64::MAX;
-
-/// An expiry time as the store keeps it: `Some(u64::MAX)` would read back
-/// as `None`, so it becomes `Some(u64::MAX - 1)`. (Commands never come near:
-/// they keep expiry times within `i64`.)
+/// An expiry time as the store keeps it: `Some(u64::MAX)` becomes
+/// `Some(u64::MAX - 1)`, as it always has. (Commands never come near: they
+/// keep expiry times within `i64`.)
 fn representable(expires_at: Option<u64>) -> Option<u64> {
-    expires_at.map(|at| at.min(NEVER - 1))
-}
-
-impl Entry {
-    /// `expires_at` must be [`representable`].
-    fn new(value: Value, expires_at: Option<u64>) -> Entry {
-        Entry {
-            value,
-            expiry: expires_at.unwrap_or(NEVER),
-        }
-    }
-
-    fn expires_at(&self) -> Option<u64> {
-        (self.expiry != NEVER).then_some(self.expiry)
-    }
-
-    fn expired(&self, now: u64) -> bool {
-        self.expiry != NEVER && self.expiry <= now
-    }
-}
-
-/// A key as stored in a shard's map, with its hash under the store's hasher.
-/// The hash is computed once per operation and reused for every lookup in
-/// the shard (the map's own hasher just passes it through), for the sweeper,
-/// and for `SCAN` positions.
-struct Key {
-    hash: u64,
-    bytes: Bytes,
-}
-
-/// What a map lookup needs: a hash and the key's bytes. Implemented by
-/// [`Key`] and by [`Probe`], a borrowed key with its hash, so a `&[u8]` key
-/// can be looked up without building a `Bytes`.
-trait Lookup {
-    fn hash(&self) -> u64;
-    fn bytes(&self) -> &[u8];
-}
-
-struct Probe<'a> {
-    hash: u64,
-    bytes: &'a [u8],
-}
-
-impl Lookup for Key {
-    fn hash(&self) -> u64 {
-        self.hash
-    }
-    fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-impl Lookup for Probe<'_> {
-    fn hash(&self) -> u64 {
-        self.hash
-    }
-    fn bytes(&self) -> &[u8] {
-        self.bytes
-    }
-}
-
-impl<'a> Probe<'a> {
-    fn as_lookup(&self) -> &(dyn Lookup + 'a) {
-        self
-    }
-}
-
-// `Key` and `dyn Lookup` hash and compare identically, as `Borrow` requires.
-impl Hash for Key {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
-impl PartialEq for Key {
-    fn eq(&self, other: &Key) -> bool {
-        self.hash == other.hash && self.bytes == other.bytes
-    }
-}
-
-impl Eq for Key {}
-
-impl Hash for dyn Lookup + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(Lookup::hash(self));
-    }
-}
-
-impl PartialEq for dyn Lookup + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        Lookup::hash(self) == Lookup::hash(other) && self.bytes() == other.bytes()
-    }
-}
-
-impl Eq for dyn Lookup + '_ {}
-
-impl<'a> Borrow<dyn Lookup + 'a> for Key {
-    fn borrow(&self) -> &(dyn Lookup + 'a) {
-        self
-    }
-}
-
-/// The map's hasher: passes through the hash already held by the key.
-///
-/// The shard index is the hash modulo the shard count, so within one shard
-/// the low bits can be all alike (with a power-of-two shard count they are
-/// identical). The map picks buckets with the low bits, so the halves are
-/// swapped to hand it bits the shard index does not depend on.
-#[derive(Clone, Copy, Default)]
-struct PassThrough;
-
-struct PassThroughHasher(u64);
-
-impl BuildHasher for PassThrough {
-    type Hasher = PassThroughHasher;
-    fn build_hasher(&self) -> PassThroughHasher {
-        PassThroughHasher(0)
-    }
-}
-
-impl Hasher for PassThroughHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write_u64(&mut self, hash: u64) {
-        self.0 = hash.rotate_left(32);
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        // Not reached: keys only ever write their hash. Kept correct anyway.
-        for &byte in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
-        }
-    }
+    expires_at.map(|at| at.min(u64::MAX - 1))
 }
 
 /// Every key of a shard that has an expiry, ordered soonest first, with the
 /// number of keys per expiry time so that "how many have expired by `now`"
 /// costs one step per distinct expiry time rather than one per key.
+///
+/// A key is named by its block's address, which is unique among live blocks
+/// and stays put while the block lives; whenever a block with an expiry is
+/// freed or replaced, its entry here goes too.
 #[derive(Default)]
 struct Expiries {
-    /// (expiry time, key hash, key).
-    order: BTreeSet<(u64, u64, Bytes)>,
+    /// (expiry time, block).
+    order: BTreeSet<(u64, BlockAddr)>,
     /// expiry time -> number of entries of `order` with that time.
     counts: BTreeMap<u64, usize>,
 }
 
 impl Expiries {
-    fn insert(&mut self, at: u64, hash: u64, key: Bytes) {
-        if self.order.insert((at, hash, key)) {
+    fn insert(&mut self, at: u64, block: BlockAddr) {
+        if self.order.insert((at, block)) {
             *self.counts.entry(at).or_insert(0) += 1;
         }
     }
 
-    fn remove(&mut self, at: u64, hash: u64, key: Bytes) {
-        if self.order.remove(&(at, hash, key)) {
+    fn remove(&mut self, at: u64, block: BlockAddr) {
+        if self.order.remove(&(at, block)) {
             self.uncount(at);
+        }
+    }
+
+    /// Note that `old` gives way to `new` (either may be absent; both may
+    /// name the same block).
+    fn replace(&mut self, old: Option<(u64, BlockAddr)>, new: Option<(u64, BlockAddr)>) {
+        if old != new {
+            if let Some((at, block)) = old {
+                self.remove(at, block);
+            }
+            if let Some((at, block)) = new {
+                self.insert(at, block);
+            }
         }
     }
 
@@ -230,16 +106,15 @@ impl Expiries {
         }
     }
 
-    /// Remove and return (hash, key) of the soonest entry if it has expired
-    /// by `now`.
-    fn pop_expired(&mut self, now: u64) -> Option<(u64, Bytes)> {
+    /// Remove and return the soonest entry if it has expired by `now`.
+    fn pop_expired(&mut self, now: u64) -> Option<BlockAddr> {
         match self.order.first() {
-            Some((at, _, _)) if *at <= now => {}
+            Some((at, _)) if *at <= now => {}
             _ => return None,
         }
-        let (at, hash, key) = self.order.pop_first()?;
+        let (at, block) = self.order.pop_first()?;
         self.uncount(at);
-        Some((hash, key))
+        Some(block)
     }
 
     /// Number of entries whose expiry time has been reached by `now`.
@@ -262,12 +137,22 @@ impl Expiries {
     }
 }
 
+/// A block's entry in [`Expiries`], if it has an expiry.
+fn expiry_entry(block: &Block) -> Option<(u64, BlockAddr)> {
+    block.expiry().map(|at| (at, block.addr()))
+}
+
 /// One slice of the key space. Reached only through a lock on [`Store`].
+///
+/// Each key lives in one [`Block`] (key, expiry and value, with strings of
+/// up to [`INLINE_MAX`] bytes inline) filed in a [`Table`]; see the `table`
+/// module for the layout.
 #[derive(Default)]
 pub struct Shard {
-    map: HashMap<Key, Entry, PassThrough>,
-    /// Every key that has an expiry. Kept in step with `map` by the methods
-    /// below.
+    table: Table,
+    /// Every key that has an expiry. Kept in step with `table` by the
+    /// methods below: every block in `table` with an expiry is listed here,
+    /// under its address and expiry, and nothing else is.
     expiries: Expiries,
     /// The store's hasher (a copy: same keys, same hashes).
     hasher: RandomState,
@@ -300,10 +185,8 @@ impl Default for Memo {
 impl Shard {
     fn with_hasher(hasher: RandomState) -> Shard {
         Shard {
-            map: HashMap::default(),
-            expiries: Expiries::default(),
             hasher,
-            memo: Memo::default(),
+            ..Shard::default()
         }
     }
 
@@ -317,158 +200,180 @@ impl Shard {
         }
     }
 
-    fn hash_of(&self, key: &[u8]) -> u64 {
-        if key.len() == self.memo.len && key == &self.memo.bytes[..key.len()] {
+    /// `key`'s hash in the table.
+    fn hash_of(&self, key: &[u8]) -> u32 {
+        table_hash(if key.len() == self.memo.len && key == &self.memo.bytes[..key.len()] {
             self.memo.hash
         } else {
             self.hasher.hash_one(key)
-        }
+        })
     }
 
-    fn probe<'k>(&self, key: &'k [u8]) -> Probe<'k> {
-        Probe {
-            hash: self.hash_of(key),
-            bytes: key,
-        }
+    /// `key`'s table hash, and its slot if it is present (live or not).
+    fn locate(&self, key: &[u8]) -> (u32, Option<usize>) {
+        let hash = self.hash_of(key);
+        (hash, self.table.find(hash, key))
     }
 
-    /// Remove the key `probe` names whatever its state, keeping `expiries`
-    /// in step.
-    fn take(&mut self, probe: &Probe) -> Option<Entry> {
-        let (key, entry) = self.map.remove_entry(probe.as_lookup())?;
-        if let Some(at) = entry.expires_at() {
-            self.expiries.remove(at, key.hash, key.bytes);
-        }
-        Some(entry)
-    }
-
-    /// Whether the key `probe` names is live. An expired key is removed.
-    fn is_live(&mut self, probe: &Probe, now: u64) -> bool {
-        match self.map.get(probe.as_lookup()) {
-            None => false,
-            Some(entry) if entry.expired(now) => {
-                self.take(probe);
-                false
-            }
-            Some(_) => true,
-        }
-    }
-
-    pub fn get(&mut self, key: &[u8], now: u64) -> Option<&Value> {
-        self.get_mut(key, now).map(|value| &*value)
-    }
-
-    pub fn get_mut(&mut self, key: &[u8], now: u64) -> Option<&mut Value> {
-        let probe = self.probe(key);
-        let entry: *mut Entry = self.map.get_mut(probe.as_lookup())?;
-        // SAFETY: `entry` points into `self.map`, which nothing has touched
-        // since the lookup. On the expired path the pointer is not used
-        // after `take` changes the map. On the live path the returned
-        // reference borrows `self` mutably, as the lookup's did; this is the
-        // single-lookup form of "return the entry if live, else remove it",
-        // which the borrow checker cannot yet express safely.
-        if unsafe { (*entry).expired(now) } {
-            self.take(&probe);
+    /// The slot of `key` if it is live. An expired key is removed.
+    fn find_live(&mut self, key: &[u8], now: u64) -> Option<usize> {
+        let (_, at) = self.locate(key);
+        let at = at?;
+        if self.table.block(at).expired(now) {
+            self.remove_at(at);
             return None;
         }
-        Some(unsafe { &mut (*entry).value })
+        Some(at)
+    }
+
+    /// Take the block in slot `at` out, keeping `expiries` in step.
+    fn remove_at(&mut self, at: usize) -> Block {
+        let block = self.table.remove(at);
+        self.expiries.replace(expiry_entry(&block), None);
+        block
+    }
+
+    /// Replace the block in slot `at` with `f` of it (same key), keeping
+    /// `expiries` in step.
+    fn rebuild(&mut self, at: usize, f: impl FnOnce(Block) -> Block) {
+        let old = expiry_entry(self.table.block(at));
+        self.table.map_block(at, f);
+        self.expiries.replace(old, expiry_entry(self.table.block(at)));
+    }
+
+    /// Make the block in slot `at` hold a boxed [`Value`] (see
+    /// [`Block::into_boxed`]) and lend it.
+    fn boxed_value(&mut self, at: usize) -> &mut Value {
+        if !self.table.block(at).is_boxed() {
+            self.rebuild(at, Block::into_boxed);
+        }
+        self.table
+            .block_mut(at)
+            .value_mut()
+            .expect("the block was just boxed")
+    }
+
+    pub fn get(&mut self, key: &[u8], now: u64) -> Option<ValueRef<'_>> {
+        let at = self.find_live(key, now)?;
+        Some(self.table.block(at).value())
+    }
+
+    /// The value under a live key, for changing it in place (its expiry
+    /// stays). A string lent this way moves out of its entry into a boxed
+    /// `Value`, which costs memory until the key is next set: change
+    /// strings with [`Shard::set`] where that will do.
+    pub fn get_mut(&mut self, key: &[u8], now: u64) -> Option<&mut Value> {
+        let at = self.find_live(key, now)?;
+        Some(self.boxed_value(at))
     }
 
     pub fn contains(&mut self, key: &[u8], now: u64) -> bool {
-        let probe = self.probe(key);
-        self.is_live(&probe, now)
+        self.find_live(key, now).is_some()
     }
 
     /// Store `value` under `key`, replacing any old value and expiry.
-    pub fn set(&mut self, key: Bytes, value: Value, expires_at: Option<u64>) {
+    pub fn set(&mut self, key: &[u8], value: Value, expires_at: Option<u64>) {
+        match value {
+            Value::String(text) => self.set_string(key, &text, expires_at),
+            other => self.store(key, Payload::Boxed(Box::new(other)), expires_at),
+        }
+    }
+
+    /// Store the string `value` under `key`, replacing any old value and
+    /// expiry. Same as [`Shard::set`] with a `Value::String`, without
+    /// building one.
+    pub fn set_string(&mut self, key: &[u8], value: &Bytes, expires_at: Option<u64>) {
+        if value.len() <= INLINE_MAX {
+            self.store(key, Payload::Inline(value), expires_at);
+        } else {
+            let value = Value::String(value.clone());
+            self.store(key, Payload::Boxed(Box::new(value)), expires_at);
+        }
+    }
+
+    fn store(&mut self, key: &[u8], payload: Payload<'_>, expires_at: Option<u64>) {
         let expires_at = representable(expires_at);
-        let hash = self.hash_of(&key[..]);
-        match self.map.entry(Key { hash, bytes: key }) {
-            MapEntry::Occupied(mut slot) => {
-                let old = slot.get().expires_at();
-                if old != expires_at {
-                    let stored = &slot.key().bytes;
-                    if let Some(at) = old {
-                        self.expiries.remove(at, hash, stored.clone());
-                    }
-                    if let Some(at) = expires_at {
-                        self.expiries.insert(at, hash, stored.clone());
+        match self.locate(key) {
+            (_, Some(at)) => {
+                // A string replacing one of the same length is written over
+                // it, saving an allocation.
+                if let Payload::Inline(text) = payload {
+                    let block = self.table.block_mut(at);
+                    let old = expiry_entry(block);
+                    if block.overwrite_inline(text, expires_at) {
+                        let new = expiry_entry(block);
+                        self.expiries.replace(old, new);
+                        return;
                     }
                 }
-                *slot.get_mut() = Entry::new(value, expires_at);
+                let block = Block::new(key, payload, expires_at);
+                // The old block is freed here, under the lock, as before.
+                self.rebuild(at, |_| block);
             }
-            MapEntry::Vacant(slot) => {
-                if let Some(at) = expires_at {
-                    self.expiries.insert(at, hash, slot.key().bytes.clone());
-                }
-                slot.insert(Entry::new(value, expires_at));
+            (hash, None) => {
+                let block = Block::new(key, payload, expires_at);
+                self.expiries.replace(None, expiry_entry(&block));
+                self.table.insert(hash, block);
             }
         }
     }
 
     /// The value under `key`, created with `make` if the key is missing. An
-    /// existing value keeps its expiry; a new one has none.
+    /// existing value keeps its expiry; a new one has none. As with
+    /// [`Shard::get_mut`], an existing string moves into a boxed `Value`.
     pub fn get_or_insert_with(
         &mut self,
-        key: &Bytes,
+        key: &[u8],
         now: u64,
         make: impl FnOnce() -> Value,
     ) -> &mut Value {
-        let hash = self.hash_of(&key[..]);
-        match self.map.entry(Key {
-            hash,
-            bytes: key.clone(),
-        }) {
-            MapEntry::Occupied(slot) => {
-                if let Some(at) = slot.get().expires_at().filter(|&at| at <= now) {
-                    // Expired: replace it as if it had been deleted.
-                    self.expiries.remove(at, hash, slot.key().bytes.clone());
-                    let entry = slot.into_mut();
-                    *entry = Entry::new(make(), None);
-                    &mut entry.value
-                } else {
-                    &mut slot.into_mut().value
+        let (hash, found) = self.locate(key);
+        let at = match found {
+            Some(at) if !self.table.block(at).expired(now) => at,
+            found => {
+                // Missing, or expired: replace it as if it had been deleted.
+                if let Some(at) = found {
+                    self.remove_at(at);
                 }
+                let block = Block::new(key, Payload::Boxed(Box::new(make())), None);
+                self.table.insert(hash, block)
             }
-            MapEntry::Vacant(slot) => {
-                &mut slot.insert(Entry::new(make(), None)).value
-            }
-        }
+        };
+        self.boxed_value(at)
     }
 
     /// Delete `key` if it holds a collection with no elements left. Call this
     /// after removing elements, because an empty collection must not exist.
     /// Returns true if the key was deleted.
     pub fn remove_if_empty(&mut self, key: &[u8]) -> bool {
-        let probe = self.probe(key);
-        let empty = self
-            .map
-            .get(probe.as_lookup())
-            .is_some_and(|entry| entry.value.is_empty_collection());
-        if empty {
-            self.take(&probe);
+        let (_, found) = self.locate(key);
+        match found {
+            Some(at) if self.table.block(at).value().is_empty_collection() => {
+                self.remove_at(at);
+                true
+            }
+            _ => false,
         }
-        empty
     }
 
     /// Remove a live key and return its value.
     pub fn remove(&mut self, key: &[u8], now: u64) -> Option<Value> {
-        let probe = self.probe(key);
-        self.take(&probe)
-            .filter(|entry| !entry.expired(now))
-            .map(|entry| entry.value)
+        let (_, at) = self.locate(key);
+        let block = self.remove_at(at?);
+        (!block.expired(now)).then(|| block.into_value())
+    }
+
+    /// Remove a live key. Returns whether there was one.
+    pub fn delete(&mut self, key: &[u8], now: u64) -> bool {
+        let (_, at) = self.locate(key);
+        at.is_some_and(|at| !self.remove_at(at).expired(now))
     }
 
     /// The expiry of a live key: `None` if the key is missing, `Some(None)`
     /// if it never expires, `Some(Some(t))` if it expires at `t`.
     pub fn expiry(&mut self, key: &[u8], now: u64) -> Option<Option<u64>> {
-        let probe = self.probe(key);
-        let entry = self.map.get(probe.as_lookup())?;
-        if entry.expired(now) {
-            self.take(&probe);
-            return None;
-        }
-        Some(entry.expires_at())
+        let at = self.find_live(key, now)?;
+        Some(self.table.block(at).expiry())
     }
 
     /// Change the expiry of a live key. Returns false if the key is missing.
@@ -476,42 +381,31 @@ impl Shard {
     /// the key instead.
     pub fn set_expiry(&mut self, key: &[u8], expires_at: Option<u64>, now: u64) -> bool {
         let expires_at = representable(expires_at);
-        let probe = self.probe(key);
-        let Some(entry) = self.map.get_mut(probe.as_lookup()) else {
+        let Some(at) = self.find_live(key, now) else {
             return false;
         };
-        if entry.expired(now) {
-            self.take(&probe);
-            return false;
-        }
-        let old = entry.expires_at();
-        entry.expiry = expires_at.unwrap_or(NEVER);
-        if old != expires_at {
-            // The index needs the stored key (a `Bytes`), which a second
-            // lookup provides; changing an expiry is rarer than reading.
-            if let Some((stored, _)) = self.map.get_key_value(probe.as_lookup()) {
-                if let Some(at) = old {
-                    self.expiries.remove(at, probe.hash, stored.bytes.clone());
-                }
-                if let Some(at) = expires_at {
-                    self.expiries.insert(at, probe.hash, stored.bytes.clone());
-                }
-            }
+        let block = self.table.block_mut(at);
+        let old = expiry_entry(block);
+        if block.set_expiry_in_place(expires_at) {
+            let new = expiry_entry(block);
+            self.expiries.replace(old, new);
+        } else {
+            self.rebuild(at, |block| block.with_expiry(expires_at));
         }
         true
     }
 
     /// Number of keys held, including expired keys not yet reclaimed.
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.table.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.table.len() == 0
     }
 
     pub fn clear(&mut self) {
-        self.map.clear();
+        self.table.clear();
         self.expiries.clear();
     }
 
@@ -521,17 +415,20 @@ impl Shard {
         self.sweep_into(now, limit, &mut garbage)
     }
 
-    /// Like [`Shard::sweep`], but moves the removed keys and entries into
-    /// `garbage` so the caller can free them after releasing the lock.
-    fn sweep_into(&mut self, now: u64, limit: usize, garbage: &mut Vec<(Key, Entry)>) -> usize {
+    /// Like [`Shard::sweep`], but moves the removed entries into `garbage`
+    /// so the caller can free them after releasing the lock.
+    fn sweep_into(&mut self, now: u64, limit: usize, garbage: &mut Vec<Block>) -> usize {
         let mut removed = 0;
         while removed < limit {
-            let Some((hash, key)) = self.expiries.pop_expired(now) else {
+            let Some(addr) = self.expiries.pop_expired(now) else {
                 break;
             };
-            let probe = Probe { hash, bytes: &key };
-            if let Some(removed_entry) = self.map.remove_entry(probe.as_lookup()) {
-                garbage.push(removed_entry);
+            // SAFETY: every address in `expiries` is that of a block in
+            // `table` (see `Shard::expiries`), and that block is left alone
+            // until its key has been hashed.
+            let hash = table_hash(self.hasher.hash_one(unsafe { addr.key() }));
+            if let Some(at) = self.table.find_addr(hash, addr) {
+                garbage.push(self.table.remove(at));
             }
             removed += 1;
         }
@@ -540,16 +437,16 @@ impl Shard {
 
     /// Every live key with its value, in no particular order. Expired keys
     /// are skipped but not reclaimed.
-    pub fn iter_live(&self, now: u64) -> impl Iterator<Item = (&Bytes, &Value)> {
+    pub fn iter_live(&self, now: u64) -> impl Iterator<Item = (&[u8], ValueRef<'_>)> {
         self.iter_live_hashed(now).map(|(_, key, value)| (key, value))
     }
 
-    /// Like [`Shard::iter_live`], with each key's hash.
-    fn iter_live_hashed(&self, now: u64) -> impl Iterator<Item = (u64, &Bytes, &Value)> {
-        self.map
+    /// Like [`Shard::iter_live`], with each key's table hash.
+    fn iter_live_hashed(&self, now: u64) -> impl Iterator<Item = (u32, &[u8], ValueRef<'_>)> {
+        self.table
             .iter()
-            .filter(move |(_, entry)| !entry.expired(now))
-            .map(|(key, entry)| (key.hash, &key.bytes, &entry.value))
+            .filter(move |(_, block)| !block.expired(now))
+            .map(|(hash, block)| (hash, block.key(), block.value()))
     }
 
     /// Number of keys whose expiry time has been reached but which have not
@@ -560,7 +457,7 @@ impl Shard {
 
     /// Number of live keys (unlike [`Shard::len`], expired keys do not count).
     pub fn live_len(&self, now: u64) -> usize {
-        self.map.len() - self.expired_len(now)
+        self.table.len() - self.expired_len(now)
     }
 
     /// Number of live keys that have an expiry.
@@ -717,13 +614,17 @@ impl Store {
     /// Every live key for which `keep` returns true, as one point-in-time
     /// snapshot (all shards are locked for the duration). The order is
     /// unspecified. `keep` must not touch the store.
-    pub fn keys(&self, now: u64, mut keep: impl FnMut(&Bytes, &Value) -> bool) -> Vec<Bytes> {
+    pub fn keys(
+        &self,
+        now: u64,
+        mut keep: impl FnMut(&[u8], ValueRef<'_>) -> bool,
+    ) -> Vec<Bytes> {
         let mut all = self.lock_all();
         let mut keys = Vec::new();
         for shard in all.shards_mut() {
             for (key, value) in shard.iter_live(now) {
                 if keep(key, value) {
-                    keys.push(key.clone());
+                    keys.push(Bytes::copy_from_slice(key));
                 }
             }
         }
@@ -757,10 +658,11 @@ impl Store {
     /// # Design
     ///
     /// Every key has a fixed place in a total order: first its shard index,
-    /// then its *position*, which is the high bits of the same hash that
-    /// picks its shard. The hasher never changes during the store's lifetime
-    /// and no map layout is involved, so a key's place does not move when
-    /// other keys are added or removed or when a map resizes. A cursor is
+    /// then its *position*, which is its 32-bit table hash (the high half of
+    /// the hash that picks its shard), scaled up to fill the cursor's low
+    /// bits. The hasher never changes during the store's lifetime and no
+    /// table layout is involved, so a key's place does not move when other
+    /// keys are added or removed or when a table resizes. A cursor is
     /// simply the first place not yet visited (shard index in the high bits,
     /// position in the low bits), and each call returns the next keys in
     /// order from there, locking one shard at a time. Keys that share a
@@ -776,8 +678,9 @@ impl Store {
     /// # Weaknesses
     ///
     /// - A shard keeps no index by position, so each call reads the whole
-    ///   shard it resumes in: a call costs O(keys in that shard) while
-    ///   holding that shard's lock, and a complete walk costs
+    ///   hash array of the shard it resumes in (and the entries at or after
+    ///   the cursor): a call costs O(keys in that shard) while holding that
+    ///   shard's lock, and a complete walk costs
     ///   O(n²/(budget·shards)) rather than Redis's O(n). An ordered
     ///   per-shard index would fix this but means changing how `Shard`
     ///   stores its keys.
@@ -793,14 +696,18 @@ impl Store {
         cursor: u64,
         budget: usize,
         now: u64,
-        mut keep: impl FnMut(&Bytes, &Value) -> bool,
+        mut keep: impl FnMut(&[u8], ValueRef<'_>) -> bool,
     ) -> (u64, Vec<Bytes>) {
         let position_bits = self.scan_position_bits();
         // With a single shard the position is the whole hash, and shifting a
         // u64 by 64 is not allowed, hence the checked shifts.
         let max_position = u64::MAX.checked_shr(u64::BITS - position_bits).unwrap_or(0);
-        // A key's stored hash is `self.hasher.hash_one(key)`.
-        let position_of = |hash: u64| hash >> (u64::BITS - position_bits);
+        // A key's table hash, at the top of the position bits (of which
+        // there are at least 32 unless there are over 2^32 shards).
+        let position_of = |hash: u32| match position_bits.checked_sub(u32::BITS) {
+            Some(shift) => u64::from(hash) << shift,
+            None => u64::from(hash >> (u32::BITS - position_bits)),
+        };
         let encode = |shard: usize, position: u64| {
             (shard as u64).checked_shl(position_bits).unwrap_or(0) | position
         };
@@ -811,10 +718,11 @@ impl Store {
         let mut found = Vec::new();
         while index < self.shards.len() as u64 {
             let shard = self.shards[index as usize].lock();
-            let mut candidates: Vec<(u64, &Bytes, &Value)> = shard
-                .iter_live_hashed(now)
-                .map(|(hash, key, value)| (position_of(hash), key, value))
-                .filter(|(position, _, _)| *position >= from)
+            let mut candidates: Vec<(u64, &Block)> = shard
+                .table
+                .iter()
+                .map(|(hash, block)| (position_of(hash), block))
+                .filter(|(position, block)| *position >= from && !block.expired(now))
                 .collect();
             // If the rest of this shard is more than the budget allows, stop
             // after the position of the budget-th key (taking the whole group
@@ -826,9 +734,10 @@ impl Store {
                 None
             };
             budget = budget.saturating_sub(candidates.len());
-            for (position, key, value) in candidates {
-                if stop_after.is_none_or(|last| position <= last) && keep(key, value) {
-                    found.push(key.clone());
+            for (position, block) in candidates {
+                if stop_after.is_none_or(|last| position <= last) && keep(block.key(), block.value())
+                {
+                    found.push(Bytes::copy_from_slice(block.key()));
                 }
             }
             match stop_after {
@@ -901,8 +810,8 @@ mod tests {
         let store = Store::new(4);
         let mut shard = store.lock(b"a");
         assert_eq!(shard.get(b"a", 0), None);
-        shard.set(k("a"), s("1"), None);
-        assert_eq!(shard.get(b"a", 0), Some(&s("1")));
+        shard.set(b"a", s("1"), None);
+        assert_eq!(shard.get(b"a", 0), Some(s("1").view()));
         assert_eq!(shard.expiry(b"a", 0), Some(None));
         assert_eq!(shard.remove(b"a", 0), Some(s("1")));
         assert_eq!(shard.remove(b"a", 0), None);
@@ -913,7 +822,7 @@ mod tests {
     fn keys_expire_lazily_at_their_deadline() {
         let store = Store::new(1);
         let mut shard = store.lock(b"a");
-        shard.set(k("a"), s("1"), Some(100));
+        shard.set(b"a", s("1"), Some(100));
         assert!(shard.contains(b"a", 99));
         assert_eq!(shard.expiry(b"a", 99), Some(Some(100)));
         assert!(!shard.contains(b"a", 100));
@@ -926,9 +835,9 @@ mod tests {
     fn overwrite_replaces_expiry() {
         let store = Store::new(1);
         let mut shard = store.lock(b"a");
-        shard.set(k("a"), s("1"), Some(100));
-        shard.set(k("a"), s("2"), None);
-        assert_eq!(shard.get(b"a", 1_000), Some(&s("2")));
+        shard.set(b"a", s("1"), Some(100));
+        shard.set(b"a", s("2"), None);
+        assert_eq!(shard.get(b"a", 1_000), Some(s("2").view()));
         assert!(shard.expiries.is_empty());
     }
 
@@ -937,7 +846,7 @@ mod tests {
         let store = Store::new(1);
         let mut shard = store.lock(b"a");
         assert!(!shard.set_expiry(b"a", Some(50), 0));
-        shard.set(k("a"), s("1"), None);
+        shard.set(b"a", s("1"), None);
         assert!(shard.set_expiry(b"a", Some(50), 0));
         assert!(shard.set_expiry(b"a", Some(80), 0));
         assert_eq!(shard.expiries.len(), 1);
@@ -975,7 +884,7 @@ mod tests {
         assert!(shard.is_empty());
         assert!(shard.expiries.is_empty());
 
-        shard.set(k("s"), s("text"), None);
+        shard.set(b"s", s("text"), None);
         assert!(!shard.remove_if_empty(b"s"));
     }
 
@@ -984,10 +893,10 @@ mod tests {
         let store = Store::new(1);
         {
             let mut shard = store.lock(b"");
-            shard.set(k("a"), s("1"), Some(10));
-            shard.set(k("b"), s("1"), Some(20));
-            shard.set(k("c"), s("1"), Some(30));
-            shard.set(k("d"), s("1"), None);
+            shard.set(b"a", s("1"), Some(10));
+            shard.set(b"b", s("1"), Some(20));
+            shard.set(b"c", s("1"), Some(30));
+            shard.set(b"d", s("1"), None);
         }
         assert_eq!(store.sweep(5, 100), 0);
         // A shard on its own stops at the limit.
@@ -1007,7 +916,7 @@ mod tests {
             let store = Store::new(shards);
             for i in 0..20_000u32 {
                 let key = Bytes::from(format!("e{i}"));
-                store.lock(&key).set(key.clone(), s("v"), Some(10 + u64::from(i % 7)));
+                store.lock(&key).set(&key, s("v"), Some(10 + u64::from(i % 7)));
             }
             fill(&store, "keep", 100);
             assert_eq!(store.key_counts(16), (100, 0));
@@ -1036,12 +945,12 @@ mod tests {
         let longer = Bytes::from(vec![b'x'; MEMO_MAX + 2]);
         let keys = [k("a"), k("b"), k(""), long.clone(), longer.clone()];
         for key in &keys {
-            store.lock(b"unrelated").set(key.clone(), Value::String(key.clone()), None);
+            store.lock(b"unrelated").set(key, Value::String(key.clone()), None);
         }
         for locked in &keys {
             let mut shard = store.lock(locked);
             for key in &keys {
-                assert_eq!(shard.get(key, 0), Some(&Value::String(key.clone())));
+                assert_eq!(shard.get(key, 0), Some(ValueRef::String(key)));
             }
         }
         let mut locked = store.lock_many(&[k("a"), long.clone()]);
@@ -1055,13 +964,13 @@ mod tests {
     fn the_latest_expiry_time_still_reads_back_as_an_expiry() {
         let store = Store::new(1);
         let mut shard = store.lock(b"a");
-        shard.set(k("a"), s("1"), Some(u64::MAX));
+        shard.set(b"a", s("1"), Some(u64::MAX));
         assert_eq!(shard.expiry(b"a", 0), Some(Some(u64::MAX - 1)));
         assert!(shard.set_expiry(b"a", Some(u64::MAX), 0));
         assert_eq!(shard.expiry(b"a", 0), Some(Some(u64::MAX - 1)));
         assert_eq!(shard.expiring_len(0), 1);
         // A key without an expiry never expires, whatever the clock says.
-        shard.set(k("p"), s("1"), None);
+        shard.set(b"p", s("1"), None);
         assert!(shard.contains(b"p", u64::MAX));
         assert_eq!(shard.expiry(b"p", u64::MAX), Some(None));
     }
@@ -1071,16 +980,16 @@ mod tests {
         let store = Store::new(1);
         let mut shard = store.lock(b"");
         for (i, at) in [10, 10, 20, 30, 30, 30].into_iter().enumerate() {
-            shard.set(Bytes::from(format!("k{i}")), s("v"), Some(at));
+            shard.set(format!("k{i}").as_bytes(), s("v"), Some(at));
         }
-        shard.set(k("p"), s("v"), None);
+        shard.set(b"p", s("v"), None);
         assert_eq!((shard.live_len(9), shard.expiring_len(9)), (7, 6));
         assert_eq!((shard.live_len(10), shard.expiring_len(10)), (5, 4));
         assert_eq!((shard.live_len(30), shard.expiring_len(30)), (1, 0));
         // Moving, clearing and overwriting expiries.
         assert!(shard.set_expiry(b"k0", Some(40), 0));
         assert!(shard.set_expiry(b"k3", None, 0));
-        shard.set(k("k4"), s("w"), Some(5));
+        shard.set(b"k4", s("w"), Some(5));
         assert_eq!((shard.live_len(9), shard.expiring_len(9)), (6, 4));
         assert_eq!((shard.live_len(30), shard.expiring_len(30)), (3, 1));
         // Sweeping and lazy expiry both uncount.
@@ -1099,7 +1008,7 @@ mod tests {
         {
             let mut locked = store.lock_many(&keys);
             for key in &keys {
-                locked.shard(key).set(key.clone(), s("v"), None);
+                locked.shard(key).set(key, s("v"), None);
             }
         }
         assert_eq!(store.len(), 50);
@@ -1124,7 +1033,7 @@ mod tests {
                     for _ in 0..2_000 {
                         let mut locked = store.lock_many(&keys);
                         for key in &keys {
-                            locked.shard(key).set(key.clone(), s("v"), None);
+                            locked.shard(key).set(key, s("v"), None);
                         }
                     }
                 })
@@ -1140,7 +1049,7 @@ mod tests {
         (0..count)
             .map(|i| {
                 let key = Bytes::from(format!("{prefix}{i}"));
-                store.lock(&key).set(key.clone(), s("v"), None);
+                store.lock(&key).set(&key, s("v"), None);
                 key
             })
             .collect()
@@ -1165,8 +1074,8 @@ mod tests {
     fn live_iteration_and_counts_skip_expired_keys() {
         let store = Store::new(4);
         fill(&store, "plain", 5);
-        store.lock(b"soon").set(k("soon"), s("v"), Some(100));
-        store.lock(b"later").set(k("later"), s("v"), Some(200));
+        store.lock(b"soon").set(b"soon", s("v"), Some(100));
+        store.lock(b"later").set(b"later", s("v"), Some(200));
 
         assert_eq!(store.key_counts(99), (7, 2));
         assert_eq!(store.key_counts(100), (6, 1));
@@ -1179,11 +1088,11 @@ mod tests {
         assert_eq!(keys.len(), 6);
         assert!(keys.contains(&k("later")) && !keys.contains(&k("soon")));
         assert_eq!(store.keys(100, |key, _| key.starts_with(b"la")), vec![k("later")]);
-        assert_eq!(store.keys(100, |_, value| *value != s("v")), Vec::<Bytes>::new());
+        assert_eq!(store.keys(100, |_, value| value != s("v").view()), Vec::<Bytes>::new());
 
         let shard = store.lock(b"soon");
-        assert!(shard.iter_live(99).any(|(key, _)| key == &k("soon")));
-        assert!(!shard.iter_live(100).any(|(key, _)| key == &k("soon")));
+        assert!(shard.iter_live(99).any(|(key, _)| key == b"soon"));
+        assert!(!shard.iter_live(100).any(|(key, _)| key == b"soon"));
     }
 
     #[test]
@@ -1232,8 +1141,8 @@ mod tests {
     fn scan_skips_expired_keys_and_applies_the_filter() {
         let store = Store::new(4);
         fill(&store, "key", 20);
-        store.lock(b"gone").set(k("gone"), s("v"), Some(50));
-        store.lock(b"list").set(k("list"), Value::List(Default::default()), None);
+        store.lock(b"gone").set(b"gone", s("v"), Some(50));
+        store.lock(b"list").set(b"list", Value::List(Default::default()), None);
         assert_eq!(scan_all(&store, 3, 50).len(), 21);
         assert!(!scan_all(&store, 3, 50).contains(&k("gone")));
         assert!(scan_all(&store, 3, 49).contains(&k("gone")));
@@ -1242,7 +1151,7 @@ mod tests {
         let mut cursor = 0;
         loop {
             let (next, keys) =
-                store.scan(cursor, 3, 50, |_, value| matches!(value, Value::List(_)));
+                store.scan(cursor, 3, 50, |_, value| matches!(value, ValueRef::List(_)));
             seen.extend(keys);
             if next == 0 {
                 break;
@@ -1316,7 +1225,7 @@ mod tests {
                         if i.is_multiple_of(3) {
                             shard.remove(&key, 0);
                         } else {
-                            shard.set(key.clone(), s("v"), None);
+                            shard.set(&key, s("v"), None);
                         }
                         i += 1;
                     }

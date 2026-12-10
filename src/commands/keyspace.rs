@@ -10,7 +10,7 @@ use crate::engine::{
 };
 use crate::resp::Resp;
 use crate::store::Store;
-use crate::value::Value;
+use crate::value::{Value, ValueRef};
 use bytes::{Bytes, BytesMut};
 
 /// Redis refuses to build a string longer than this (`proto-max-bulk-len`).
@@ -80,7 +80,7 @@ fn append(store: &Store, args: &[Bytes], now: u64) -> Reply {
         }
         Some(_) => return Err(Resp::error(WRONG_TYPE)),
         None => {
-            shard.set(key.clone(), Value::String(suffix.clone()), None);
+            shard.set_string(key, suffix, None);
             suffix.len()
         }
     };
@@ -96,10 +96,10 @@ fn getset(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let mut shard = store.lock(key);
     let old = match shard.get(key, now) {
         None => Resp::Null,
-        Some(Value::String(old)) => Resp::Bulk(old.clone()),
+        Some(ValueRef::String(old)) => Resp::Bulk(Bytes::copy_from_slice(old)),
         Some(_) => return Err(Resp::error(WRONG_TYPE)),
     };
-    shard.set(key.clone(), Value::String(value.clone()), None);
+    shard.set_string(key, value, None);
     Ok(old)
 }
 
@@ -113,7 +113,7 @@ fn setnx(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if shard.contains(key, now) {
         return Ok(Resp::Integer(0));
     }
-    shard.set(key.clone(), Value::String(value.clone()), None);
+    shard.set_string(key, value, None);
     Ok(Resp::Integer(1))
 }
 
@@ -128,7 +128,7 @@ fn setex(store: &Store, args: &[Bytes], now: u64) -> Reply {
         .ok_or_else(|| invalid_expire("setex"))?;
     store
         .lock(key)
-        .set(key.clone(), Value::String(value.clone()), Some(expires_at));
+        .set_string(key, value, Some(expires_at));
     Ok(Resp::ok())
 }
 
@@ -141,7 +141,7 @@ fn mget(store: &Store, keys: &[Bytes], now: u64) -> Reply {
     let values = keys
         .iter()
         .map(|key| match locked.shard(key).get(key, now) {
-            Some(Value::String(value)) => Resp::Bulk(value.clone()),
+            Some(ValueRef::String(value)) => Resp::Bulk(Bytes::copy_from_slice(value)),
             _ => Resp::Null,
         })
         .collect();
@@ -156,7 +156,7 @@ fn digest_cmd(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     match store.lock(key).get(key, now) {
         None => Ok(Resp::Null),
-        Some(Value::String(value)) => Ok(Resp::Bulk(Bytes::copy_from_slice(&digest(value)))),
+        Some(ValueRef::String(value)) => Ok(Resp::Bulk(Bytes::copy_from_slice(&digest(value)))),
         Some(_) => Err(Resp::error(WRONG_TYPE)),
     }
 }
@@ -187,7 +187,7 @@ fn mset(store: &Store, args: &[Bytes]) -> Reply {
     for pair in args.chunks_exact(2) {
         locked
             .shard(&pair[0])
-            .set(pair[0].clone(), Value::String(pair[1].clone()), None);
+            .set_string(&pair[0], &pair[1], None);
     }
     Ok(Resp::ok())
 }
@@ -198,7 +198,7 @@ fn type_cmd(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let [key] = args else {
         return Err(wrong_arity("type"));
     };
-    let name = store.lock(key).get(key, now).map_or("none", Value::type_name);
+    let name = store.lock(key).get(key, now).map_or("none", |value| value.type_name());
     Ok(Resp::simple(name))
 }
 
@@ -216,7 +216,7 @@ fn rename(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Ok(Resp::ok());
     }
     if let Some(value) = locked.shard(from).remove(from, now) {
-        locked.shard(to).set(to.clone(), value, expires_at);
+        locked.shard(to).set(to, value, expires_at);
     }
     Ok(Resp::ok())
 }
@@ -1066,7 +1066,7 @@ mod tests {
         for _ in 0..2_000 {
             run(&e, "APPEND k abcdefgh");
         }
-        let Some(Value::String(value)) = e.store().lock(b"k").get(b"k", NOW).cloned() else {
+        let Some(Value::String(value)) = e.store().lock(b"k").get(b"k", NOW).map(|value| value.to_value()) else {
             panic!("not a string");
         };
         assert_eq!(value.len(), 16_000);
@@ -1148,7 +1148,7 @@ mod tests {
         assert_eq!(run_at(&e, NOW + 50_000, "TTL k"), Resp::Integer(-1));
 
         let store = e.store();
-        store.lock(b"l").set(Bytes::from("l"), Value::List([Bytes::from("a")].into()), None);
+        store.lock(b"l").set(b"l", Value::List([Bytes::from("a")].into()), None);
         assert!(is_error(&run(&e, "APPEND l x"), WRONG_TYPE));
         assert_eq!(run(&e, "TYPE l"), Resp::simple("list"));
     }
@@ -1164,7 +1164,7 @@ mod tests {
         assert_eq!(run(&e, "GETSET k v3"), bulk("v2"));
         assert_eq!(run(&e, "TTL k"), Resp::Integer(-1));
 
-        e.store().lock(b"l").set(Bytes::from("l"), Value::List([Bytes::from("a")].into()), None);
+        e.store().lock(b"l").set(b"l", Value::List([Bytes::from("a")].into()), None);
         assert!(is_error(&run(&e, "GETSET l x"), WRONG_TYPE));
         assert_eq!(run(&e, "TYPE l"), Resp::simple("list"));
         assert!(is_error(&run(&e, "GETSET k"), "ERR wrong number of arguments for 'getset' command"));
@@ -1177,7 +1177,7 @@ mod tests {
         assert_eq!(run(&e, "SETNX k w"), Resp::Integer(0));
         assert_eq!(run(&e, "GET k"), bulk("v"));
         // A key of another type also counts as existing.
-        e.store().lock(b"l").set(Bytes::from("l"), Value::List([Bytes::from("a")].into()), None);
+        e.store().lock(b"l").set(b"l", Value::List([Bytes::from("a")].into()), None);
         assert_eq!(run(&e, "SETNX l w"), Resp::Integer(0));
         assert_eq!(run(&e, "TYPE l"), Resp::simple("list"));
         // An expired key does not.
@@ -1196,7 +1196,7 @@ mod tests {
         assert_eq!(run_at(&e, NOW + 9_999, "GET k"), bulk("v"));
         assert_eq!(run_at(&e, NOW + 10_000, "GET k"), Resp::Null);
         // It replaces a value of any type.
-        e.store().lock(b"l").set(Bytes::from("l"), Value::List([Bytes::from("a")].into()), None);
+        e.store().lock(b"l").set(b"l", Value::List([Bytes::from("a")].into()), None);
         assert_eq!(run(&e, "SETEX l 5 v"), Resp::ok());
         assert_eq!(run(&e, "TYPE l"), Resp::simple("string"));
 
@@ -1220,7 +1220,7 @@ mod tests {
         let e = engine();
         run(&e, "SET a 1");
         run(&e, "SET b 2");
-        e.store().lock(b"l").set(Bytes::from("l"), Value::List([Bytes::from("a")].into()), None);
+        e.store().lock(b"l").set(b"l", Value::List([Bytes::from("a")].into()), None);
         run(&e, "SET gone v PX 10");
         assert_eq!(
             run(&e, "MGET a l missing b a"),
@@ -1240,7 +1240,7 @@ mod tests {
         assert_eq!(run(&e, "MSET a x a y"), Resp::ok());
         assert_eq!(run(&e, "GET a"), bulk("y"));
         // Like SET, MSET replaces other types and discards expiries.
-        e.store().lock(b"l").set(Bytes::from("l"), Value::List([Bytes::from("a")].into()), None);
+        e.store().lock(b"l").set(b"l", Value::List([Bytes::from("a")].into()), None);
         run(&e, "EXPIRE b 100");
         assert_eq!(run(&e, "MSET l v b w"), Resp::ok());
         assert_eq!(run(&e, "TYPE l"), Resp::simple("string"));
@@ -1297,12 +1297,12 @@ mod tests {
         assert_eq!(run(&e, "TYPE s"), Resp::simple("string"));
         let store = e.store();
         let member = || Bytes::from("m");
-        store.lock(b"l").set(Bytes::from("l"), Value::List([member()].into()), None);
-        store.lock(b"h").set(Bytes::from("h"), Value::Hash([(member(), member())].into()), None);
-        store.lock(b"t").set(Bytes::from("t"), Value::Set([member()].into()), None);
+        store.lock(b"l").set(b"l", Value::List([member()].into()), None);
+        store.lock(b"h").set(b"h", Value::Hash([(member(), member())].into()), None);
+        store.lock(b"t").set(b"t", Value::Set([member()].into()), None);
         let mut zset = crate::value::ZSet::new();
         zset.insert(member(), 1.0);
-        store.lock(b"z").set(Bytes::from("z"), Value::ZSet(zset), None);
+        store.lock(b"z").set(b"z", Value::ZSet(zset), None);
         assert_eq!(run(&e, "TYPE l"), Resp::simple("list"));
         assert_eq!(run(&e, "TYPE h"), Resp::simple("hash"));
         assert_eq!(run(&e, "TYPE t"), Resp::simple("set"));
@@ -1330,7 +1330,7 @@ mod tests {
         assert!(is_error(&run(&e, "RENAME a b c"), "ERR wrong number of arguments for 'rename'"));
 
         // Other types move too.
-        e.store().lock(b"l").set(Bytes::from("l"), Value::List([Bytes::from("a")].into()), None);
+        e.store().lock(b"l").set(b"l", Value::List([Bytes::from("a")].into()), None);
         assert_eq!(run(&e, "RENAME l l2"), Resp::ok());
         assert_eq!(run(&e, "TYPE l"), Resp::simple("none"));
         assert_eq!(run(&e, "TYPE l2"), Resp::simple("list"));
@@ -1357,7 +1357,7 @@ mod tests {
         assert_eq!(run(&e, "DBSIZE"), Resp::Integer(1));
 
         // A destination of another type is replaced.
-        e.store().lock(b"l").set(Bytes::from("l"), Value::List([Bytes::from("a")].into()), None);
+        e.store().lock(b"l").set(b"l", Value::List([Bytes::from("a")].into()), None);
         assert_eq!(run(&e, "RENAME dst l"), Resp::ok());
         assert_eq!(run(&e, "GET l"), bulk("v2"));
     }
@@ -1402,7 +1402,7 @@ mod tests {
         let e = engine();
         assert_eq!(run(&e, "KEYS *"), Resp::Array(vec![]));
         run(&e, "MSET hello 1 hallo 2 hillo 3 world 4 user:1 5 user:22 6");
-        e.store().lock(b"list").set(Bytes::from("list"), Value::List([Bytes::from("a")].into()), None);
+        e.store().lock(b"list").set(b"list", Value::List([Bytes::from("a")].into()), None);
         assert_eq!(
             sorted(run(&e, "KEYS *")),
             strings(&["hello", "hallo", "hillo", "world", "user:1", "user:22", "list"])
@@ -1474,7 +1474,7 @@ mod tests {
         }
         for i in 0..5 {
             let key = Bytes::from(format!("list:{i}"));
-            e.store().lock(&key).set(key.clone(), Value::List([Bytes::from("a")].into()), None);
+            e.store().lock(&key).set(&key, Value::List([Bytes::from("a")].into()), None);
         }
         assert_eq!(scan_all(&e, NOW, "MATCH list:*").len(), 5);
         assert_eq!(scan_all(&e, NOW, "MATCH str:?"), strings(&[
@@ -1646,7 +1646,7 @@ mod tests {
             for mode in ["", "ASYNC", "SYNC", "async", "sync"] {
                 run(&e, "MSET a 1 b 2 c 3");
                 run(&e, "SET d 4 EX 100");
-                e.store().lock(b"l").set(Bytes::from("l"), Value::List([Bytes::from("a")].into()), None);
+                e.store().lock(b"l").set(b"l", Value::List([Bytes::from("a")].into()), None);
                 assert_eq!(run(&e, &format!("{command} {mode}")), Resp::ok(), "{mode}");
                 assert_eq!(run(&e, "DBSIZE"), Resp::Integer(0));
                 assert_eq!(run(&e, "KEYS *"), Resp::Array(vec![]));

@@ -44,7 +44,7 @@
 
 use bytes::Bytes;
 use cachyon::store::Store;
-use cachyon::value::Value;
+use cachyon::value::ValueRef;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -79,14 +79,14 @@ impl Target for Sharded {
     fn get(&self, key: &Bytes) {
         let mut shard = self.0.lock(key);
         black_box(match shard.get(key, NOW) {
-            Some(Value::String(value)) => Some(value.len()),
+            Some(ValueRef::String(value)) => Some(value.len()),
             _ => None,
         });
     }
     fn set(&self, key: &Bytes, value: &Bytes) {
         self.0
             .lock(key)
-            .set(key.clone(), Value::String(value.clone()), None);
+            .set_string(key, value, None);
     }
 }
 

@@ -56,7 +56,10 @@ fn note(size: usize, delta: isize) {
         }
         inside.set(true);
         if let Ok(mut sizes) = SIZES.lock() {
-            *sizes.get_or_insert_with(BTreeMap::new).entry(size).or_insert(0) += delta;
+            *sizes
+                .get_or_insert_with(BTreeMap::new)
+                .entry(size)
+                .or_insert(0) += delta;
         }
         inside.set(false);
     });
@@ -124,7 +127,10 @@ fn load(engine: &Engine, keys: usize, value: &[u8], ttl: bool) -> Duration {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("latency") {
-        let keys = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(4_000_000);
+        let keys = args
+            .get(1)
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(4_000_000);
         let shards = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(32);
         let engine = Engine::new(Store::new(shards));
         let mut worst = Duration::ZERO;
@@ -132,7 +138,12 @@ fn main() {
         let started = Instant::now();
         for chunk in 0..10 {
             let w = load_range(&engine, chunk * step, (chunk + 1) * step);
-            println!("keys {:>9}..{:>9}: slowest SET {:?}", chunk * step, (chunk + 1) * step, w);
+            println!(
+                "keys {:>9}..{:>9}: slowest SET {:?}",
+                chunk * step,
+                (chunk + 1) * step,
+                w
+            );
             worst = worst.max(w);
         }
         println!(
@@ -141,7 +152,10 @@ fn main() {
         );
         return;
     }
-    let keys: usize = args.first().and_then(|n| n.parse().ok()).unwrap_or(1_000_000);
+    let keys: usize = args
+        .first()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1_000_000);
     let value_len: usize = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(32);
     let ttl = args.get(2).map(String::as_str) == Some("ttl");
     let shards = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(32);
@@ -169,7 +183,10 @@ fn main() {
         per(count as f64)
     );
     let (mut g, mut m) = (0usize, 0usize);
-    println!("{:>10} {:>10} {:>12} {:>9}", "size", "count", "bytes", "B/key");
+    println!(
+        "{:>10} {:>10} {:>12} {:>9}",
+        "size", "count", "bytes", "B/key"
+    );
     for (&size, &n) in &sizes {
         if n <= 0 {
             continue;
@@ -178,7 +195,11 @@ fn main() {
         g += glibc(size) * n;
         m += mimalloc(size) * n;
         if size * n >= keys / 100 {
-            println!("{size:>10} {n:>10} {:>12} {:>9.1}", size * n, per((size * n) as f64));
+            println!(
+                "{size:>10} {n:>10} {:>12} {:>9.1}",
+                size * n,
+                per((size * n) as f64)
+            );
         }
     }
     println!(
