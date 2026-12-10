@@ -14,9 +14,11 @@
 use crate::value::Value;
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
-use std::collections::hash_map::RandomState;
+use std::borrow::Borrow;
+use std::collections::hash_map::{Entry as MapEntry, RandomState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,26 +42,146 @@ struct Entry {
     expires_at: Option<u64>,
 }
 
+impl Entry {
+    fn expired(&self, now: u64) -> bool {
+        self.expires_at.is_some_and(|at| at <= now)
+    }
+}
+
+/// A key as stored in a shard's map, with its hash under the store's hasher.
+/// The hash is computed once per operation and reused for every lookup in
+/// the shard (the map's own hasher just passes it through), for the sweeper,
+/// and for `SCAN` positions.
+struct Key {
+    hash: u64,
+    bytes: Bytes,
+}
+
+/// What a map lookup needs: a hash and the key's bytes. Implemented by
+/// [`Key`] and by [`Probe`], a borrowed key with its hash, so a `&[u8]` key
+/// can be looked up without building a `Bytes`.
+trait Lookup {
+    fn hash(&self) -> u64;
+    fn bytes(&self) -> &[u8];
+}
+
+struct Probe<'a> {
+    hash: u64,
+    bytes: &'a [u8],
+}
+
+impl Lookup for Key {
+    fn hash(&self) -> u64 {
+        self.hash
+    }
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Lookup for Probe<'_> {
+    fn hash(&self) -> u64 {
+        self.hash
+    }
+    fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+}
+
+impl<'a> Probe<'a> {
+    fn as_lookup(&self) -> &(dyn Lookup + 'a) {
+        self
+    }
+}
+
+// `Key` and `dyn Lookup` hash and compare identically, as `Borrow` requires.
+impl Hash for Key {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Key) -> bool {
+        self.hash == other.hash && self.bytes == other.bytes
+    }
+}
+
+impl Eq for Key {}
+
+impl Hash for dyn Lookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(Lookup::hash(self));
+    }
+}
+
+impl PartialEq for dyn Lookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        Lookup::hash(self) == Lookup::hash(other) && self.bytes() == other.bytes()
+    }
+}
+
+impl Eq for dyn Lookup + '_ {}
+
+impl<'a> Borrow<dyn Lookup + 'a> for Key {
+    fn borrow(&self) -> &(dyn Lookup + 'a) {
+        self
+    }
+}
+
+/// The map's hasher: passes through the hash already held by the key.
+///
+/// The shard index is the hash modulo the shard count, so within one shard
+/// the low bits can be all alike (with a power-of-two shard count they are
+/// identical). The map picks buckets with the low bits, so the halves are
+/// swapped to hand it bits the shard index does not depend on.
+#[derive(Clone, Copy, Default)]
+struct PassThrough;
+
+struct PassThroughHasher(u64);
+
+impl BuildHasher for PassThrough {
+    type Hasher = PassThroughHasher;
+    fn build_hasher(&self) -> PassThroughHasher {
+        PassThroughHasher(0)
+    }
+}
+
+impl Hasher for PassThroughHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash.rotate_left(32);
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        // Not reached: keys only ever write their hash. Kept correct anyway.
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+}
+
 /// Every key of a shard that has an expiry, ordered soonest first, with the
 /// number of keys per expiry time so that "how many have expired by `now`"
 /// costs one step per distinct expiry time rather than one per key.
 #[derive(Default)]
 struct Expiries {
-    /// (expiry time, key).
-    order: BTreeSet<(u64, Bytes)>,
+    /// (expiry time, key hash, key).
+    order: BTreeSet<(u64, u64, Bytes)>,
     /// expiry time -> number of entries of `order` with that time.
     counts: BTreeMap<u64, usize>,
 }
 
 impl Expiries {
-    fn insert(&mut self, at: u64, key: Bytes) {
-        if self.order.insert((at, key)) {
+    fn insert(&mut self, at: u64, hash: u64, key: Bytes) {
+        if self.order.insert((at, hash, key)) {
             *self.counts.entry(at).or_insert(0) += 1;
         }
     }
 
-    fn remove(&mut self, at: u64, key: Bytes) {
-        if self.order.remove(&(at, key)) {
+    fn remove(&mut self, at: u64, hash: u64, key: Bytes) {
+        if self.order.remove(&(at, hash, key)) {
             self.uncount(at);
         }
     }
@@ -73,15 +195,16 @@ impl Expiries {
         }
     }
 
-    /// Remove and return the soonest entry if it has expired by `now`.
-    fn pop_expired(&mut self, now: u64) -> Option<Bytes> {
+    /// Remove and return (hash, key) of the soonest entry if it has expired
+    /// by `now`.
+    fn pop_expired(&mut self, now: u64) -> Option<(u64, Bytes)> {
         match self.order.first() {
-            Some((at, _)) if *at <= now => {}
+            Some((at, _, _)) if *at <= now => {}
             _ => return None,
         }
-        let (at, key) = self.order.pop_first()?;
+        let (at, hash, key) = self.order.pop_first()?;
         self.uncount(at);
-        Some(key)
+        Some((hash, key))
     }
 
     /// Number of entries whose expiry time has been reached by `now`.
@@ -107,54 +230,97 @@ impl Expiries {
 /// One slice of the key space. Reached only through a lock on [`Store`].
 #[derive(Default)]
 pub struct Shard {
-    map: HashMap<Bytes, Entry>,
+    map: HashMap<Key, Entry, PassThrough>,
     /// Every key that has an expiry. Kept in step with `map` by the methods
     /// below.
     expiries: Expiries,
+    /// The store's hasher (a copy: same keys, same hashes).
+    hasher: RandomState,
 }
 
 impl Shard {
-    /// Remove `key` whatever its state, keeping `expiries` in step.
-    fn take(&mut self, key: &[u8]) -> Option<Entry> {
-        let (stored_key, entry) = self.map.remove_entry(key)?;
+    fn with_hasher(hasher: RandomState) -> Shard {
+        Shard {
+            map: HashMap::default(),
+            expiries: Expiries::default(),
+            hasher,
+        }
+    }
+
+    fn probe<'k>(&self, key: &'k [u8]) -> Probe<'k> {
+        Probe {
+            hash: self.hasher.hash_one(key),
+            bytes: key,
+        }
+    }
+
+    /// Remove the key `probe` names whatever its state, keeping `expiries`
+    /// in step.
+    fn take(&mut self, probe: &Probe) -> Option<Entry> {
+        let (key, entry) = self.map.remove_entry(probe.as_lookup())?;
         if let Some(at) = entry.expires_at {
-            self.expiries.remove(at, stored_key);
+            self.expiries.remove(at, key.hash, key.bytes);
         }
         Some(entry)
     }
 
-    /// Drop `key` if its expiry time has been reached.
-    fn purge_if_expired(&mut self, key: &[u8], now: u64) {
-        let expired = matches!(
-            self.map.get(key),
-            Some(Entry { expires_at: Some(at), .. }) if *at <= now
-        );
-        if expired {
-            self.take(key);
+    /// Whether the key `probe` names is live. An expired key is removed.
+    fn is_live(&mut self, probe: &Probe, now: u64) -> bool {
+        match self.map.get(probe.as_lookup()) {
+            None => false,
+            Some(entry) if entry.expired(now) => {
+                self.take(probe);
+                false
+            }
+            Some(_) => true,
         }
     }
 
     pub fn get(&mut self, key: &[u8], now: u64) -> Option<&Value> {
-        self.purge_if_expired(key, now);
-        self.map.get(key).map(|e| &e.value)
+        let probe = self.probe(key);
+        if !self.is_live(&probe, now) {
+            return None;
+        }
+        self.map.get(probe.as_lookup()).map(|e| &e.value)
     }
 
     pub fn get_mut(&mut self, key: &[u8], now: u64) -> Option<&mut Value> {
-        self.purge_if_expired(key, now);
-        self.map.get_mut(key).map(|e| &mut e.value)
+        let probe = self.probe(key);
+        if !self.is_live(&probe, now) {
+            return None;
+        }
+        self.map.get_mut(probe.as_lookup()).map(|e| &mut e.value)
     }
 
     pub fn contains(&mut self, key: &[u8], now: u64) -> bool {
-        self.get(key, now).is_some()
+        let probe = self.probe(key);
+        self.is_live(&probe, now)
     }
 
     /// Store `value` under `key`, replacing any old value and expiry.
     pub fn set(&mut self, key: Bytes, value: Value, expires_at: Option<u64>) {
-        self.take(&key);
-        if let Some(at) = expires_at {
-            self.expiries.insert(at, key.clone());
+        let hash = self.hasher.hash_one(&key[..]);
+        match self.map.entry(Key { hash, bytes: key }) {
+            MapEntry::Occupied(mut slot) => {
+                let old = slot.get().expires_at;
+                if old != expires_at {
+                    let stored = &slot.key().bytes;
+                    if let Some(at) = old {
+                        self.expiries.remove(at, hash, stored.clone());
+                    }
+                    if let Some(at) = expires_at {
+                        self.expiries.insert(at, hash, stored.clone());
+                    }
+                }
+                *slot.get_mut() = Entry { value, expires_at };
+            }
+            MapEntry::Vacant(slot) => {
+                if let Some(at) = expires_at {
+                    self.expiries.insert(at, hash, slot.key().bytes.clone());
+                }
+                slot.insert(Entry { value, expires_at });
+            }
         }
-        self.map.insert(key, Entry { value, expires_at });
     }
 
     /// The value under `key`, created with `make` if the key is missing. An
@@ -165,59 +331,95 @@ impl Shard {
         now: u64,
         make: impl FnOnce() -> Value,
     ) -> &mut Value {
-        self.purge_if_expired(key, now);
-        let entry = self.map.entry(key.clone()).or_insert_with(|| Entry {
-            value: make(),
-            expires_at: None,
-        });
-        &mut entry.value
+        let hash = self.hasher.hash_one(&key[..]);
+        match self.map.entry(Key {
+            hash,
+            bytes: key.clone(),
+        }) {
+            MapEntry::Occupied(slot) => {
+                if let Some(at) = slot.get().expires_at.filter(|&at| at <= now) {
+                    // Expired: replace it as if it had been deleted.
+                    self.expiries.remove(at, hash, slot.key().bytes.clone());
+                    let entry = slot.into_mut();
+                    *entry = Entry {
+                        value: make(),
+                        expires_at: None,
+                    };
+                    &mut entry.value
+                } else {
+                    &mut slot.into_mut().value
+                }
+            }
+            MapEntry::Vacant(slot) => {
+                &mut slot
+                    .insert(Entry {
+                        value: make(),
+                        expires_at: None,
+                    })
+                    .value
+            }
+        }
     }
 
     /// Delete `key` if it holds a collection with no elements left. Call this
     /// after removing elements, because an empty collection must not exist.
     /// Returns true if the key was deleted.
     pub fn remove_if_empty(&mut self, key: &[u8]) -> bool {
+        let probe = self.probe(key);
         let empty = self
             .map
-            .get(key)
+            .get(probe.as_lookup())
             .is_some_and(|entry| entry.value.is_empty_collection());
         if empty {
-            self.take(key);
+            self.take(&probe);
         }
         empty
     }
 
     /// Remove a live key and return its value.
     pub fn remove(&mut self, key: &[u8], now: u64) -> Option<Value> {
-        self.purge_if_expired(key, now);
-        self.take(key).map(|e| e.value)
+        let probe = self.probe(key);
+        self.take(&probe)
+            .filter(|entry| !entry.expired(now))
+            .map(|entry| entry.value)
     }
 
     /// The expiry of a live key: `None` if the key is missing, `Some(None)`
     /// if it never expires, `Some(Some(t))` if it expires at `t`.
     pub fn expiry(&mut self, key: &[u8], now: u64) -> Option<Option<u64>> {
-        self.purge_if_expired(key, now);
-        self.map.get(key).map(|e| e.expires_at)
+        let probe = self.probe(key);
+        let entry = self.map.get(probe.as_lookup())?;
+        if entry.expired(now) {
+            self.take(&probe);
+            return None;
+        }
+        Some(entry.expires_at)
     }
 
     /// Change the expiry of a live key. Returns false if the key is missing.
     /// The caller must not pass a time that has already been reached; delete
     /// the key instead.
     pub fn set_expiry(&mut self, key: &[u8], expires_at: Option<u64>, now: u64) -> bool {
-        self.purge_if_expired(key, now);
-        let Some((stored_key, entry)) = self.map.get_key_value(key) else {
+        let probe = self.probe(key);
+        let Some(entry) = self.map.get_mut(probe.as_lookup()) else {
             return false;
         };
-        let stored_key = stored_key.clone();
-        let old = entry.expires_at;
-        if let Some(at) = old {
-            self.expiries.remove(at, stored_key.clone());
+        if entry.expired(now) {
+            self.take(&probe);
+            return false;
         }
-        if let Some(at) = expires_at {
-            self.expiries.insert(at, stored_key);
-        }
-        if let Some(entry) = self.map.get_mut(key) {
-            entry.expires_at = expires_at;
+        let old = std::mem::replace(&mut entry.expires_at, expires_at);
+        if old != expires_at {
+            // The index needs the stored key (a `Bytes`), which a second
+            // lookup provides; changing an expiry is rarer than reading.
+            if let Some((stored, _)) = self.map.get_key_value(probe.as_lookup()) {
+                if let Some(at) = old {
+                    self.expiries.remove(at, probe.hash, stored.bytes.clone());
+                }
+                if let Some(at) = expires_at {
+                    self.expiries.insert(at, probe.hash, stored.bytes.clone());
+                }
+            }
         }
         true
     }
@@ -247,10 +449,11 @@ impl Shard {
     fn sweep_into(&mut self, now: u64, limit: usize, garbage: &mut Vec<Entry>) -> usize {
         let mut removed = 0;
         while removed < limit {
-            let Some(key) = self.expiries.pop_expired(now) else {
+            let Some((hash, key)) = self.expiries.pop_expired(now) else {
                 break;
             };
-            if let Some(entry) = self.map.remove(&key) {
+            let probe = Probe { hash, bytes: &key };
+            if let Some(entry) = self.map.remove(probe.as_lookup()) {
                 garbage.push(entry);
             }
             removed += 1;
@@ -261,10 +464,15 @@ impl Shard {
     /// Every live key with its value, in no particular order. Expired keys
     /// are skipped but not reclaimed.
     pub fn iter_live(&self, now: u64) -> impl Iterator<Item = (&Bytes, &Value)> {
+        self.iter_live_hashed(now).map(|(_, key, value)| (key, value))
+    }
+
+    /// Like [`Shard::iter_live`], with each key's hash.
+    fn iter_live_hashed(&self, now: u64) -> impl Iterator<Item = (u64, &Bytes, &Value)> {
         self.map
             .iter()
-            .filter(move |(_, entry)| entry.expires_at.is_none_or(|at| at > now))
-            .map(|(key, entry)| (key, &entry.value))
+            .filter(move |(_, entry)| !entry.expired(now))
+            .map(|(key, entry)| (key.hash, &key.bytes, &entry.value))
     }
 
     /// Number of keys whose expiry time has been reached but which have not
@@ -284,9 +492,22 @@ impl Shard {
     }
 }
 
+/// A shard's lock, alone on its cache lines (128 bytes covers the line size
+/// of Apple silicon and the adjacent-line prefetch of x86), so threads
+/// working on neighbouring shards do not slow each other down.
+#[repr(align(128))]
+struct PaddedShard(Mutex<Shard>);
+
+impl Deref for PaddedShard {
+    type Target = Mutex<Shard>;
+    fn deref(&self) -> &Mutex<Shard> {
+        &self.0
+    }
+}
+
 /// The whole key space.
 pub struct Store {
-    shards: Box<[Mutex<Shard>]>,
+    shards: Box<[PaddedShard]>,
     hasher: RandomState,
     /// The shard the next [`Store::sweep`] starts from, so that when the time
     /// budget runs out the same shards are not always the ones left behind.
@@ -297,9 +518,12 @@ impl Store {
     /// A store with `shards` shards (at least one).
     pub fn new(shards: usize) -> Store {
         let shards = shards.max(1);
+        let hasher = RandomState::new();
         Store {
-            shards: (0..shards).map(|_| Mutex::new(Shard::default())).collect(),
-            hasher: RandomState::new(),
+            shards: (0..shards)
+                .map(|_| PaddedShard(Mutex::new(Shard::with_hasher(hasher.clone()))))
+                .collect(),
+            hasher,
             sweep_start: AtomicUsize::new(0),
         }
     }
@@ -492,7 +716,8 @@ impl Store {
         // With a single shard the position is the whole hash, and shifting a
         // u64 by 64 is not allowed, hence the checked shifts.
         let max_position = u64::MAX.checked_shr(u64::BITS - position_bits).unwrap_or(0);
-        let position_of = |key: &[u8]| self.hasher.hash_one(key) >> (u64::BITS - position_bits);
+        // A key's stored hash is `self.hasher.hash_one(key)`.
+        let position_of = |hash: u64| hash >> (u64::BITS - position_bits);
         let encode = |shard: usize, position: u64| {
             (shard as u64).checked_shl(position_bits).unwrap_or(0) | position
         };
@@ -504,8 +729,8 @@ impl Store {
         while index < self.shards.len() as u64 {
             let shard = self.shards[index as usize].lock();
             let mut candidates: Vec<(u64, &Bytes, &Value)> = shard
-                .iter_live(now)
-                .map(|(key, value)| (position_of(key), key, value))
+                .iter_live_hashed(now)
+                .map(|(hash, key, value)| (position_of(hash), key, value))
                 .filter(|(position, _, _)| *position >= from)
                 .collect();
             // If the rest of this shard is more than the budget allows, stop
