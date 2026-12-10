@@ -1,0 +1,510 @@
+//! Command dispatch and execution.
+
+use crate::resp::Resp;
+use crate::store::{now_ms, Store};
+use crate::value::Value;
+use bytes::Bytes;
+
+/// A command either produces a reply or fails with an error reply; using
+/// `Result` lets handlers bail out with `?`.
+type Reply = Result<Resp, Resp>;
+
+const WRONG_TYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+const NOT_INTEGER: &str = "ERR value is not an integer or out of range";
+const SYNTAX: &str = "ERR syntax error";
+
+/// Executes commands against a [`Store`].
+pub struct Engine {
+    store: Store,
+}
+
+impl Default for Engine {
+    fn default() -> Engine {
+        Engine::new(Store::with_default_shards())
+    }
+}
+
+impl Engine {
+    pub fn new(store: Store) -> Engine {
+        Engine { store }
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Run one command (name followed by its arguments) at the current time.
+    pub fn execute(&self, args: &[Bytes]) -> Resp {
+        self.execute_at(args, now_ms())
+    }
+
+    /// Run one command as if the wall clock read `now` (milliseconds since the
+    /// Unix epoch).
+    pub fn execute_at(&self, args: &[Bytes], now: u64) -> Resp {
+        let Some((name, rest)) = args.split_first() else {
+            return Resp::error("ERR empty command");
+        };
+        let upper = name.to_ascii_uppercase();
+        let reply = match upper.as_slice() {
+            b"PING" => self.ping(rest),
+            b"ECHO" => self.echo(rest),
+            b"COMMAND" => Ok(Resp::Array(Vec::new())),
+            b"SET" => self.set(rest, now),
+            b"GET" => self.get(rest, now),
+            b"DEL" => self.del(rest, now),
+            b"EXISTS" => self.exists(rest, now),
+            b"INCR" => self.incr_cmd("incr", rest, 1, false, now),
+            b"DECR" => self.incr_cmd("decr", rest, -1, false, now),
+            b"INCRBY" => self.incr_cmd("incrby", rest, 1, true, now),
+            b"DECRBY" => self.incr_cmd("decrby", rest, -1, true, now),
+            b"EXPIRE" => self.expire("expire", rest, 1000, now),
+            b"PEXPIRE" => self.expire("pexpire", rest, 1, now),
+            b"TTL" => self.ttl("ttl", rest, 1000, now),
+            b"PTTL" => self.ttl("pttl", rest, 1, now),
+            b"PERSIST" => self.persist(rest, now),
+            b"DBSIZE" => self.dbsize(rest),
+            _ => Err(unknown_command(name, rest)),
+        };
+        reply.unwrap_or_else(|error| error)
+    }
+
+    fn ping(&self, args: &[Bytes]) -> Reply {
+        match args {
+            [] => Ok(Resp::simple("PONG")),
+            [message] => Ok(Resp::Bulk(message.clone())),
+            _ => Err(wrong_arity("ping")),
+        }
+    }
+
+    fn echo(&self, args: &[Bytes]) -> Reply {
+        match args {
+            [message] => Ok(Resp::Bulk(message.clone())),
+            _ => Err(wrong_arity("echo")),
+        }
+    }
+
+    /// `SET key value [NX|XX] [EX seconds|PX milliseconds|KEEPTTL]`
+    fn set(&self, args: &[Bytes], now: u64) -> Reply {
+        let [key, value, options @ ..] = args else {
+            return Err(wrong_arity("set"));
+        };
+        let mut only_if: Option<bool> = None; // Some(true) = XX, Some(false) = NX
+        let mut expires_at: Option<u64> = None;
+        let mut keep_ttl = false;
+        let mut options = options.iter();
+        while let Some(option) = options.next() {
+            match option.to_ascii_uppercase().as_slice() {
+                b"NX" if only_if.is_none() => only_if = Some(false),
+                b"XX" if only_if.is_none() => only_if = Some(true),
+                b"KEEPTTL" if expires_at.is_none() && !keep_ttl => keep_ttl = true,
+                unit @ (b"EX" | b"PX") if expires_at.is_none() && !keep_ttl => {
+                    let amount = options.next().ok_or_else(|| Resp::error(SYNTAX))?;
+                    let amount = parse_i64(amount).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+                    let scale = if unit == b"EX" { 1000 } else { 1 };
+                    let deadline = deadline(amount, scale, now).filter(|_| amount > 0);
+                    expires_at = Some(deadline.ok_or_else(|| invalid_expire("set"))?);
+                }
+                _ => return Err(Resp::error(SYNTAX)),
+            }
+        }
+
+        let mut shard = self.store.lock(key);
+        let existing = shard.expiry(key, now);
+        match only_if {
+            Some(true) if existing.is_none() => return Ok(Resp::Null),
+            Some(false) if existing.is_some() => return Ok(Resp::Null),
+            _ => {}
+        }
+        if keep_ttl {
+            expires_at = existing.flatten();
+        }
+        shard.set(key.clone(), Value::String(value.clone()), expires_at);
+        Ok(Resp::ok())
+    }
+
+    fn get(&self, args: &[Bytes], now: u64) -> Reply {
+        let [key] = args else {
+            return Err(wrong_arity("get"));
+        };
+        match self.store.lock(key).get(key, now) {
+            None => Ok(Resp::Null),
+            Some(Value::String(value)) => Ok(Resp::Bulk(value.clone())),
+            Some(_) => Err(Resp::error(WRONG_TYPE)),
+        }
+    }
+
+    fn del(&self, keys: &[Bytes], now: u64) -> Reply {
+        if keys.is_empty() {
+            return Err(wrong_arity("del"));
+        }
+        let mut locked = self.store.lock_many(keys);
+        let removed = keys
+            .iter()
+            .filter(|key| locked.shard(key).remove(key, now).is_some())
+            .count();
+        Ok(Resp::Integer(removed as i64))
+    }
+
+    fn exists(&self, keys: &[Bytes], now: u64) -> Reply {
+        if keys.is_empty() {
+            return Err(wrong_arity("exists"));
+        }
+        let mut locked = self.store.lock_many(keys);
+        let found = keys
+            .iter()
+            .filter(|key| locked.shard(key).contains(key, now))
+            .count();
+        Ok(Resp::Integer(found as i64))
+    }
+
+    /// INCR, DECR, INCRBY and DECRBY. `sign` is 1 or -1; `takes_amount` says
+    /// whether the amount is an argument or the implicit 1.
+    fn incr_cmd(
+        &self,
+        name: &str,
+        args: &[Bytes],
+        sign: i64,
+        takes_amount: bool,
+        now: u64,
+    ) -> Reply {
+        let (key, amount) = match (args, takes_amount) {
+            ([key], false) => (key, 1),
+            ([key, amount], true) => {
+                (key, parse_i64(amount).ok_or_else(|| Resp::error(NOT_INTEGER))?)
+            }
+            _ => return Err(wrong_arity(name)),
+        };
+        let delta = if sign < 0 {
+            amount
+                .checked_neg()
+                .ok_or_else(|| Resp::error("ERR decrement would overflow"))?
+        } else {
+            amount
+        };
+
+        let mut shard = self.store.lock(key);
+        let current = match shard.get(key, now) {
+            None => 0,
+            Some(Value::String(text)) => {
+                parse_i64(text).ok_or_else(|| Resp::error(NOT_INTEGER))?
+            }
+            Some(_) => return Err(Resp::error(WRONG_TYPE)),
+        };
+        let next = current
+            .checked_add(delta)
+            .ok_or_else(|| Resp::error("ERR increment or decrement would overflow"))?;
+        let text = Value::String(Bytes::from(next.to_string()));
+        // Replace the value in place so an existing expiry is kept.
+        match shard.get_mut(key, now) {
+            Some(slot) => *slot = text,
+            None => shard.set(key.clone(), text, None),
+        }
+        Ok(Resp::Integer(next))
+    }
+
+    /// EXPIRE (`scale` 1000) and PEXPIRE (`scale` 1).
+    fn expire(&self, name: &str, args: &[Bytes], scale: i64, now: u64) -> Reply {
+        let [key, amount] = args else {
+            return Err(wrong_arity(name));
+        };
+        let amount = parse_i64(amount).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+        let mut shard = self.store.lock(key);
+        if amount <= 0 {
+            // A deadline in the past deletes the key at once.
+            let existed = shard.remove(key, now).is_some();
+            return Ok(Resp::Integer(existed as i64));
+        }
+        let deadline = deadline(amount, scale, now).ok_or_else(|| invalid_expire(name))?;
+        Ok(Resp::Integer(shard.set_expiry(key, Some(deadline), now) as i64))
+    }
+
+    /// TTL (`scale` 1000) and PTTL (`scale` 1): -2 for a missing key, -1 for a
+    /// key with no expiry.
+    fn ttl(&self, name: &str, args: &[Bytes], scale: u64, now: u64) -> Reply {
+        let [key] = args else {
+            return Err(wrong_arity(name));
+        };
+        let remaining = match self.store.lock(key).expiry(key, now) {
+            None => -2,
+            Some(None) => -1,
+            // Round to the nearest unit, as Redis does.
+            Some(Some(at)) => ((at - now + scale / 2) / scale) as i64,
+        };
+        Ok(Resp::Integer(remaining))
+    }
+
+    fn persist(&self, args: &[Bytes], now: u64) -> Reply {
+        let [key] = args else {
+            return Err(wrong_arity("persist"));
+        };
+        let mut shard = self.store.lock(key);
+        let had_expiry = matches!(shard.expiry(key, now), Some(Some(_)));
+        if had_expiry {
+            shard.set_expiry(key, None, now);
+        }
+        Ok(Resp::Integer(had_expiry as i64))
+    }
+
+    fn dbsize(&self, args: &[Bytes]) -> Reply {
+        if !args.is_empty() {
+            return Err(wrong_arity("dbsize"));
+        }
+        Ok(Resp::Integer(self.store.len() as i64))
+    }
+}
+
+/// The absolute time `amount * scale` milliseconds after `now`, or `None` on
+/// overflow.
+fn deadline(amount: i64, scale: i64, now: u64) -> Option<u64> {
+    let millis = amount.checked_mul(scale)?;
+    let at = i64::try_from(now).ok()?.checked_add(millis)?;
+    u64::try_from(at).ok()
+}
+
+/// Parse a decimal integer the way Redis does: an optional minus sign and
+/// digits, with no whitespace, plus sign or leading zeros.
+fn parse_i64(text: &[u8]) -> Option<i64> {
+    let digits = text.strip_prefix(b"-").unwrap_or(text);
+    let canonical = match digits {
+        [] => false,
+        [b'0'] => text.len() == 1,
+        [b'0', ..] => false,
+        _ => digits.iter().all(u8::is_ascii_digit),
+    };
+    if !canonical {
+        return None;
+    }
+    std::str::from_utf8(text).ok()?.parse().ok()
+}
+
+fn wrong_arity(name: &str) -> Resp {
+    Resp::error(format!("ERR wrong number of arguments for '{name}' command"))
+}
+
+fn invalid_expire(name: &str) -> Resp {
+    Resp::error(format!("ERR invalid expire time in '{name}' command"))
+}
+
+fn unknown_command(name: &[u8], args: &[Bytes]) -> Resp {
+    let mut message = format!(
+        "ERR unknown command '{}', with args beginning with: ",
+        String::from_utf8_lossy(name)
+    );
+    for arg in args.iter().take(8) {
+        message.push_str(&format!("'{}' ", String::from_utf8_lossy(arg)));
+    }
+    Resp::error(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine() -> Engine {
+        Engine::new(Store::new(4))
+    }
+
+    /// Run a whitespace-separated command at time `now`.
+    fn run_at(engine: &Engine, now: u64, line: &str) -> Resp {
+        let args: Vec<Bytes> = line
+            .split_whitespace()
+            .map(|part| Bytes::copy_from_slice(part.as_bytes()))
+            .collect();
+        engine.execute_at(&args, now)
+    }
+
+    fn run(engine: &Engine, line: &str) -> Resp {
+        run_at(engine, 1_000_000, line)
+    }
+
+    fn bulk(text: &'static str) -> Resp {
+        Resp::Bulk(Bytes::from_static(text.as_bytes()))
+    }
+
+    fn is_error(reply: &Resp, prefix: &str) -> bool {
+        matches!(reply, Resp::Error(message) if message.starts_with(prefix.as_bytes()))
+    }
+
+    #[test]
+    fn ping_and_echo() {
+        let e = engine();
+        assert_eq!(run(&e, "PING"), Resp::simple("PONG"));
+        assert_eq!(run(&e, "ping hello"), bulk("hello"));
+        assert_eq!(run(&e, "ECHO hi"), bulk("hi"));
+        assert!(is_error(&run(&e, "ECHO"), "ERR wrong number of arguments for 'echo'"));
+        assert!(is_error(&run(&e, "PING a b"), "ERR wrong number of arguments"));
+    }
+
+    #[test]
+    fn unknown_command_is_an_error_reply() {
+        let e = engine();
+        let reply = run(&e, "NOPE a b");
+        assert_eq!(
+            reply,
+            Resp::error("ERR unknown command 'NOPE', with args beginning with: 'a' 'b' ")
+        );
+        assert_eq!(e.execute(&[]), Resp::error("ERR empty command"));
+    }
+
+    #[test]
+    fn set_get_del_exists() {
+        let e = engine();
+        assert_eq!(run(&e, "GET k"), Resp::Null);
+        assert_eq!(run(&e, "SET k v"), Resp::ok());
+        assert_eq!(run(&e, "GET k"), bulk("v"));
+        assert_eq!(run(&e, "SET other w"), Resp::ok());
+        assert_eq!(run(&e, "EXISTS k other missing k"), Resp::Integer(3));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(2));
+        assert_eq!(run(&e, "DEL k other missing k"), Resp::Integer(2));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(0));
+        assert!(is_error(&run(&e, "GET"), "ERR wrong number of arguments for 'get'"));
+        assert!(is_error(&run(&e, "DEL"), "ERR wrong number of arguments for 'del'"));
+        assert!(is_error(&run(&e, "SET k"), "ERR wrong number of arguments for 'set'"));
+    }
+
+    #[test]
+    fn set_options() {
+        let e = engine();
+        assert_eq!(run(&e, "SET k v XX"), Resp::Null);
+        assert_eq!(run(&e, "SET k v NX"), Resp::ok());
+        assert_eq!(run(&e, "SET k w NX"), Resp::Null);
+        assert_eq!(run(&e, "GET k"), bulk("v"));
+        assert_eq!(run(&e, "SET k w xx ex 10"), Resp::ok());
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(10));
+        assert_eq!(run(&e, "SET k x KEEPTTL"), Resp::ok());
+        assert_eq!(run(&e, "PTTL k"), Resp::Integer(10_000));
+        assert_eq!(run(&e, "SET k y"), Resp::ok());
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(-1));
+        assert_eq!(run(&e, "SET k z PX 1500"), Resp::ok());
+        assert_eq!(run(&e, "PTTL k"), Resp::Integer(1_500));
+
+        assert!(is_error(&run(&e, "SET k v EX"), "ERR syntax error"));
+        assert!(is_error(&run(&e, "SET k v BOGUS"), "ERR syntax error"));
+        assert!(is_error(&run(&e, "SET k v NX XX"), "ERR syntax error"));
+        assert!(is_error(&run(&e, "SET k v EX 1 PX 1"), "ERR syntax error"));
+        assert!(is_error(&run(&e, "SET k v EX 1 KEEPTTL"), "ERR syntax error"));
+        assert!(is_error(&run(&e, "SET k v EX abc"), NOT_INTEGER));
+        assert!(is_error(&run(&e, "SET k v EX 0"), "ERR invalid expire time in 'set'"));
+        assert!(is_error(&run(&e, "SET k v PX -5"), "ERR invalid expire time in 'set'"));
+        assert!(is_error(
+            &run(&e, "SET k v EX 9223372036854775807"),
+            "ERR invalid expire time in 'set'"
+        ));
+        // A rejected SET leaves the old value alone.
+        assert_eq!(run(&e, "GET k"), bulk("z"));
+    }
+
+    #[test]
+    fn keys_expire() {
+        let e = engine();
+        assert_eq!(run_at(&e, 1_000, "SET k v PX 100"), Resp::ok());
+        assert_eq!(run_at(&e, 1_099, "GET k"), bulk("v"));
+        assert_eq!(run_at(&e, 1_100, "GET k"), Resp::Null);
+        assert_eq!(run_at(&e, 1_100, "TTL k"), Resp::Integer(-2));
+        // NX succeeds on a key that has expired but not been swept.
+        assert_eq!(run_at(&e, 2_000, "SET j v PX 10"), Resp::ok());
+        assert_eq!(run_at(&e, 3_000, "SET j w NX"), Resp::ok());
+        assert_eq!(run_at(&e, 9_000, "GET j"), bulk("w"));
+    }
+
+    #[test]
+    fn expire_ttl_persist() {
+        let e = engine();
+        assert_eq!(run(&e, "EXPIRE missing 10"), Resp::Integer(0));
+        assert_eq!(run(&e, "TTL missing"), Resp::Integer(-2));
+        assert_eq!(run(&e, "PERSIST missing"), Resp::Integer(0));
+        run(&e, "SET k v");
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(-1));
+        assert_eq!(run(&e, "PERSIST k"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXPIRE k 100"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(100));
+        assert_eq!(run(&e, "PEXPIRE k 2499"), Resp::Integer(1));
+        assert_eq!(run(&e, "PTTL k"), Resp::Integer(2_499));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(2));
+        assert_eq!(run(&e, "PEXPIRE k 2500"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(3));
+        assert_eq!(run(&e, "PERSIST k"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(-1));
+
+        assert_eq!(run(&e, "EXPIRE k 0"), Resp::Integer(1));
+        assert_eq!(run(&e, "GET k"), Resp::Null);
+        assert_eq!(run(&e, "EXPIRE k -1"), Resp::Integer(0));
+
+        run(&e, "SET k v");
+        assert!(is_error(&run(&e, "EXPIRE k abc"), NOT_INTEGER));
+        assert!(is_error(
+            &run(&e, "EXPIRE k 9223372036854775807"),
+            "ERR invalid expire time in 'expire'"
+        ));
+        assert!(is_error(
+            &run(&e, "PEXPIRE k 9223372036854775807"),
+            "ERR invalid expire time in 'pexpire'"
+        ));
+        assert!(is_error(&run(&e, "EXPIRE k"), "ERR wrong number of arguments for 'expire'"));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(-1));
+    }
+
+    #[test]
+    fn counters() {
+        let e = engine();
+        assert_eq!(run(&e, "INCR n"), Resp::Integer(1));
+        assert_eq!(run(&e, "INCR n"), Resp::Integer(2));
+        assert_eq!(run(&e, "DECR n"), Resp::Integer(1));
+        assert_eq!(run(&e, "INCRBY n 41"), Resp::Integer(42));
+        assert_eq!(run(&e, "DECRBY n 50"), Resp::Integer(-8));
+        assert_eq!(run(&e, "INCRBY n -2"), Resp::Integer(-10));
+        assert_eq!(run(&e, "GET n"), bulk("-10"));
+        assert_eq!(run(&e, "DECR fresh"), Resp::Integer(-1));
+
+        assert!(is_error(&run(&e, "INCR"), "ERR wrong number of arguments for 'incr'"));
+        assert!(is_error(&run(&e, "INCR n 1"), "ERR wrong number of arguments for 'incr'"));
+        assert!(is_error(&run(&e, "INCRBY n"), "ERR wrong number of arguments for 'incrby'"));
+        assert!(is_error(&run(&e, "INCRBY n 1.5"), NOT_INTEGER));
+    }
+
+    #[test]
+    fn counters_reject_non_integers_and_overflow() {
+        let e = engine();
+        for bad in ["abc", "1.0", "+1", "01", "-", "-0", "9223372036854775808"] {
+            run(&e, &format!("SET s {bad}"));
+            assert!(is_error(&run(&e, "INCR s"), NOT_INTEGER), "{bad}");
+        }
+        run(&e, "SET max 9223372036854775807");
+        assert!(is_error(&run(&e, "INCR max"), "ERR increment or decrement would overflow"));
+        assert_eq!(run(&e, "GET max"), bulk("9223372036854775807"));
+        run(&e, "SET min -9223372036854775808");
+        assert!(is_error(&run(&e, "DECR min"), "ERR increment or decrement would overflow"));
+        assert!(is_error(
+            &run(&e, "DECRBY min -9223372036854775808"),
+            "ERR decrement would overflow"
+        ));
+        assert_eq!(run(&e, "INCRBY min 9223372036854775807"), Resp::Integer(-1));
+    }
+
+    #[test]
+    fn incr_keeps_expiry() {
+        let e = engine();
+        run(&e, "SET n 5 EX 100");
+        assert_eq!(run(&e, "INCR n"), Resp::Integer(6));
+        assert_eq!(run(&e, "TTL n"), Resp::Integer(100));
+    }
+
+    #[test]
+    fn concurrent_increments_are_not_lost() {
+        let e = std::sync::Arc::new(engine());
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let e = std::sync::Arc::clone(&e);
+                std::thread::spawn(move || {
+                    for _ in 0..5_000 {
+                        run(&e, "INCR n");
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(run(&e, "GET n"), bulk("40000"));
+    }
+}
