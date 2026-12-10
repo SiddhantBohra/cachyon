@@ -1,0 +1,43 @@
+[package]
+name = "larderdb"
+version = "0.1.0"
+edition = "2021"
+description = "LarderDB — an AI-native, in-memory data store. Sharded-by-core, RESP-compatible, with native vector search, semantic caching, durable queues, and multi-tenancy."
+license = "MIT"
+
+[[bin]]
+name = "larderdb"
+path = "src/main.rs"
+
+[[bin]]
+name = "larder-cli"
+path = "src/bin/cli.rs"
+
+[dependencies]
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "time",
+    "sync",
+    "macros",
+    "signal",
+    "fs",
+] }
+bytes = "1"
+dashmap = "6"
+parking_lot = "0.12"
+tokio-util = { version = "0.7", features = ["codec"] }
+rand = "0.8"
+ordered-float = "4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+
+[profile.bench]
+debug = true
