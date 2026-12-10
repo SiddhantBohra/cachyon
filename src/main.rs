@@ -14,7 +14,7 @@ Usage: larderdb [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
 
   --bind ADDR       address to listen on (default 127.0.0.1)
   --port PORT       port to listen on (default 6379)
-  --shards N        number of shards, 1 to 1024 (default: one per CPU core)
+  --shards N        number of shards, 1 to 1024 (default: 8 per CPU core)
   --maxclients N    most clients connected at once (default 10000)
 
 SIGTERM or SIGINT shuts the server down: it stops accepting clients, lets each

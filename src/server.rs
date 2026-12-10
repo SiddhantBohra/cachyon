@@ -196,11 +196,22 @@ async fn close(mut socket: TcpStream, how: Close) {
 }
 
 /// Reclaim expired keys in the background, forever.
+///
+/// One sweep may run for up to the store's time budget (25 ms), so it runs on
+/// the blocking thread pool: run on an async worker it would stall every
+/// connection scheduled on that worker for the whole budget.
 pub async fn sweep_expired(engine: Arc<Engine>) {
     let mut tick = tokio::time::interval(SWEEP_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        engine.store().sweep(now_ms(), SWEEP_LIMIT);
+        let engine = Arc::clone(&engine);
+        let sweep = tokio::task::spawn_blocking(move || {
+            engine.store().sweep(now_ms(), SWEEP_LIMIT);
+        });
+        if sweep.await.is_err() {
+            tracing::error!("expiry sweep panicked");
+        }
     }
 }
 
