@@ -10,6 +10,9 @@ use rand::Rng;
 use std::collections::HashSet;
 
 const SPOP_COUNT: &str = "ERR value is out of range, must be positive";
+/// Most members `SRANDMEMBER` returns for a negative (repeating) count.
+const MAX_REPEATED_MEMBERS: u64 = crate::resp::MAX_ARRAY_LEN as u64;
+const REPEAT_COUNT_TOO_LARGE: &str = "ERR value is out of range, count must be at least -1048576";
 const SRANDMEMBER_COUNT: &str =
     "ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807";
 
@@ -195,9 +198,12 @@ fn srandmember(store: &Store, args: &[Bytes], now: u64) -> Reply {
         let chosen = set.iter().cloned().choose_multiple(&mut rng, wanted);
         return Ok(Resp::bulk_array(chosen));
     }
-    // With repeats: draw independently from a snapshot of the members. The
-    // reply is not pre-allocated, because the count is whatever the client
-    // asked for.
+    // With repeats: draw independently from a snapshot of the members. Unlike
+    // Redis, refuse a count no reply could reasonably hold: building billions
+    // of elements under the shard lock would exhaust memory.
+    if count.unsigned_abs() > MAX_REPEATED_MEMBERS {
+        return Err(Resp::error(REPEAT_COUNT_TOO_LARGE));
+    }
     let members: Vec<&Bytes> = set.iter().collect();
     let mut chosen = Vec::new();
     for _ in 0..count.unsigned_abs() {
@@ -485,6 +491,21 @@ mod tests {
         run(&e, "SADD one x");
         assert_eq!(run(&e, "SRANDMEMBER one -3"), bulks(&["x", "x", "x"]));
         assert_eq!(run(&e, "SCARD s"), Resp::Integer(3));
+    }
+
+    #[test]
+    fn srandmember_refuses_huge_repeat_counts() {
+        let e = engine();
+        run(&e, "SADD s a b");
+        assert_eq!(members(&e, "SRANDMEMBER s -1048576").len(), 1_048_576);
+        for count in ["-1048577", "-9223372036854775807"] {
+            assert_eq!(
+                run(&e, &format!("SRANDMEMBER s {count}")),
+                Resp::error(super::REPEAT_COUNT_TOO_LARGE)
+            );
+        }
+        // A missing key still answers with an empty array.
+        assert_eq!(run(&e, "SRANDMEMBER missing -9223372036854775807"), empty());
     }
 
     #[test]
