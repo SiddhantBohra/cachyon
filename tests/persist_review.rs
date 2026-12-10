@@ -1,11 +1,10 @@
 //! Adversarial review tests for `src/persist.rs`.
 //!
-//! Tests without `#[ignore]` are checks that pass on the reviewed code and
-//! guard properties the original suite did not exercise (a real `kill -9`
-//! at arbitrary points, descriptor leaks, on-disk states built by hand).
-//! Tests marked `#[ignore]` each demonstrate a defect and fail on the
-//! reviewed code; run them with
-//! `cargo test --test persist_review -- --ignored`.
+//! The first group are checks that passed on the reviewed code and guard
+//! properties the original suite did not exercise (a real `kill -9` at
+//! arbitrary points, descriptor leaks, on-disk states built by hand). The
+//! tests under "Defects" each demonstrated a defect, failing on the reviewed
+//! code; they pass since the fixes.
 
 use bytes::Bytes;
 use larderdb::persist::{
@@ -461,7 +460,6 @@ fn submitters_blocked_by_a_full_queue_all_finish() {
 /// such a record is accepted as complete, with the rest of the data silently
 /// gone.
 #[test]
-#[ignore = "defect: truncated snapshot is accepted when a data record looks like a footer"]
 fn truncated_snapshot_ending_in_a_footer_like_record_is_rejected() {
     let _serial = serial();
     let tmp = TempDir::new("fakefooter");
@@ -501,7 +499,6 @@ fn truncated_snapshot_ending_in_a_footer_like_record_is_rejected() {
 /// `wal-0` and then `wal-MAX` on top of a snapshot that already contains
 /// `wal-MAX` (records applied twice, and out of order).
 #[test]
-#[ignore = "defect: generation counter overflows at u64::MAX (panic in debug, wrap + double replay in release)"]
 fn generation_counter_does_not_wrap() {
     let _serial = serial();
     let tmp = TempDir::new("wrap");
@@ -540,7 +537,6 @@ fn generation_counter_does_not_wrap() {
 /// descriptor-leak test above failed this way in 4 runs out of 6 while the
 /// kill test was spawning its children.
 #[test]
-#[ignore = "defect (low): DataDir::open spuriously reports the directory busy while another thread spawns a process"]
 fn lock_is_free_as_soon_as_the_previous_handle_is_dropped() {
     let _serial = serial();
     let tmp = TempDir::new("spawnlock");
@@ -576,7 +572,6 @@ fn lock_is_free_as_soon_as_the_previous_handle_is_dropped() {
 /// `SnapshotWriter` can never produce is taken as valid. (Harmless on its own;
 /// it shows the header is not checked against the one canonical encoding.)
 #[test]
-#[ignore = "defect (minor): non-canonical snapshot header generation such as \"+3\" is accepted"]
 fn snapshot_header_generation_must_be_canonical() {
     let _serial = serial();
     let tmp = TempDir::new("plus");
