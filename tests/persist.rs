@@ -729,7 +729,15 @@ fn damaged_snapshot_is_rejected() {
     let tmp = TempDir::new("badsnap");
     let good = tmp.join("good");
     let path = tmp.join("snapshot");
-    let records = vec![rec(&["SET", "a", "1"]), rec(&["SET", "b", "2"])];
+    // Including records that look like a footer (with the count that a footer
+    // in their place would carry) or like an escaped record.
+    let records = vec![
+        rec(&["SET", "a", "1"]),
+        rec(&["LARDERDB-SNAPSHOT-END", "1"]),
+        rec(&["LARDERDB-SNAPSHOT-ESCAPED", "LARDERDB-SNAPSHOT-END", "2"]),
+        rec(&["LARDERDB-SNAPSHOT-END", "3"]),
+        rec(&["SET", "b", "2"]),
+    ];
     write_snapshot(&good, 3, &records);
     let bytes = fs::read(&good).unwrap();
 
@@ -737,12 +745,41 @@ fn damaged_snapshot_is_rejected() {
         fs::write(&path, contents).unwrap();
         load_snapshot(&path, |_| Ok(()))
     };
-    assert!(load(&bytes).unwrap().is_some());
+    assert_eq!(load(&bytes).unwrap().unwrap().records, 5);
     // Cut anywhere, including on a record boundary: never a valid snapshot.
     for cut in 0..bytes.len() {
         let err = load(&bytes[..cut]).expect_err(&format!("cut at {cut}"));
         assert!(corruption(&err).is_some(), "cut at {cut}: {err}");
     }
+    // A footer whose count disagrees with the contents: a whole record lost
+    // from the middle, or one added.
+    let footer = encode(&rec(&["LARDERDB-SNAPSHOT-END", "5"]));
+    let body = &bytes[..bytes.len() - footer.len()];
+    assert_eq!(&bytes[body.len()..], &footer[..]);
+    for count in ["0", "4", "6"] {
+        let wrong = [body, &encode(&rec(&["LARDERDB-SNAPSHOT-END", count]))[..]].concat();
+        let err = load(&wrong).expect_err(&format!("footer count {count}"));
+        assert!(corruption(&err).is_some(), "{err}");
+    }
+    // A footer-like record that was not escaped, followed by more records,
+    // is a footer with trailing records, not data.
+    let header = encode(&rec(&["LARDERDB-SNAPSHOT", "1", "3"]));
+    let unescaped = [
+        header.clone(),
+        encode(&rec(&["LARDERDB-SNAPSHOT-END", "0"])),
+        encode(&rec(&["SET", "a", "1"])),
+        encode(&rec(&["LARDERDB-SNAPSHOT-END", "1"])),
+    ]
+    .concat();
+    assert!(corruption(&load(&unescaped).unwrap_err()).is_some());
+    // An escape on a record that needs none is not something the writer makes.
+    let needless = [
+        header,
+        encode(&rec(&["LARDERDB-SNAPSHOT-ESCAPED", "SET", "a", "1"])),
+        encode(&rec(&["LARDERDB-SNAPSHOT-END", "1"])),
+    ]
+    .concat();
+    assert!(corruption(&load(&needless).unwrap_err()).is_some());
     // A plain log is not a snapshot.
     let log: Vec<u8> = records.iter().flat_map(encode).collect();
     assert!(corruption(&load(&log).unwrap_err()).is_some());

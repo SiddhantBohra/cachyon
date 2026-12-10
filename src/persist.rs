@@ -1526,6 +1526,9 @@ mod tests {
         fail_writes: AtomicBool,
         fail_syncs: AtomicBool,
         sync_delay_ms: AtomicU64,
+        /// While set, `sync` waits (after counting itself in `syncs_entered`).
+        hold_syncs: AtomicBool,
+        syncs_entered: AtomicU64,
     }
 
     struct FakeSink(Arc<Disk>);
@@ -1540,6 +1543,10 @@ mod tests {
         }
 
         fn sync(&mut self) -> io::Result<()> {
+            self.0.syncs_entered.fetch_add(1, Ordering::SeqCst);
+            while self.0.hold_syncs.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
             let delay = self.0.sync_delay_ms.load(Ordering::SeqCst);
             if delay > 0 {
                 thread::sleep(Duration::from_millis(delay));
@@ -1800,6 +1807,184 @@ mod tests {
         assert!(r.wal.rotate("next").unwrap_err().to_string().contains("fsync failed"));
         assert!(r.rotated.lock().is_empty());
         assert!(r.wal.append(&rec(&["b"])).is_err());
+    }
+
+    /// Once `rotate` has reported a failed fsync, no `submit` may be accepted:
+    /// under `EverySec` an accepted record's append returns `Ok`, and the
+    /// failed writer then discards it. So the log must be marked failed before
+    /// the reply goes out. Deterministic: the test holds the state lock (which
+    /// marking the log failed needs) while the writer's fsync fails, so a
+    /// writer that replies first is caught replying with the log unmarked.
+    #[test]
+    fn failed_rotation_poisons_the_log_before_rotate_returns() {
+        let r = rig(FsyncPolicy::EverySec);
+        r.wal.append(&rec(&["a"])).unwrap();
+        r.disk.hold_syncs.store(true, Ordering::SeqCst);
+        r.disk.fail_syncs.store(true, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        let rotator = {
+            let wal = Arc::clone(&r.wal);
+            thread::spawn(move || tx.send(wal.rotate("next")).unwrap())
+        };
+        wait_until("the rotation's fsync", || r.disk.syncs_entered.load(Ordering::SeqCst) >= 1);
+        {
+            let st = r.wal.shared.state.lock();
+            r.disk.hold_syncs.store(false, Ordering::SeqCst);
+            // A writer that replies before poisoning the log is not blocked by
+            // `st` and answers well within this time.
+            if let Ok(outcome) = rx.recv_timeout(Duration::from_millis(500)) {
+                panic!(
+                    "rotate returned {outcome:?} while the log was not marked failed (failed: {})",
+                    st.failed.is_some()
+                );
+            }
+        }
+        let err = rx.recv().unwrap().unwrap_err();
+        assert!(err.to_string().contains("fsync failed"), "{err}");
+        rotator.join().unwrap();
+        assert!(r.wal.submit(&rec(&["b"])).is_err());
+        assert!(r.wal.append(&rec(&["b"])).is_err());
+        assert!(r.rotated.lock().is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Fsyncs outside the log sink, checked through the `trace` hook
+    // -----------------------------------------------------------------------
+
+    use trace::Event::{Rename, SyncDir, SyncFile};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "larderdb-unit-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            trace::take(&path);
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+            trace::take(&self.0);
+        }
+    }
+
+    fn encode(record: &[Bytes]) -> Vec<u8> {
+        let mut out = BytesMut::new();
+        encode_record(record, &mut out).unwrap();
+        out.to_vec()
+    }
+
+    #[test]
+    fn snapshot_commit_fsyncs_the_file_before_the_rename_and_the_directory_after() {
+        let tmp = TempDir::new("snapsync");
+        let path = tmp.0.join("snap");
+        let mut writer = SnapshotWriter::create(&path, 1).unwrap();
+        writer.write(&rec(&["a"])).unwrap();
+        assert_eq!(trace::take(&tmp.0), vec![]);
+        writer.commit().unwrap();
+        assert_eq!(
+            trace::take(&tmp.0),
+            vec![SyncFile(snapshot_tmp_path(&path)), Rename(path.clone()), SyncDir(tmp.0.clone())]
+        );
+        // An abandoned snapshot fsyncs nothing.
+        let writer = SnapshotWriter::create(&path, 2).unwrap();
+        drop(writer);
+        assert_eq!(trace::take(&tmp.0), vec![]);
+    }
+
+    #[test]
+    fn truncate_to_fsyncs_the_file() {
+        let tmp = TempDir::new("truncsync");
+        let path = tmp.0.join("log");
+        fs::write(&path, b"*1\r\n$1\r\na\r\n*1\r\n$").unwrap();
+        truncate_to(&path, 11).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"*1\r\n$1\r\na\r\n");
+        // Also when there is nothing to cut: a previous cut may not be durable.
+        truncate_to(&path, 11).unwrap();
+        assert_eq!(trace::take(&tmp.0), vec![SyncFile(path.clone()), SyncFile(path)]);
+    }
+
+    #[test]
+    fn opening_a_new_data_dir_fsyncs_every_created_parent() {
+        let tmp = TempDir::new("mkdirsync");
+        let (a, b, data) = (tmp.0.join("a"), tmp.0.join("a/b"), tmp.0.join("a/b/data"));
+        let (dir, _) = DataDir::open(&data, FsyncPolicy::Always, |_, _| Ok(())).unwrap();
+        assert_eq!(
+            trace::take(&tmp.0),
+            vec![
+                // Each new directory's entry, outermost first.
+                SyncDir(tmp.0.clone()),
+                SyncDir(a.clone()),
+                SyncDir(b.clone()),
+                // The new log file's entry.
+                SyncDir(data.clone()),
+            ]
+        );
+        drop(dir);
+        // Reopening creates nothing, so syncs only for the (existing) log.
+        let (dir, _) = DataDir::open(&data, FsyncPolicy::Always, |_, _| Ok(())).unwrap();
+        assert_eq!(trace::take(&tmp.0), vec![SyncDir(data.clone())]);
+        drop(dir);
+    }
+
+    #[test]
+    fn data_dir_fsyncs_every_step_of_snapshot_and_recovery() {
+        let tmp = TempDir::new("dirsync");
+        let data = tmp.0.join("data");
+        let snapshot = snapshot_path(&data);
+        let (dir, _) = DataDir::open(&data, FsyncPolicy::Always, |_, _| Ok(())).unwrap();
+        dir.wal().append(&rec(&["a"])).unwrap();
+        trace::take(&tmp.0);
+
+        // Cut (the new log file's entry), write, publish, discard.
+        let mut snap = dir.begin_snapshot().unwrap();
+        assert_eq!(trace::take(&tmp.0), vec![SyncDir(data.clone())]);
+        snap.write(&rec(&["a"])).unwrap();
+        snap.commit().unwrap();
+        assert_eq!(
+            trace::take(&tmp.0),
+            vec![
+                SyncFile(snapshot_tmp_path(&snapshot)),
+                Rename(snapshot.clone()),
+                SyncDir(data.clone()),
+                // After deleting the covered log generation.
+                SyncDir(data.clone()),
+            ]
+        );
+        assert!(!wal_path(&data, 0).exists());
+        drop(dir);
+
+        // Recovery: covered generations left behind by a crash are deleted
+        // durably, and a torn tail is cut durably.
+        fs::write(wal_path(&data, 0), encode(&rec(&["old"]))).unwrap();
+        let torn = [encode(&rec(&["b"])), b"*1\r\n$".to_vec()].concat();
+        fs::write(wal_path(&data, 1), torn).unwrap();
+        let mut seen = Vec::new();
+        let (dir, recovery) = DataDir::open(&data, FsyncPolicy::Always, |_, r| {
+            seen.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, vec![rec(&["a"]), rec(&["b"])]);
+        assert_eq!(recovery.truncated_bytes, 5);
+        assert_eq!(
+            trace::take(&tmp.0),
+            vec![
+                SyncDir(data.clone()),            // wal-0 deleted
+                SyncFile(wal_path(&data, 1)),     // torn tail cut
+                SyncDir(data.clone()),            // log opened for appending
+            ]
+        );
+        drop(dir);
     }
 
     #[test]

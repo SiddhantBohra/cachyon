@@ -1,11 +1,10 @@
 //! Adversarial review tests for `src/persist.rs`.
 //!
-//! Tests without `#[ignore]` are checks that pass on the reviewed code and
-//! guard properties the original suite did not exercise (a real `kill -9`
-//! at arbitrary points, descriptor leaks, on-disk states built by hand).
-//! Tests marked `#[ignore]` each demonstrate a defect and fail on the
-//! reviewed code; run them with
-//! `cargo test --test persist_review -- --ignored`.
+//! The first group are checks that passed on the reviewed code and guard
+//! properties the original suite did not exercise (a real `kill -9` at
+//! arbitrary points, descriptor leaks, on-disk states built by hand). The
+//! tests under "Defects" each demonstrated a defect, failing on the reviewed
+//! code; they pass since the fixes.
 
 use bytes::Bytes;
 use larderdb::persist::{
