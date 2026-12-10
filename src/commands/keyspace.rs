@@ -289,6 +289,9 @@ fn select(args: &[Bytes]) -> Reply {
     };
     match parse_i64(index) {
         Some(0) => Ok(Resp::ok()),
+        Some(index) if i32::try_from(index).is_err() => Err(Resp::error(
+            "ERR value is out of range, value must between -2147483648 and 2147483647",
+        )),
         Some(_) => Err(Resp::error("ERR DB index is out of range")),
         None => Err(Resp::error("ERR value is not an integer or out of range")),
     }
@@ -1243,7 +1246,16 @@ mod tests {
     fn select() {
         let e = engine();
         assert_eq!(run(&e, "SELECT 0"), Resp::ok());
-        for index in ["1", "15", "16", "-1", "9223372036854775807"] {
+        for index in ["2147483648", "-2147483649", "9223372036854775807"] {
+            assert_eq!(
+                run(&e, &format!("SELECT {index}")),
+                Resp::error(
+                    "ERR value is out of range, value must between -2147483648 and 2147483647"
+                ),
+                "{index}"
+            );
+        }
+        for index in ["1", "15", "16", "-1", "2147483647"] {
             assert_eq!(
                 run(&e, &format!("SELECT {index}")),
                 Resp::error("ERR DB index is out of range"),
