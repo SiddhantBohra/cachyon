@@ -137,8 +137,10 @@ impl BlockAddr {
     ///
     /// # Safety
     /// The block must be live (owned by a [`Block`] that is not dropped)
-    /// for the whole of `'a`; blocks are never written after creation, so
-    /// any number of these may coexist with shared access to the block.
+    /// for the whole of `'a`. The header and key bytes of a block are never
+    /// written after creation, so any number of these may coexist with
+    /// shared access to the block; the in-place writes of the inline value
+    /// or the expiry happen only under `&mut` or the shard lock.
     pub unsafe fn key<'a>(self) -> &'a [u8] {
         // SAFETY: by the caller's guarantee this is a live block.
         let block = std::mem::ManuallyDrop::new(Block(self.0));
