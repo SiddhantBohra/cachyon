@@ -2,7 +2,7 @@
 
 An in-memory data store and cache written in Rust that speaks the Redis wire
 protocol (RESP2), so `redis-cli` and existing Redis client libraries work
-with it unchanged. The engine is its own design, not a port of Redis.
+with it unchanged.
 
 **Status: early development. Not ready for production use.** Persistence is
 written but not yet wired into the server.
