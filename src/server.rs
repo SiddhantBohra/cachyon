@@ -3,7 +3,7 @@
 use crate::engine::Engine;
 use crate::resp::{CommandParser, ParseError, Resp};
 use crate::store::now_ms;
-use bytes::{Buf, BytesMut};
+use bytes::BytesMut;
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -241,22 +241,23 @@ async fn handle(
                 socket.write_all(&output).await?;
                 return Ok(Close::Linger);
             }
-            match parser.parse(&input) {
-                Ok((command, used)) => {
-                    input.advance(used);
-                    let Some(args) = command else { break };
+            match parser.next(&mut input) {
+                Ok(Some(args)) => {
                     let Some(name) = args.first() else { continue };
                     if name.eq_ignore_ascii_case(b"QUIT") {
                         Resp::ok().encode(&mut output);
                         socket.write_all(&output).await?;
                         return Ok(Close::Linger);
                     }
-                    engine.execute(&args).encode(&mut output);
+                    engine.execute(args).encode(&mut output);
                     if output.len() >= FLUSH_AT {
                         socket.write_all(&output).await?;
                         output.clear();
                     }
                 }
+                Ok(None) => break,
+                // `next` reports a partial command as `Ok(None)`, but a
+                // future implementation might not.
                 Err(ParseError::Incomplete) => break,
                 Err(ParseError::Invalid(reason)) => {
                     Resp::error(format!("ERR Protocol error: {reason}")).encode(&mut output);
