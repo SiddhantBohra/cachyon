@@ -317,7 +317,8 @@ impl ZSet {
 
     /// Set `member`'s score. Returns true if the member is new. An existing
     /// member's score changes only if the new one differs (so -0 does not
-    /// replace 0). The score must not be NaN; callers reject NaN before it
+    /// replace 0), and it keeps the name it was stored with: `member` is
+    /// kept only when it is new. The score must not be NaN; callers reject NaN before it
     /// gets here.
     pub fn insert(&mut self, member: Bytes, score: f64) -> bool {
         debug_assert!(!score.is_nan());

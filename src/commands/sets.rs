@@ -1,6 +1,7 @@
 //! Set commands.
 
 use crate::engine::{parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
+use crate::commands::owned;
 use crate::resp::Resp;
 use crate::store::{Shard, Store};
 use crate::value::{Set, Value, ValueRef};
@@ -73,7 +74,7 @@ fn sadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let added = members
         .iter()
-        .filter(|member| set.insert((*member).clone()))
+        .filter(|member| !set.contains(member) && set.insert(owned(member)))
         .count();
     Ok(Resp::Integer(added as i64))
 }

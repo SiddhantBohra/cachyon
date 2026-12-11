@@ -972,4 +972,102 @@ mod tests {
         }
         assert_eq!(run(&e, "GET n"), bulk("40000"));
     }
+
+    /// `line` as a RESP command, with each `<long>` replaced by a 600-byte
+    /// value (long enough to be stored outside the key's entry).
+    fn wire(line: &str) -> Vec<u8> {
+        let long = "x".repeat(600);
+        let parts: Vec<&str> = line
+            .split_whitespace()
+            .map(|part| if part == "<long>" { long.as_str() } else { part })
+            .collect();
+        let mut out = format!("*{}\r\n", parts.len()).into_bytes();
+        for part in parts {
+            out.extend_from_slice(format!("${}\r\n{part}\r\n", part.len()).as_bytes());
+        }
+        out
+    }
+
+    /// Run `line` as the server does, from arguments that are slices of a
+    /// read buffer, and report whether the buffer is free for reuse once
+    /// the command is done: false if anything the command stored still
+    /// shares it.
+    fn run_from_buffer(e: &Engine, line: &str) -> bool {
+        use crate::resp::CommandParser;
+        use bytes::BytesMut;
+        let mut parser = CommandParser::new();
+        let mut input = BytesMut::with_capacity(4096);
+        input.extend_from_slice(&wire(line));
+        let base = input.as_ptr();
+        {
+            let args = parser.next(&mut input).unwrap().unwrap();
+            let reply = e.execute_at(args, 1_000_000);
+            assert!(!matches!(reply, Resp::Error(_)), "{line}: {reply:?}");
+            reply.encode(&mut BytesMut::new());
+        }
+        // No command is left, so the parser lets go of the arguments.
+        assert_eq!(parser.next(&mut input).unwrap(), None);
+        assert!(input.is_empty());
+        // The buffer is only reclaimed in place (rather than replaced) when
+        // `input` is its only owner.
+        input.reserve(4096);
+        input.as_ptr() == base
+    }
+
+    #[test]
+    fn stored_values_do_not_keep_the_command_buffer() {
+        let e = engine();
+        let commands = [
+            "SET s v",
+            "SET s <long>",
+            "SET s v EX 100",
+            "SET s <long> GET",
+            "GETSET s w",
+            "GETSET s <long>",
+            "SETNX n1 v",
+            "SETNX n2 <long>",
+            "SETEX x 100 <long>",
+            "MSET m1 a m2 <long>",
+            "APPEND a1 x",
+            "APPEND a2 <long>",
+            "APPEND a1 <long>",
+            "APPEND a1 y",
+            "INCR i",
+            "INCRBY i 5",
+            "RENAME m2 m3",
+            "RPUSH l a b",
+            "LPUSH l <long>",
+            "LSET l 0 c",
+            "LSET l 1 <long>",
+            "HSET h f v",
+            "HSET h f <long> g v",
+            "HMSET h g v2 k <long>",
+            "HINCRBY h n 1",
+            "HINCRBY h n 1",
+            "SADD t a b a",
+            "SADD t a <long>",
+            "ZADD z 1 a 2 b",
+            "ZADD z 3 a 4 <long>",
+            "ZADD z INCR 1 c",
+            "ZINCRBY z 1 d",
+            "ZINCRBY z 1 d",
+            "EXPIRE l 100",
+            "PERSIST l",
+            "CLIENT SETNAME conn",
+            "GET s",
+            "HGETALL h",
+            "LRANGE l 0 -1",
+            "SMEMBERS t",
+            "ZRANGE z 0 -1",
+            "ECHO hi",
+        ];
+        for line in commands {
+            assert!(run_from_buffer(&e, line), "{line} kept its command buffer");
+        }
+        let long = "x".repeat(600);
+        let long = long.as_str();
+        assert_eq!(run(&e, "GET s"), Resp::Bulk(Bytes::copy_from_slice(long.as_bytes())));
+        assert_eq!(run(&e, "HGET h k"), Resp::Bulk(Bytes::copy_from_slice(long.as_bytes())));
+        assert_eq!(run(&e, "LINDEX l 1"), Resp::Bulk(Bytes::copy_from_slice(long.as_bytes())));
+    }
 }

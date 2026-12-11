@@ -1,6 +1,7 @@
 //! Hash commands.
 
 use crate::engine::{NOT_INTEGER, Reply, WRONG_TYPE, parse_i64, wrong_arity};
+use crate::commands::owned;
 use crate::resp::Resp;
 use crate::store::{Shard, Store};
 use crate::value::{Value, ValueRef};
@@ -62,8 +63,14 @@ fn hset(store: &Store, name: &str, args: &[Bytes], now: u64) -> Result<usize, Re
     let hash = write_hash(&mut shard, key, now)?;
     let mut added = 0;
     for pair in pairs.chunks_exact(2) {
-        if hash.insert(pair[0].clone(), pair[1].clone()).is_none() {
-            added += 1;
+        let value = owned(&pair[1]);
+        // An existing field keeps its stored name; only a new one is copied.
+        match hash.get_mut(&pair[0]) {
+            Some(slot) => *slot = value,
+            None => {
+                hash.insert(owned(&pair[0]), value);
+                added += 1;
+            }
         }
     }
     Ok(added)
@@ -157,7 +164,14 @@ fn hincrby(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let next = current
         .checked_add(amount)
         .ok_or_else(|| Resp::error("ERR increment or decrement would overflow"))?;
-    write_hash(&mut shard, key, now)?.insert(field.clone(), Bytes::from(next.to_string()));
+    let value = Bytes::from(next.to_string());
+    let hash = write_hash(&mut shard, key, now)?;
+    match hash.get_mut(field) {
+        Some(slot) => *slot = value,
+        None => {
+            hash.insert(owned(field), value);
+        }
+    }
     Ok(Resp::Integer(next))
 }
 

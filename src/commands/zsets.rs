@@ -1,6 +1,7 @@
 //! Sorted-set commands.
 
 use crate::engine::{parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
+use crate::commands::owned;
 use crate::resp::Resp;
 use crate::store::{Shard, Store};
 use crate::value::{Value, ValueRef, ZSet};
@@ -114,6 +115,8 @@ fn zadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
                     continue;
                 }
                 if new != old {
+                    // An existing member keeps its stored name, so this
+                    // handle is not kept and need not be copied.
                     zset.insert(member.clone(), new + 0.0);
                     updated += 1;
                 }
@@ -122,7 +125,7 @@ fn zadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
             None if xx => {}
             None => {
                 // Adding 0.0 turns -0 into 0, as Redis stores it.
-                zset.insert(member.clone(), score + 0.0);
+                zset.insert(owned(member), score + 0.0);
                 added += 1;
                 incr_result = Some(score);
             }
@@ -148,7 +151,9 @@ fn zincrby(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Err(Resp::error(NAN_RESULT));
     }
     if let Value::ZSet(zset) = shard.get_or_insert_with(key, now, || Value::ZSet(ZSet::new())) {
-        zset.insert(member.clone(), new + 0.0);
+        // An existing member keeps its stored name; only a new one is copied.
+        let member = if old.is_some() { member.clone() } else { owned(member) };
+        zset.insert(member, new + 0.0);
     }
     Ok(score_bulk(new))
 }

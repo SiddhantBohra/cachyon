@@ -1,6 +1,7 @@
 //! List commands.
 
 use crate::engine::{parse_i64, wrong_arity, Reply, NOT_INTEGER, WRONG_TYPE};
+use crate::commands::owned;
 use crate::resp::Resp;
 use crate::store::Store;
 use crate::value::{Value, ValueRef};
@@ -80,9 +81,9 @@ fn push(store: &Store, name: &str, args: &[Bytes], front: bool, now: u64) -> Rep
     };
     for value in values {
         if front {
-            list.push_front(value.clone());
+            list.push_front(owned(value));
         } else {
-            list.push_back(value.clone());
+            list.push_back(owned(value));
         }
     }
     Ok(Resp::Integer(list.len() as i64))
@@ -201,7 +202,7 @@ fn lset(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let slot = position(index, list.len())
         .and_then(|at| list.get_mut(at))
         .ok_or_else(|| Resp::error(INDEX_OUT_OF_RANGE))?;
-    *slot = element.clone();
+    *slot = owned(element);
     Ok(Resp::ok())
 }
 
