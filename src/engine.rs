@@ -193,9 +193,13 @@ impl Engine {
         }
 
         let mut shard = self.store.lock(key);
+        // The current value is only read for GET or a condition; a plain SET
+        // does not copy it.
+        let reads_current = get || condition.is_some();
         let current = match shard.get(key, now) {
-            Some(ValueRef::String(current)) => Some(Bytes::copy_from_slice(current)),
-            Some(_) if get || condition.is_some() => return Err(Resp::error(WRONG_TYPE)),
+            Some(ValueRef::String(current)) if reads_current => Some(Bytes::copy_from_slice(current)),
+            Some(ValueRef::String(_)) => None,
+            Some(_) if reads_current => return Err(Resp::error(WRONG_TYPE)),
             _ => None,
         };
         let old = current.clone().filter(|_| get).map(Resp::Bulk);
