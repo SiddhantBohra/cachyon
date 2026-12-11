@@ -92,6 +92,10 @@ pub const MAX_COMMAND_ARGS: u64 = i32::MAX as u64;
 /// [`MAX_LINE_LEN`] line plus its CR.
 pub const MAX_INLINE_LEN: usize = MAX_LINE_LEN + 1;
 
+/// Argument slots [`CommandParser::next`] keeps for reuse between commands
+/// once no command is ready; more are given back.
+const MAX_KEPT_ARGS: usize = 1024;
+
 /// Incremental parser for the commands arriving on one connection.
 ///
 /// The parser never consumes the buffer it is given: it remembers how far it
@@ -376,6 +380,15 @@ impl CommandParser {
         match self.advance(input)? {
             None => {
                 self.args.clear();
+                // A command with very many arguments grows these vectors;
+                // give that room back rather than keep it for the life of
+                // the connection.
+                if self.args.capacity() > MAX_KEPT_ARGS {
+                    self.args = Vec::new();
+                }
+                if self.ranges.is_empty() && self.ranges.capacity() > MAX_KEPT_ARGS {
+                    self.ranges = Vec::new();
+                }
                 Ok(None)
             }
             Some(Complete::Multibulk { used }) => {
@@ -1203,6 +1216,20 @@ mod tests {
         assert_eq!(&out[..], format!("${}\r\n", u64::MAX).as_bytes());
         assert_eq!(Resp::Bulk(b(b"hello")).to_bytes(), &b"$5\r\nhello\r\n"[..]);
         assert_eq!(Resp::Array(Vec::new()).to_bytes(), &b"*0\r\n"[..]);
+    }
+
+    #[test]
+    fn next_gives_back_room_for_many_arguments() {
+        let mut wire = b"*100000\r\n".to_vec();
+        for _ in 0..100_000 {
+            wire.extend_from_slice(b"$1\r\na\r\n");
+        }
+        let mut input = BytesMut::from(&wire[..]);
+        let mut parser = CommandParser::new();
+        assert_eq!(parser.next(&mut input).unwrap().unwrap().len(), 100_000);
+        assert_eq!(parser.next(&mut input).unwrap(), None);
+        assert!(parser.args.capacity() <= MAX_KEPT_ARGS);
+        assert!(parser.ranges.capacity() <= MAX_KEPT_ARGS);
     }
 
     #[test]

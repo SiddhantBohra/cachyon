@@ -22,6 +22,16 @@ const FLUSH_AT: usize = 64 * 1024;
 const READ_BUFFER: usize = 16 * 1024;
 /// A read is only made with at least this much free room in the buffer.
 const MIN_READ: usize = 4 * 1024;
+/// Starting size of a connection's reply buffer.
+const WRITE_BUFFER: usize = 16 * 1024;
+/// A read buffer grown past this (by a command larger than the default
+/// buffer) is replaced with a default-size one once the command is done.
+/// Ordinary traffic never grows it: finished commands are reclaimed in place.
+const MAX_IDLE_READ_BUFFER: usize = 64 * 1024;
+/// A reply buffer grown past this (by a large reply) is replaced with a
+/// default-size one once it has been written. Pipelined small replies grow
+/// it to about twice [`FLUSH_AT`], so the limit sits above that.
+const MAX_IDLE_WRITE_BUFFER: usize = 4 * FLUSH_AT;
 
 /// Expired keys reclaimed from each shard per sweep.
 const SWEEP_LIMIT: usize = 1_000;
@@ -207,9 +217,40 @@ async fn close(mut socket: TcpStream, how: Close) {
 /// dropped (no command stores an argument without copying it) `input` owns
 /// the buffer again, and reserving moves the unfinished command to the front
 /// of the same buffer instead of allocating a new one.
-fn make_room(input: &mut BytesMut) {
+///
+/// Only a command larger than the buffer makes it grow, and only here (a
+/// read never has to). `grown` is set once the room past `input`'s start
+/// exceeds [`MAX_IDLE_READ_BUFFER`]; right after growing that room is at
+/// least half the new buffer, so a buffer over twice the limit is always
+/// noticed.
+fn make_room(input: &mut BytesMut, grown: &mut bool) {
     if input.capacity() - input.len() < MIN_READ {
         input.reserve(MIN_READ);
+    }
+    if input.capacity() > MAX_IDLE_READ_BUFFER {
+        *grown = true;
+    }
+}
+
+/// Once a large command is done, give its grown buffer back: move what is
+/// left (at most part of a small command) into a default-size buffer.
+/// Called between batches, so a command still arriving keeps its buffer.
+fn shrink_input(input: &mut BytesMut, grown: &mut bool) {
+    if *grown && input.len() <= READ_BUFFER / 2 {
+        let mut fresh = BytesMut::with_capacity(READ_BUFFER);
+        fresh.extend_from_slice(input);
+        *input = fresh;
+        *grown = false;
+    }
+}
+
+/// Empty `output` once its contents are written, giving back the room a
+/// large reply made it grow to.
+fn clear_output(output: &mut BytesMut) {
+    if output.capacity() > MAX_IDLE_WRITE_BUFFER {
+        *output = BytesMut::with_capacity(WRITE_BUFFER);
+    } else {
+        output.clear();
     }
 }
 
@@ -247,7 +288,8 @@ async fn handle(
     // unfinished command (from its first byte) plus whatever follows it.
     let mut parser = CommandParser::new();
     let mut input = BytesMut::with_capacity(READ_BUFFER);
-    let mut output = BytesMut::with_capacity(16 * 1024);
+    let mut input_grown = false;
+    let mut output = BytesMut::with_capacity(WRITE_BUFFER);
     loop {
         // Run every complete command already received, then send the replies
         // together: a pipelined batch costs one write.
@@ -270,7 +312,7 @@ async fn handle(
                     engine.execute(args).encode(&mut output);
                     if output.len() >= FLUSH_AT {
                         socket.write_all(&output).await?;
-                        output.clear();
+                        clear_output(&mut output);
                     }
                 }
                 Ok(None) => break,
@@ -286,9 +328,10 @@ async fn handle(
         }
         if !output.is_empty() {
             socket.write_all(&output).await?;
-            output.clear();
+            clear_output(&mut output);
         }
-        make_room(&mut input);
+        shrink_input(&mut input, &mut input_grown);
+        make_room(&mut input, &mut input_grown);
         tokio::select! {
             read = socket.read_buf(&mut input) => {
                 if read? == 0 {
@@ -316,37 +359,108 @@ mod tests {
         out
     }
 
+    /// A connection's buffers, driven as [`handle`] drives them.
+    struct Connection {
+        parser: CommandParser,
+        input: BytesMut,
+        input_grown: bool,
+        output: BytesMut,
+        commands: usize,
+    }
+
+    impl Connection {
+        fn new() -> Connection {
+            Connection {
+                parser: CommandParser::new(),
+                input: BytesMut::with_capacity(READ_BUFFER),
+                input_grown: false,
+                output: BytesMut::with_capacity(WRITE_BUFFER),
+                commands: 0,
+            }
+        }
+
+        /// Read up to `read` bytes of `wire` from `fed` on, run every
+        /// command that completes and "write" the replies; returns the
+        /// bytes read.
+        fn step(&mut self, engine: &Engine, wire: &[u8], read: usize) -> usize {
+            make_room(&mut self.input, &mut self.input_grown);
+            let room = self.input.capacity() - self.input.len();
+            let n = room.min(read).min(wire.len());
+            self.input.extend_from_slice(&wire[..n]);
+            while let Some(args) = self.parser.next(&mut self.input).unwrap() {
+                engine.execute_at(args, 1_000_000).encode(&mut self.output);
+                self.commands += 1;
+                if self.output.len() >= FLUSH_AT {
+                    clear_output(&mut self.output);
+                }
+            }
+            clear_output(&mut self.output);
+            shrink_input(&mut self.input, &mut self.input_grown);
+            n
+        }
+
+        fn feed(&mut self, engine: &Engine, wire: &[u8], read: usize) {
+            let mut fed = 0;
+            while fed < wire.len() {
+                fed += self.step(engine, &wire[fed..], read);
+            }
+        }
+    }
+
     /// Feed `wire` through a connection's buffers as [`handle`] does, in
     /// reads of at most `read` bytes, and return the allocations made after
     /// the first `warm_up` bytes and the commands run meanwhile.
     fn serve_bytes(engine: &Engine, wire: &[u8], read: usize, warm_up: usize) -> (usize, usize) {
-        let mut parser = CommandParser::new();
-        let mut input = BytesMut::with_capacity(READ_BUFFER);
-        let mut output = BytesMut::with_capacity(16 * 1024);
-        let mut fed = 0;
-        let mut commands = 0;
-        let mut step = |fed: &mut usize, commands: &mut usize| {
-            make_room(&mut input);
-            let room = input.capacity() - input.len();
-            let n = room.min(read).min(wire.len() - *fed);
-            input.extend_from_slice(&wire[*fed..*fed + n]);
-            *fed += n;
-            while let Some(args) = parser.next(&mut input).unwrap() {
-                engine.execute_at(args, 1_000_000).encode(&mut output);
-                *commands += 1;
-            }
-            output.clear();
-        };
-        while fed < warm_up {
-            step(&mut fed, &mut commands);
-        }
-        let warm = commands;
-        let allocations = allocations_during(|| {
-            while fed < wire.len() {
-                step(&mut fed, &mut commands);
-            }
-        });
-        (allocations, commands - warm)
+        let mut connection = Connection::new();
+        connection.feed(engine, &wire[..warm_up], read);
+        let warm = connection.commands;
+        let allocations = allocations_during(|| connection.feed(engine, &wire[warm_up..], read));
+        (allocations, connection.commands - warm)
+    }
+
+    #[test]
+    fn buffers_shrink_after_a_large_command() {
+        let engine = Engine::new(Store::new(4));
+        let large = "x".repeat(4 << 20);
+        let mut connection = Connection::new();
+        let mut wire = command(&["SET", "big", &large]);
+        // A large reply, then small commands; the last one is split
+        // across reads so that a partial command is carried over.
+        wire.extend(command(&["GET", "big"]));
+        wire.extend(command(&["GET", "missing"]).repeat(100));
+        connection.feed(&engine, &wire, READ_BUFFER);
+        assert!(connection.input.capacity() <= READ_BUFFER, "{}", connection.input.capacity());
+        assert!(connection.output.capacity() <= WRITE_BUFFER, "{}", connection.output.capacity());
+        // A large command followed in the same read by part of another.
+        let mut wire = command(&["SET", "big", &large]);
+        let small = command(&["SET", "k", "v"]);
+        wire.extend(&small[..5]);
+        connection.feed(&engine, &wire, READ_BUFFER);
+        assert!(connection.input.capacity() <= READ_BUFFER, "{}", connection.input.capacity());
+        connection.feed(&engine, &small[5..], READ_BUFFER);
+        assert_eq!(connection.commands, 104);
+        let get = [Bytes::from("GET"), Bytes::from("k")];
+        assert_eq!(engine.execute_at(&get, 1_000_000), Resp::Bulk(Bytes::from("v")));
+    }
+
+    #[test]
+    fn pipelined_replies_keep_their_buffer() {
+        // Replies much larger than their commands fill the reply buffer to
+        // FLUSH_AT within one read, over and over: that growth is ordinary
+        // and the buffer is kept, not replaced after every write.
+        let engine = Engine::new(Store::new(4));
+        let mut push = vec!["RPUSH", "l"];
+        let element = "e".repeat(10);
+        push.extend(std::iter::repeat_n(element.as_str(), 100));
+        let push: Vec<Bytes> =
+            push.iter().map(|part| Bytes::copy_from_slice(part.as_bytes())).collect();
+        engine.execute_at(&push, 1_000_000);
+        let wire = command(&["LRANGE", "l", "0", "-1"]).repeat(10_000);
+        let mut connection = Connection::new();
+        connection.feed(&engine, &wire, READ_BUFFER);
+        let capacity = connection.output.capacity();
+        assert!(capacity > FLUSH_AT, "{capacity}");
+        assert!(capacity <= MAX_IDLE_WRITE_BUFFER, "{capacity}");
     }
 
     #[test]
