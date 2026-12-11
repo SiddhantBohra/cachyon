@@ -679,7 +679,7 @@ pub fn run(target: &Target, config: &Config) -> i32 {
                 wire: Vec::new(),
                 kinds: Vec::with_capacity(config.pipeline),
                 received: 0,
-                rng: 0x9e37_79b9_7f4a_7c15 ^ ((i as u64 + 1) * 0xbf58_476d_1ce4_e5b9),
+                rng: 0x9e37_79b9_7f4a_7c15 ^ (i as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9),
                 sent_at: Instant::now(),
             }),
             Err(error) => {

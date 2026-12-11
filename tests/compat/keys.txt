@@ -206,7 +206,9 @@ EXPIRE o2 100 NX XX
 EXPIRE o2 100 GT LT
 EXPIRE o2 100 NX GT
 EXPIRE o2 100 BOGUS
-EXPIRE o2 100 XX GT
+# A shorter TTL than the current one: with an equal TTL the reply would depend
+# on whether both EXPIREs land in the same millisecond.
+EXPIRE o2 50 XX GT
 EXPIRE o2 100 NX extra more
 PEXPIRE o2 100000 NX
 PEXPIRE o2 200000 GT
