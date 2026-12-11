@@ -13,23 +13,12 @@ pub struct Client {
 impl Client {
     /// Connect to `host:port`, trying each address it resolves to.
     pub fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<Client> {
-        let mut last = None;
-        for addr in (host, port).to_socket_addrs()? {
-            match TcpStream::connect_timeout(&addr, timeout) {
-                Ok(stream) => {
-                    stream.set_nodelay(true)?;
-                    let writer = stream.try_clone()?;
-                    return Ok(Client {
-                        reader: BufReader::with_capacity(64 * 1024, stream),
-                        writer,
-                    });
-                }
-                Err(error) => last = Some(error),
-            }
-        }
-        Err(last.unwrap_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "the host name resolves to no address")
-        }))
+        let stream = connect_stream(host, port, timeout)?;
+        let writer = stream.try_clone()?;
+        Ok(Client {
+            reader: BufReader::with_capacity(64 * 1024, stream),
+            writer,
+        })
     }
 
     /// Send commands without waiting for their replies.
@@ -111,9 +100,27 @@ impl Receiver {
     }
 }
 
+/// A socket to `host:port` with Nagle's algorithm off, trying each address
+/// the name resolves to.
+pub fn connect_stream(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last = None;
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                stream.set_nodelay(true)?;
+                return Ok(stream);
+            }
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "the host name resolves to no address")
+    }))
+}
+
 /// A command as a RESP array of bulk strings: arguments go through byte for
 /// byte, whatever they contain.
-fn encode<'a>(args: impl IntoIterator<Item = &'a [u8], IntoIter: ExactSizeIterator>, out: &mut Vec<u8>) {
+pub fn encode<'a>(args: impl IntoIterator<Item = &'a [u8], IntoIter: ExactSizeIterator>, out: &mut Vec<u8>) {
     let args = args.into_iter();
     out.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
     for arg in args {

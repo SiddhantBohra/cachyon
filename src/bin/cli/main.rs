@@ -1,14 +1,18 @@
 //! `cachyon-cli`: the command-line client for Cachyon.
 //!
 //! Runs one command given as arguments, the commands piped to it on standard
-//! input, or an interactive prompt.
+//! input, or an interactive prompt; or, as `bench` and `latency`, measures
+//! the server.
 //!
 //! Exit codes: 0 when every command succeeded, 1 when the server answered
 //! any command with an error, 2 for a usage or connection problem.
 
+mod bench;
 mod client;
 mod commands;
 mod format;
+mod histogram;
+mod latency;
 mod reply;
 mod repl;
 
@@ -23,9 +27,23 @@ use std::time::Duration;
 
 const USAGE: &str = "\
 Usage: cachyon-cli [OPTIONS] [COMMAND [ARG ...]]
+       cachyon-cli [OPTIONS] bench [BENCH OPTIONS]
+       cachyon-cli [OPTIONS] latency [LATENCY OPTIONS]
 
 With a command, run it and print the reply. Without one, read commands
 from standard input if it is piped, or else open an interactive prompt.
+
+Tools:
+  bench                 load the server and report ops/s and latency
+                        percentiles (cachyon-cli bench --help)
+  latency               measure PING round trips, like redis-cli --latency
+                        (cachyon-cli latency --help)
+
+The first word after the options picks a tool only if it is exactly
+'bench' or 'latency' in lower case. Any other word starts a command, and
+'--' ends the options so that what follows is always a command: run a
+server command or key named bench as 'cachyon-cli -- bench ...' (or in
+upper case, 'cachyon-cli LATENCY DOCTOR').
 
 Options:
   -h, --host HOST       server host (default: 127.0.0.1)
@@ -41,6 +59,7 @@ Options:
                         give up connecting after SECS (default: 5)
       --help            show this help
       --version         show the version
+      --                end of options: the rest is a command
 
 Exit status: 0 on success, 1 if the server answered any command with an
 error, 2 for a usage or connection problem.
@@ -49,6 +68,8 @@ Examples:
   cachyon-cli SET greeting hello
   cachyon-cli --json HGETALL user:1
   printf 'SET a 1\\nINCR a\\n' | cachyon-cli
+  cachyon-cli bench -t set,get -c 50 -P 16
+  cachyon-cli latency -n 100
 ";
 
 /// Where to connect.
@@ -58,9 +79,23 @@ pub struct Target {
     timeout: Duration,
 }
 
+impl Default for Target {
+    fn default() -> Self {
+        Target {
+            host: "127.0.0.1".to_string(),
+            port: 6379,
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+
 impl Target {
     pub fn connect(&self) -> io::Result<Client> {
         Client::connect(&self.host, self.port, self.timeout)
+    }
+
+    pub fn connect_stream(&self) -> io::Result<std::net::TcpStream> {
+        client::connect_stream(&self.host, self.port, self.timeout)
     }
 
     pub fn label(&self) -> String {
@@ -86,12 +121,18 @@ struct Options {
 
 enum Parsed {
     Run(Options),
+    Bench(Target, bench::Config),
+    Latency(Target, latency::Config),
     Exit(ExitCode),
 }
 
 fn main() -> ExitCode {
     let options = match parse_args(std::env::args_os().skip(1).map(os_bytes).collect()) {
         Ok(Parsed::Run(options)) => options,
+        Ok(Parsed::Bench(target, config)) => return ExitCode::from(bench::run(&target, &config) as u8),
+        Ok(Parsed::Latency(target, config)) => {
+            return ExitCode::from(latency::run(&target, &config) as u8)
+        }
         Ok(Parsed::Exit(code)) => return code,
         Err(message) => {
             eprintln!("cachyon-cli: {message}\nTry 'cachyon-cli --help'.");
@@ -122,12 +163,29 @@ fn os_bytes(arg: std::ffi::OsString) -> Vec<u8> {
     arg.to_string_lossy().into_owned().into_bytes()
 }
 
+/// Handle `name` if it is an option that says where to connect; `value`
+/// takes the option's argument. Shared by the tools' own option parsers.
+fn target_option(
+    target: &mut Target,
+    name: &str,
+    value: &mut dyn FnMut() -> Result<String, String>,
+) -> Result<bool, String> {
+    match name {
+        "-h" | "--host" => target.host = value()?,
+        "-p" | "--port" => target.port = parse_port(&value()?)?,
+        "-u" | "--url" => {
+            let (host, port) = parse_url(&value()?)?;
+            target.host = host;
+            target.port = port;
+        }
+        "--connect-timeout" => target.timeout = parse_seconds(name, &value()?)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn parse_args(args: Vec<Vec<u8>>) -> Result<Parsed, String> {
-    let mut target = Target {
-        host: "127.0.0.1".to_string(),
-        port: 6379,
-        timeout: Duration::from_secs(5),
-    };
+    let mut target = Target::default();
     let mut mode = None;
     let mut repeat = 1;
     let mut interval = Duration::ZERO;
@@ -137,16 +195,41 @@ fn parse_args(args: Vec<Vec<u8>>) -> Result<Parsed, String> {
         let text = String::from_utf8_lossy(&arg).into_owned();
         // The first argument that is not an option starts the command; the
         // rest belong to it, even if they look like options.
+        if text == "--" {
+            command.extend(args.by_ref());
+            break;
+        }
         if !text.starts_with('-') || text == "-" {
+            if text == "bench" || text == "latency" {
+                if repeat != 1 || !interval.is_zero() {
+                    return Err(format!("--repeat and --interval do not apply to {text}"));
+                }
+                let json = mode == Some(Mode::Json);
+                let rest = args.collect();
+                return Ok(if text == "bench" {
+                    match bench::parse(rest, &mut target, json)? {
+                        Some(config) => Parsed::Bench(target, config),
+                        None => Parsed::Exit(ExitCode::SUCCESS),
+                    }
+                } else {
+                    match latency::parse(rest, &mut target, json)? {
+                        Some(config) => Parsed::Latency(target, config),
+                        None => Parsed::Exit(ExitCode::SUCCESS),
+                    }
+                });
+            }
             command.push(arg);
             command.extend(args.by_ref());
             break;
         }
-        let mut value = |name: &str| -> Result<String, String> {
+        let mut value = || -> Result<String, String> {
             args.next()
                 .map(|v| String::from_utf8_lossy(&v).into_owned())
-                .ok_or_else(|| format!("{name} needs a value"))
+                .ok_or_else(|| format!("{text} needs a value"))
         };
+        if target_option(&mut target, &text, &mut value)? {
+            continue;
+        }
         match text.as_str() {
             "--help" => {
                 print!("{USAGE}");
@@ -156,26 +239,18 @@ fn parse_args(args: Vec<Vec<u8>>) -> Result<Parsed, String> {
                 println!("cachyon-cli {}", env!("CARGO_PKG_VERSION"));
                 return Ok(Parsed::Exit(ExitCode::SUCCESS));
             }
-            "-h" | "--host" => target.host = value(&text)?,
-            "-p" | "--port" => target.port = parse_port(&value(&text)?)?,
-            "-u" | "--url" => {
-                let (host, port) = parse_url(&value(&text)?)?;
-                target.host = host;
-                target.port = port;
-            }
             "--raw" => mode = Some(Mode::Raw),
             "--no-raw" => mode = Some(Mode::Human),
             "--json" => mode = Some(Mode::Json),
             "-r" | "--repeat" => {
-                let v = value(&text)?;
+                let v = value()?;
                 repeat = v
                     .parse::<u64>()
                     .ok()
                     .filter(|&n| n > 0)
                     .ok_or_else(|| format!("--repeat needs a positive whole number, not {v:?}"))?;
             }
-            "-i" | "--interval" => interval = parse_seconds(&text, &value(&text)?)?,
-            "--connect-timeout" => target.timeout = parse_seconds(&text, &value(&text)?)?,
+            "-i" | "--interval" => interval = parse_seconds(&text, &value()?)?,
             _ => return Err(format!("unknown option {text}")),
         }
     }
