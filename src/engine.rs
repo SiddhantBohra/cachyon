@@ -14,6 +14,10 @@ pub(crate) const WRONG_TYPE: &str = "WRONGTYPE Operation against a key holding t
 pub(crate) const NOT_INTEGER: &str = "ERR value is not an integer or out of range";
 pub(crate) const SYNTAX: &str = "ERR syntax error";
 
+/// Longest command name the dispatcher can recognise. Longer names cannot
+/// name a command, so they are reported as unknown without being copied.
+const MAX_COMMAND_NAME: usize = 32;
+
 /// Executes commands against a [`Store`].
 pub struct Engine {
     store: Store,
@@ -45,8 +49,18 @@ impl Engine {
         let Some((name, rest)) = args.split_first() else {
             return Resp::error("ERR empty command");
         };
-        let upper = name.to_ascii_uppercase();
-        let reply = match upper.as_slice() {
+        // Command names are short: upper-case into a stack buffer instead of
+        // allocating one String per command just to dispatch it.
+        let mut buffer = [0u8; MAX_COMMAND_NAME];
+        let upper: &[u8] = match buffer.get_mut(..name.len()) {
+            Some(slot) => {
+                slot.copy_from_slice(name);
+                slot.make_ascii_uppercase();
+                slot
+            }
+            None => b"",
+        };
+        let reply = match upper {
             b"PING" => self.ping(rest),
             b"ECHO" => self.echo(rest),
             b"COMMAND" => Ok(Resp::Array(Vec::new())),
@@ -532,6 +546,19 @@ mod tests {
         assert_eq!(run(&e, "ECHO hi"), bulk("hi"));
         assert!(is_error(&run(&e, "ECHO"), "ERR wrong number of arguments for 'echo'"));
         assert!(is_error(&run(&e, "PING a b"), "ERR wrong number of arguments"));
+    }
+
+    #[test]
+    fn dispatch_does_not_allocate() {
+        let e = engine();
+        let args: Vec<Bytes> = ["get", "missing"]
+            .iter()
+            .map(|part| Bytes::from_static(part.as_bytes()))
+            .collect();
+        let allocations = crate::resp::alloc_probe::allocations_during(|| {
+            assert_eq!(e.execute_at(&args, 1_000_000), Resp::Null);
+        });
+        assert_eq!(allocations, 0, "{allocations} allocations");
     }
 
     #[test]

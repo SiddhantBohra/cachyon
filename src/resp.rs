@@ -745,7 +745,7 @@ fn put_line(out: &mut BytesMut, kind: u8, body: &[u8]) {
 /// Records the largest allocation made by the current thread, so tests can
 /// check that a declared length is not trusted for pre-allocation.
 #[cfg(test)]
-mod alloc_probe {
+pub(crate) mod alloc_probe {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
