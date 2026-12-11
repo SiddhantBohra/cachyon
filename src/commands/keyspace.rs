@@ -75,6 +75,7 @@ fn append(store: &Store, args: &[Bytes], now: u64) -> Reply {
                 };
                 buffer.extend_from_slice(suffix);
                 *current = buffer.freeze();
+                shard.mark_changed();
             }
             length
         }

@@ -253,6 +253,10 @@ fn commands_that_change_nothing_are_not_logged() {
     let dir = TempDir::new("noop");
     let (engine, journal) = open(dir.path(), 0);
     run(&engine, T, "SET k v");
+    run(&engine, T, "HSET h text abc");
+    run(&engine, T, "RPUSH l a");
+    run(&engine, T, "SADD s a");
+    run(&engine, T, "ZADD z +inf a");
     let records = || journal.dir().wal().stats().records;
     let before = records();
     for line in [
@@ -268,6 +272,30 @@ fn commands_that_change_nothing_are_not_logged() {
         "SPOP nothing",
         "SETNX k x",
         "SRANDMEMBER nothing",
+        // Failures after looking a value up for writing.
+        "HINCRBY h text 1",
+        "LSET l 5 x",
+        "LSET nothing 0 x",
+        "SADD k a",
+        "HSET k f v",
+        "LPUSH k a",
+        "ZADD k 1 a",
+        "APPEND l x",
+        "HDEL k f",
+        "SREM k a",
+        "ZREM k a",
+        "LPOP k",
+        "SPOP k",
+        "ZINCRBY z -inf a",
+        // Writes that change nothing.
+        "HDEL h nofield",
+        "SREM s nomember",
+        "ZREM z nomember",
+        "SADD s a",
+        "ZADD z XX 2 nomember",
+        "ZADD z NX 5 a",
+        "LTRIM l 0 -1",
+        "SPOP s 0",
     ] {
         run(&engine, T, line);
     }
@@ -275,6 +303,65 @@ fn commands_that_change_nothing_are_not_logged() {
     run(&engine, T, "DEL k missing");
     assert_eq!(records(), before + 1);
     journal.close().unwrap();
+}
+
+/// Random writes, reads and failures over a few keys of every type, with
+/// the clock moving, sweeps and snapshots: whatever happened, the reopened
+/// store must be identical. Catches any change that is not logged (or a
+/// logged command that does not replay to the same state).
+#[test]
+fn random_commands_replay_exactly() {
+    use rand::{Rng, SeedableRng};
+    let dir = TempDir::new("random");
+    let (engine, journal) = open(dir.path(), 0);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    // {s} {l} {h} {t} {z}: a key that usually holds a string, list, hash,
+    // set or sorted set; {k}: any key, for type errors.
+    let templates = [
+        "SET {s} {v}", "SET {s} {v} PX {t}", "SET {s} {v} NX EX 1", "SET {s} {v} XX KEEPTTL",
+        "SETEX {s} 1 {v}", "SETNX {s} {v}", "GETSET {s} {v}", "APPEND {s} {v}", "INCR {s}",
+        "INCRBY {s} {n}", "DEL {k} {k}", "EXPIRE {k} {n}", "PEXPIRE {k} {t} GT", "PERSIST {k}",
+        "RENAME {s} {s}", "MSET {s} {v} {s} {v}", "GET {s}", "EXISTS {k} {k}", "APPEND {k} {v}",
+        "LPUSH {l} {v} {v}", "RPUSH {l} {v}", "LPOP {l}", "RPOP {l} 2", "LSET {l} {n} {v}",
+        "LTRIM {l} {n} {n}", "LPUSH {k} {v}", "HSET {h} {f} {v}", "HDEL {h} {f}",
+        "HINCRBY {h} {f} {n}", "HSET {k} {f} {v}", "SADD {t} {v} {v}", "SREM {t} {v}",
+        "SPOP {t}", "SPOP {t} 2", "SADD {k} {v}", "ZADD {z} {n} {f}", "ZADD {z} XX GT CH {n} {f}",
+        "ZINCRBY {z} {n} {f}", "ZREM {z} {f}", "ZADD {k} {n} {v}", "MGET {k} {k}",
+        "EXPIRE {l} {n}", "EXPIRE {h} 1", "PEXPIRE {z} {t}",
+    ];
+    let mut now = T;
+    for step in 0..20_000 {
+        let template = templates[rng.gen_range(0..templates.len())];
+        let mut line = String::new();
+        let mut rest = template;
+        while let Some(at) = rest.find('{') {
+            line.push_str(&rest[..at]);
+            let end = rest[at..].find('}').unwrap() + at;
+            let part = match &rest[at + 1..end] {
+                kind @ ("s" | "l" | "h" | "t" | "z") => format!("{kind}{}", rng.gen_range(0..4)),
+                "k" => {
+                    let kind = ["s", "l", "h", "t", "z"][rng.gen_range(0..5)];
+                    format!("{kind}{}", rng.gen_range(0..4))
+                }
+                "f" => format!("f{}", rng.gen_range(0..4)),
+                "v" => format!("{}", rng.gen_range(0..1_000)),
+                "n" => format!("{}", rng.gen_range(-3..6)),
+                _ => format!("{}", rng.gen_range(1..400)),
+            };
+            line.push_str(&part);
+            rest = &rest[end + 1..];
+        }
+        line.push_str(rest);
+        run(&engine, now, &line);
+        now += rng.gen_range(0..20);
+        if step % 500 == 0 {
+            engine.store().sweep(now, 5);
+        }
+        if step % 5_000 == 4_999 {
+            journal.snapshot(engine.store()).unwrap();
+        }
+    }
+    reopen_matches(dir.path(), engine, journal);
 }
 
 #[test]
@@ -421,55 +508,59 @@ fn snapshot_pause_for_a_million_keys() {
 #[ignore]
 fn throughput_by_fsync_policy() {
     use std::time::{Duration, Instant};
-    const THREADS: usize = 16;
     const RUN_FOR: Duration = Duration::from_secs(1);
-    for policy in [None, Some(FsyncPolicy::EverySec), Some(FsyncPolicy::Always)] {
-        for batch in [1usize, 32] {
-            let dir = TempDir::new("throughput");
-            let mut engine = Engine::new(Store::with_default_shards());
-            let journal = policy.map(|policy| {
-                let (journal, _) = Journal::open(&engine, dir.path(), policy, 0).unwrap();
-                engine.set_journal(Arc::clone(&journal));
-                journal
-            });
-            let engine = Arc::new(engine);
-            let started = Instant::now();
-            let workers: Vec<_> = (0..THREADS)
-                .map(|t| {
-                    let engine = Arc::clone(&engine);
-                    std::thread::spawn(move || {
-                        let value = Bytes::from_static(b"some-value-of-moderate-size");
-                        let mut done = 0u64;
-                        while started.elapsed() < RUN_FOR {
-                            let mut last = None;
-                            for _ in 0..batch {
-                                let key = Bytes::from(format!("k{t}:{}", done % 10_000));
-                                let (_, ticket) = engine.execute_deferred(&[
-                                    Bytes::from_static(b"SET"),
-                                    key,
-                                    value.clone(),
-                                ]);
-                                last = last.max(ticket);
-                                done += 1;
+    let threads_list: Vec<usize> = std::env::var("PROBE_THREADS")
+        .map(|t| t.split(',').map(|n| n.parse().unwrap()).collect())
+        .unwrap_or_else(|_| vec![16]);
+    for threads in threads_list {
+        for policy in [None, Some(FsyncPolicy::EverySec), Some(FsyncPolicy::Always)] {
+            for batch in [1usize, 32] {
+                let dir = TempDir::new("throughput");
+                let mut engine = Engine::new(Store::with_default_shards());
+                let journal = policy.map(|policy| {
+                    let (journal, _) = Journal::open(&engine, dir.path(), policy, 0).unwrap();
+                    engine.set_journal(Arc::clone(&journal));
+                    journal
+                });
+                let engine = Arc::new(engine);
+                let started = Instant::now();
+                let workers: Vec<_> = (0..threads)
+                    .map(|t| {
+                        let engine = Arc::clone(&engine);
+                        std::thread::spawn(move || {
+                            let value = Bytes::from_static(b"some-value-of-moderate-size");
+                            let mut done = 0u64;
+                            while started.elapsed() < RUN_FOR {
+                                let mut last = None;
+                                for _ in 0..batch {
+                                    let key = Bytes::from(format!("k{t}:{}", done % 10_000));
+                                    let (_, ticket) = engine.execute_deferred(&[
+                                        Bytes::from_static(b"SET"),
+                                        key,
+                                        value.clone(),
+                                    ]);
+                                    last = last.max(ticket);
+                                    done += 1;
+                                }
+                                if let (Some(ticket), Some(journal)) = (last, engine.journal()) {
+                                    journal.wait_blocking(ticket);
+                                }
                             }
-                            if let (Some(ticket), Some(journal)) = (last, engine.journal()) {
-                                journal.wait_blocking(ticket);
-                            }
-                        }
-                        done
+                            done
+                        })
                     })
-                })
-                .collect();
-            let total: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
-            let rate = total as f64 / started.elapsed().as_secs_f64();
-            let fsyncs = journal.as_ref().map_or(0, |j| j.dir().wal().stats().fsyncs);
-            println!(
-                "{:<9} batch {batch:>2}: {:>8.0} writes/s, {fsyncs} fsyncs",
-                policy.map_or("off".to_string(), |p| format!("{p:?}")),
-                rate
-            );
-            if let Some(journal) = journal {
-                journal.close().unwrap();
+                    .collect();
+                let total: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
+                let rate = total as f64 / started.elapsed().as_secs_f64();
+                let fsyncs = journal.as_ref().map_or(0, |j| j.dir().wal().stats().fsyncs);
+                println!(
+                    "{threads:>2} threads {:<9} batch {batch:>2}: {:>9.0} writes/s, {fsyncs} fsyncs",
+                    policy.map_or("off".to_string(), |p| format!("{p:?}")),
+                    rate
+                );
+                if let Some(journal) = journal {
+                    journal.close().unwrap();
+                }
             }
         }
     }

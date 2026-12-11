@@ -288,9 +288,12 @@ impl Shard {
     /// stays). A string lent this way moves out of its entry into a boxed
     /// `Value`, which costs memory until the key is next set: change
     /// strings with [`Shard::set`] where that will do.
+    ///
+    /// Lending does not count as a change: a caller that changes the value
+    /// must say so with [`Shard::mark_changed`], or persistence will not log
+    /// it.
     pub fn get_mut(&mut self, key: &[u8], now: u64) -> Option<&mut Value> {
         let at = self.find_live(key, now)?;
-        self.changed = true;
         Some(self.boxed_value(at))
     }
 
@@ -357,13 +360,13 @@ impl Shard {
     /// The value under `key`, created with `make` if the key is missing. An
     /// existing value keeps its expiry; a new one has none. As with
     /// [`Shard::get_mut`], an existing string moves into a boxed `Value`.
+    /// Only creating the value counts as a change (see [`Shard::mark_changed`]).
     pub fn get_or_insert_with(
         &mut self,
         key: &[u8],
         now: u64,
         make: impl FnOnce() -> Value,
     ) -> &mut Value {
-        self.changed = true;
         let (hash, found) = self.locate(key);
         let at = match found {
             Some(at) if !self.table.block(at).expired(now) => at,
@@ -373,10 +376,19 @@ impl Shard {
                     self.remove_expired_at(at);
                 }
                 let block = Block::new(key, Payload::Boxed(Box::new(make())), None);
+                self.changed = true;
                 self.table.insert(hash, block)
             }
         };
         self.boxed_value(at)
+    }
+
+    /// Note that a value lent by [`Shard::get_mut`] or
+    /// [`Shard::get_or_insert_with`] was changed. Every other method that
+    /// changes a key notes it itself. Call it only for a real change: an
+    /// unchanged key is not logged, and a failed command must not be.
+    pub fn mark_changed(&mut self) {
+        self.changed = true;
     }
 
     /// Delete `key` if it holds a collection with no elements left. Call this

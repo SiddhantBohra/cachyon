@@ -27,14 +27,15 @@
 //!   `GETSET`, `SETNX`, `MSET`, `RENAME`, `PERSIST`, `DEL`, `FLUSHALL`, and
 //!   the hash, list, set and sorted-set writes.
 //! * **Commands that change nothing are not logged**: a failed `NX`, a `DEL`
-//!   of a missing key, an `EXPIRE` blocked by `GT`, ... "Changed" is judged by
-//!   the store, not the reply: any method that may change a key marks its
-//!   shard (see [`Shard::take_changed`]). That is conservative in one way: a
-//!   command that borrows a value for writing and then fails (`HINCRBY` on a
-//!   non-number, `LSET` out of range) is logged although it changed nothing.
-//!   Replaying it fails the same way and changes nothing again, so replay
-//!   tolerates error replies (as Redis's AOF loader does) and only counts
-//!   them.
+//!   of a missing key, an `EXPIRE` blocked by `GT`, an `HINCRBY` on a
+//!   non-number, an `LSET` out of range, a type error, an `SREM` of a missing
+//!   member, ... "Changed" is judged by the store, not the reply: the store's
+//!   own setters and removers mark their shard, and a command that changes a
+//!   value it borrowed with `get_mut`/`get_or_insert_with` marks it with
+//!   [`Shard::mark_changed`] only when it really did (see
+//!   [`Shard::take_changed`]). Since a failed command changes nothing, a
+//!   logged command cannot fail on replay, and replay refuses to start if
+//!   one does.
 //!
 //! # Expiry
 //!
@@ -218,35 +219,20 @@ impl Journal {
         snapshot_threshold: u64,
     ) -> io::Result<(Arc<Journal>, Recovery)> {
         let store = engine.store();
-        let mut failed_commands = 0u64;
         let (dir, recovery) = DataDir::open(dir, policy, |source, record| match source {
             Source::Snapshot => load_record(store, &record),
             Source::Wal => {
-                if let Resp::Error(message) = replay(engine, &record) {
-                    // A logged command may fail again (one that borrowed a
-                    // value for writing, then failed: see the module docs),
-                    // but no logged record is unknown or malformed.
-                    if message.starts_with(b"ERR unknown command")
-                        || message.starts_with(b"ERR wrong number of arguments")
-                        || message.starts_with(b"ERR bad PEXPIREAT record")
-                    {
-                        return Err(corrupt_record(&String::from_utf8_lossy(&message)));
+                // Only commands that changed something are logged, and a
+                // command that fails changes nothing: replayed against the
+                // same state, a logged command cannot fail.
+                match replay(engine, &record) {
+                    Resp::Error(message) => {
+                        Err(corrupt_record(&String::from_utf8_lossy(&message)))
                     }
-                    failed_commands += 1;
-                    tracing::debug!(
-                        "replayed command failed: {}",
-                        String::from_utf8_lossy(&message)
-                    );
+                    _ => Ok(()),
                 }
-                Ok(())
             }
         })?;
-        if failed_commands > 0 {
-            tracing::info!(
-                failed_commands,
-                "some logged commands failed again on replay (they changed nothing either time)"
-            );
-        }
         let journal = Journal {
             dir,
             policy,

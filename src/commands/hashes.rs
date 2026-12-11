@@ -73,6 +73,7 @@ fn hset(store: &Store, name: &str, args: &[Bytes], now: u64) -> Result<usize, Re
             }
         }
     }
+    shard.mark_changed();
     Ok(added)
 }
 
@@ -112,6 +113,9 @@ fn hdel(store: &Store, args: &[Bytes], now: u64) -> Reply {
         .iter()
         .filter(|field| hash.remove(field.as_ref()).is_some())
         .count();
+    if removed > 0 {
+        shard.mark_changed();
+    }
     shard.remove_if_empty(key);
     Ok(Resp::Integer(removed as i64))
 }
@@ -172,6 +176,7 @@ fn hincrby(store: &Store, args: &[Bytes], now: u64) -> Reply {
             hash.insert(owned(field), value);
         }
     }
+    shard.mark_changed();
     Ok(Resp::Integer(next))
 }
 
