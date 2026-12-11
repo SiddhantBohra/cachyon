@@ -171,7 +171,7 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
 }
 
 /// Have the journal log a random pop as what it did: `SREM` of the members
-/// taken (a pop of the whole set is logged as the `DEL` it amounts to).
+/// taken. (A pop of the whole set is not random, and is logged as itself.)
 fn log_popped(key: &Bytes, popped: &[Bytes]) {
     if !crate::journal::recording() || popped.is_empty() {
         return;

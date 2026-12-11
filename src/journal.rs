@@ -19,8 +19,8 @@
 //!   `GET` are dropped: the command is logged only if it changed something,
 //!   so the condition held.
 //! * **Randomness is logged as its outcome.** `SPOP` is logged as `SREM` of
-//!   the members it popped (or `DEL` when it took them all); `SRANDMEMBER`
-//!   writes nothing.
+//!   the members it popped (an `SPOP` whose count takes the whole set is
+//!   deterministic and logged as itself); `SRANDMEMBER` writes nothing.
 //! * **Everything else is logged unchanged**, because it is deterministic:
 //!   `INCR`/`INCRBY`/... are kept as themselves (the expiry they keep is
 //!   already an absolute time in the replayed state), as are `APPEND`,
@@ -772,4 +772,46 @@ fn load_record(store: &Store, record: &[Bytes]) -> io::Result<()> {
         _ => return Err(corrupt_record("unknown type, or a key repeated")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Vec<Bytes> {
+        line.split_whitespace().map(bytes).collect()
+    }
+
+    fn effect(line: &str, now: u64) -> String {
+        let record = effect_of(&args(line), now);
+        let parts: Vec<String> = record
+            .iter()
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect();
+        parts.join(" ")
+    }
+
+    #[test]
+    fn relative_expiries_become_absolute() {
+        assert_eq!(effect("SET k v EX 10", 1_000), "SET k v PXAT 11000");
+        assert_eq!(effect("set k v px 10 nx get", 1_000), "SET k v PXAT 1010");
+        assert_eq!(effect("SET k v EXAT 5", 1_000), "SET k v PXAT 5000");
+        assert_eq!(effect("SET k v PXAT 999", 1_000), "DEL k");
+        assert_eq!(effect("SET k v KEEPTTL XX", 1_000), "SET k v KEEPTTL");
+        assert_eq!(effect("SET k v IFEQ old", 1_000), "SET k v");
+        // An operand that looks like an option is still an operand.
+        assert_eq!(effect("SET k v IFEQ EX PX 5", 1_000), "SET k v PXAT 1005");
+        assert_eq!(effect("SETEX k 3 v", 1_000), "SET k v PXAT 4000");
+        assert_eq!(effect("EXPIRE k 2 GT", 1_000), "PEXPIREAT k 3000");
+        assert_eq!(effect("PEXPIRE k 2", 1_000), "PEXPIREAT k 1002");
+        assert_eq!(effect("EXPIRE k 0", 1_000), "DEL k");
+        assert_eq!(effect("PEXPIRE k -9223372036854775807", 1_000), "DEL k");
+    }
+
+    #[test]
+    fn deterministic_commands_are_logged_unchanged() {
+        for line in ["INCR n", "INCRBY n 5", "RPUSH l a b", "HSET h f v", "MSET a 1 b 2", "DEL a"] {
+            assert_eq!(effect(line, 1_000), line);
+        }
+    }
 }

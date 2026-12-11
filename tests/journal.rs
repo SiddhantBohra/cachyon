@@ -362,3 +362,65 @@ fn snapshot_pause_for_a_million_keys() {
     assert_eq!(recovered.store().len(), 1_000_000);
     journal.close().unwrap();
 }
+
+/// Rough write throughput with persistence off, `everysec` and `always`:
+/// threads that each wait for every write (as a client without pipelining
+/// does), and threads that wait once per batch of 32 (pipelining). Run with
+/// `cargo test --release --test journal -- --ignored --nocapture throughput`.
+#[test]
+#[ignore]
+fn throughput_by_fsync_policy() {
+    use std::time::{Duration, Instant};
+    const THREADS: usize = 16;
+    const RUN_FOR: Duration = Duration::from_secs(1);
+    for policy in [None, Some(FsyncPolicy::EverySec), Some(FsyncPolicy::Always)] {
+        for batch in [1usize, 32] {
+            let dir = TempDir::new("throughput");
+            let mut engine = Engine::new(Store::with_default_shards());
+            let journal = policy.map(|policy| {
+                let (journal, _) = Journal::open(&engine, dir.path(), policy, 0).unwrap();
+                engine.set_journal(Arc::clone(&journal));
+                journal
+            });
+            let engine = Arc::new(engine);
+            let started = Instant::now();
+            let workers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let engine = Arc::clone(&engine);
+                    std::thread::spawn(move || {
+                        let value = Bytes::from_static(b"some-value-of-moderate-size");
+                        let mut done = 0u64;
+                        while started.elapsed() < RUN_FOR {
+                            let mut last = None;
+                            for _ in 0..batch {
+                                let key = Bytes::from(format!("k{t}:{}", done % 10_000));
+                                let (_, ticket) = engine.execute_deferred(&[
+                                    Bytes::from_static(b"SET"),
+                                    key,
+                                    value.clone(),
+                                ]);
+                                last = last.max(ticket);
+                                done += 1;
+                            }
+                            if let (Some(ticket), Some(journal)) = (last, engine.journal()) {
+                                journal.wait_blocking(ticket);
+                            }
+                        }
+                        done
+                    })
+                })
+                .collect();
+            let total: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
+            let rate = total as f64 / started.elapsed().as_secs_f64();
+            let fsyncs = journal.as_ref().map_or(0, |j| j.dir().wal().stats().fsyncs);
+            println!(
+                "{:<9} batch {batch:>2}: {:>8.0} writes/s, {fsyncs} fsyncs",
+                policy.map_or("off".to_string(), |p| format!("{p:?}")),
+                rate
+            );
+            if let Some(journal) = journal {
+                journal.close().unwrap();
+            }
+        }
+    }
+}
