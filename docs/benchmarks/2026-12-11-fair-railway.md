@@ -171,6 +171,9 @@ Measurements per server: {'cachyon-t8': 27, 'redis-1t': 27, 'redis-io7': 27, 'va
    611k, and 319k against 574k in the memtier mix. So its lead comes from
    using several cores, not from doing less work per command. The memtier
    gap at one thread (Redis 1.8× Cachyon) is large and worth a look.
+   On the laptop ([2026-12-12](2026-12-12-local-macos.md)) the same
+   workload at one thread was Cachyon 1,646k against Redis 1,541k, so the
+   gap seen here is specific to this setup.
 5. **Thread scaling.** 1 → 2 threads gave 1.7–2.1×; 2 → 4 gave 1.3–1.6× and
    reached the network cap (1.1–1.2M); 8 threads measured the same as 4
    within noise. Scaling beyond 4 threads cannot be measured on this network.

@@ -39,7 +39,7 @@ SWEEP = os.environ.get("SWEEP", "cachyon-t1 cachyon-t2 cachyon-t4").split()
 ONLY = set(os.environ.get("ONLY", "").split())
 RB_P1 = int(os.environ.get("RB_P1", "2000000"))  # requests per unbatched run
 RB_P64 = int(os.environ.get("RB_P64", "40000000"))  # requests per batched run
-THREADS = CPUS  # load-generator threads: one per client vCPU
+THREADS = int(os.environ.get("CLIENT_THREADS", CPUS))  # load-generator threads
 CONNS_PER_THREAD = 50  # 400 connections on an 8 vCPU client
 
 

@@ -7,6 +7,7 @@ the scripts in [`bench/`](../../bench).
 | Date | Where | What | Report |
 |---|---|---|---|
 | 2026-12-11 | Railway: **one server VM** + one client VM, 8 vCPU each | **Main result.** Cachyon vs Redis, Valkey, Dragonfly; redis-benchmark and memtier; 9 workloads × 3 rounds; Cachyon thread sweep | [fair-railway](2026-12-11-fair-railway.md) ([raw log](2026-12-11-fair-railway.log)) |
+| 2026-12-12 | MacBook Pro (M3 Pro), native, loopback | Same workloads without the network cap; single-threaded per-core comparison | [local-macos](2026-12-12-local-macos.md) |
 | 2026-12-11 | Railway, 6 separate VMs, 4 vCPU each | Preliminary, superseded by the fair run | [p1-railway](2026-12-11-p1-railway.md) ([raw CSV](2026-12-11-p1-railway.csv)) |
 | 2026-12-11 | MacBook Pro (M3 Pro), one machine | Cachyon vs Redis, Valkey; persistence; `kill -9` crash test | [p1-macos](2026-12-11-p1-macos.md) |
 
@@ -33,6 +34,15 @@ Every server on the same 8 vCPU VM, one at a time; same client VM; median of
 - With one thread, Cachyon is slightly behind single-threaded Redis: its
   lead comes from using more cores.
 - All 48,000 checked replies were correct.
+
+### Laptop: per core and without the network cap
+
+- **Per core** (Cachyon 1 thread against Redis and Valkey with no I/O
+  threads, each using one full core): Cachyon is 27% ahead of Redis on
+  batched SETs and 32% on hot keys, level on GETs and unbatched mixed
+  traffic, and 10–14% behind with 1 KB values.
+- **4 threads each**: Cachyon does 5.5M SET / 5.7M GET per second in batches
+  of 64, 2–2.5× the next best; it is slowest on unbatched mixed traffic.
 
 ### Laptop: persistence and crashes
 
@@ -113,7 +123,7 @@ server-to-server comparisons.
 
 - A network faster than about 1.2 Gbit/s (or one large VM with client and
   server on separate cores) to find Cachyon's ceiling and rank large values.
-- Why Cachyon is about 10% slower unbatched, and why it trails Redis at one
-  thread in the memtier mix.
+- Why Cachyon is slower unbatched with several threads (level with one),
+  and slower with 1 KB and larger values.
 - Persistence on Railway, after the snapshot-trigger fix.
 - A second region or provider, and hosts with io_uring for Dragonfly.
