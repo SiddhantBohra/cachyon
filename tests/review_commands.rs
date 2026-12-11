@@ -1,9 +1,10 @@
 //! Review of the command implementations and the store.
 //!
-//! The `#[ignore]`d tests each demonstrate a defect and fail on the current
-//! code; run them with
+//! The tests under "defects" each failed on the code as reviewed. All but
+//! one are fixed and now run normally; the `#[ignore]`d one records a
+//! deliberate divergence from Redis, run it with
 //! `cargo test --release --test review_commands -- --ignored`.
-//! The others are checks that pass.
+//! The tests under "passing checks" passed from the start.
 
 use bytes::Bytes;
 use cachyon::engine::Engine;
@@ -53,12 +54,12 @@ fn fill_zset(engine: &Engine, key: &str, members: usize) {
 
 // ------------------------------------------------------------- defects
 
-/// `ZSet::rank` counts every element below the member
-/// (`self.ordered.range(..upto).count()`, src/value.rs:113), and `zrange`
-/// reaches its start with `iter().skip(start)` (src/commands/zsets.rs:262),
-/// so both are O(n) under the shard lock where Redis is O(log n).
-/// Measured on the release server with 1,000,000 members: ZRANK of the last
-/// member 5.4 ms and `ZRANGE z -1 -1` 5.3 ms, against 0.13 ms in Redis 8.
+/// In the reviewed code `ZSet::rank` counted every element below the member
+/// (`self.ordered.range(..upto).count()`), and `zrange` reached its start
+/// with `iter().skip(start)`, so both were O(n) under the shard lock where
+/// Redis is O(log n). Measured on the reviewed release server with 1,000,000
+/// members: ZRANK of the last member 5.4 ms and `ZRANGE z -1 -1` 5.3 ms,
+/// against 0.13 ms in Redis 8.
 #[test]
 fn zrank_and_zrange_cost_does_not_grow_with_the_rank() {
     let engine = Engine::new(Store::new(4));
@@ -78,11 +79,11 @@ fn zrank_and_zrange_cost_does_not_grow_with_the_rank() {
     );
 }
 
-/// `SPOP key count` and `SRANDMEMBER key count` clone a handle to every
-/// member to pick a few (`set.iter().cloned().choose_multiple`,
-/// src/commands/sets.rs:163 and :198), and the forms without a count walk the
-/// set (`iter().choose`, :150 and :190). Measured on the release server with
-/// 1,000,000 members: `SRANDMEMBER t 1` 23.6 ms and `SPOP t 1` 21.9 ms,
+/// In the reviewed code `SPOP key count` and `SRANDMEMBER key count` cloned
+/// a handle to every member to pick a few
+/// (`set.iter().cloned().choose_multiple`), and the forms without a count
+/// walked the set (`iter().choose`). Measured on the reviewed release server
+/// with 1,000,000 members: `SRANDMEMBER t 1` 23.6 ms and `SPOP t 1` 21.9 ms,
 /// against 0.4 ms and 0.2 ms in Redis 8.
 #[test]
 fn picking_one_member_does_not_cost_the_whole_set() {
@@ -103,11 +104,11 @@ fn picking_one_member_does_not_cost_the_whole_set() {
     );
 }
 
-/// APPEND builds a new buffer and copies the whole old value every time
-/// (src/commands/keyspace.rs:61-64), so appending one byte costs O(length)
-/// and building a string by repeated APPEND is quadratic; Redis grows the
-/// string in place. Measured on the release server: one byte appended to a
-/// 64 MB value takes 2.6 ms, against 0.12 ms in Redis 8.
+/// In the reviewed code APPEND built a new buffer and copied the whole old
+/// value every time, so appending one byte cost O(length) and building a
+/// string by repeated APPEND was quadratic; Redis grows the string in place.
+/// Measured on the reviewed release server: one byte appended to a 64 MB
+/// value took 2.6 ms, against 0.12 ms in Redis 8.
 #[test]
 fn append_does_not_copy_the_existing_value() {
     let engine = Engine::new(Store::new(4));
@@ -124,8 +125,8 @@ fn append_does_not_copy_the_existing_value() {
 /// Redis reads the SCAN cursor with `strtoull` once its strict integer
 /// parser has refused the text, so leading whitespace is accepted (and text
 /// after a NUL byte ignored). Checked against Redis 8.12.2:
-/// `SCAN " 0" COUNT 100` walks from the start; Cachyon answers
-/// `ERR invalid cursor` (`parse_cursor`, src/commands/keyspace.rs:266).
+/// `SCAN " 0" COUNT 100` walks from the start; the reviewed code answered
+/// `ERR invalid cursor`.
 #[test]
 fn scan_cursor_may_have_leading_whitespace() {
     let engine = Engine::new(Store::new(4));
@@ -138,9 +139,9 @@ fn scan_cursor_may_have_leading_whitespace() {
 
 /// In Redis a sorted set that has outgrown its compact encoding (more than
 /// 128 members by default) keeps the sign of a `-0` score: `ZSCORE` answers
-/// `-0`. Cachyon always stores `0` (`score + 0.0`,
-/// src/commands/zsets.rs:125), which matches Redis only for small sets.
-/// Checked against Redis 8.12.2 with a 2,000-member set.
+/// `-0`. Cachyon always stores `0` (`score + 0.0`), which matches Redis only
+/// for small sets. Checked against Redis 8.12.2 with a 2,000-member set.
+/// Kept as a deliberate divergence, hence ignored.
 #[test]
 #[ignore = "deliberate divergence: Cachyon always stores -0 as 0 and does not reproduce Redis's encoding-dependent sign of zero"]
 fn negative_zero_score_in_a_large_sorted_set() {
