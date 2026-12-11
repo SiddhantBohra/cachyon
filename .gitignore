@@ -3,3 +3,4 @@ target/
 *.snap
 .DS_Store
 .claude/worktrees/
+bench-out/

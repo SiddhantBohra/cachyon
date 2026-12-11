@@ -4,8 +4,7 @@ An in-memory data store and cache written in Rust that speaks the Redis wire
 protocol (RESP2), so `redis-cli` and existing Redis client libraries work
 with it unchanged.
 
-**Status: early development. Not ready for production use.** Persistence is
-written but not yet wired into the server.
+**Status: early development. Not ready for production use.**
 
 ## What works today
 
@@ -88,6 +87,24 @@ or `latency`, end the options with `--`: `cachyon-cli -- bench`.
 Run the generator on cores the server is not using (or on another machine),
 and compare servers with the same options: on a shared or busy machine the
 numbers say more about the machine than about the server.
+
+## Benchmarks
+
+On separate 4 vCPU / 4 GB cloud VMs (Railway, AMD EPYC 9655P), with
+64-command batches over 200 connections:
+
+| Server | SET/sec | GET/sec | SET p99 |
+|---|---:|---:|---:|
+| **Cachyon** | **1.05M** | **1.14M** | **25 ms** |
+| Dragonfly | 849k | 927k | 50 ms |
+| Valkey 9.2, 4 I/O threads | 630k | 647k | 37 ms |
+| Redis 8.12, 1 thread | 509k | 559k | 41 ms |
+| Redis 8.12, 4 I/O threads | 477k | 584k | 58 ms |
+
+Unbatched, all five are within about 15% of each other, limited by the
+network round trip. Machines, method, caveats and the laptop runs (including
+persistence and a `kill -9` crash test) are in
+[docs/benchmarks](docs/benchmarks/README.md).
 
 ## Test
 
