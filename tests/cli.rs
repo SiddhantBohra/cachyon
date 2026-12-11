@@ -466,3 +466,32 @@ fn latency_prints_min_avg_max() {
     assert_eq!(cli(closed, &["latency", "-n", "1"]).status.code(), Some(2));
     assert_eq!(cli(closed, &["bench", "-n", "1"]).status.code(), Some(2));
 }
+
+/// A pipeline of large values is more than the socket buffers hold both
+/// ways: the bench must read replies while it writes, or both sides wait.
+#[test]
+fn bench_large_pipelined_values_do_not_deadlock() {
+    let port = start_server(|_| {});
+    let out = cli(
+        port,
+        &["bench", "--preload", "-k", "4", "--ratio", "1:1", "-d", "300000", "-P", "32", "-c", "1", "-n", "128", "--json"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert_eq!(json_number(&report, "\"ALL\"", "requests"), 128.0);
+    assert_eq!(json_number(&report, "\"ALL\"", "errors"), 0.0);
+    assert_eq!(cli(port, &["GET", "key:3"]).stdout.len(), 300_000 + 1);
+}
+
+#[test]
+fn bench_runs_for_a_duration() {
+    let port = start_server(|_| {});
+    let started = Instant::now();
+    let out = cli(port, &["bench", "-t", "set", "--duration", "0.3", "-c", "4", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    let report = stdout(&out);
+    assert!(json_number(&report, "\"SET\"", "requests") > 0.0, "{report}");
+    let seconds = json_number(&report, "{\"test\"", "seconds");
+    assert!((0.3..5.0).contains(&seconds), "{report}");
+}

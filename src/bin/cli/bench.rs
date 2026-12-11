@@ -373,6 +373,8 @@ struct Conn {
     end: usize,
     wire: Vec<u8>,
     kinds: Vec<Kind>,
+    /// Replies to the batch in flight read so far.
+    received: usize,
     rng: u64,
     sent_at: Instant,
 }
@@ -390,7 +392,93 @@ impl Conn {
     fn below(&mut self, n: u64) -> u64 {
         ((self.next_random() as u128 * n as u128) >> 64) as u64
     }
+
+    fn all_received(&self) -> bool {
+        self.received == self.kinds.len()
+    }
+
+    /// Account for every complete reply buffered, timing each as of `stamp`.
+    fn take_replies(&mut self, stats: &mut Stats, stamp: Instant) -> io::Result<()> {
+        while !self.all_received() {
+            let Some((len, error)) = skip_reply(&self.input[self.start..self.end])? else {
+                break;
+            };
+            let kind = self.kinds[self.received] as usize;
+            let nanos = stamp.saturating_duration_since(self.sent_at).as_nanos();
+            stats.latency[kind].record(nanos as u64);
+            stats.errors[kind] += u64::from(error);
+            self.start += len;
+            self.received += 1;
+        }
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+        }
+        Ok(())
+    }
+
+    /// Read more bytes after the buffered ones, keeping a partial reply at
+    /// the front and growing the buffer if one fills it.
+    fn fill(&mut self) -> io::Result<()> {
+        if self.start > 0 {
+            self.input.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
+            self.start = 0;
+        }
+        if self.end == self.input.len() {
+            let len = self.input.len() * 2;
+            self.input.resize(len, 0);
+        }
+        let n = self.stream.read(&mut self.input[self.end..])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "server closed the connection",
+            ));
+        }
+        self.end += n;
+        Ok(())
+    }
+
+    /// Write a batch too large to trust to the socket buffers. A blocking
+    /// write could wait forever for a server that is itself waiting for us
+    /// to read its replies, so take in replies whenever the socket is full.
+    fn write_while_reading(&mut self, stats: &mut Stats) -> io::Result<()> {
+        self.stream.set_nonblocking(true)?;
+        let mut written = 0;
+        let result = loop {
+            if written == self.wire.len() {
+                break Ok(());
+            }
+            match self.stream.write(&self.wire[written..]) {
+                Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    written += n;
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e),
+            }
+            match self.fill() {
+                Ok(()) => {
+                    if let Err(e) = self.take_replies(stats, Instant::now()) {
+                        break Err(e);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        self.stream.set_nonblocking(false)?;
+        result
+    }
 }
+
+/// Batches up to this size are written with one blocking call: socket
+/// buffers hold them, so the server always reads them in full.
+const SMALL_BATCH: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
 enum Pick {
@@ -428,9 +516,10 @@ impl Phase<'_> {
         }
     }
 
-    fn send(&self, conn: &mut Conn, first: u64, count: u64) -> io::Result<()> {
+    fn send(&self, conn: &mut Conn, first: u64, count: u64, stats: &mut Stats) -> io::Result<()> {
         conn.wire.clear();
         conn.kinds.clear();
+        conn.received = 0;
         for i in 0..count {
             let kind = match self.pick {
                 Pick::Only(kind) => kind,
@@ -457,52 +546,21 @@ impl Phase<'_> {
             conn.kinds.push(kind);
         }
         conn.sent_at = Instant::now();
-        conn.stream.write_all(&conn.wire)
+        if conn.wire.len() <= SMALL_BATCH {
+            conn.stream.write_all(&conn.wire)
+        } else {
+            conn.write_while_reading(stats)
+        }
     }
 }
 
-/// Read the replies to the batch in flight on `conn`, timing each by the
-/// read that completed it.
+/// Read the rest of the replies to the batch in flight on `conn`, timing
+/// each by the read that completed it.
 fn receive(conn: &mut Conn, stats: &mut Stats) -> io::Result<()> {
-    let mut done = 0;
-    let mut stamp = Instant::now();
-    while done < conn.kinds.len() {
-        while done < conn.kinds.len() {
-            match skip_reply(&conn.input[conn.start..conn.end])? {
-                Some((len, error)) => {
-                    let kind = conn.kinds[done] as usize;
-                    let nanos = stamp.saturating_duration_since(conn.sent_at).as_nanos();
-                    stats.latency[kind].record(nanos as u64);
-                    stats.errors[kind] += u64::from(error);
-                    conn.start += len;
-                    done += 1;
-                }
-                None => break,
-            }
-        }
-        if done == conn.kinds.len() {
-            break;
-        }
-        // Need more bytes: keep the partial reply at the front and make room.
-        if conn.start > 0 {
-            conn.input.copy_within(conn.start..conn.end, 0);
-            conn.end -= conn.start;
-            conn.start = 0;
-        }
-        if conn.end == conn.input.len() {
-            let len = conn.input.len() * 2;
-            conn.input.resize(len, 0);
-        }
-        let n = conn.stream.read(&mut conn.input[conn.end..])?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "server closed the connection"));
-        }
-        conn.end += n;
-        stamp = Instant::now();
-    }
-    if conn.start == conn.end {
-        conn.start = 0;
-        conn.end = 0;
+    conn.take_replies(stats, Instant::now())?;
+    while !conn.all_received() {
+        conn.fill()?;
+        conn.take_replies(stats, Instant::now())?;
     }
     Ok(())
 }
@@ -542,7 +600,7 @@ fn worker(conns: &mut [Conn], phase: &Phase, start: Instant) -> io::Result<(Stat
     let mut busy = vec![false; conns.len()];
     for (conn, busy) in conns.iter_mut().zip(busy.iter_mut()) {
         if let Some((first, count)) = phase.claim(start, deadline) {
-            phase.send(conn, first, count)?;
+            phase.send(conn, first, count, &mut stats)?;
             *busy = true;
         }
     }
@@ -556,7 +614,7 @@ fn worker(conns: &mut [Conn], phase: &Phase, start: Instant) -> io::Result<(Stat
             receive(conn, &mut stats)?;
             *busy = false;
             if let Some((first, count)) = phase.claim(Instant::now(), deadline) {
-                phase.send(conn, first, count)?;
+                phase.send(conn, first, count, &mut stats)?;
                 *busy = true;
             }
         }
@@ -620,6 +678,7 @@ pub fn run(target: &Target, config: &Config) -> i32 {
                 end: 0,
                 wire: Vec::new(),
                 kinds: Vec::with_capacity(config.pipeline),
+                received: 0,
                 rng: 0x9e37_79b9_7f4a_7c15 ^ ((i as u64 + 1) * 0xbf58_476d_1ce4_e5b9),
                 sent_at: Instant::now(),
             }),
@@ -776,11 +835,12 @@ impl Report {
             title += &format!(" (SET:GET {}:{})", self.ratio.0, self.ratio.1);
         }
         let mut out = format!(
-            "== {title} ==\n{} requests in {:.2} s: {} clients on {} thread{}, pipeline {}, \
+            "== {title} ==\n{} requests in {:.2} s: {} client{} on {} thread{}, pipeline {}, \
              {}-byte values, {} keys\n",
             self.overall.requests,
             self.seconds,
             self.clients,
+            if self.clients == 1 { "" } else { "s" },
             self.threads,
             if self.threads == 1 { "" } else { "s" },
             self.pipeline,
