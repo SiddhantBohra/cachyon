@@ -12,6 +12,20 @@ pub mod lists;
 pub mod sets;
 pub mod zsets;
 
+/// A copy of `arg` in an allocation of exactly its size, for keeping in the
+/// store.
+///
+/// The server hands commands their arguments as slices of the connection's
+/// read buffer (see [`crate::resp::CommandParser::next`]), so storing an
+/// argument as it is would keep that whole buffer, often many kilobytes,
+/// alive for as long as the stored element lives. Every command that keeps
+/// an argument in a collection must keep this copy instead, and copy only
+/// when the element is really kept (not for a duplicate member, say).
+/// [`crate::store::Shard::set_string`] copies strings itself.
+pub(crate) fn owned(arg: &[u8]) -> Bytes {
+    Bytes::copy_from_slice(arg)
+}
+
 /// Run `name` (already upper-cased) in whichever module owns it; `None` if no
 /// module does.
 pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> Option<Reply> {

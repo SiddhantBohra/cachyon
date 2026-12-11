@@ -356,21 +356,29 @@ impl Shard {
     }
 
     /// Store `value` under `key`, replacing any old value and expiry.
+    ///
+    /// `value` is kept as it is, so every `Bytes` in it must own its
+    /// allocation: a slice of a connection's read buffer would keep the whole
+    /// buffer alive (see `commands::owned`). Use
+    /// [`Shard::set_string`] for a string taken from a command.
     pub fn set(&mut self, key: &[u8], value: Value, expires_at: Option<u64>) {
         match value {
-            Value::String(text) => self.set_string(key, &text, expires_at),
+            Value::String(text) if text.len() <= INLINE_MAX => {
+                self.store(key, Payload::Inline(&text), expires_at)
+            }
             other => self.store(key, Payload::Boxed(Box::new(other)), expires_at),
         }
     }
 
-    /// Store the string `value` under `key`, replacing any old value and
-    /// expiry. Same as [`Shard::set`] with a `Value::String`, without
-    /// building one.
-    pub fn set_string(&mut self, key: &[u8], value: &Bytes, expires_at: Option<u64>) {
+    /// Store a copy of the string `value` under `key`, replacing any old
+    /// value and expiry. Short strings are copied into the key's entry and
+    /// long ones into an allocation of their own, so `value` may be a slice
+    /// of a command buffer.
+    pub fn set_string(&mut self, key: &[u8], value: &[u8], expires_at: Option<u64>) {
         if value.len() <= INLINE_MAX {
             self.store(key, Payload::Inline(value), expires_at);
         } else {
-            let value = Value::String(value.clone());
+            let value = Value::String(Bytes::copy_from_slice(value));
             self.store(key, Payload::Boxed(Box::new(value)), expires_at);
         }
     }
