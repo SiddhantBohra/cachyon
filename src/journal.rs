@@ -82,6 +82,7 @@
 //! The snapshot holds the physical contents, expired-but-unswept keys
 //! included, each with its absolute expiry, and is loaded as-is.
 
+use crate::commands::owned;
 use crate::engine::Engine;
 use crate::persist::{DataDir, FsyncPolicy, Recovery, Snapshot, Source, Ticket};
 use crate::resp::Resp;
@@ -740,22 +741,22 @@ fn load_record(store: &Store, record: &[Bytes]) -> io::Result<()> {
             _ => return Err(corrupt_record("string")),
         },
         (b"LIST", None) => {
-            shard.set(key, Value::List(data.iter().cloned().collect()), expiry);
+            shard.set(key, Value::List(data.iter().map(|e| owned(e)).collect()), expiry);
         }
-        (b"LIST", Some(Value::List(list))) => list.extend(data.iter().cloned()),
+        (b"LIST", Some(Value::List(list))) => list.extend(data.iter().map(|e| owned(e))),
         (b"HASH", existing) => {
             if data.len() % 2 != 0 {
                 return Err(corrupt_record("hash"));
             }
-            let pairs = data.chunks(2).map(|pair| (pair[0].clone(), pair[1].clone()));
+            let pairs = data.chunks(2).map(|pair| (owned(&pair[0]), owned(&pair[1])));
             match existing {
                 None => shard.set(key, Value::Hash(pairs.collect::<HashMap<_, _>>()), expiry),
                 Some(Value::Hash(hash)) => hash.extend(pairs),
                 Some(_) => return Err(corrupt_record("hash after another type")),
             }
         }
-        (b"SET", None) => shard.set(key, Value::Set(data.iter().cloned().collect::<Set>()), expiry),
-        (b"SET", Some(Value::Set(set))) => set.extend(data.iter().cloned()),
+        (b"SET", None) => shard.set(key, Value::Set(data.iter().map(|e| owned(e)).collect::<Set>()), expiry),
+        (b"SET", Some(Value::Set(set))) => set.extend(data.iter().map(|e| owned(e))),
         (b"ZSET", existing) => {
             if data.len() % 2 != 0 {
                 return Err(corrupt_record("zset"));
@@ -771,7 +772,7 @@ fn load_record(store: &Store, record: &[Bytes]) -> io::Result<()> {
                     .ok()
                     .and_then(|bits| bits.parse::<u64>().ok())
                     .ok_or_else(|| corrupt_record("zset score"))?;
-                zset.insert(pair[0].clone(), f64::from_bits(bits));
+                zset.insert(owned(&pair[0]), f64::from_bits(bits));
             }
             if !fresh.is_empty() {
                 shard.set(key, Value::ZSet(fresh), expiry);
