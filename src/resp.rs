@@ -711,15 +711,15 @@ impl Resp {
         match self {
             Resp::Simple(s) => put_line(out, b'+', s),
             Resp::Error(s) => put_line(out, b'-', s),
-            Resp::Integer(n) => put_line(out, b':', n.to_string().as_bytes()),
+            Resp::Integer(n) => put_number(out, b':', *n < 0, n.unsigned_abs()),
             Resp::Bulk(b) => {
-                put_line(out, b'$', b.len().to_string().as_bytes());
+                put_number(out, b'$', false, b.len() as u64);
                 out.put_slice(b);
                 out.put_slice(b"\r\n");
             }
             Resp::Null => out.put_slice(b"$-1\r\n"),
             Resp::Array(items) => {
-                put_line(out, b'*', items.len().to_string().as_bytes());
+                put_number(out, b'*', false, items.len() as u64);
                 for item in items {
                     item.encode(out);
                 }
@@ -739,6 +739,27 @@ impl Resp {
 fn put_line(out: &mut BytesMut, kind: u8, body: &[u8]) {
     out.put_u8(kind);
     out.put_slice(body);
+    out.put_slice(b"\r\n");
+}
+
+/// A line holding a number, formatted on the stack: replies carry a length
+/// or an integer, and formatting one should not cost an allocation.
+fn put_number(out: &mut BytesMut, kind: u8, negative: bool, mut magnitude: u64) {
+    let mut digits = [0u8; 20]; // u64::MAX has 20 digits
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    out.put_u8(kind);
+    if negative {
+        out.put_u8(b'-');
+    }
+    out.put_slice(&digits[at..]);
     out.put_slice(b"\r\n");
 }
 
@@ -1159,6 +1180,18 @@ mod tests {
                 assert_eq!(got, Some(vec![b(b"SET"), b(b"k"), b(b"v")]));
             }
         }
+    }
+
+    #[test]
+    fn numbers_encode_as_decimal() {
+        for n in [0, 1, -1, 9, 10, -10, 1234567890, i64::MAX, i64::MIN] {
+            assert_eq!(Resp::Integer(n).to_bytes(), format!(":{n}\r\n").as_bytes());
+        }
+        let mut out = BytesMut::new();
+        put_number(&mut out, b'$', false, u64::MAX);
+        assert_eq!(&out[..], format!("${}\r\n", u64::MAX).as_bytes());
+        assert_eq!(Resp::Bulk(b(b"hello")).to_bytes(), &b"$5\r\nhello\r\n"[..]);
+        assert_eq!(Resp::Array(Vec::new()).to_bytes(), &b"*0\r\n"[..]);
     }
 
     #[test]
