@@ -6,26 +6,33 @@ the scripts in [`bench/`](../../bench).
 
 | Date | Where | What | Report |
 |---|---|---|---|
-| 2026-12-11 | Railway, 6 separate VMs | Cachyon vs Redis, Valkey, Dragonfly; in memory | [p1-railway](2026-12-11-p1-railway.md) ([raw CSV](2026-12-11-p1-railway.csv)) |
+| 2026-12-11 | Railway: **one server VM** + one client VM, 8 vCPU each | **Main result.** Cachyon vs Redis, Valkey, Dragonfly; redis-benchmark and memtier; 9 workloads × 3 rounds; Cachyon thread sweep | [fair-railway](2026-12-11-fair-railway.md) ([raw log](2026-12-11-fair-railway.log)) |
+| 2026-12-11 | Railway, 6 separate VMs, 4 vCPU each | Preliminary, superseded by the fair run | [p1-railway](2026-12-11-p1-railway.md) ([raw CSV](2026-12-11-p1-railway.csv)) |
 | 2026-12-11 | MacBook Pro (M3 Pro), one machine | Cachyon vs Redis, Valkey; persistence; `kill -9` crash test | [p1-macos](2026-12-11-p1-macos.md) |
 
 ## Headline results
 
-### Railway: separate machines (best evidence so far)
+### Railway, fair run (main result)
 
-64-command batches, 200 connections, 64-byte values, median of 3 runs:
+Every server on the same 8 vCPU VM, one at a time; same client VM; median of
+3 rounds in alternating order. Thousands of operations per second:
 
-| Server | SET/sec | GET/sec | SET p50 | SET p99 |
-|---|---:|---:|---:|---:|
-| **Cachyon** | **1.05M** | **1.14M** | **11.2 ms** | **25.0 ms** |
-| Dragonfly | 849k | 927k | 12.6 ms | 50.0 ms |
-| Valkey 9.2.2, 4 I/O threads | 630k | 647k | 19.0 ms | 36.7 ms |
-| Redis 8.12.2, 1 thread | 509k | 559k | 23.7 ms | 41.1 ms |
-| Redis 8.12.2, 4 I/O threads | 477k | 584k | 23.2 ms | 58.1 ms |
+| Workload | Cachyon 8 thr | Redis 1 thr | Redis 7 I/O thr | Valkey 7 I/O thr | Dragonfly 8 thr (epoll) |
+|---|---:|---:|---:|---:|---:|
+| SET, batches of 64 (redis-benchmark) | **1,086** | 513 | 452 | 429 | 1,030 |
+| GET, batches of 64 (redis-benchmark) | **1,132** | 611 | 631 | 580 | 950 |
+| 1:10 SET:GET, batches of 16 (memtier) | **1,026** | 574 | 773 | 484 | 620 |
+| Same, hot keys (memtier) | **1,062** | 604 | 771 | 452 | 598 |
+| SET, unbatched (redis-benchmark) | 69 | 61 | **73** | **73** | 61 |
+| GET, unbatched (redis-benchmark) | 66 | 65 | **75** | 73 | 59 |
+| 1 KB / 16 KB values (memtier) | tie, network-bound | | | | |
 
-Cachyon used at most 2.6 of its 4 vCPUs, so 1.05M is a floor rather than
-its ceiling. Unbatched, all five land at 53–62k ops/sec, limited by the
-1.5–2 ms network round trip.
+- Batched, Cachyon is fastest with the lowest p99, and it is held back by
+  Railway's network (about 1.1–1.3 Gbit/s), not its CPU.
+- Unbatched, Cachyon is about 10% behind Redis and Valkey with I/O threads.
+- With one thread, Cachyon is slightly behind single-threaded Redis: its
+  lead comes from using more cores.
+- All 48,000 checked replies were correct.
 
 ### Laptop: persistence and crashes
 
@@ -39,7 +46,23 @@ its ceiling. Unbatched, all five land at 53–62k ops/sec, limited by the
 
 ## Machines
 
-### Railway run (2026-12-11)
+### Railway fair run (2026-12-11, main result)
+
+| | Server VM | Client VM |
+|---|---|---|
+| Provider, region | Railway (Hobby plan), `asia-southeast1` (Singapore), zone `eqsg3a` | same |
+| Virtualization | Cloud Hypervisor VM | same |
+| CPU | AMD EPYC 9655P (Zen 5), 8 vCPU = 8 cores, 1 thread each, 2.6 GHz, AVX-512 | same |
+| Memory | 8 GB limit; guest reports 3.9 GB at boot | 8 GB limit |
+| OS | Linux 6.18.60 (Railway kernel), x86_64 | same |
+| Software | `bench/railway/fair/server`: Cachyon (rust 1.96), Redis 8.12.2, Valkey 9.2.2, Dragonfly (2026-12-08 image), Debian 13; one server runs at a time | `bench/railway/fair/client`: redis-benchmark 8.12.2, memtier_benchmark 2.6.2, 8 threads, 400 connections |
+| Network | Private network; round trip typically about 1 ms; throughput cap about 1.1–1.3 Gbit/s | |
+
+Server settings: Cachyon 8 worker threads (sweep: 1, 2, 4); Redis 1 thread;
+Redis and Valkey 7 I/O threads; Dragonfly 8 threads on epoll (no io_uring on
+Railway). Persistence off everywhere.
+
+### Railway per-VM run (2026-12-11, preliminary)
 
 | | Every service (5 servers + 1 client) |
 |---|---|
@@ -79,13 +102,18 @@ server-to-server comparisons.
 
 - Laptop: `bench/compare.sh NAME PORT -- <server command>` per server, and
   `bench/crash_test.sh everysec 5` for the crash test.
-- Railway: deploy the services in the table above (each 4 vCPU / 4 GB), then
-  the client with `CLIENTS=200 PIPES="1 64" N1=1000000 NP=30000000 RUNS=3`;
-  results are printed to its log as `RESULT,...` lines, ending with
-  `BENCH DONE`.
+- Railway fair run: see "Reproducing" in [the report](2026-12-11-fair-railway.md);
+  `bench/railway/fair/summarize.py` regenerates its tables from the raw log.
+- Railway per-VM run: deploy the services in the table above (each 4 vCPU /
+  4 GB), then the client with `CLIENTS=200 PIPES="1 64" N1=1000000
+  NP=30000000 RUNS=3`; results are printed to its log as `RESULT,...` lines,
+  ending with `BENCH DONE`.
 
 ## Still to do
 
-- A bigger client (or several) to find Cachyon's actual ceiling on Railway.
+- A network faster than about 1.2 Gbit/s (or one large VM with client and
+  server on separate cores) to find Cachyon's ceiling and rank large values.
+- Why Cachyon is about 10% slower unbatched, and why it trails Redis at one
+  thread in the memtier mix.
 - Persistence on Railway, after the snapshot-trigger fix.
 - A second region or provider, and hosts with io_uring for Dragonfly.
