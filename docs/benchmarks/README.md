@@ -123,7 +123,10 @@ server-to-server comparisons.
 
 - A network faster than about 1.2 Gbit/s (or one large VM with client and
   server on separate cores) to find Cachyon's ceiling and rank large values.
-- Why Cachyon is slower unbatched with several threads (level with one),
-  and slower with 1 KB and larger values.
+- Unbatched on Railway, Cachyon is 5–10% behind servers that keep their
+  threads busy; test whether the cost of waking idle virtual CPUs is the
+  cause (the laptop slowdown with 4 threads is explained in the
+  [laptop report](2026-12-12-local-macos.md)).
+- Why Cachyon is slower with 1 KB and larger values.
 - Persistence on Railway, after the snapshot-trigger fix.
 - A second region or provider, and hosts with io_uring for Dragonfly.
