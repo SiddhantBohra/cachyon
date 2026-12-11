@@ -208,6 +208,15 @@ impl<T: Ord + Copy> Packed<T> {
     /// while the two hold at most [`HALF`] values, drop it if it is empty,
     /// and give back spare room.
     fn settle(&mut self, mut key: T) {
+        // A chunk holding at least half a chunk's values makes more than
+        // half with any (non-empty) neighbour: nothing to merge.
+        let chunk = self.chunks.get_mut(&key).expect("the chunk exists");
+        if chunk.len() >= HALF.max(1) {
+            if chunk.capacity() > chunk.len() + 2 * STEP {
+                chunk.shrink_to(chunk.len() + STEP);
+            }
+            return;
+        }
         loop {
             let len = self.chunks[&key].len();
             let before = self.chunks.range(..key).next_back();
