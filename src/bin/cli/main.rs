@@ -135,7 +135,11 @@ fn main() -> ExitCode {
         }
         Ok(Parsed::Exit(code)) => return code,
         Err(message) => {
-            eprintln!("cachyon-cli: {message}\nTry 'cachyon-cli --help'.");
+            let help = match message.split_once(':') {
+                Some((tool @ ("bench" | "latency"), _)) => format!("cachyon-cli {tool} --help"),
+                _ => "cachyon-cli --help".to_string(),
+            };
+            eprintln!("cachyon-cli: {message}\nTry '{help}'.");
             return ExitCode::from(2);
         }
     };
@@ -206,13 +210,14 @@ fn parse_args(args: Vec<Vec<u8>>) -> Result<Parsed, String> {
                 }
                 let json = mode == Some(Mode::Json);
                 let rest = args.collect();
+                let tool = |e: String| format!("{text}: {e}");
                 return Ok(if text == "bench" {
-                    match bench::parse(rest, &mut target, json)? {
+                    match bench::parse(rest, &mut target, json).map_err(tool)? {
                         Some(config) => Parsed::Bench(target, config),
                         None => Parsed::Exit(ExitCode::SUCCESS),
                     }
                 } else {
-                    match latency::parse(rest, &mut target, json)? {
+                    match latency::parse(rest, &mut target, json).map_err(tool)? {
                         Some(config) => Parsed::Latency(target, config),
                         None => Parsed::Exit(ExitCode::SUCCESS),
                     }
@@ -464,7 +469,7 @@ mod tests {
     fn run(list: &[&str]) -> Options {
         match parse_args(args(list)).unwrap() {
             Parsed::Run(options) => options,
-            Parsed::Exit(_) => panic!("exited"),
+            _ => panic!("not a command"),
         }
     }
 
@@ -474,6 +479,32 @@ mod tests {
         assert_eq!(o.target.port, 7000);
         assert_eq!(o.mode, Some(Mode::Json));
         assert_eq!(o.command, args(&["SET", "k", "--raw"]));
+    }
+
+    #[test]
+    fn tools_are_exact_lower_case_words_and_double_dash_escapes_them() {
+        match parse_args(args(&["-p", "7000", "--json", "bench", "-n", "10"])).unwrap() {
+            Parsed::Bench(target, config) => {
+                assert_eq!(target.port, 7000);
+                assert!(config.json);
+                assert_eq!(config.limit, bench::Limit::Requests(10));
+            }
+            _ => panic!("not bench"),
+        }
+        match parse_args(args(&["latency", "-p", "7001", "-n", "3"])).unwrap() {
+            Parsed::Latency(target, config) => {
+                assert_eq!(target.port, 7001);
+                assert_eq!(config.samples, Some(3));
+            }
+            _ => panic!("not latency"),
+        }
+        assert_eq!(run(&["--", "bench"]).command, args(&["bench"]));
+        assert_eq!(run(&["--", "--raw"]).command, args(&["--raw"]));
+        assert_eq!(run(&["BENCH", "x"]).command, args(&["BENCH", "x"]));
+        assert_eq!(run(&["LATENCY", "DOCTOR"]).command, args(&["LATENCY", "DOCTOR"]));
+        assert_eq!(run(&["SET", "bench", "1"]).command, args(&["SET", "bench", "1"]));
+        assert!(run(&["--"]).command.is_empty());
+        assert!(parse_args(args(&["-r", "2", "bench"])).is_err());
     }
 
     #[test]

@@ -46,7 +46,9 @@ Workload:
 
 Load:
   -c, --clients C       connections (default: 50)
-  -T, --threads T       OS threads sharing the connections (default: 1)
+  -T, --threads T       OS threads sharing the connections (default: 4,
+                        or C if fewer); each reads its connections in
+                        turn, so more threads time replies more tightly
   -P, --pipeline P      requests in flight per connection (default: 1)
   -n, --requests N      requests per test, over all connections
                         (default: 100000)
@@ -137,6 +139,11 @@ fn whole<T: std::str::FromStr + PartialOrd + Default>(name: &str, text: &str) ->
         .ok_or_else(|| format!("{name} needs a positive whole number, not {text:?}"))
 }
 
+/// Threads when `--threads` is not given: without pipelining, each request
+/// costs a write and a read system call, so one thread cannot keep a fast
+/// server busy.
+const DEFAULT_THREADS: usize = 4;
+
 /// Parse the arguments after `bench`. `Ok(None)` means help was printed.
 pub fn parse(args: Vec<Vec<u8>>, target: &mut Target, json: bool) -> Result<Option<Config>, String> {
     let mut config = Config {
@@ -146,7 +153,7 @@ pub fn parse(args: Vec<Vec<u8>>, target: &mut Target, json: bool) -> Result<Opti
         data_size: 3,
         pipeline: 1,
         clients: 50,
-        threads: 1,
+        threads: 0,
         limit: Limit::Requests(100_000),
         ttl: None,
         preload: false,
@@ -196,7 +203,7 @@ pub fn parse(args: Vec<Vec<u8>>, target: &mut Target, json: bool) -> Result<Opti
                 duration = Some(d);
             }
             "--json" => config.json = true,
-            _ => return Err(format!("bench: unknown option {text}")),
+            _ => return Err(format!("unknown option {text}")),
         }
     }
     config.limit = match (requests, duration) {
@@ -205,7 +212,9 @@ pub fn parse(args: Vec<Vec<u8>>, target: &mut Target, json: bool) -> Result<Opti
         (None, Some(d)) => Limit::Duration(d),
         (None, None) => config.limit,
     };
-    if config.threads > config.clients {
+    if config.threads == 0 {
+        config.threads = config.clients.min(DEFAULT_THREADS);
+    } else if config.threads > config.clients {
         return Err(format!(
             "--threads ({}) cannot exceed --clients ({})",
             config.threads, config.clients
@@ -827,7 +836,7 @@ fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

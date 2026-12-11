@@ -77,11 +77,11 @@ pub fn parse(args: Vec<Vec<u8>>, target: &mut Target, json: bool) -> Result<Opti
                 config.history = Some(d);
             }
             "--json" => config.json = true,
-            _ => return Err(format!("latency: unknown option {text}")),
+            _ => return Err(format!("unknown option {text}")),
         }
     }
     if config.json && config.samples.is_none() {
-        return Err("latency: --json needs --samples, so that there is an end".into());
+        return Err("--json needs --samples, so that there is an end".into());
     }
     Ok(Some(config))
 }
