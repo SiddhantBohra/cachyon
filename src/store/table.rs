@@ -133,6 +133,10 @@ pub struct BlockAddr(NonNull<u8>);
 unsafe impl Send for BlockAddr {}
 
 impl BlockAddr {
+    /// An address no greater than any block's, for searching an ordered
+    /// index from the start of a range.
+    pub const LOWEST: BlockAddr = BlockAddr(NonNull::dangling());
+
     /// The key of the block at this address.
     ///
     /// # Safety
