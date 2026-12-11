@@ -566,7 +566,11 @@ impl Deref for PaddedShard {
 ///
 /// Only locks taken through [`Store::lock`], [`Store::lock_many`],
 /// [`Store::lock_all`], [`Store::lock_shard`] and [`Store::sweep`] call them;
-/// the read-only walks (`len`, `keys`, `scan`, ...) do not.
+/// the read-only walks (`len`, `keys`, `key_counts`, `scan`) do not.
+///
+/// Invariant the journal relies on: every removal of a key *because it has
+/// expired* (lazy expiry in any method, and the sweep) goes through
+/// `Shard::note_expired`, and every other change sets `Shard::changed`.
 pub trait Hooks: Send + Sync {
     /// Shard `index` has just been locked; nothing has used it yet.
     fn locked(&self, index: usize, shard: &mut Shard);
@@ -668,6 +672,16 @@ impl Store {
         self.lock_indexes((0..self.shards.len()).collect())
     }
 
+    /// Lock every shard to read them, without the [`Hooks::locked`]
+    /// callback (a read needs nothing done to a shard first). The caller
+    /// must not change anything.
+    fn lock_all_to_read(&self) -> Locked<'_> {
+        Locked {
+            store: self,
+            guards: (0..self.shards.len()).map(|i| (i, self.shards[i].lock())).collect(),
+        }
+    }
+
     /// `indexes` must be ascending and free of duplicates.
     fn lock_indexes(&self, indexes: Vec<usize>) -> Locked<'_> {
         let hooks = self.hooks();
@@ -759,7 +773,7 @@ impl Store {
     /// snapshot (all shards are locked for the duration). The order is
     /// unspecified. `keep` must not touch the store.
     pub fn keys(&self, now: u64, mut keep: impl FnMut(&[u8], ValueRef<'_>) -> bool) -> Vec<Bytes> {
-        let mut all = self.lock_all();
+        let mut all = self.lock_all_to_read();
         let mut keys = Vec::new();
         for shard in all.shards_mut() {
             for (key, value) in shard.iter_live(now) {
@@ -774,7 +788,7 @@ impl Store {
     /// `(live keys, live keys with an expiry)` as one point-in-time snapshot.
     /// Unlike [`Store::len`], expired keys awaiting reclamation do not count.
     pub fn key_counts(&self, now: u64) -> (usize, usize) {
-        let mut all = self.lock_all();
+        let mut all = self.lock_all_to_read();
         all.shards_mut().fold((0, 0), |(keys, expiring), shard| {
             (
                 keys + shard.live_len(now),

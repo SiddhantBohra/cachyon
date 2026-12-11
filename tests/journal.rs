@@ -195,6 +195,42 @@ fn replay_never_expires_keys_itself() {
     assert_eq!(run(&recovered, much_later, "GET swept"), Resp::bulk("w"));
 }
 
+/// Every way a command can meet, and remove, an expired key: each must log
+/// the removal, or a later write would replay against a key the original
+/// did not have.
+#[test]
+fn every_expired_key_removal_is_logged() {
+    let dir = TempDir::new("removals");
+    let (engine, journal) = open(dir.path(), 0);
+    let keys = ["del", "ren", "h", "s", "z", "m1", "m2", "m3", "m4", "g"];
+    for key in keys {
+        run(&engine, T, &format!("SET {key} old PX 10"));
+    }
+    let later = T + 100;
+    run(&engine, later, "DEL del");
+    run(&engine, later, "SETNX del new");
+    run(&engine, later, "RENAME ren elsewhere");
+    run(&engine, later, "SETNX ren new");
+    run(&engine, later, "HSET h f v");
+    run(&engine, later, "SADD s a");
+    run(&engine, later, "ZADD z 1 a");
+    // Several shards locked together.
+    run(&engine, later, "MGET m1 m2 m3 m4");
+    for key in ["m1", "m2", "m3", "m4"] {
+        run(&engine, later, &format!("SETNX {key} new"));
+    }
+    run(&engine, later, "GET g");
+    run(&engine, later, "SET g new NX");
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    let much_later = T + 10_000_000;
+    for key in ["del", "ren", "m1", "m4", "g"] {
+        assert_eq!(run(&recovered, much_later, &format!("GET {key}")), Resp::bulk("new"), "{key}");
+    }
+    assert_eq!(run(&recovered, much_later, "TYPE h"), Resp::simple("hash"));
+    assert_eq!(run(&recovered, much_later, "TYPE s"), Resp::simple("set"));
+    assert_eq!(run(&recovered, much_later, "TYPE z"), Resp::simple("zset"));
+}
+
 #[test]
 fn spop_is_logged_as_what_it_popped() {
     let dir = TempDir::new("spop");
@@ -283,18 +319,32 @@ fn snapshot_while_writing() {
     let engine = Arc::new(engine);
     for i in 0..20_000 {
         run(&engine, T, &format!("SET k{i} {i}"));
+        // Keys that expire while the snapshots run.
+        run(&engine, T, &format!("SET e{i} {i} PX {}", 1 + i % 50));
     }
-    let writers: Vec<_> = (0..4)
+    // The sweeper removes (and logs) expired keys during the snapshots.
+    let sweeper = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            for step in 0..60 {
+                engine.store().sweep(T + step, 100);
+            }
+        })
+    };
+    let mut writers: Vec<_> = (0..4)
         .map(|w| {
             let engine = Arc::clone(&engine);
             std::thread::spawn(move || {
                 for i in 0..5_000 {
                     run(&engine, T, &format!("INCR k{}", (i * 7 + w) % 20_000));
                     run(&engine, T, &format!("RPUSH list{w} {i}"));
+                    // Meets expired keys, and creates over them.
+                    run(&engine, T + 25, &format!("SETNX e{} new", (i * 13 + w) % 20_000));
                 }
             })
         })
         .collect();
+    writers.push(sweeper);
     for _ in 0..3 {
         journal.snapshot(engine.store()).unwrap();
     }

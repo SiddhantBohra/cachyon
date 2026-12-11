@@ -478,6 +478,7 @@ fn persistence_flags_are_checked() {
     for (args, message) in [
         (&["--appendfsync", "sometimes"][..], "--appendfsync must be always or everysec"),
         (&["--snapshot-threshold", "lots"], "invalid --snapshot-threshold"),
+        (&["--appendfsync", "always"], "--appendfsync needs --dir"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_cachyon"))
             .args(args)

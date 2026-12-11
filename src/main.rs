@@ -28,9 +28,8 @@ Persistence (off unless --dir is given):
   --appendfsync always|everysec
                     always: reply to a write only once it is fsynced (writes
                     arriving together share one fsync); everysec (default):
-                    fsync about once a second, so a power failure can lose
-                    about a second of writes (a crash of the process alone
-                    loses none)
+                    fsync about once a second, so a crash or power failure
+                    can lose up to about a second of writes
   --snapshot-threshold SIZE
                     compact the log into a snapshot once it reaches SIZE
                     bytes (suffixes k, m, g; default 64m; 0 never compacts)
@@ -76,6 +75,7 @@ fn parse_args() -> Result<Config> {
         fsync: FsyncPolicy::EverySec,
         snapshot_threshold: DEFAULT_SNAPSHOT_THRESHOLD,
     };
+    let mut needs_dir = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let mut value = || args.next().with_context(|| format!("{flag} needs a value"));
@@ -98,6 +98,7 @@ fn parse_args() -> Result<Config> {
             }
             "--dir" => config.dir = Some(PathBuf::from(value()?)),
             "--appendfsync" => {
+                needs_dir = Some("--appendfsync");
                 config.fsync = match value()?.to_ascii_lowercase().as_str() {
                     "always" => FsyncPolicy::Always,
                     "everysec" => FsyncPolicy::EverySec,
@@ -105,6 +106,7 @@ fn parse_args() -> Result<Config> {
                 }
             }
             "--snapshot-threshold" => {
+                needs_dir = Some("--snapshot-threshold");
                 let text = value()?;
                 config.snapshot_threshold = parse_size(&text)
                     .with_context(|| format!("invalid --snapshot-threshold '{text}'"))?;
@@ -115,6 +117,9 @@ fn parse_args() -> Result<Config> {
             }
             other => bail!("unknown argument '{other}'\n{USAGE}"),
         }
+    }
+    if let (Some(flag), None) = (needs_dir, &config.dir) {
+        bail!("{flag} needs --dir");
     }
     Ok(config)
 }

@@ -222,6 +222,15 @@ impl Journal {
             Source::Snapshot => load_record(store, &record),
             Source::Wal => {
                 if let Resp::Error(message) = replay(engine, &record) {
+                    // A logged command may fail again (one that borrowed a
+                    // value for writing, then failed: see the module docs),
+                    // but no logged record is unknown or malformed.
+                    if message.starts_with(b"ERR unknown command")
+                        || message.starts_with(b"ERR wrong number of arguments")
+                        || message.starts_with(b"ERR bad PEXPIREAT record")
+                    {
+                        return Err(corrupt_record(&String::from_utf8_lossy(&message)));
+                    }
                     failed_commands += 1;
                     tracing::debug!(
                         "replayed command failed: {}",
@@ -638,11 +647,10 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
         if name.as_ref() == b"PEXPIREAT" {
             let at = std::str::from_utf8(at).ok().and_then(|at| at.parse::<u64>().ok());
             return match at {
-                Some(at) => {
-                    engine.store().lock(key).set_expiry(key, Some(at), REPLAY_NOW);
+                Some(at) if engine.store().lock(key).set_expiry(key, Some(at), REPLAY_NOW) => {
                     Resp::ok()
                 }
-                None => Resp::error("ERR bad PEXPIREAT record"),
+                _ => Resp::error("ERR bad PEXPIREAT record (bad time or missing key)"),
             };
         }
     }
