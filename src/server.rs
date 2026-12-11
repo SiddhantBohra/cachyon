@@ -18,6 +18,11 @@ use tokio::task::JoinSet;
 /// cannot grow the reply buffer without bound.
 const FLUSH_AT: usize = 64 * 1024;
 
+/// Starting size of a connection's read buffer.
+const READ_BUFFER: usize = 16 * 1024;
+/// A read is only made with at least this much free room in the buffer.
+const MIN_READ: usize = 4 * 1024;
+
 /// Expired keys reclaimed from each shard per sweep.
 const SWEEP_LIMIT: usize = 1_000;
 const SWEEP_EVERY: Duration = Duration::from_millis(100);
@@ -195,6 +200,19 @@ async fn close(mut socket: TcpStream, how: Close) {
     }
 }
 
+/// Make sure `input` has room for a read of at least [`MIN_READ`] bytes.
+///
+/// Finished commands are split off the front of `input` and share its
+/// buffer, so its free room shrinks with every command. Once they are all
+/// dropped (no command stores an argument without copying it) `input` owns
+/// the buffer again, and reserving moves the unfinished command to the front
+/// of the same buffer instead of allocating a new one.
+fn make_room(input: &mut BytesMut) {
+    if input.capacity() - input.len() < MIN_READ {
+        input.reserve(MIN_READ);
+    }
+}
+
 /// Reclaim expired keys in the background, forever.
 ///
 /// One sweep may run for up to the store's time budget (25 ms), so it runs on
@@ -224,11 +242,11 @@ async fn handle(
     mut stop: watch::Receiver<bool>,
 ) -> io::Result<Close> {
     socket.set_nodelay(true)?;
-    // The parser keeps its place between reads and consumes each argument as
-    // soon as it is complete, so `input` only ever holds the unfinished part
-    // of one command plus whatever follows it.
+    // The parser keeps its place between reads; each finished command leaves
+    // `input` as a shared slice of its buffer, so `input` holds the
+    // unfinished command (from its first byte) plus whatever follows it.
     let mut parser = CommandParser::new();
-    let mut input = BytesMut::with_capacity(16 * 1024);
+    let mut input = BytesMut::with_capacity(READ_BUFFER);
     let mut output = BytesMut::with_capacity(16 * 1024);
     loop {
         // Run every complete command already received, then send the replies
@@ -270,6 +288,7 @@ async fn handle(
             socket.write_all(&output).await?;
             output.clear();
         }
+        make_room(&mut input);
         tokio::select! {
             read = socket.read_buf(&mut input) => {
                 if read? == 0 {
@@ -280,5 +299,90 @@ async fn handle(
             // and every reply has been sent.
             _ = stop.wait_for(|&stopping| stopping) => return Ok(Close::Now),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resp::alloc_probe::allocations_during;
+    use crate::store::Store;
+
+    fn command(parts: &[&str]) -> Vec<u8> {
+        let mut out = format!("*{}\r\n", parts.len()).into_bytes();
+        for part in parts {
+            out.extend_from_slice(format!("${}\r\n{part}\r\n", part.len()).as_bytes());
+        }
+        out
+    }
+
+    /// Feed `wire` through a connection's buffers as [`handle`] does, in
+    /// reads of at most `read` bytes, and return the allocations made after
+    /// the first `warm_up` bytes and the commands run meanwhile.
+    fn serve_bytes(engine: &Engine, wire: &[u8], read: usize, warm_up: usize) -> (usize, usize) {
+        let mut parser = CommandParser::new();
+        let mut input = BytesMut::with_capacity(READ_BUFFER);
+        let mut output = BytesMut::with_capacity(16 * 1024);
+        let mut fed = 0;
+        let mut commands = 0;
+        let mut step = |fed: &mut usize, commands: &mut usize| {
+            make_room(&mut input);
+            let room = input.capacity() - input.len();
+            let n = room.min(read).min(wire.len() - *fed);
+            input.extend_from_slice(&wire[*fed..*fed + n]);
+            *fed += n;
+            while let Some(args) = parser.next(&mut input).unwrap() {
+                engine.execute_at(args, 1_000_000).encode(&mut output);
+                *commands += 1;
+            }
+            output.clear();
+        };
+        while fed < warm_up {
+            step(&mut fed, &mut commands);
+        }
+        let warm = commands;
+        let allocations = allocations_during(|| {
+            while fed < wire.len() {
+                step(&mut fed, &mut commands);
+            }
+        });
+        (allocations, commands - warm)
+    }
+
+    #[test]
+    fn read_buffer_is_reused_when_nothing_keeps_it() {
+        let engine = Engine::new(Store::new(4));
+        engine.execute_at(&[Bytes::from("SET"), Bytes::from("k"), Bytes::from("v")], 1_000_000);
+        // SET over a same-length value and GET of a missing key allocate
+        // nothing themselves, so any allocation here is the buffer's.
+        let mut batch = command(&["SET", "k", "w"]);
+        batch.extend(command(&["GET", "missing"]));
+        let wire = batch.repeat(1 << 20 >> 5);
+        // Odd-sized reads split commands across reads.
+        for read in [1000, 4093, READ_BUFFER] {
+            let (allocations, _) = serve_bytes(&engine, &wire, read, 64 * 1024);
+            assert_eq!(allocations, 0, "{allocations} allocations with {read}-byte reads");
+        }
+    }
+
+    use bytes::Bytes;
+
+    /// Allocations per command made running `parts` as the server does
+    /// (parse, execute, encode the reply), once warm.
+    fn allocations_per_command(engine: &Engine, parts: &[&str]) -> f64 {
+        let wire = command(parts).repeat(10_000);
+        let (allocations, commands) = serve_bytes(engine, &wire, READ_BUFFER, 64 * 1024);
+        assert!(commands > 1000, "only {commands} commands measured");
+        allocations as f64 / commands as f64
+    }
+
+    #[test]
+    fn get_and_set_allocations() {
+        let engine = Engine::new(Store::new(4));
+        engine.execute_at(&[Bytes::from("SET"), Bytes::from("k"), Bytes::from("v")], 1_000_000);
+        assert_eq!(allocations_per_command(&engine, &["SET", "k", "w"]), 0.0);
+        assert_eq!(allocations_per_command(&engine, &["GET", "missing"]), 0.0);
+        // The reply to a hit is a copy of the value, made under the lock.
+        assert_eq!(allocations_per_command(&engine, &["GET", "k"]), 1.0);
     }
 }

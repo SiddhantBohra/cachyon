@@ -364,9 +364,20 @@ impl CommandParser {
     /// the next call. An empty slice is a blank line or an empty array, which
     /// the caller should skip. After an error the parser must not be used
     /// again.
+    ///
+    /// The arguments share the allocation of `input` itself, so anything that
+    /// keeps one keeps all of `input`'s buffer alive, and `input` cannot reuse
+    /// its buffer in place while any is held: a command that stores an
+    /// argument must store a copy (see `commands::owned`). When no
+    /// command is complete the parser lets go of the last one's arguments, so
+    /// once the caller has dropped its own handles `input` is again the
+    /// buffer's only owner.
     pub fn next(&mut self, input: &mut BytesMut) -> Result<Option<&[Bytes]>, ParseError> {
         match self.advance(input)? {
-            None => Ok(None),
+            None => {
+                self.args.clear();
+                Ok(None)
+            }
             Some(Complete::Multibulk { used }) => {
                 let command = input.split_to(used).freeze();
                 self.args.clear();
