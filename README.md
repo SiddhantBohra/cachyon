@@ -29,10 +29,25 @@ multi-tenancy. See [PLAN.md](PLAN.md).
 ```sh
 cargo build --release
 ./target/release/cachyon --port 6379
-redis-cli -p 6379 ping
 ```
 
 Options: `--bind ADDR`, `--port PORT`, `--shards N`, `--maxclients N`.
+
+## Command-line client
+
+```sh
+./target/release/cachyon-cli                        # interactive prompt
+./target/release/cachyon-cli SET greeting hello     # one command
+./target/release/cachyon-cli --json HGETALL user:1  # JSON output
+printf 'SET a 1\nINCR a\n' | ./target/release/cachyon-cli   # commands from a pipe
+```
+
+The prompt completes command names with Tab, shows each command's arguments
+as you type, and has `help`, `help <command>` and `help @<group>`. Output is
+readable on a terminal and plain when piped; `--raw`, `--no-raw` and `--json`
+choose explicitly. The exit status is 0 on success, 1 if the server answered
+any command with an error, and 2 for a usage or connection problem. Run
+`cachyon-cli --help` for every option.
 
 ## Test
 

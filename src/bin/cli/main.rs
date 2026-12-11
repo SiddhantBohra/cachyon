@@ -1,0 +1,421 @@
+//! `cachyon-cli`: the command-line client for Cachyon.
+//!
+//! Runs one command given as arguments, the commands piped to it on standard
+//! input, or an interactive prompt.
+//!
+//! Exit codes: 0 when every command succeeded, 1 when the server answered
+//! any command with an error, 2 for a usage or connection problem.
+
+mod client;
+mod commands;
+mod format;
+mod reply;
+mod repl;
+
+use client::Client;
+use format::{format, Mode};
+use reply::Reply;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+const USAGE: &str = "\
+Usage: cachyon-cli [OPTIONS] [COMMAND [ARG ...]]
+
+With a command, run it and print the reply. Without one, read commands
+from standard input if it is piped, or else open an interactive prompt.
+
+Options:
+  -h, --host HOST       server host (default: 127.0.0.1)
+  -p, --port PORT       server port (default: 6379)
+  -u, --url URL         cachyon://HOST:PORT (redis://HOST:PORT also works)
+      --raw             print values as they are, one per line
+                        (the default when output is not a terminal)
+      --no-raw          print typed, quoted values even when piped
+      --json            print each reply as one line of JSON
+  -r, --repeat N        run the command N times
+  -i, --interval SECS   wait SECS between repeats (decimals allowed)
+      --connect-timeout SECS
+                        give up connecting after SECS (default: 5)
+      --help            show this help
+      --version         show the version
+
+Exit status: 0 on success, 1 if the server answered any command with an
+error, 2 for a usage or connection problem.
+
+Examples:
+  cachyon-cli SET greeting hello
+  cachyon-cli --json HGETALL user:1
+  printf 'SET a 1\\nINCR a\\n' | cachyon-cli
+";
+
+/// Where to connect.
+pub struct Target {
+    host: String,
+    port: u16,
+    timeout: Duration,
+}
+
+impl Target {
+    pub fn connect(&self) -> io::Result<Client> {
+        Client::connect(&self.host, self.port, self.timeout)
+    }
+
+    pub fn label(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    pub fn connect_error(&self, error: &io::Error) -> String {
+        format!("Could not connect to Cachyon at {}: {error}", self.label())
+    }
+}
+
+struct Options {
+    target: Target,
+    mode: Option<Mode>,
+    repeat: u64,
+    interval: Duration,
+    command: Vec<Vec<u8>>,
+}
+
+enum Parsed {
+    Run(Options),
+    Exit(ExitCode),
+}
+
+fn main() -> ExitCode {
+    let options = match parse_args(std::env::args_os().skip(1).map(os_bytes).collect()) {
+        Ok(Parsed::Run(options)) => options,
+        Ok(Parsed::Exit(code)) => return code,
+        Err(message) => {
+            eprintln!("cachyon-cli: {message}\nTry 'cachyon-cli --help'.");
+            return ExitCode::from(2);
+        }
+    };
+    let stdout_tty = io::stdout().is_terminal();
+    let code = if !options.command.is_empty() {
+        let mode = options.mode.unwrap_or(if stdout_tty { Mode::Human } else { Mode::Raw });
+        one_shot(&options, mode)
+    } else if io::stdin().is_terminal() {
+        repl::run(&options.target, options.mode.unwrap_or(Mode::Human))
+    } else {
+        let mode = options.mode.unwrap_or(if stdout_tty { Mode::Human } else { Mode::Raw });
+        piped(&options.target, mode)
+    };
+    ExitCode::from(code as u8)
+}
+
+#[cfg(unix)]
+fn os_bytes(arg: std::ffi::OsString) -> Vec<u8> {
+    use std::os::unix::ffi::OsStringExt;
+    arg.into_vec()
+}
+
+#[cfg(not(unix))]
+fn os_bytes(arg: std::ffi::OsString) -> Vec<u8> {
+    arg.to_string_lossy().into_owned().into_bytes()
+}
+
+fn parse_args(args: Vec<Vec<u8>>) -> Result<Parsed, String> {
+    let mut target = Target {
+        host: "127.0.0.1".to_string(),
+        port: 6379,
+        timeout: Duration::from_secs(5),
+    };
+    let mut mode = None;
+    let mut repeat = 1;
+    let mut interval = Duration::ZERO;
+    let mut args = args.into_iter();
+    let mut command = Vec::new();
+    while let Some(arg) = args.next() {
+        let text = String::from_utf8_lossy(&arg).into_owned();
+        // The first argument that is not an option starts the command; the
+        // rest belong to it, even if they look like options.
+        if !text.starts_with('-') || text == "-" {
+            command.push(arg);
+            command.extend(args.by_ref());
+            break;
+        }
+        let mut value = |name: &str| -> Result<String, String> {
+            args.next()
+                .map(|v| String::from_utf8_lossy(&v).into_owned())
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match text.as_str() {
+            "--help" => {
+                print!("{USAGE}");
+                return Ok(Parsed::Exit(ExitCode::SUCCESS));
+            }
+            "--version" => {
+                println!("cachyon-cli {}", env!("CARGO_PKG_VERSION"));
+                return Ok(Parsed::Exit(ExitCode::SUCCESS));
+            }
+            "-h" | "--host" => target.host = value(&text)?,
+            "-p" | "--port" => target.port = parse_port(&value(&text)?)?,
+            "-u" | "--url" => {
+                let (host, port) = parse_url(&value(&text)?)?;
+                target.host = host;
+                target.port = port;
+            }
+            "--raw" => mode = Some(Mode::Raw),
+            "--no-raw" => mode = Some(Mode::Human),
+            "--json" => mode = Some(Mode::Json),
+            "-r" | "--repeat" => {
+                let v = value(&text)?;
+                repeat = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("--repeat needs a positive whole number, not {v:?}"))?;
+            }
+            "-i" | "--interval" => interval = parse_seconds(&text, &value(&text)?)?,
+            "--connect-timeout" => target.timeout = parse_seconds(&text, &value(&text)?)?,
+            _ => return Err(format!("unknown option {text}")),
+        }
+    }
+    Ok(Parsed::Run(Options {
+        target,
+        mode,
+        repeat,
+        interval,
+        command,
+    }))
+}
+
+fn parse_port(text: &str) -> Result<u16, String> {
+    text.parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("invalid port {text:?}"))
+}
+
+fn parse_seconds(option: &str, text: &str) -> Result<Duration, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map(Duration::from_secs_f64)
+        .ok_or_else(|| format!("{option} needs a number of seconds, not {text:?}"))
+}
+
+/// `cachyon://host:port` or `redis://host:port`, with an optional `/0`.
+fn parse_url(url: &str) -> Result<(String, u16), String> {
+    let rest = url
+        .strip_prefix("cachyon://")
+        .or_else(|| url.strip_prefix("redis://"))
+        .ok_or_else(|| format!("URL must start with cachyon:// or redis://, not {url:?}"))?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err("the server has no authentication yet; remove user:password@ from the URL".into());
+    }
+    if let Some(db) = rest.split_once('/').map(|(_, db)| db) {
+        if !db.is_empty() && db != "0" {
+            return Err(format!("only database 0 exists, not {db}"));
+        }
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let (host, after) = inner
+            .split_once(']')
+            .ok_or_else(|| format!("unclosed [ in {url:?}"))?;
+        (host, after.strip_prefix(':'))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    let port = match port {
+        Some(port) => parse_port(port)?,
+        None => 6379,
+    };
+    Ok((host.to_string(), port))
+}
+
+/// Print `reply`. An error reply goes to standard error in raw mode, so that
+/// a script reading standard output sees only values.
+fn emit(reply: &Reply, mode: Mode) -> io::Result<()> {
+    let text = format(reply, mode);
+    if mode == Mode::Raw && reply.is_error() {
+        io::stderr().write_all(&text)
+    } else {
+        io::stdout().write_all(&text)
+    }
+}
+
+/// Exit code for a failed write: a closed pipe (`| head`) is not a failure.
+fn write_failed(error: &io::Error) -> i32 {
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        0
+    } else {
+        eprintln!("cachyon-cli: cannot write output: {error}");
+        2
+    }
+}
+
+fn one_shot(options: &Options, mode: Mode) -> i32 {
+    let mut client = match options.target.connect() {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("{}", options.target.connect_error(&error));
+            return 2;
+        }
+    };
+    let mut failed = false;
+    for i in 0..options.repeat {
+        if i > 0 && !options.interval.is_zero() {
+            std::thread::sleep(options.interval);
+        }
+        let reply = match client.call(options.command.iter().map(Vec::as_slice)) {
+            Ok(reply) => reply,
+            Err(error) => {
+                eprintln!("cachyon-cli: connection lost: {error}");
+                return 2;
+            }
+        };
+        failed |= reply.is_error();
+        if let Err(error) = emit(&reply, mode) {
+            return write_failed(&error);
+        }
+    }
+    i32::from(failed)
+}
+
+/// Run the commands piped on standard input. One thread sends each command
+/// as soon as its line arrives (flushing whenever standard input has nothing
+/// more buffered) while another prints replies as they come, so a slow
+/// producer sees each reply promptly and large replies never stall the
+/// sending of large commands.
+fn piped(target: &Target, mode: Mode) -> i32 {
+    let client = match target.connect() {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("{}", target.connect_error(&error));
+            return 2;
+        }
+    };
+    let (mut sender, mut receiver) = client.split();
+    let failed = Arc::new(AtomicBool::new(false));
+    // One message per command sent: the printer reads that many replies.
+    let (sent, pending) = mpsc::channel::<()>();
+    let printer = {
+        let failed = Arc::clone(&failed);
+        std::thread::spawn(move || -> i32 {
+            for () in pending {
+                let reply = match receiver.read() {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        eprintln!("cachyon-cli: connection lost: {error}");
+                        receiver.close();
+                        return 2;
+                    }
+                };
+                if reply.is_error() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                if let Err(error) = emit(&reply, mode) {
+                    receiver.close();
+                    return write_failed(&error);
+                }
+            }
+            0
+        })
+    };
+
+    let mut stdin = io::BufReader::with_capacity(64 * 1024, io::stdin());
+    let mut line = Vec::new();
+    let mut input_code = 0;
+    loop {
+        line.clear();
+        match stdin.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("cachyon-cli: cannot read standard input: {error}");
+                input_code = 2;
+                break;
+            }
+        }
+        let text = line.strip_suffix(b"\n").unwrap_or(&line);
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        let first = text.iter().find(|b| !b.is_ascii_whitespace());
+        if first.is_some() && first != Some(&b'#') {
+            match cachyon::resp::split_inline(text) {
+                Ok(args) if !args.is_empty() => {
+                    // A failure here means the printer has stopped and closed
+                    // the connection; it reports why.
+                    if sender.send(args.iter().map(|a| a.as_ref())).is_err()
+                        || sent.send(()).is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("(error) {error}: {}", String::from_utf8_lossy(text));
+                    failed.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        if stdin.buffer().is_empty() && sender.flush().is_err() {
+            break;
+        }
+    }
+    let _ = sender.flush();
+    drop(sent);
+    let printer_code = printer.join().unwrap_or(2);
+    if printer_code != 0 {
+        printer_code
+    } else if input_code != 0 {
+        input_code
+    } else {
+        i32::from(failed.load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<Vec<u8>> {
+        list.iter().map(|a| a.as_bytes().to_vec()).collect()
+    }
+
+    fn run(list: &[&str]) -> Options {
+        match parse_args(args(list)).unwrap() {
+            Parsed::Run(options) => options,
+            Parsed::Exit(_) => panic!("exited"),
+        }
+    }
+
+    #[test]
+    fn options_stop_at_the_command() {
+        let o = run(&["-p", "7000", "--json", "SET", "k", "--raw"]);
+        assert_eq!(o.target.port, 7000);
+        assert_eq!(o.mode, Some(Mode::Json));
+        assert_eq!(o.command, args(&["SET", "k", "--raw"]));
+    }
+
+    #[test]
+    fn bad_options_are_reported() {
+        assert!(parse_args(args(&["--bogus"])).is_err());
+        assert!(parse_args(args(&["-p", "0"])).is_err());
+        assert!(parse_args(args(&["-p"])).is_err());
+        assert!(parse_args(args(&["-r", "0", "PING"])).is_err());
+    }
+
+    #[test]
+    fn urls() {
+        assert_eq!(parse_url("cachyon://db.local:7000").unwrap(), ("db.local".into(), 7000));
+        assert_eq!(parse_url("redis://localhost").unwrap(), ("localhost".into(), 6379));
+        assert_eq!(parse_url("cachyon://[::1]:6380/0").unwrap(), ("::1".into(), 6380));
+        assert!(parse_url("http://x").is_err());
+        assert!(parse_url("cachyon://u:p@x:1").is_err());
+        assert!(parse_url("cachyon://x:1/3").is_err());
+    }
+}
