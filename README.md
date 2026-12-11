@@ -38,7 +38,10 @@ appended to a write-ahead log in `PATH`, the log is compacted into a snapshot
 once it reaches `--snapshot-threshold SIZE` (default `64m`; `0` never
 compacts), and both are replayed at startup. `--appendfsync always` replies
 to a write only once it is fsynced (concurrent writes share an fsync);
-`--appendfsync everysec` (the default) fsyncs about once a second. A data
+`--appendfsync everysec` (the default) replies once the write is in the log
+file and fsyncs about once a second: as with Redis, killing the server loses
+no acknowledged write, and an OS crash or power failure can lose up to about
+a second of them. A data
 directory is locked: a second server cannot use it at the same time.
 
 ## Command-line client

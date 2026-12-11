@@ -565,7 +565,12 @@ fn throughput_by_fsync_policy() {
                         std::thread::spawn(move || {
                             let value = Bytes::from_static(b"some-value-of-moderate-size");
                             let mut done = 0u64;
+                            // Time of every 8th batch, from the first command
+                            // to the end of its wait (what a client sees).
+                            let mut latencies = Vec::new();
                             while started.elapsed() < run_for {
+                                let timed = done.is_multiple_of(8 * batch as u64);
+                                let began = timed.then(Instant::now);
                                 let mut last = None;
                                 for _ in 0..batch {
                                     let key = Bytes::from(format!("k{t}:{}", done % 10_000));
@@ -580,18 +585,36 @@ fn throughput_by_fsync_policy() {
                                 if let (Some(ticket), Some(journal)) = (last, engine.journal()) {
                                     journal.wait_blocking(ticket);
                                 }
+                                if let Some(began) = began {
+                                    latencies.push(began.elapsed().as_nanos() as u64);
+                                }
                             }
-                            done
+                            (done, latencies)
                         })
                     })
                     .collect();
-                let total: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
+                let mut total = 0;
+                let mut latencies = Vec::new();
+                for worker in workers {
+                    let (done, mut timed) = worker.join().unwrap();
+                    total += done;
+                    latencies.append(&mut timed);
+                }
                 let rate = total as f64 / started.elapsed().as_secs_f64();
+                latencies.sort_unstable();
+                let at = |q: f64| {
+                    let index = ((latencies.len() as f64 - 1.0) * q) as usize;
+                    latencies.get(index).map_or(0.0, |&n| n as f64 / 1000.0)
+                };
                 let fsyncs = journal.as_ref().map_or(0, |j| j.dir().wal().stats().fsyncs);
                 println!(
-                    "{threads:>2} threads {:<9} batch {batch:>2}: {:>9.0} writes/s, {fsyncs} fsyncs",
+                    "{threads:>2} threads {:<9} batch {batch:>2}: {:>9.0} writes/s, {fsyncs} fsyncs, \
+                     per wait p50 {:.1} us p99 {:.1} us p99.9 {:.1} us",
                     name,
-                    rate
+                    rate,
+                    at(0.5),
+                    at(0.99),
+                    at(0.999),
                 );
                 if let Some(journal) = journal {
                     journal.close().unwrap();

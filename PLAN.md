@@ -182,6 +182,7 @@ cachyon/
 ## 9. Persistence model (v1)
 
 - **WAL:** every mutating command appended as a RESP array `["__WAL__", <tenant>, <cmd>, <args…>]`. Group-commit background writer; fsync policy configurable (`always` / `everysec`).
+- **As implemented:** wired into the server by `src/journal.rs`. Every command that changes the store is logged as its effect (relative expiries as absolute times, SPOP as SREM, expired-key removals as DEL); commands that change nothing are not logged. Records are submitted under the shard lock and a write is acknowledged only once its record is safe under `--appendfsync` (needs `--dir`): `always` waits for the fsync; `everysec` (the default) waits for the `write()` to the log file and fsyncs about once a second, so killing the process loses no acknowledged write and only an OS crash or power loss can lose up to about a second. A snapshot is taken in the background when the log passes `--snapshot-threshold`, with a pause of a few milliseconds. There is no `SAVE`/`BGSAVE` yet.
 - **Snapshot:** `SAVE`/`BGSAVE` write a logical dump (replayable commands: `TENANT CREATE`, `SET`+`EXPIRE`, `QPUSH`, `SEMSET`), then truncate the WAL.
 - **Startup:** load snapshot (if present), then replay WAL. Deterministic — queue ids and HNSW structure need not match exactly, only final state must be correct.
 - **Queue semantics note:** log `QPUSH`, `QACK`, `QNACK`; do **not** log `QPOP` (transient lease) — this yields correct at-least-once redelivery after crash.

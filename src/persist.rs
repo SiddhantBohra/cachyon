@@ -6,10 +6,15 @@
 //!
 //! # Pieces
 //!
-//! * [`Wal`] — an append-only log with one background writer thread and group
-//!   commit. [`Wal::submit`] fixes a record's position in the log and returns a
-//!   [`Ticket`]; [`Wal::wait`] blocks until that record is durable (under
-//!   [`FsyncPolicy::Always`]). [`Wal::append`] is the two together.
+//! * [`Wal`] — an append-only log with group commit. [`Wal::submit`] fixes a
+//!   record's position in the log and returns a [`Ticket`]; [`Wal::wait`]
+//!   blocks until that record is written to the file (under
+//!   [`FsyncPolicy::EverySec`]) or written and fsynced (under
+//!   [`FsyncPolicy::Always`]). The first waiter whose record is not yet
+//!   written writes everything pending itself, for all waiters (the leader);
+//!   the others wait for it. A background thread writes records nobody
+//!   waits for and keeps the `EverySec` fsync timer. [`Wal::append`] is
+//!   submit and wait together.
 //! * [`replay`] — read a file of records in order; [`truncate_to`] — cut a torn
 //!   tail off before appending again.
 //! * [`SnapshotWriter`] / [`load_snapshot`] — a file of records that appears
@@ -34,9 +39,8 @@
 //! [`Wal::submit_to`] is the cheap form for records that need only be
 //! ordered within a group: it puts the record in one of [`LANES`] staging
 //! buffers under that lane's own lock, so submitters to different lanes
-//! never contend, and the writer moves the lanes to the file in batches
-//! (under `EverySec`, at most every couple of milliseconds while records
-//! keep coming). Records of one lane keep their order; a plain `submit` (and
+//! never contend, and whoever writes next moves every lane to the file in
+//! one batch. Records of one lane keep their order; a plain `submit` (and
 //! `sync`, `rotate`) is ordered against every lane as above; records of
 //! different lanes in between may land in either order. Tickets never
 //! decrease in file order, but lane records written in the same batch share
@@ -388,11 +392,11 @@ fn encode_record(record: &[Bytes], out: &mut BytesMut) -> io::Result<()> {
 pub enum FsyncPolicy {
     /// `append` returns only once the record is written and fsynced.
     Always,
-    /// `append` returns once the record is queued; the writer writes it
-    /// within a few milliseconds (see `EVERYSEC_PACE`) and fsyncs about once
-    /// a second. So a crash of the process (not only of the machine) can lose
-    /// the last few milliseconds of accepted records, and a power loss up to
-    /// about a second's worth.
+    /// `append` returns once the record is written to the file, that is
+    /// handed to the OS with `write`, and the log is fsynced about once a
+    /// second. As with Redis's `appendfsync everysec`: killing or crashing
+    /// the process loses no record whose `append` (or `wait`) returned;
+    /// only an OS crash or power loss can lose up to about a second's worth.
     EverySec,
 }
 
@@ -435,23 +439,30 @@ type Opener = Box<dyn FnMut(&Path) -> io::Result<Box<dyn Sink>> + Send>;
 
 /// Number of lanes [`Wal::submit_to`] spreads records over.
 pub const LANES: usize = 256;
-/// Under `EverySec`, the shortest time between two batches of the writer
-/// while records keep coming: collecting them for a moment costs nothing
-/// (they are not fsynced for up to a second anyway), whereas a writer that
-/// takes every record as it comes keeps every submitter's lane lock and
-/// cache line busy. `Always` does not wait: callers are waiting for it.
+/// Under `EverySec`, the shortest time between two batches of the
+/// background writer while records keep coming. It only picks up records
+/// nobody waits for (a caller of [`Wal::wait`] writes its own, see there),
+/// so it can collect them for a moment rather than keep every lane busy.
 const EVERYSEC_PACE: Duration = Duration::from_millis(2);
+/// How long a [`Wal::wait`] caller watches the leader's write before it
+/// sleeps until woken.
+const FOLLOWER_SPIN: Duration = Duration::from_micros(50);
 /// Written buffers larger than this are freed rather than reused.
 const SPARE_CAPACITY: usize = 1024 * 1024;
-/// Bytes a lane holds before its submitters wait for the writer.
+/// Bytes a lane holds before its submitters write it out themselves.
 const LANE_LIMIT: usize = MAX_QUEUED_BYTES / LANES;
 
 /// Records submitted to one lane and not yet moved to the queue. Each lane
-/// has its own lock, so submitters to different lanes never contend; the
-/// writer takes them all at once (see [`Wal::submit_to`]).
+/// has its own lock, so submitters to different lanes never contend.
 #[repr(align(128))]
 #[derive(Default)]
-struct Lane(Mutex<LaneBuf>);
+struct Lane {
+    buf: Mutex<LaneBuf>,
+    /// The lane may hold records. Set (under the lane's lock) by a submitter
+    /// that finds the lane empty, before it reads the epoch; cleared by a
+    /// drain before it takes the lane. See [`Shared::drain`].
+    pending: AtomicBool,
+}
 
 #[derive(Default)]
 struct LaneBuf {
@@ -461,7 +472,7 @@ struct LaneBuf {
 }
 
 enum Item {
-    /// Encoded records; `last` is the ticket of the final one.
+    /// Encoded records; `last` is the largest ticket among them.
     Data { bytes: Vec<u8>, last: u64 },
     /// Switch to a new file once everything queued before this is durable.
     Rotate {
@@ -476,13 +487,8 @@ struct State {
     /// Records accepted by [`Wal::submit`] (lane records are counted in
     /// their lanes).
     accepted: u64,
-    /// Every record with a ticket up to this is written and fsynced.
-    durable: u64,
-    /// Someone called `sync` and wants everything up to this fsynced now.
-    sync_wanted: u64,
-    /// Someone is waiting for the writer (a rotation, a full lane): do not
-    /// pace.
-    urgent: bool,
+    /// Written data is waiting for its periodic fsync, due at this time.
+    sync_at: Option<Instant>,
     /// Empty buffers that have been written, to swap into the lanes as they
     /// are emptied, so a lane does not grow a new buffer from nothing for
     /// every batch.
@@ -492,55 +498,79 @@ struct State {
     path: PathBuf,
 }
 
+/// The file side of the log. Whoever holds this lock writes: a caller of
+/// [`Wal::wait`] whose record is not written yet (the leader of a group
+/// commit), `sync`, `rotate`, or the background writer thread.
+struct Io {
+    sink: Box<dyn Sink>,
+    opener: Opener,
+    /// Every record with a ticket up to this has been handed to the sink.
+    written: u64,
+    /// Every record with a ticket up to this is known to be fsynced.
+    synced: u64,
+    /// Bytes have been handed to the sink since the last fsync.
+    dirty: bool,
+    /// Reused to join a batch's data into one write.
+    joined: Vec<u8>,
+    last_sync: Instant,
+}
+
+/// Whether a [`Shared::pump`] fsyncs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fsync {
+    /// Only if something was written; `Always` and `sync` use this.
+    Now,
+    /// Only if the last fsync was a second ago (`EverySec`'s timer).
+    IfDue,
+    /// Not at all: write only (an `EverySec` waiter).
+    Never,
+}
+
 struct Shared {
     state: Mutex<State>,
-    /// Wakes the writer.
+    io: Mutex<Io>,
+    /// A [`Wal::wait`] caller is writing for everyone (group commit);
+    /// the others wait on `led` rather than queue on `io`, so none waits
+    /// behind a write or fsync it does not need.
+    leader: Mutex<bool>,
+    led: Condvar,
+    /// A copy of `leader`, for followers to watch without the lock.
+    leading: AtomicBool,
+    /// See [`Wal::on_led`].
+    on_led: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Wakes the writer thread.
     work: Condvar,
-    /// Wakes callers: durability advanced, queue drained, or the log failed.
-    done: Condvar,
     policy: FsyncPolicy,
     fsyncs: AtomicU64,
     lanes: Box<[Lane]>,
-    /// How many times the lanes have been emptied into the queue: tickets
-    /// count these. Changed only with every lane and `state` locked, so it
-    /// cannot change while any one lane is held.
+    /// Counts drains of the lanes and ordered submissions: tickets are
+    /// values of this. Only ever increased with `fetch_add`.
     epoch: AtomicU64,
-    /// Some lane may hold records: the writer should move them.
+    /// Some lane may hold records: the writer thread should take them.
     lane_pending: AtomicBool,
-    /// The log has failed or is closing (as in `state`), for lane
-    /// submitters that do not take the `state` lock.
+    /// The log has failed or is closing (as in `state`), for those that do
+    /// not take the `state` lock.
     stopped: AtomicBool,
-    /// The writer is waiting, or about to wait, on `work`. Lane submitters
-    /// take `state` to wake it only then, not while it is busy anyway.
+    /// The writer thread is waiting, or about to wait, on `work`. Lane
+    /// submitters take `state` to wake it only then.
     writer_idle: AtomicBool,
-    /// A copy of `state.durable`, for [`Wal::wait`].
+    /// Copies of `Io::written` and `Io::synced`, for [`Wal::wait`].
+    written: AtomicU64,
     durable: AtomicU64,
 }
 
 impl Shared {
     /// Lock every lane, in index order. Taken before `state`, never after.
     fn lock_lanes(&self) -> Vec<MutexGuard<'_, LaneBuf>> {
-        self.lanes.iter().map(|lane| lane.0.lock()).collect()
+        self.lanes.iter().map(|lane| lane.buf.lock()).collect()
     }
 
-    /// Move everything in the lanes to the end of the queue, as one new
-    /// epoch, and return the epoch every record now queued is at or below.
-    /// A new epoch is begun only if a lane holds anything or `always`.
-    /// Call with every lane and `state` held.
-    fn flush_lanes(
-        &self,
-        lanes: &mut [MutexGuard<'_, LaneBuf>],
-        st: &mut State,
-        always: bool,
-    ) -> u64 {
-        self.lane_pending.store(false, Ordering::Relaxed);
-        let current = self.epoch.load(Ordering::Relaxed);
-        if !always && lanes.iter().all(|lane| lane.bytes.is_empty()) {
-            return current;
-        }
-        let epoch = current + 1;
-        self.epoch.store(epoch, Ordering::Release);
-        // Moved, not copied: the lanes are held for as little as possible.
+    /// Begin a new epoch and move everything in the lanes to the end of the
+    /// queue under it, so that whatever is queued next comes after every
+    /// lane record accepted so far. Returns the epoch. Call with every lane
+    /// and `state` held.
+    fn flush_lanes(&self, lanes: &mut [MutexGuard<'_, LaneBuf>], st: &mut State) -> u64 {
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         for lane in lanes.iter_mut() {
             if !lane.bytes.is_empty() {
                 let spare = st.spare.pop().unwrap_or_default();
@@ -552,26 +582,186 @@ impl Shared {
         epoch
     }
 
-    /// The error a refused submission gets.
+    /// Move every lane that may hold records to the end of the queue, one
+    /// at a time, and return the epoch begun first: every lane record with
+    /// a ticket up to it is then queued. Call with `io` held (drains do not
+    /// overlap), without any lane or `state`.
+    ///
+    /// Why the epoch covers them: a submitter that found its lane empty set
+    /// the lane's `pending` flag before reading the epoch (`SeqCst` both),
+    /// so if it read a value below this epoch, this drain's `fetch_add` came
+    /// later and its read of the flag sees it set. A submitter that found
+    /// the lane non-empty added to records that this drain, or the one
+    /// before (which held `io`, so has finished), takes with it. Moving a
+    /// lane to the back of the queue under its lock and `state` keeps it
+    /// after any ordered record queued before (which emptied every lane)
+    /// and before any queued after.
+    fn drain(&self) -> u64 {
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.lane_pending.store(false, Ordering::SeqCst);
+        for lane in self.lanes.iter() {
+            if !lane.pending.load(Ordering::SeqCst) {
+                continue;
+            }
+            lane.pending.store(false, Ordering::SeqCst);
+            let mut buf = lane.buf.lock();
+            if buf.bytes.is_empty() {
+                continue;
+            }
+            let mut st = self.state.lock();
+            let spare = st.spare.pop().unwrap_or_default();
+            let bytes = std::mem::replace(&mut buf.bytes, spare);
+            st.queued_bytes += bytes.len();
+            st.queue.push_back(Item::Data { bytes, last: epoch });
+        }
+        epoch
+    }
+
+    /// Write out everything accepted so far, then fsync as `fsync` says.
+    /// Fails (and poisons the log) if the sink does.
+    fn pump(&self, io: &mut Io, fsync: Fsync) -> io::Result<()> {
+        if self.stopped.load(Ordering::Acquire) {
+            if let Some(failure) = &self.state.lock().failed {
+                return Err(failure.to_error());
+            }
+        }
+        let epoch = self.drain();
+        let mut batch = {
+            let mut st = self.state.lock();
+            if let Some(failure) = &st.failed {
+                return Err(failure.to_error());
+            }
+            st.queued_bytes = 0;
+            if st.sync_at.is_none() && st.queue.iter().any(|item| matches!(item, Item::Data { .. })) {
+                st.sync_at = Some(io.last_sync + SYNC_INTERVAL);
+            }
+            std::mem::take(&mut st.queue)
+        };
+        let mut spare = Vec::new();
+        let outcome = self.process(io, &mut batch, &mut spare);
+        if !spare.is_empty() {
+            let mut st = self.state.lock();
+            for mut bytes in spare {
+                if st.spare.len() < LANES {
+                    bytes.clear();
+                    st.spare.push(bytes);
+                }
+            }
+        }
+        if let Err(e) = outcome {
+            self.fail(&e);
+            // Dropped only now, so a waiting `rotate` hears of the failure.
+            drop(batch);
+            return Err(e);
+        }
+        io.written = io.written.max(epoch);
+        self.written.store(io.written, Ordering::Release);
+        let due = match fsync {
+            Fsync::Now => true,
+            Fsync::IfDue => io.last_sync.elapsed() >= SYNC_INTERVAL,
+            Fsync::Never => false,
+        };
+        if due || !io.dirty {
+            if let Err(e) = self.sync_now(io) {
+                self.fail(&e);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn process(
+        &self,
+        io: &mut Io,
+        batch: &mut VecDeque<Item>,
+        spare: &mut Vec<Vec<u8>>,
+    ) -> io::Result<()> {
+        while let Some(item) = batch.pop_front() {
+            match item {
+                Item::Data { bytes, last } => {
+                    // One write for a run of data items.
+                    let mut last = last;
+                    let mut buffers = vec![bytes];
+                    while let Some(Item::Data { .. }) = batch.front() {
+                        let Some(Item::Data { bytes, last: tag }) = batch.pop_front() else {
+                            unreachable!()
+                        };
+                        buffers.push(bytes);
+                        last = last.max(tag);
+                    }
+                    if let [only] = buffers.as_slice() {
+                        io.sink.write_all(only)?;
+                    } else {
+                        io.joined.clear();
+                        for bytes in &buffers {
+                            io.joined.extend_from_slice(bytes);
+                        }
+                        io.sink.write_all(&io.joined)?;
+                    }
+                    spare.extend(
+                        buffers
+                            .into_iter()
+                            .filter(|bytes| bytes.capacity() <= SPARE_CAPACITY),
+                    );
+                    io.dirty = true;
+                    io.written = io.written.max(last);
+                }
+                Item::Rotate { path, reply } => {
+                    // The old file must be complete on disk before the new one
+                    // can be seen to exist: startup relies on that.
+                    if let Err(e) = self.sync_now(io) {
+                        // Poison the log before the caller can hear about
+                        // it: once `rotate` has returned this error, no
+                        // `submit` may be accepted (under `EverySec` its
+                        // `Ok` would be a lie, as the record is discarded).
+                        self.fail(&e);
+                        let _ = reply.send(Err(Failure::of(&e).to_error()));
+                        return Err(e);
+                    }
+                    let outcome = (io.opener)(&path).map(|sink| {
+                        io.sink = sink;
+                        self.state.lock().path = path;
+                    });
+                    let _ = reply.send(outcome);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Poison the log (keeping the first failure).
+    fn fail(&self, err: &io::Error) {
+        let mut st = self.state.lock();
+        if st.failed.is_none() {
+            st.failed = Some(Failure::of(err));
+        }
+        self.stopped.store(true, Ordering::Release);
+        self.work.notify_all();
+    }
+
+    /// Fsync what has been written, if anything, and publish how far the log
+    /// is durable.
+    fn sync_now(&self, io: &mut Io) -> io::Result<()> {
+        if io.dirty {
+            io.sink.sync()?;
+            self.fsyncs.fetch_add(1, Ordering::Relaxed);
+            io.dirty = false;
+            io.last_sync = Instant::now();
+            self.state.lock().sync_at = None;
+        }
+        if io.written > io.synced {
+            io.synced = io.written;
+            self.durable.store(io.synced, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// The error for a refused submission.
     fn refusal(&self) -> io::Error {
         match &self.state.lock().failed {
             Some(failure) => failure.to_error(),
             None => closed_error(),
         }
-    }
-}
-
-/// Queue `bytes` tagged `last`, joining the previous data item if any.
-fn push_data(queue: &mut VecDeque<Item>, bytes: Vec<u8>, last: u64) {
-    match queue.back_mut() {
-        Some(Item::Data {
-            bytes: queued,
-            last: tag,
-        }) if queued.len() < MAX_QUEUED_BYTES / 4 => {
-            queued.extend_from_slice(&bytes);
-            *tag = last;
-        }
-        _ => queue.push_back(Item::Data { bytes, last }),
     }
 }
 
@@ -621,16 +811,26 @@ impl Wal {
                 queue: VecDeque::new(),
                 queued_bytes: 0,
                 accepted: 0,
-                durable: 0,
-                sync_wanted: 0,
-                urgent: false,
+                sync_at: None,
                 spare: Vec::new(),
                 failed: None,
                 closing: false,
                 path,
             }),
+            io: Mutex::new(Io {
+                sink,
+                opener,
+                written: 0,
+                synced: 0,
+                dirty: false,
+                joined: Vec::new(),
+                last_sync: Instant::now(),
+            }),
+            leader: Mutex::new(false),
+            led: Condvar::new(),
+            leading: AtomicBool::new(false),
+            on_led: std::sync::OnceLock::new(),
             work: Condvar::new(),
-            done: Condvar::new(),
             policy,
             fsyncs: AtomicU64::new(0),
             lanes: (0..LANES).map(|_| Lane::default()).collect(),
@@ -638,20 +838,12 @@ impl Wal {
             lane_pending: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             writer_idle: AtomicBool::new(false),
+            written: AtomicU64::new(0),
             durable: AtomicU64::new(0),
         });
         let writer = Writer {
             shared: Arc::clone(&shared),
-            sink,
-            opener,
-            written: 0,
-            synced: 0,
-            dirty: false,
-            drained_after_close: false,
-            joined: Vec::new(),
-            spare: Vec::new(),
             last_batch: Instant::now(),
-            last_sync: Instant::now(),
         };
         let thread = thread::Builder::new()
             .name("cachyon-wal".into())
@@ -674,21 +866,20 @@ impl Wal {
 
     /// Counters since the log was opened.
     pub fn stats(&self) -> WalStats {
-        let lanes: u64 = self.shared.lanes.iter().map(|lane| lane.0.lock().total).sum();
+        let lanes: u64 = self.shared.lanes.iter().map(|lane| lane.buf.lock().total).sum();
         WalStats {
             records: self.shared.state.lock().accepted + lanes,
             fsyncs: self.shared.fsyncs.load(Ordering::Relaxed),
         }
     }
 
-    /// Queue one record and return its position. Does not wait for the disk
-    /// (it blocks only if the writer has fallen far behind). The record's place
-    /// in the log is fixed when this returns: after every record any `submit`
-    /// or [`submit_to`](Wal::submit_to) call that returned before this one
-    /// began, and before every record of a call that begins after this one
-    /// returns. Every lane is locked for a moment; for many records that need
-    /// only be ordered within a group, [`submit_to`](Wal::submit_to) is
-    /// cheaper.
+    /// Queue one record and return its position. Does not wait for the disk.
+    /// The record's place in the log is fixed when this returns: after every
+    /// record any `submit` or [`submit_to`](Wal::submit_to) call that returned
+    /// before this one began, and before every record of a call that begins
+    /// after this one returns. Every lane is locked for a moment; for many
+    /// records that need only be ordered within a group,
+    /// [`submit_to`](Wal::submit_to) is cheaper.
     ///
     /// Fails if the record is empty or too large to be read back, if the log
     /// has failed, or if it is closed.
@@ -696,13 +887,10 @@ impl Wal {
         check_record(record)?;
         let mut encoded = Vec::new();
         encode_into(record, &mut encoded);
-
-        // Wait for room without holding the lanes (the writer needs them).
-        {
-            let mut st = self.shared.state.lock();
-            while st.queued_bytes >= MAX_QUEUED_BYTES && st.failed.is_none() && !st.closing {
-                self.shared.done.wait(&mut st);
-            }
+        let queued = self.shared.state.lock().queued_bytes;
+        if queued >= MAX_QUEUED_BYTES {
+            // Far behind: write the backlog out first.
+            self.pump(Fsync::Never)?;
         }
         let mut lanes = self.shared.lock_lanes();
         let mut st = self.shared.state.lock();
@@ -713,10 +901,13 @@ impl Wal {
             return Err(closed_error());
         }
         // Everything submitted to a lane so far goes first.
-        let epoch = self.shared.flush_lanes(&mut lanes, &mut st, true);
+        let epoch = self.shared.flush_lanes(&mut lanes, &mut st);
         st.accepted += 1;
         st.queued_bytes += encoded.len();
-        push_data(&mut st.queue, encoded, epoch);
+        st.queue.push_back(Item::Data {
+            bytes: encoded,
+            last: epoch,
+        });
         self.shared.work.notify_one();
         Ok(Ticket(epoch))
     }
@@ -725,7 +916,7 @@ impl Wal {
     /// [`LANES`]) and return its ticket, without taking any lock shared by
     /// all submitters: the record is encoded straight into the lane's buffer
     /// under that lane's own lock, so submitters to different lanes run in
-    /// parallel, and the writer moves the lanes to the log in batches.
+    /// parallel.
     ///
     /// Ordering: records of one lane reach the file in the order this
     /// accepted them, and a [`submit`](Wal::submit) is ordered against every
@@ -742,21 +933,25 @@ impl Wal {
         let shared = &*self.shared;
         let lane = &shared.lanes[lane % LANES];
         let ticket = loop {
-            let mut buf = lane.0.lock();
+            let mut buf = lane.buf.lock();
             if shared.stopped.load(Ordering::Acquire) {
                 drop(buf);
                 return Err(shared.refusal());
             }
             if buf.bytes.len() >= LANE_LIMIT {
                 drop(buf);
-                self.wait_for_drain();
+                self.pump(Fsync::Never)?;
                 continue;
+            }
+            if buf.bytes.is_empty() {
+                // Before reading the epoch: see `Shared::drain`.
+                lane.pending.store(true, Ordering::SeqCst);
             }
             encode_into(record, &mut buf.bytes);
             buf.total += 1;
-            // The next time the lanes are emptied, which is the epoch after
-            // this one; it cannot change while the lane is held.
-            break shared.epoch.load(Ordering::Acquire) + 1;
+            // No drain that has begun is sure to see this record: the next
+            // one will.
+            break shared.epoch.load(Ordering::SeqCst) + 1;
         };
         if !shared.lane_pending.load(Ordering::Relaxed) {
             shared.lane_pending.store(true, Ordering::SeqCst);
@@ -772,44 +967,97 @@ impl Wal {
         Ok(Ticket(ticket))
     }
 
-    /// A lane is full: wake the writer and wait until it has emptied the
-    /// lanes (or the log has stopped).
-    fn wait_for_drain(&self) {
-        let shared = &*self.shared;
-        let mut st = shared.state.lock();
-        let epoch = shared.epoch.load(Ordering::Acquire);
-        shared.lane_pending.store(true, Ordering::Release);
-        st.urgent = true;
-        shared.work.notify_one();
-        while shared.epoch.load(Ordering::Acquire) == epoch && st.failed.is_none() && !st.closing {
-            shared.done.wait_for(&mut st, Duration::from_millis(10));
-        }
+    /// Write and fsync as `fsync` says, under the `io` lock.
+    fn pump(&self, fsync: Fsync) -> io::Result<()> {
+        let mut io = self.shared.io.lock();
+        self.shared.pump(&mut io, fsync)
     }
 
-    /// Under `Always`: block until the record behind `ticket` is written and
-    /// fsynced, or return the error that prevented it. Many waiters share one
-    /// fsync. Under `EverySec`: return at once, with an error only if the log
-    /// has failed and this record had not been fsynced.
+    /// Return once the record behind `ticket` is as safe as the policy
+    /// promises, or with the error that prevented it:
+    ///
+    /// * `Always`: written and fsynced;
+    /// * `EverySec`: written to the file (handed to the OS with `write`), so
+    ///   it survives the process being killed; fsynced within about a second.
+    ///
+    /// If the record is not there yet, the caller writes it (with everything
+    /// else pending) itself, or waits for whoever is doing so: callers that
+    /// wait together share one `write` and, under `Always`, one fsync.
     pub fn wait(&self, ticket: Ticket) -> io::Result<()> {
-        // Without the lock in the common cases: nothing has gone wrong.
-        if !self.shared.stopped.load(Ordering::Acquire)
-            && (self.shared.policy == FsyncPolicy::EverySec
-                || self.shared.durable.load(Ordering::Acquire) >= ticket.0)
-        {
-            return Ok(());
-        }
-        let mut st = self.shared.state.lock();
+        while !self.wait_step(ticket, true)? {}
+        Ok(())
+    }
+
+    /// [`wait`](Wal::wait) without sleeping: `Ok(true)` once the record is
+    /// as safe as the policy promises (writing it, and fsyncing under
+    /// `Always`, if nobody else is), `Ok(false)` if another caller is
+    /// writing for everyone meanwhile. Call again after the hook given to
+    /// [`on_led`](Wal::on_led) next runs. For async callers, which must not
+    /// block their thread while another writes.
+    pub fn try_wait(&self, ticket: Ticket) -> io::Result<bool> {
+        self.wait_step(ticket, false)
+    }
+
+    /// Run `hook` each time a caller of [`wait`](Wal::wait) or
+    /// [`try_wait`](Wal::try_wait) finishes writing for the others (whether
+    /// it succeeded or not). Set once; later calls are ignored.
+    pub fn on_led(&self, hook: impl Fn() + Send + Sync + 'static) {
+        let _ = self.shared.on_led.set(Box::new(hook));
+    }
+
+    fn wait_step(&self, ticket: Ticket, block: bool) -> io::Result<bool> {
+        let shared = &*self.shared;
+        let (reached, fsync) = match shared.policy {
+            FsyncPolicy::Always => (&shared.durable, Fsync::Now),
+            FsyncPolicy::EverySec => (&shared.written, Fsync::Never),
+        };
+        let done = || reached.load(Ordering::Acquire) >= ticket.0;
         loop {
-            if st.durable >= ticket.0 {
-                return Ok(());
+            if done() {
+                return Ok(true);
             }
-            if let Some(failure) = &st.failed {
-                return Err(failure.to_error());
+            // A leader's write takes a few microseconds: watching for it is
+            // cheaper than sleeping and being woken.
+            if block && shared.leading.load(Ordering::Acquire) {
+                let began = Instant::now();
+                while shared.leading.load(Ordering::Acquire)
+                    && !done()
+                    && began.elapsed() < FOLLOWER_SPIN
+                {
+                    std::hint::spin_loop();
+                }
             }
-            if self.shared.policy == FsyncPolicy::EverySec {
-                return Ok(());
+            {
+                let mut leading = shared.leader.lock();
+                if done() {
+                    return Ok(true);
+                }
+                if *leading {
+                    if !block {
+                        return Ok(false);
+                    }
+                    // Follow: the leader's batch may hold this record, and
+                    // if not, the next leader's will.
+                    shared.led.wait(&mut leading);
+                    continue;
+                }
+                *leading = true;
+                shared.leading.store(true, Ordering::Release);
             }
-            self.shared.done.wait(&mut st);
+            let outcome = {
+                let mut io = shared.io.lock();
+                shared.pump(&mut io, fsync)
+            };
+            {
+                let mut leading = shared.leader.lock();
+                *leading = false;
+                shared.leading.store(false, Ordering::Release);
+            }
+            shared.led.notify_all();
+            if let Some(hook) = shared.on_led.get() {
+                hook();
+            }
+            outcome?;
         }
     }
 
@@ -819,30 +1067,10 @@ impl Wal {
         self.wait(ticket)
     }
 
-    /// Block until every record accepted so far is written and fsynced,
+    /// Return once every record accepted so far is written and fsynced,
     /// whatever the policy.
     pub fn sync(&self) -> io::Result<()> {
-        let target = {
-            let mut lanes = self.shared.lock_lanes();
-            let mut st = self.shared.state.lock();
-            if let Some(failure) = &st.failed {
-                return Err(failure.to_error());
-            }
-            let target = self.shared.flush_lanes(&mut lanes, &mut st, false);
-            st.sync_wanted = st.sync_wanted.max(target);
-            self.shared.work.notify_one();
-            target
-        };
-        let mut st = self.shared.state.lock();
-        loop {
-            if st.durable >= target {
-                return Ok(());
-            }
-            if let Some(failure) = &st.failed {
-                return Err(failure.to_error());
-            }
-            self.shared.done.wait(&mut st);
-        }
+        self.pump(Fsync::Now)
     }
 
     /// Atomically continue the log in a fresh file.
@@ -867,21 +1095,18 @@ impl Wal {
             if st.closing {
                 return Err(closed_error());
             }
-            self.shared.flush_lanes(&mut lanes, &mut st, false);
+            self.shared.flush_lanes(&mut lanes, &mut st);
             st.queue.push_back(Item::Rotate {
                 path: new_path.as_ref().to_path_buf(),
                 reply,
             });
-            st.urgent = true;
-            self.shared.work.notify_one();
         }
+        // Takes the rotation (or finds that another pump already did).
+        self.pump(Fsync::Never)?;
         match result.recv() {
             Ok(outcome) => outcome,
-            // The writer dropped the request: the log failed underneath it.
-            Err(_) => Err(match &self.shared.state.lock().failed {
-                Some(failure) => failure.to_error(),
-                None => closed_error(),
-            }),
+            // The request was dropped: the log failed underneath it.
+            Err(_) => Err(self.shared.refusal()),
         }
     }
 
@@ -894,7 +1119,6 @@ impl Wal {
             st.closing = true;
             self.shared.stopped.store(true, Ordering::Release);
             self.shared.work.notify_all();
-            self.shared.done.notify_all();
         }
         {
             // Held across the join so a second caller waits for the first.
@@ -927,26 +1151,12 @@ impl fmt::Debug for Wal {
     }
 }
 
+/// The background writer: writes records nobody waits for, keeps the
+/// `EverySec` fsync timer, and flushes everything on close.
 struct Writer {
     shared: Arc<Shared>,
-    sink: Box<dyn Sink>,
-    opener: Opener,
-    /// Every record with a ticket up to this has been handed to the sink.
-    written: u64,
-    /// Every record with a ticket up to this is known to be fsynced.
-    synced: u64,
-    /// Bytes have been handed to the sink since the last fsync.
-    dirty: bool,
-    /// The lanes have been emptied since `closing` was seen: nothing more
-    /// can arrive in them.
-    drained_after_close: bool,
-    /// Reused to join a batch's data into one write.
-    joined: Vec<u8>,
-    /// Written buffers, to give back to the lanes (see [`State::spare`]).
-    spare: Vec<Vec<u8>>,
-    /// When the last batch was taken.
+    /// When it last took a batch.
     last_batch: Instant,
-    last_sync: Instant,
 }
 
 /// Marks the log failed if the writer thread dies without saying why, so that
@@ -971,7 +1181,6 @@ impl Drop for ExitGuard {
             self.shared.stopped.store(true, Ordering::Release);
             st.queued_bytes = 0;
             dropped = std::mem::take(&mut st.queue);
-            self.shared.done.notify_all();
         }
         // Dropping queued rotations wakes their callers; do it unlocked.
         drop(dropped);
@@ -984,180 +1193,65 @@ impl Writer {
             shared: Arc::clone(&self.shared),
             clean: false,
         };
-        while let Some((mut batch, force_sync, upto)) = self.next_batch() {
-            if let Err(e) = self.process(&mut batch, force_sync, upto) {
-                self.fail(&e);
+        loop {
+            let Some(fsync) = self.next() else {
+                guard.clean = true;
+                return;
+            };
+            let closing = fsync == Fsync::Now && self.shared.stopped.load(Ordering::Acquire);
+            let outcome = {
+                let mut io = self.shared.io.lock();
+                self.shared.pump(&mut io, fsync)
+            };
+            if let Err(e) = outcome {
                 tracing::error!("write-ahead log stopped: {e}");
-                // `guard` wakes everyone; `batch` (and any rotation requests
-                // left in it) is dropped only after the failure is recorded.
+                guard.clean = true;
+                return;
+            }
+            if closing && self.shared.state.lock().closing {
+                guard.clean = true;
                 return;
             }
         }
-        guard.clean = true;
     }
 
-    /// Wait for something to do, then empty the lanes into the queue if they
-    /// may hold anything and take the queue. Returns the items (possibly
-    /// none, when woken only to fsync), whether an fsync is being demanded,
-    /// and the ticket every record in the batch is at or below; `None` when
-    /// the log is closing and everything is durable.
-    fn next_batch(&mut self) -> Option<(VecDeque<Item>, bool, u64)> {
+    /// Wait for something to do and say how to fsync; `None` once the log
+    /// has failed.
+    fn next(&mut self) -> Option<Fsync> {
         let shared = Arc::clone(&self.shared);
-        let closing = {
-            let mut st = shared.state.lock();
-            loop {
-                shared.writer_idle.store(true, Ordering::SeqCst);
-                if !st.queue.is_empty() || shared.lane_pending.load(Ordering::SeqCst) {
-                    break;
-                }
-                if st.closing {
-                    if self.drained_after_close && !self.dirty {
-                        return None;
-                    }
-                    break;
-                }
-                if st.sync_wanted > self.synced {
-                    break;
-                }
-                if !self.dirty {
-                    shared.work.wait(&mut st);
-                    continue;
-                }
-                // Written but not fsynced: only `EverySec` idles in this state.
-                let due = self.last_sync + SYNC_INTERVAL;
-                if Instant::now() >= due {
-                    break;
-                }
-                shared.work.wait_until(&mut st, due);
-            }
-            shared.writer_idle.store(false, Ordering::Relaxed);
-            if shared.policy == FsyncPolicy::EverySec {
-                let next = self.last_batch + EVERYSEC_PACE;
-                while !st.closing
-                    && !st.urgent
-                    && st.sync_wanted <= self.synced
-                    && Instant::now() < next
-                {
-                    shared.work.wait_until(&mut st, next);
-                }
-            }
-            st.urgent = false;
-            st.closing
-        };
-        self.last_batch = Instant::now();
-        // Lanes before `state`, the order every caller uses.
-        let mut lanes = shared.lock_lanes();
         let mut st = shared.state.lock();
-        for mut bytes in self.spare.drain(..) {
-            if st.spare.len() < LANES {
-                bytes.clear();
-                st.spare.push(bytes);
+        let fsync = loop {
+            shared.writer_idle.store(true, Ordering::SeqCst);
+            if st.failed.is_some() {
+                return None;
             }
-        }
-        shared.flush_lanes(&mut lanes, &mut st, false);
-        drop(lanes);
-        if closing {
-            self.drained_after_close = true;
-        }
-        let upto = shared.epoch.load(Ordering::Acquire);
-        let force_sync = st.closing || st.sync_wanted > self.synced;
-        st.queued_bytes = 0;
-        let batch = std::mem::take(&mut st.queue);
-        // Callers held back by a full queue or lane can go on.
-        shared.done.notify_all();
-        Some((batch, force_sync, upto))
-    }
-
-    fn process(&mut self, batch: &mut VecDeque<Item>, force_sync: bool, upto: u64) -> io::Result<()> {
-        while let Some(item) = batch.pop_front() {
-            match item {
-                Item::Data { bytes, last } => {
-                    // One write for a run of data items.
-                    let mut last = last;
-                    let mut buffers = vec![bytes];
-                    while let Some(Item::Data { .. }) = batch.front() {
-                        let Some(Item::Data { bytes, last: tag }) = batch.pop_front() else {
-                            unreachable!()
-                        };
-                        buffers.push(bytes);
-                        last = tag;
-                    }
-                    if let [only] = buffers.as_slice() {
-                        self.sink.write_all(only)?;
-                    } else {
-                        self.joined.clear();
-                        for bytes in &buffers {
-                            self.joined.extend_from_slice(bytes);
-                        }
-                        self.sink.write_all(&self.joined)?;
-                    }
-                    self.spare.extend(
-                        buffers
-                            .into_iter()
-                            .filter(|bytes| bytes.capacity() <= SPARE_CAPACITY),
-                    );
-                    self.dirty = true;
-                    self.written = last;
-                }
-                Item::Rotate { path, reply } => {
-                    // The old file must be complete on disk before the new one
-                    // can be seen to exist: startup relies on that.
-                    if let Err(e) = self.sync_now() {
-                        // Poison the log before the caller can hear about
-                        // it: once `rotate` has returned this error, no
-                        // `submit` may be accepted (under `EverySec` its
-                        // `Ok` would be a lie, as the record is discarded).
-                        self.fail(&e);
-                        let _ = reply.send(Err(Failure::of(&e).to_error()));
-                        return Err(e);
-                    }
-                    let outcome = (self.opener)(&path).map(|sink| {
-                        self.sink = sink;
-                        self.shared.state.lock().path = path;
-                    });
-                    let _ = reply.send(outcome);
-                }
+            if st.closing {
+                break Fsync::Now;
             }
-        }
-        // Every record with a ticket up to `upto` was in this batch or an
-        // earlier one.
-        self.written = self.written.max(upto);
-        let due = match self.shared.policy {
-            FsyncPolicy::Always => true,
-            FsyncPolicy::EverySec => force_sync || self.last_sync.elapsed() >= SYNC_INTERVAL,
+            if !st.queue.is_empty() || shared.lane_pending.load(Ordering::SeqCst) {
+                break match shared.policy {
+                    FsyncPolicy::Always => Fsync::Now,
+                    FsyncPolicy::EverySec => Fsync::IfDue,
+                };
+            }
+            match st.sync_at {
+                Some(due) if Instant::now() >= due => break Fsync::IfDue,
+                Some(due) => {
+                    shared.work.wait_until(&mut st, due);
+                }
+                None => shared.work.wait(&mut st),
+            }
         };
-        if due || !self.dirty {
-            self.sync_now()?;
+        shared.writer_idle.store(false, Ordering::Relaxed);
+        if fsync == Fsync::IfDue {
+            // Collect what nobody waits for a little before taking it.
+            let next = self.last_batch + EVERYSEC_PACE;
+            while !st.closing && st.failed.is_none() && Instant::now() < next {
+                shared.work.wait_until(&mut st, next);
+            }
         }
-        Ok(())
-    }
-
-    /// Poison the log (keeping the first failure) and wake every waiter.
-    fn fail(&self, err: &io::Error) {
-        let mut st = self.shared.state.lock();
-        if st.failed.is_none() {
-            st.failed = Some(Failure::of(err));
-        }
-        self.shared.stopped.store(true, Ordering::Release);
-        self.shared.done.notify_all();
-    }
-
-    /// Fsync what has been written, if anything, and publish how far the log
-    /// is durable.
-    fn sync_now(&mut self) -> io::Result<()> {
-        if self.dirty {
-            self.sink.sync()?;
-            self.shared.fsyncs.fetch_add(1, Ordering::Relaxed);
-            self.dirty = false;
-            self.last_sync = Instant::now();
-        }
-        if self.written > self.synced {
-            self.synced = self.written;
-            self.shared.state.lock().durable = self.synced;
-            self.shared.durable.store(self.synced, Ordering::Release);
-            self.shared.done.notify_all();
-        }
-        Ok(())
+        self.last_batch = Instant::now();
+        Some(if st.closing { Fsync::Now } else { fsync })
     }
 }
 

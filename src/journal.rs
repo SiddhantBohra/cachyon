@@ -221,6 +221,9 @@ pub struct Journal {
     stop: Mutex<bool>,
     wake: Condvar,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// Woken each time a waiter has written the log for the others: see
+    /// [`Journal::wait`].
+    led: Arc<tokio::sync::Notify>,
 }
 
 /// What [`Journal::snapshot`] did.
@@ -274,7 +277,10 @@ impl Journal {
             stop: Mutex::new(false),
             wake: Condvar::new(),
             thread: Mutex::new(None),
+            led: Arc::new(tokio::sync::Notify::new()),
         };
+        let led = Arc::clone(&journal.led);
+        journal.dir.wal().on_led(move || led.notify_waiters());
         Ok((Arc::new(journal), recovery))
     }
 
@@ -322,13 +328,24 @@ impl Journal {
     }
 
     /// [`wait_blocking`](Journal::wait_blocking) without blocking an async
-    /// worker: under `always` the wait (usually a shared fsync) runs on the
-    /// blocking pool, so other connections keep running and join the same
-    /// group commit.
+    /// worker, so other connections keep running and join the same group
+    /// commit. Under `everysec` the caller writes the log itself (a `write`
+    /// of whatever is pending, a few microseconds) unless another caller
+    /// is doing so, in which case it yields until that one is done. Under
+    /// `always` the wait (usually a shared fsync) runs on the blocking pool.
     pub async fn wait(self: &Arc<Self>, ticket: Ticket) {
         match self.policy {
-            // Returns at once unless the log has failed.
-            FsyncPolicy::EverySec => self.wait_blocking(ticket),
+            FsyncPolicy::EverySec => loop {
+                // Registered before looking, so a wake-up in between is kept.
+                let led = self.led.notified();
+                tokio::pin!(led);
+                led.as_mut().enable();
+                match self.dir.wal().try_wait(ticket) {
+                    Ok(true) => return,
+                    Ok(false) => led.await,
+                    Err(error) => fail_stop("write-ahead log", &error),
+                }
+            },
             FsyncPolicy::Always => {
                 let journal = Arc::clone(self);
                 let waited =

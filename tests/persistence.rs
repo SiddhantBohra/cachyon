@@ -66,10 +66,17 @@ struct Server {
 
 impl Server {
     fn spawn(dir: &Path, extra: &[&str]) -> Server {
+        let mut args: Vec<std::ffi::OsString> =
+            ["--port", "0", "--shards", "4", "--dir"].iter().map(Into::into).collect();
+        args.push(dir.into());
+        args.extend(extra.iter().map(Into::into));
+        Server::spawn_with(&args)
+    }
+
+    /// The server with exactly these arguments.
+    fn spawn_with(args: &[std::ffi::OsString]) -> Server {
         let mut child = Command::new(env!("CARGO_BIN_EXE_cachyon"))
-            .args(["--port", "0", "--shards", "4", "--dir"])
-            .arg(dir)
-            .args(extra)
+            .args(args)
             .env("NO_COLOR", "1")
             .env("RUST_LOG", "info")
             .stdout(Stdio::piped())
@@ -101,7 +108,12 @@ impl Server {
 
     /// Start a server on `dir` and wait until it listens.
     fn start(dir: &Path, extra: &[&str]) -> Server {
-        let mut server = Server::spawn(dir, extra);
+        Server::spawn(dir, extra).listening()
+    }
+
+    /// Wait until the server listens, and note its port.
+    fn listening(mut self) -> Server {
+        let server = &mut self;
         let line = server.wait_for_log("cachyon listening");
         let addr = line.split("addr=").nth(1).expect("no address logged");
         let port: String = addr
@@ -112,7 +124,7 @@ impl Server {
             .take_while(char::is_ascii_digit)
             .collect();
         server.port = port.parse().unwrap();
-        server
+        self
     }
 
     fn wait_for_log(&mut self, text: &str) -> String {
@@ -316,10 +328,22 @@ fn every_type_and_ttl_survives_a_restart() {
 /// it sent.
 #[test]
 fn kill_9_keeps_every_acknowledged_write() {
+    kill_9_keeps_every_acknowledged_write_under("always");
+}
+
+/// The same with `everysec`: an acknowledged write has been handed to the
+/// OS, so killing the process loses none (only an OS crash or power loss
+/// may lose up to about a second).
+#[test]
+fn kill_9_keeps_every_acknowledged_write_under_everysec() {
+    kill_9_keeps_every_acknowledged_write_under("everysec");
+}
+
+fn kill_9_keeps_every_acknowledged_write_under(policy: &str) {
     let dir = TempDir::new("kill9");
-    let server = Server::start(dir.path(), &["--appendfsync", "always"]);
+    let server = Server::start(dir.path(), &["--appendfsync", policy]);
     let port = server.port;
-    let writers: Vec<_> = (0..4)
+    let writers: Vec<_> = (0..8)
         .map(|w| {
             std::thread::spawn(move || {
                 let mut c = Client::connect(port);
@@ -343,7 +367,7 @@ fn kill_9_keeps_every_acknowledged_write() {
     server.kill();
     let acked: Vec<u64> = writers.into_iter().map(|w| w.join().unwrap()).collect();
 
-    let server = Server::start(dir.path(), &["--appendfsync", "always"]);
+    let server = Server::start(dir.path(), &["--appendfsync", policy]);
     let mut c = server.client();
     for (w, &acked) in acked.iter().enumerate() {
         assert!(acked > 0, "writer {w} never got a reply");
@@ -488,5 +512,61 @@ fn persistence_flags_are_checked() {
         assert!(!output.status.success(), "{args:?} was accepted");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
+}
+
+/// Rough end-to-end write throughput and latency over TCP with persistence
+/// off, `everysec` and `always`: `PROBE_CLIENTS` connections (default
+/// 1,8,32), each sending one SET and waiting for its reply, as a client
+/// without pipelining does. Run with `cargo test --release --test
+/// persistence -- --ignored --nocapture server_throughput`.
+#[test]
+#[ignore]
+fn server_throughput_by_fsync_policy() {
+    let clients_list: Vec<usize> = std::env::var("PROBE_CLIENTS")
+        .map(|t| t.split(',').map(|n| n.parse().unwrap()).collect())
+        .unwrap_or_else(|_| vec![1, 8, 32]);
+    let run_for = Duration::from_secs(2);
+    for clients in clients_list {
+        for policy in ["off", "everysec", "always"] {
+            let dir = TempDir::new("probe");
+            let mut args: Vec<std::ffi::OsString> = vec!["--port".into(), "0".into()];
+            if policy != "off" {
+                args.extend(["--dir".into(), dir.path().into()]);
+                args.extend(["--appendfsync".into(), policy.into()]);
+            }
+            let server = Server::spawn_with(&args).listening();
+            let port = server.port;
+            let started = Instant::now();
+            let workers: Vec<_> = (0..clients)
+                .map(|w| {
+                    std::thread::spawn(move || {
+                        let mut c = Client::connect(port);
+                        let mut latencies = Vec::new();
+                        let mut done = 0u64;
+                        while started.elapsed() < run_for {
+                            let began = Instant::now();
+                            let reply = c.try_run(&format!("SET k{w}:{} some-value-of-moderate-size", done % 10_000));
+                            assert_eq!(reply.unwrap(), Resp::ok());
+                            latencies.push(began.elapsed().as_nanos() as u64);
+                            done += 1;
+                        }
+                        latencies
+                    })
+                })
+                .collect();
+            let mut latencies: Vec<u64> =
+                workers.into_iter().flat_map(|w| w.join().unwrap()).collect();
+            let rate = latencies.len() as f64 / started.elapsed().as_secs_f64();
+            latencies.sort_unstable();
+            let at = |q: f64| latencies[((latencies.len() - 1) as f64 * q) as usize] as f64 / 1000.0;
+            println!(
+                "{clients:>3} clients {policy:<8}: {rate:>8.0} writes/s, p50 {:.1} us p99 {:.1} us p99.9 {:.1} us",
+                at(0.5),
+                at(0.99),
+                at(0.999)
+            );
+            server.stop();
+        }
     }
 }

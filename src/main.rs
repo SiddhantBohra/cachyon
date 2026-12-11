@@ -28,8 +28,10 @@ Persistence (off unless --dir is given):
   --appendfsync always|everysec
                     always: reply to a write only once it is fsynced (writes
                     arriving together share one fsync); everysec (default):
-                    fsync about once a second, so a crash or power failure
-                    can lose up to about a second of writes
+                    reply once it is written to the log file, and fsync
+                    about once a second, so killing the server loses no
+                    acknowledged write, but an OS crash or power failure
+                    can lose up to about a second of them
   --snapshot-threshold SIZE
                     compact the log into a snapshot once it reaches SIZE
                     bytes (suffixes k, m, g; default 64m; 0 never compacts)
