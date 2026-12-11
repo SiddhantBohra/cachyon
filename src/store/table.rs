@@ -692,11 +692,18 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
+        // Under Miri the full run takes hours; a shorter one still grows the
+        // table through several sizes and exercises every hash spread.
+        let (steps, check_every) = if cfg!(miri) {
+            (1_500, 500)
+        } else {
+            (20_000, 5_000)
+        };
         for round in 0..6 {
             let mut table = Table::default();
             let mut model: HashMap<Vec<u8>, (u32, Vec<u8>)> = HashMap::new();
             let spread = [4u64, 64, 5_000, u64::from(u32::MAX)][round % 4];
-            for step in 0..20_000 {
+            for step in 0..steps {
                 let key = format!("k{}", rng() % 3_000).into_bytes();
                 let hash = ((rng() % spread) as u32).max(1);
                 let hash = model.get(&key).map_or(hash, |(hash, _)| *hash);
@@ -727,7 +734,7 @@ mod tests {
                     }
                 }
                 assert_eq!(table.len(), model.len());
-                if step % 5_000 == 4_999 {
+                if step % check_every == check_every - 1 {
                     let mut seen: Vec<_> = table
                         .iter()
                         .map(|(_, block)| block.key().to_vec())

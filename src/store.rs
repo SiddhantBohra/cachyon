@@ -847,7 +847,9 @@ mod tests {
         let mut shard = store.lock(b"");
         let mut model: HashMap<Vec<u8>, (Value, Option<u64>)> = HashMap::new();
         let mut now = 1_000u64;
-        for step in 0..30_000u64 {
+        // Shorter under Miri, where the full run takes hours.
+        let steps = if cfg!(miri) { 2_000 } else { 30_000u64 };
+        for step in 0..steps {
             let key = format!("key{}", rng(400)).into_bytes();
             // The model forgets a key whose time has come, as the shard does
             // when the key is next touched.
