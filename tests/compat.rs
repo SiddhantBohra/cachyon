@@ -3,8 +3,13 @@
 //! Every script under `tests/compat/` is run, command by command, against a
 //! reference Redis and against a Cachyon server started in-process. Both start
 //! empty. The raw RESP replies are compared; every difference is printed with
-//! its file, line, command and both replies, and the test fails at the end with
-//! a count per file.
+//! its file, line, command and both replies.
+//!
+//! Differences that are known and accepted for now (a feature not built yet, or
+//! a deliberate divergence) are listed, with the reason, in
+//! `tests/compat/known_mismatches.list`. The test fails on any difference not
+//! listed there, and also on a listed one that no longer differs, so the list
+//! stays exact: a change that makes a line match deletes its entry.
 //!
 //! # Running
 //!
@@ -96,6 +101,8 @@ use tokio::net::{TcpListener, TcpStream};
 const REDIS_ENV: &str = "CACHYON_COMPAT_REDIS";
 const ONLY_ENV: &str = "CACHYON_COMPAT_ONLY";
 const TARGET_ENV: &str = "CACHYON_COMPAT_TARGET";
+/// Accepted differences, in `tests/compat/`. Not a `.txt`, so not a script.
+const KNOWN_FILE: &str = "known_mismatches.list";
 /// How long one server may take to answer one command.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -602,6 +609,65 @@ fn load_scripts() -> Vec<(String, Vec<Line>)> {
         .collect()
 }
 
+/// Accepted differences: (script, line number) to the script line's text.
+type Known = BTreeMap<(String, usize), String>;
+
+/// Parse the known-differences list: `<script>:<line> <text>` per entry.
+fn parse_known(source: &str) -> Result<Known, String> {
+    let mut known = Known::new();
+    for (index, line) in source.lines().enumerate() {
+        let line = line.trim_end();
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let error = |what: &str| format!("line {}: {what}: {line}", index + 1);
+        let (place, text) = line
+            .split_once(' ')
+            .ok_or_else(|| error("expected `<script>:<line> <text>`"))?;
+        let (script, number) = place
+            .rsplit_once(':')
+            .ok_or_else(|| error("expected `<script>:<line>`"))?;
+        let number = number
+            .parse::<usize>()
+            .map_err(|_| error("bad line number"))?;
+        if known
+            .insert((script.to_owned(), number), text.to_owned())
+            .is_some()
+        {
+            return Err(error("listed twice"));
+        }
+    }
+    Ok(known)
+}
+
+/// The known-differences list, checked against the scripts: every entry must
+/// name an existing script line with exactly the text given.
+fn load_known(scripts: &[(String, Vec<Line>)]) -> Known {
+    let source = std::fs::read_to_string(script_dir().join(KNOWN_FILE))
+        .unwrap_or_else(|error| panic!("tests/compat/{KNOWN_FILE}: {error}"));
+    let known = parse_known(&source)
+        .unwrap_or_else(|error| panic!("tests/compat/{KNOWN_FILE}: {error}"));
+    for ((script, number), text) in &known {
+        let line = scripts
+            .iter()
+            .find(|(name, _)| name == script)
+            .and_then(|(_, lines)| lines.iter().find(|line| line.number == *number));
+        match line {
+            Some(line) if line.text.trim() == text.trim() => {}
+            Some(line) => panic!(
+                "tests/compat/{KNOWN_FILE}: {script}:{number} is now `{}`, not `{text}`; \
+                 update the entry",
+                line.text
+            ),
+            None => panic!(
+                "tests/compat/{KNOWN_FILE}: {script}:{number} is not a command line \
+                 of a script; update the entry"
+            ),
+        }
+    }
+    known
+}
+
 /// Connect to an external server and empty it. Panics if that fails: without
 /// an empty reference there is nothing to compare with.
 async fn flushed(addr: &str) -> Conn {
@@ -640,11 +706,21 @@ async fn replies_match_redis() {
         "cachyon:"
     };
 
+    let scripts = load_scripts();
+    // Comparing Redis with another server checks the scripts themselves:
+    // there every difference counts.
+    let known = if target.is_none() {
+        load_known(&scripts)
+    } else {
+        Known::new()
+    };
     let mut summary = String::new();
     let mut by_command: BTreeMap<String, usize> = BTreeMap::new();
-    let mut total = 0;
+    let mut unexpected = 0;
+    let mut accepted = 0;
+    let mut stale = Vec::new();
     let mut ran = 0;
-    for (name, lines) in load_scripts() {
+    for (name, lines) in scripts {
         let stem = name.trim_end_matches(".txt");
         if only
             .as_ref()
@@ -660,7 +736,12 @@ async fn replies_match_redis() {
         };
 
         let result = run_script(&lines, &mut redis, &mut cachyon).await;
+        let mut accepted_here = 0;
         for mismatch in &result.mismatches {
+            if known.contains_key(&(name.clone(), mismatch.line)) {
+                accepted_here += 1;
+                continue;
+            }
             say(&format!(
                 "MISMATCH tests/compat/{name}:{}: {}\n    redis:    {}\n    {label} {}",
                 mismatch.line,
@@ -670,17 +751,33 @@ async fn replies_match_redis() {
             ));
             *by_command.entry(mismatch.command.clone()).or_default() += 1;
         }
-        total += result.mismatches.len();
+        for ((script, number), text) in known.range((name.clone(), 0)..=(name.clone(), usize::MAX)) {
+            if !result.mismatches.iter().any(|m| m.line == *number) {
+                stale.push(format!("{script}:{number} {text}"));
+            }
+        }
+        let new_here = result.mismatches.len() - accepted_here;
+        unexpected += new_here;
+        accepted += accepted_here;
         writeln!(
             summary,
-            "  {name:<16} {:>4} mismatches in {:>4} commands",
-            result.mismatches.len(),
+            "  {name:<20} {new_here:>4} new, {accepted_here:>3} known, in {:>4} commands",
             result.commands
         )
         .unwrap();
     }
 
     say(&format!("\ncompat: mismatches per script\n{summary}"));
+    if accepted > 0 {
+        say(&format!(
+            "compat: {accepted} known differences accepted (tests/compat/{KNOWN_FILE})\n"
+        ));
+    }
+    for entry in &stale {
+        say(&format!(
+            "STALE tests/compat/{KNOWN_FILE}: `{entry}` now matches Redis; delete the entry"
+        ));
+    }
     if !by_command.is_empty() {
         let counts: Vec<String> = by_command
             .iter()
@@ -693,9 +790,27 @@ async fn replies_match_redis() {
     }
     assert!(ran > 0, "compat: no script matches {ONLY_ENV}");
     assert!(
-        total == 0,
-        "{total} replies differ from Redis (details above)\n{summary}"
+        unexpected == 0,
+        "{unexpected} replies differ from Redis and are not in tests/compat/{KNOWN_FILE} \
+         (details above)\n{summary}"
     );
+    assert!(
+        stale.is_empty(),
+        "{} entries of tests/compat/{KNOWN_FILE} now match Redis; delete them:\n  {}",
+        stale.len(),
+        stale.join("\n  ")
+    );
+}
+
+#[test]
+fn known_list_parses_and_names_real_script_lines() {
+    let scripts = load_scripts();
+    let known = load_known(&scripts);
+    assert!(!known.is_empty());
+    assert!(parse_known("# c\n\nzsets.txt:3 ZADD k 1 a\n").unwrap().len() == 1);
+    assert!(parse_known("zsets.txt ZADD").is_err());
+    assert!(parse_known("zsets.txt:x ZADD").is_err());
+    assert!(parse_known("a.txt:1 X\na.txt:1 X").is_err());
 }
 
 // ---------------------------------------------------------------------------
