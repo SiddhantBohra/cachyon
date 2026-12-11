@@ -19,8 +19,9 @@ use parking_lot::{Mutex, MutexGuard};
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::BuildHasher;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use table::{table_hash, Block, BlockAddr, Payload, Table, INLINE_MAX};
 
@@ -158,6 +159,15 @@ pub struct Shard {
     hasher: RandomState,
     /// The key [`Store::lock`] last hashed to pick this shard, and its hash.
     memo: Memo,
+    /// Set by every method that may change a key's value or expiry; read and
+    /// cleared by the store's [`Hooks`] when the lock is released.
+    changed: bool,
+    /// Whether [`Hooks`] are installed, so that expired keys removed here
+    /// are noted in `expired`.
+    journaled: bool,
+    /// Keys removed because they had expired since the lock was taken (only
+    /// when `journaled`), for the [`Hooks`] to log.
+    expired: Vec<Bytes>,
 }
 
 /// Longest key [`Memo`] holds. Longer keys are simply hashed again.
@@ -222,10 +232,23 @@ impl Shard {
         let (_, at) = self.locate(key);
         let at = at?;
         if self.table.block(at).expired(now) {
-            self.remove_at(at);
+            self.remove_expired_at(at);
             return None;
         }
         Some(at)
+    }
+
+    /// Take out the block in slot `at`, which has expired.
+    fn remove_expired_at(&mut self, at: usize) {
+        let block = self.remove_at(at);
+        self.note_expired(block.key());
+    }
+
+    /// Note that `key` was removed because it had expired.
+    fn note_expired(&mut self, key: &[u8]) {
+        if self.journaled {
+            self.expired.push(Bytes::copy_from_slice(key));
+        }
     }
 
     /// Take the block in slot `at` out, keeping `expiries` in step.
@@ -267,6 +290,7 @@ impl Shard {
     /// strings with [`Shard::set`] where that will do.
     pub fn get_mut(&mut self, key: &[u8], now: u64) -> Option<&mut Value> {
         let at = self.find_live(key, now)?;
+        self.changed = true;
         Some(self.boxed_value(at))
     }
 
@@ -303,6 +327,7 @@ impl Shard {
     }
 
     fn store(&mut self, key: &[u8], payload: Payload<'_>, expires_at: Option<u64>) {
+        self.changed = true;
         let expires_at = representable(expires_at);
         match self.locate(key) {
             (_, Some(at)) => {
@@ -338,13 +363,14 @@ impl Shard {
         now: u64,
         make: impl FnOnce() -> Value,
     ) -> &mut Value {
+        self.changed = true;
         let (hash, found) = self.locate(key);
         let at = match found {
             Some(at) if !self.table.block(at).expired(now) => at,
             found => {
                 // Missing, or expired: replace it as if it had been deleted.
                 if let Some(at) = found {
-                    self.remove_at(at);
+                    self.remove_expired_at(at);
                 }
                 let block = Block::new(key, Payload::Boxed(Box::new(make())), None);
                 self.table.insert(hash, block)
@@ -361,6 +387,7 @@ impl Shard {
         match found {
             Some(at) if self.table.block(at).value().is_empty_collection() => {
                 self.remove_at(at);
+                self.changed = true;
                 true
             }
             _ => false,
@@ -371,13 +398,26 @@ impl Shard {
     pub fn remove(&mut self, key: &[u8], now: u64) -> Option<Value> {
         let (_, at) = self.locate(key);
         let block = self.remove_at(at?);
-        (!block.expired(now)).then(|| block.into_value())
+        if block.expired(now) {
+            self.note_expired(key);
+            return None;
+        }
+        self.changed = true;
+        Some(block.into_value())
     }
 
     /// Remove a live key. Returns whether there was one.
     pub fn delete(&mut self, key: &[u8], now: u64) -> bool {
         let (_, at) = self.locate(key);
-        at.is_some_and(|at| !self.remove_at(at).expired(now))
+        let Some(at) = at else {
+            return false;
+        };
+        if self.remove_at(at).expired(now) {
+            self.note_expired(key);
+            return false;
+        }
+        self.changed = true;
+        true
     }
 
     /// The expiry of a live key: `None` if the key is missing, `Some(None)`
@@ -395,6 +435,7 @@ impl Shard {
         let Some(at) = self.find_live(key, now) else {
             return false;
         };
+        self.changed = true;
         let block = self.table.block_mut(at);
         let old = expiry_entry(block);
         if block.set_expiry_in_place(expires_at) {
@@ -416,6 +457,7 @@ impl Shard {
     }
 
     pub fn clear(&mut self) {
+        self.changed = true;
         self.table.clear();
         self.expiries.clear();
     }
@@ -439,7 +481,9 @@ impl Shard {
             // until its key has been hashed.
             let hash = table_hash(self.hasher.hash_one(unsafe { addr.key() }));
             if let Some(at) = self.table.find_addr(hash, addr) {
-                garbage.push(self.table.remove(at));
+                let block = self.table.remove(at);
+                self.note_expired(block.key());
+                garbage.push(block);
             }
             removed += 1;
         }
@@ -451,6 +495,31 @@ impl Shard {
     pub fn iter_live(&self, now: u64) -> impl Iterator<Item = (&[u8], ValueRef<'_>)> {
         self.iter_live_hashed(now)
             .map(|(_, key, value)| (key, value))
+    }
+
+    /// Every key held, expired or not, with its value and expiry: the
+    /// shard's exact contents, for a snapshot.
+    pub fn iter_all(&self) -> impl Iterator<Item = (&[u8], ValueRef<'_>, Option<u64>)> {
+        self.table
+            .iter()
+            .map(|(_, block)| (block.key(), block.value(), block.expiry()))
+    }
+
+    /// Whether a method that may change a key has run since the flag was
+    /// last cleared, and clear it.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// The keys removed because they had expired since this was last called
+    /// (collected only while [`Hooks`] are installed).
+    pub fn take_expired(&mut self) -> Vec<Bytes> {
+        std::mem::take(&mut self.expired)
+    }
+
+    /// Whether the [`Hooks`] have anything to hear about.
+    fn needs_unlock_hook(&self) -> bool {
+        self.changed || !self.expired.is_empty()
     }
 
     /// Like [`Shard::iter_live`], with each key's table hash.
@@ -491,6 +560,22 @@ impl Deref for PaddedShard {
     }
 }
 
+/// Callbacks a [`Store`] makes as shard locks are taken and released, so
+/// that persistence can log each change while the lock that ordered it is
+/// still held (see `crate::journal`). Installed with [`Store::set_hooks`].
+///
+/// Only locks taken through [`Store::lock`], [`Store::lock_many`],
+/// [`Store::lock_all`], [`Store::lock_shard`] and [`Store::sweep`] call them;
+/// the read-only walks (`len`, `keys`, `scan`, ...) do not.
+pub trait Hooks: Send + Sync {
+    /// Shard `index` has just been locked; nothing has used it yet.
+    fn locked(&self, index: usize, shard: &mut Shard);
+    /// The locks on `shards` are about to be released, and at least one of
+    /// them was changed or had expired keys removed (see
+    /// [`Shard::take_changed`] and [`Shard::take_expired`]).
+    fn unlocking(&self, shards: &mut [&mut Shard]);
+}
+
 /// The whole key space.
 pub struct Store {
     shards: Box<[PaddedShard]>,
@@ -498,6 +583,7 @@ pub struct Store {
     /// The shard the next [`Store::sweep`] starts from: where the last one
     /// ran out of time, so every shard gets its turn.
     sweep_start: AtomicUsize,
+    hooks: Option<Arc<dyn Hooks>>,
 }
 
 impl Store {
@@ -511,7 +597,24 @@ impl Store {
                 .collect(),
             hasher,
             sweep_start: AtomicUsize::new(0),
+            hooks: None,
         }
+    }
+
+    /// Install `hooks`; from now on every change made under a lock is
+    /// reported to them. Any change made before is forgotten.
+    pub fn set_hooks(&mut self, hooks: Arc<dyn Hooks>) {
+        for shard in self.shards.iter_mut() {
+            let shard = shard.0.get_mut();
+            shard.journaled = true;
+            shard.changed = false;
+            shard.expired.clear();
+        }
+        self.hooks = Some(hooks);
+    }
+
+    fn hooks(&self) -> Option<&dyn Hooks> {
+        self.hooks.as_deref()
     }
 
     /// A store with [`SHARDS_PER_CORE`] shards per available CPU core.
@@ -533,11 +636,21 @@ impl Store {
     }
 
     /// Lock the shard that owns `key`.
-    pub fn lock(&self, key: &[u8]) -> MutexGuard<'_, Shard> {
+    pub fn lock(&self, key: &[u8]) -> ShardGuard<'_> {
         let hash = self.hasher.hash_one(key);
-        let mut shard = self.shards[self.index_of(hash)].lock();
-        shard.remember(key, hash);
-        shard
+        let mut guard = self.lock_shard(self.index_of(hash));
+        guard.remember(key, hash);
+        guard
+    }
+
+    /// Lock shard number `index` (below [`Store::shard_count`]).
+    pub fn lock_shard(&self, index: usize) -> ShardGuard<'_> {
+        let mut shard = self.shards[index].lock();
+        let hooks = self.hooks();
+        if let Some(hooks) = hooks {
+            hooks.locked(index, &mut shard);
+        }
+        ShardGuard { shard, hooks }
     }
 
     /// Lock every shard that owns one of `keys`, for an atomic multi-key
@@ -557,9 +670,16 @@ impl Store {
 
     /// `indexes` must be ascending and free of duplicates.
     fn lock_indexes(&self, indexes: Vec<usize>) -> Locked<'_> {
+        let hooks = self.hooks();
         let guards = indexes
             .into_iter()
-            .map(|i| (i, self.shards[i].lock()))
+            .map(|i| {
+                let mut shard = self.shards[i].lock();
+                if let Some(hooks) = hooks {
+                    hooks.locked(i, &mut shard);
+                }
+                (i, shard)
+            })
             .collect();
         Locked {
             store: self,
@@ -609,7 +729,15 @@ impl Store {
         let mut removed = 0;
         while let Some(index) = pending.pop_front() {
             let mut shard = self.shards[index].lock();
+            if let Some(hooks) = self.hooks() {
+                hooks.locked(index, &mut shard);
+            }
             let swept = shard.sweep_into(now, batch, &mut garbage);
+            if let Some(hooks) = self.hooks() {
+                if shard.needs_unlock_hook() {
+                    hooks.unlocking(&mut [&mut shard]);
+                }
+            }
             MutexGuard::unlock_fair(shard);
             garbage.clear();
             removed += swept;
@@ -778,6 +906,36 @@ impl Store {
     }
 }
 
+/// One shard, locked by [`Store::lock`] or [`Store::lock_shard`].
+pub struct ShardGuard<'a> {
+    shard: MutexGuard<'a, Shard>,
+    hooks: Option<&'a dyn Hooks>,
+}
+
+impl Deref for ShardGuard<'_> {
+    type Target = Shard;
+    fn deref(&self) -> &Shard {
+        &self.shard
+    }
+}
+
+impl DerefMut for ShardGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Shard {
+        &mut self.shard
+    }
+}
+
+impl Drop for ShardGuard<'_> {
+    fn drop(&mut self) {
+        // Runs before the field's own drop, so the lock is still held.
+        if let Some(hooks) = self.hooks {
+            if self.shard.needs_unlock_hook() {
+                hooks.unlocking(&mut [&mut self.shard]);
+            }
+        }
+    }
+}
+
 /// A set of shards locked together by [`Store::lock_many`] or
 /// [`Store::lock_all`].
 pub struct Locked<'a> {
@@ -805,6 +963,18 @@ impl<'a> Locked<'a> {
     /// Every locked shard.
     pub fn shards_mut<'s>(&'s mut self) -> impl Iterator<Item = &'s mut Shard> + use<'s, 'a> {
         self.guards.iter_mut().map(|(_, guard)| &mut **guard)
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        // Runs before the guards are dropped, so every lock is still held.
+        if let Some(hooks) = self.store.hooks() {
+            if self.guards.iter().any(|(_, shard)| shard.needs_unlock_hook()) {
+                let mut shards: Vec<&mut Shard> = self.shards_mut().collect();
+                hooks.unlocking(&mut shards);
+            }
+        }
     }
 }
 

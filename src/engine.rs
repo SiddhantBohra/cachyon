@@ -1,10 +1,13 @@
 //! Command dispatch and execution.
 
 use crate::commands;
+use crate::journal::Journal;
+use crate::persist::Ticket;
 use crate::resp::Resp;
 use crate::store::{now_ms, Store};
 use crate::value::ValueRef;
 use bytes::Bytes;
+use std::sync::Arc;
 
 /// A command either produces a reply or fails with an error reply; using
 /// `Result` lets handlers bail out with `?`.
@@ -18,9 +21,11 @@ pub(crate) const SYNTAX: &str = "ERR syntax error";
 /// name a command, so they are reported as unknown without being copied.
 const MAX_COMMAND_NAME: usize = 32;
 
-/// Executes commands against a [`Store`].
+/// Executes commands against a [`Store`], logging their changes to a
+/// [`Journal`] if one is installed.
 pub struct Engine {
     store: Store,
+    journal: Option<Arc<Journal>>,
 }
 
 impl Default for Engine {
@@ -31,21 +36,69 @@ impl Default for Engine {
 
 impl Engine {
     pub fn new(store: Store) -> Engine {
-        Engine { store }
+        Engine {
+            store,
+            journal: None,
+        }
     }
 
     pub fn store(&self) -> &Store {
         &self.store
     }
 
+    /// From now on, log every change to `journal` (see [`crate::journal`]).
+    pub fn set_journal(&mut self, journal: Arc<Journal>) {
+        self.store.set_hooks(Arc::clone(&journal) as _);
+        self.journal = Some(journal);
+    }
+
+    pub fn journal(&self) -> Option<&Arc<Journal>> {
+        self.journal.as_ref()
+    }
+
     /// Run one command (name followed by its arguments) at the current time.
+    /// With a journal, returns once the command's changes are durable.
     pub fn execute(&self, args: &[Bytes]) -> Resp {
         self.execute_at(args, now_ms())
     }
 
     /// Run one command as if the wall clock read `now` (milliseconds since the
-    /// Unix epoch).
+    /// Unix epoch). With a journal, returns once the command's changes are
+    /// durable.
     pub fn execute_at(&self, args: &[Bytes], now: u64) -> Resp {
+        match &self.journal {
+            None => self.dispatch(args, now),
+            Some(journal) => {
+                let (reply, ticket) = journal.record(args, now, || self.dispatch(args, now));
+                if let Some(ticket) = ticket {
+                    journal.wait_blocking(ticket);
+                }
+                reply
+            }
+        }
+    }
+
+    /// Run one command at the current time without waiting for its changes
+    /// to be durable: the reply must not be sent before
+    /// [`durable`](Engine::durable) has returned for the ticket.
+    pub fn execute_deferred(&self, args: &[Bytes]) -> (Resp, Option<Ticket>) {
+        let now = now_ms();
+        match &self.journal {
+            None => (self.dispatch(args, now), None),
+            Some(journal) => journal.record(args, now, || self.dispatch(args, now)),
+        }
+    }
+
+    /// Wait until the changes behind `ticket` (from
+    /// [`execute_deferred`](Engine::execute_deferred); the largest of several
+    /// covers them all) are durable.
+    pub async fn durable(&self, ticket: Option<Ticket>) {
+        if let (Some(ticket), Some(journal)) = (ticket, &self.journal) {
+            journal.wait(ticket).await;
+        }
+    }
+
+    fn dispatch(&self, args: &[Bytes], now: u64) -> Resp {
         let Some((name, rest)) = args.split_first() else {
             return Resp::error("ERR empty command");
         };

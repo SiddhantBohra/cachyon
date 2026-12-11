@@ -33,6 +33,14 @@ cargo build --release
 
 Options: `--bind ADDR`, `--port PORT`, `--shards N`, `--maxclients N`.
 
+Persistence is off unless `--dir PATH` is given. Then every change is
+appended to a write-ahead log in `PATH`, the log is compacted into a snapshot
+once it reaches `--snapshot-threshold SIZE` (default `64m`; `0` never
+compacts), and both are replayed at startup. `--appendfsync always` replies
+to a write only once it is fsynced (concurrent writes share an fsync);
+`--appendfsync everysec` (the default) fsyncs about once a second. A data
+directory is locked: a second server cannot use it at the same time.
+
 ## Command-line client
 
 ```sh

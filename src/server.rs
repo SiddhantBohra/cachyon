@@ -290,6 +290,9 @@ async fn handle(
     let mut input = BytesMut::with_capacity(READ_BUFFER);
     let mut input_grown = false;
     let mut output = BytesMut::with_capacity(WRITE_BUFFER);
+    // The latest log record behind a reply in `output`: replies may only be
+    // sent once it is durable (always `None` without persistence).
+    let mut unsynced = None;
     loop {
         // Run every complete command already received, then send the replies
         // together: a pipelined batch costs one write.
@@ -298,6 +301,7 @@ async fn handle(
             // flag is only ever set once, so "changed" means "stopping"; this
             // is a single atomic load.
             if stop.has_changed().unwrap_or(true) {
+                engine.durable(unsynced.take()).await;
                 socket.write_all(&output).await?;
                 return Ok(Close::Linger);
             }
@@ -306,11 +310,15 @@ async fn handle(
                     let Some(name) = args.first() else { continue };
                     if name.eq_ignore_ascii_case(b"QUIT") {
                         Resp::ok().encode(&mut output);
+                        engine.durable(unsynced.take()).await;
                         socket.write_all(&output).await?;
                         return Ok(Close::Linger);
                     }
-                    engine.execute(args).encode(&mut output);
+                    let (reply, ticket) = engine.execute_deferred(args);
+                    reply.encode(&mut output);
+                    unsynced = unsynced.max(ticket);
                     if output.len() >= FLUSH_AT {
+                        engine.durable(unsynced.take()).await;
                         socket.write_all(&output).await?;
                         clear_output(&mut output);
                     }
@@ -321,12 +329,14 @@ async fn handle(
                 Err(ParseError::Incomplete) => break,
                 Err(ParseError::Invalid(reason)) => {
                     Resp::error(format!("ERR Protocol error: {reason}")).encode(&mut output);
+                    engine.durable(unsynced.take()).await;
                     socket.write_all(&output).await?;
                     return Ok(Close::Linger);
                 }
             }
         }
         if !output.is_empty() {
+            engine.durable(unsynced.take()).await;
             socket.write_all(&output).await?;
             clear_output(&mut output);
         }
