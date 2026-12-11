@@ -12,10 +12,7 @@ Cachyon is an **AI-native, in-memory data store** written in Rust, shipped as a 
 
 The thesis: AI agents today glue together 3–5 systems — Redis (cache/session), a vector DB (RAG/tool selection), a queue (BullMQ/Redis Streams/SQS), a semantic cache (GPTCache), and an agent-memory layer (Mem0/Zep). Cachyon collapses all of these into **one binary** with first-class commands for each, plus **multi-tenancy**. The differentiation is *unification at the storage/query engine layer*, not raw QPS.
 
-Cachyon is architected to:
-- **Beat Redis (single-threaded) on throughput** via shared-nothing, thread-per-core sharding (proven approach — Dragonfly/KeyDB do it).
-- **Be stronger than Redis Cluster** via Raft-based replication (linearizable writes), consistent hashing, server-side routing, and cross-range multi-key — all things Redis Cluster explicitly gave up (its own docs admit async replication "does not guarantee strong consistency" and can lose acknowledged writes).
-- **Compete with Dragonfly on the AI-native workload** (vectors/semantic cache) where Dragonfly is newest/weakest, using SIMD distance kernels and quantization — while *matching* (not necessarily beating) Dragonfly's architecture class on generic KV.
+The aim is to be the best store for this job on its own terms, not to beat any particular system.
 
 ---
 
@@ -44,13 +41,13 @@ Cachyon is architected to:
 ## 4. Architecture (three layers)
 
 ```
-┌─ Layer 3: Distribution (beat Redis Cluster) ────────────────────┐
+┌─ Layer 3: Distribution ─────────────────────────────────────────┐
 │  Raft per range · consistent hashing + vnodes · server-side     │
 │  routing · cross-range multi-key · auto-rebalance               │
 ├─ Layer 2: AI-native primitives (the wedge) ─────────────────────┤
 │  HNSW + SIMD · semantic cache · durable queues · memory ·       │
 │  multi-tenancy/quotas · pluggable embeddings                    │
-├─ Layer 1: Single-node engine (beat Redis) ──────────────────────┤
+├─ Layer 1: Single-node engine ───────────────────────────────────┤
 │  thread-per-core shards · VLL-style multi-key coherence ·       │
 │  Dash-style table · WAL + fork-less snapshot · TTL · RESP2      │
 └─────────────────────────────────────────────────────────────────┘
@@ -189,12 +186,12 @@ cachyon/
 
 ---
 
-## 10. Performance strategy (the "beat Redis / try Dragonfly" plan)
+## 10. Performance strategy
 
-1. **Beat Redis:** sharded-by-core hot path with no global lock. Redis is single-threaded; this is a structural win.
-2. **Match Dragonfly's class on KV:** adopt VLL (lock-free multi-key) + Dash-style table + fork-less snapshot in P3.
-3. **Beat Dragonfly on vectors:** SIMD distance kernels, int8/binary quantization, embedding-shaped memory layout. Dragonfly's vector search is its newest surface.
-4. **Guardrail:** never publish a benchmark without hardware + methodology. Any "we beat X" claim must be reproducible or it's marketing and will be torn apart.
+1. **Throughput:** sharded-by-core hot path with no global lock, so throughput grows with cores.
+2. **KV engine:** adopt VLL (lock-free multi-key) + Dash-style table + fork-less snapshot in P3.
+3. **Vectors:** SIMD distance kernels, int8/binary quantization, embedding-shaped memory layout.
+4. **Guardrail:** never publish a benchmark without hardware + methodology. Any performance claim must be reproducible or it's marketing and will be torn apart.
 
 ---
 
