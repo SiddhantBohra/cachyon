@@ -2,7 +2,7 @@
 
 **Status:** Approved (Dec 10, 2026)
 **Owner:** handoff-ready (intended for a cheaper/other agent to execute)
-**Repo:** `/Users/siddhantbohra/projects/cachyon` (already scaffolded: `Cargo.toml` exists)
+**Repo:** https://github.com/SiddhantBohra/cachyon
 
 ---
 
