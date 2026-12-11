@@ -60,6 +60,11 @@
 //! and the log record is submitted there, so log order is the order in which
 //! commands applied to each key, across shards; a multi-key command
 //! (`MSET`, `RENAME`, `DEL k1 k2`) holds all its shards and is one record.
+//! A record that changed one shard goes to that shard's WAL lane
+//! ([`Wal::submit_to`](crate::persist::Wal::submit_to)): only the records of
+//! a key need to stay in order, and they share its shard, so submitters on
+//! different shards never meet. A multi-shard record is submitted ordered
+//! against every lane.
 //! The caller replies only after [`Journal::wait`] (group commit: many
 //! waiters share one fsync under `always`).
 //!
@@ -126,9 +131,33 @@ pub fn fail_stop(what: &str, error: &io::Error) -> ! {
 // The command being executed on this thread
 // ---------------------------------------------------------------------------
 
+/// What the store's unlock hook needs to log the running command.
+///
+/// The hook is called by the store, which knows nothing of commands, deep
+/// inside whatever command module is running; passing the arguments down to
+/// it would mean threading them through every store call. So
+/// [`Journal::record`] parks them here instead, as a raw pointer, since a
+/// thread-local cannot hold a borrow.
+///
+/// # Invariant
+///
+/// `args` points to the slice `record` was given, which outlives the call;
+/// `CURRENT` is `Some` only while that call is running, on its own thread:
+///
+/// * `record` sets it on entry and a [`ClearCurrent`] guard clears it on
+///   every exit, panics included;
+/// * `execute` is a plain synchronous `FnOnce`, so there is no `.await`
+///   between set and clear: the command cannot be suspended and resumed on
+///   another thread, nor another command run on this one meanwhile;
+/// * `record` is not re-entrant (a debug assertion checks nothing is set on
+///   entry), so an inner call cannot clear the outer one's context early.
+///
+/// The pointer is only read in [`Hooks::unlocking`], called synchronously
+/// from inside `execute`; outside `record` the hook finds `None` and logs
+/// nothing. `journal::tests::current_is_cleared_even_if_the_command_panics`
+/// checks the clearing.
 struct Current {
-    /// The command's arguments. Valid until [`Journal::record`] returns,
-    /// which is the only time this is set.
+    /// The command's arguments (see the invariant above).
     args: *const [Bytes],
     now: u64,
     /// Records to log instead of the rewritten command (see [`set_effect`]).
@@ -267,7 +296,9 @@ impl Journal {
         execute: impl FnOnce() -> Resp,
     ) -> (Resp, Option<Ticket>) {
         CURRENT.with(|current| {
-            *current.borrow_mut() = Some(Current {
+            let mut current = current.borrow_mut();
+            debug_assert!(current.is_none(), "Journal::record is not re-entrant");
+            *current = Some(Current {
                 args: args as *const [Bytes],
                 now,
                 effect: None,
@@ -309,8 +340,18 @@ impl Journal {
         }
     }
 
-    fn submit(&self, record: &[Bytes]) -> Option<Ticket> {
-        match self.dir.wal().submit(record) {
+    /// Log `record`. `lane` is the shard it changed, if it changed only
+    /// one: records of one shard are submitted under its lock, so they need
+    /// only stay in order among themselves, which a WAL lane does at no
+    /// shared cost. A record that spans shards is ordered against all of
+    /// them.
+    fn submit(&self, lane: Option<usize>, record: &[Bytes]) -> Option<Ticket> {
+        let wal = self.dir.wal();
+        let submitted = match lane {
+            Some(lane) => wal.submit_to(lane, record),
+            None => wal.submit(record),
+        };
+        match submitted {
             Ok(ticket) => Some(ticket),
             // A sweep that was still running when the server stopped.
             Err(_) if self.closed.load(Ordering::Acquire) => None,
@@ -472,7 +513,11 @@ impl Hooks for Journal {
         }
     }
 
-    fn unlocking(&self, shards: &mut [&mut Shard]) {
+    fn unlocking(&self, indexes: &[usize], shards: &mut [&mut Shard]) {
+        let lane = match indexes {
+            [index] => Some(*index),
+            _ => None,
+        };
         let mut changed = false;
         let mut expired = Vec::new();
         for shard in shards.iter_mut() {
@@ -485,7 +530,7 @@ impl Hooks for Journal {
             let mut record = Vec::with_capacity(keys.len() + 1);
             record.push(Bytes::from_static(b"DEL"));
             record.extend_from_slice(keys);
-            ticket = self.submit(&record).or(ticket);
+            ticket = self.submit(lane, &record).or(ticket);
         }
         CURRENT.with(|current| {
             let mut current = current.borrow_mut();
@@ -500,12 +545,17 @@ impl Hooks for Journal {
                 // SAFETY: `args` is valid while `CURRENT` is set; see
                 // `Journal::record`.
                 let args = unsafe { &*current.args };
-                let records = current
-                    .effect
-                    .take()
-                    .unwrap_or_else(|| vec![effect_of(args, current.now)]);
-                for record in records {
-                    ticket = self.submit(&record).or(ticket);
+                match current.effect.take() {
+                    Some(records) => {
+                        for record in records {
+                            ticket = self.submit(lane, &record).or(ticket);
+                        }
+                    }
+                    None => {
+                        let rewritten = effect_of(args, current.now);
+                        let record = rewritten.as_deref().unwrap_or(args);
+                        ticket = self.submit(lane, record).or(ticket);
+                    }
                 }
             } else if changed {
                 tracing::error!("a command changed the store under two separate locks");
@@ -523,25 +573,27 @@ fn bytes(text: &str) -> Bytes {
     Bytes::copy_from_slice(text.as_bytes())
 }
 
-/// The record to log for `args`, which ran at `now` and changed the store.
-fn effect_of(args: &[Bytes], now: u64) -> Vec<Bytes> {
-    let Some((name, rest)) = args.split_first() else {
-        return args.to_vec();
-    };
-    let upper = name.to_ascii_uppercase();
-    let rewritten = match upper.as_slice() {
-        b"SET" => rewrite_set(rest, now),
-        b"SETEX" => match rest {
+/// The record to log for `args`, which ran at `now` and changed the store,
+/// if it is not `args` itself.
+fn effect_of(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
+    let (name, rest) = args.split_first()?;
+    let is = |command: &[u8]| name.eq_ignore_ascii_case(command);
+    if is(b"SET") {
+        rewrite_set(rest, now)
+    } else if is(b"SETEX") {
+        match rest {
             [key, seconds, value] => crate::engine::parse_i64(seconds)
                 .and_then(|seconds| crate::engine::deadline(seconds, 1000, now))
                 .map(|at| set_at(key, value, at, now)),
             _ => None,
-        },
-        b"EXPIRE" => rewrite_expire(rest, 1000, now),
-        b"PEXPIRE" => rewrite_expire(rest, 1, now),
-        _ => None,
-    };
-    rewritten.unwrap_or_else(|| args.to_vec())
+        }
+    } else if is(b"EXPIRE") {
+        rewrite_expire(rest, 1000, now)
+    } else if is(b"PEXPIRE") {
+        rewrite_expire(rest, 1, now)
+    } else {
+        None
+    }
 }
 
 /// `SET key value PXAT at`, or `DEL key` if `at` had already passed.
@@ -565,6 +617,9 @@ fn rewrite_set(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
     let [key, value, options @ ..] = args else {
         return None;
     };
+    if options.is_empty() {
+        return None;
+    }
     let mut keep_ttl = false;
     // (milliseconds per unit, relative to now?, amount)
     let mut expire: Option<(i64, bool, &Bytes)> = None;
@@ -773,12 +828,56 @@ fn load_record(store: &Store, record: &[Bytes]) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// The context `record` parks for the unlock hook (a raw pointer to the
+    /// arguments) must not outlive the call, even when the command panics:
+    /// otherwise the next change on this thread would read freed arguments.
+    #[test]
+    fn current_is_cleared_even_if_the_command_panics() {
+        let dir = std::env::temp_dir().join(format!(
+            "cachyon-journal-current-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine = Engine::new(crate::store::Store::new(4));
+        let (journal, _) = Journal::open(&engine, &dir, FsyncPolicy::EverySec, 0).unwrap();
+        engine.set_journal(Arc::clone(&journal));
+        let records = || journal.dir().wal().stats().records;
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let args = args("SET k v");
+            journal.record(&args, 0, || {
+                assert!(recording());
+                panic!("a command panics");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert!(!recording());
+
+        // A change outside any command finds no context and logs nothing.
+        {
+            let mut shard = engine.store().lock(b"k");
+            shard.set_string(b"k", b"v", None);
+        }
+        assert_eq!(records(), 0);
+
+        // The next command logs its own arguments.
+        assert_eq!(engine.execute_at(&args("SET a b"), 0), Resp::ok());
+        assert_eq!(records(), 1);
+        assert!(!recording());
+        drop(engine);
+        journal.close().unwrap();
+        drop(journal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn args(line: &str) -> Vec<Bytes> {
         line.split_whitespace().map(bytes).collect()
     }
 
     fn effect(line: &str, now: u64) -> String {
-        let record = effect_of(&args(line), now);
+        let args = args(line);
+        let record = effect_of(&args, now).unwrap_or(args);
         let parts: Vec<String> = record
             .iter()
             .map(|part| String::from_utf8_lossy(part).into_owned())

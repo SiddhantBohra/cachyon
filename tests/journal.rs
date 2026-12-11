@@ -364,6 +364,21 @@ fn random_commands_replay_exactly() {
     reopen_matches(dir.path(), engine, journal);
 }
 
+/// A command with more arguments than a reply array may hold (an `SADD` of
+/// more than a million members) is logged and replayed: the server accepts
+/// it, so failing to log it would stop the server.
+#[test]
+fn a_command_with_over_a_million_arguments_is_logged() {
+    let dir = TempDir::new("huge");
+    let (engine, journal) = open(dir.path(), 0);
+    let mut args = vec![Bytes::from_static(b"SADD"), Bytes::from_static(b"big")];
+    args.extend((0..cachyon::resp::MAX_ARRAY_LEN + 10).map(|i| Bytes::from(i.to_string())));
+    let reply = engine.execute_at(&args, T);
+    assert_eq!(reply, Resp::Integer((cachyon::resp::MAX_ARRAY_LEN + 10) as i64));
+    run(&engine, T, "SREM big 5");
+    reopen_matches(dir.path(), engine, journal);
+}
+
 #[test]
 fn snapshot_then_more_writes() {
     let dir = TempDir::new("snapshot");
@@ -508,12 +523,18 @@ fn snapshot_pause_for_a_million_keys() {
 #[ignore]
 fn throughput_by_fsync_policy() {
     use std::time::{Duration, Instant};
-    const RUN_FOR: Duration = Duration::from_secs(1);
+    let run_for = Duration::from_secs(
+        std::env::var("PROBE_SECONDS").map_or(1, |s| s.parse().unwrap()),
+    );
     let threads_list: Vec<usize> = std::env::var("PROBE_THREADS")
         .map(|t| t.split(',').map(|n| n.parse().unwrap()).collect())
         .unwrap_or_else(|_| vec![16]);
     for threads in threads_list {
         for policy in [None, Some(FsyncPolicy::EverySec), Some(FsyncPolicy::Always)] {
+            let name = policy.map_or("off".to_string(), |p| format!("{p:?}"));
+            if std::env::var("PROBE_POLICY").is_ok_and(|only| !only.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
             for batch in [1usize, 32] {
                 let dir = TempDir::new("throughput");
                 let mut engine = Engine::new(Store::with_default_shards());
@@ -530,7 +551,7 @@ fn throughput_by_fsync_policy() {
                         std::thread::spawn(move || {
                             let value = Bytes::from_static(b"some-value-of-moderate-size");
                             let mut done = 0u64;
-                            while started.elapsed() < RUN_FOR {
+                            while started.elapsed() < run_for {
                                 let mut last = None;
                                 for _ in 0..batch {
                                     let key = Bytes::from(format!("k{t}:{}", done % 10_000));
@@ -555,7 +576,7 @@ fn throughput_by_fsync_policy() {
                 let fsyncs = journal.as_ref().map_or(0, |j| j.dir().wal().stats().fsyncs);
                 println!(
                     "{threads:>2} threads {:<9} batch {batch:>2}: {:>9.0} writes/s, {fsyncs} fsyncs",
-                    policy.map_or("off".to_string(), |p| format!("{p:?}")),
+                    name,
                     rate
                 );
                 if let Some(journal) = journal {

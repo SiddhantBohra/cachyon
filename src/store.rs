@@ -588,8 +588,9 @@ pub trait Hooks: Send + Sync {
     fn locked(&self, index: usize, shard: &mut Shard);
     /// The locks on `shards` are about to be released, and at least one of
     /// them was changed or had expired keys removed (see
-    /// [`Shard::take_changed`] and [`Shard::take_expired`]).
-    fn unlocking(&self, shards: &mut [&mut Shard]);
+    /// [`Shard::take_changed`] and [`Shard::take_expired`]). `indexes` are
+    /// their shard numbers, in the same order.
+    fn unlocking(&self, indexes: &[usize], shards: &mut [&mut Shard]);
 }
 
 /// The whole key space.
@@ -666,7 +667,11 @@ impl Store {
         if let Some(hooks) = hooks {
             hooks.locked(index, &mut shard);
         }
-        ShardGuard { shard, hooks }
+        ShardGuard {
+            shard,
+            index,
+            hooks,
+        }
     }
 
     /// Lock every shard that owns one of `keys`, for an atomic multi-key
@@ -761,7 +766,7 @@ impl Store {
             let swept = shard.sweep_into(now, batch, &mut garbage);
             if let Some(hooks) = self.hooks() {
                 if shard.needs_unlock_hook() {
-                    hooks.unlocking(&mut [&mut shard]);
+                    hooks.unlocking(&[index], &mut [&mut shard]);
                 }
             }
             MutexGuard::unlock_fair(shard);
@@ -935,6 +940,7 @@ impl Store {
 /// One shard, locked by [`Store::lock`] or [`Store::lock_shard`].
 pub struct ShardGuard<'a> {
     shard: MutexGuard<'a, Shard>,
+    index: usize,
     hooks: Option<&'a dyn Hooks>,
 }
 
@@ -956,7 +962,7 @@ impl Drop for ShardGuard<'_> {
         // Runs before the field's own drop, so the lock is still held.
         if let Some(hooks) = self.hooks {
             if self.shard.needs_unlock_hook() {
-                hooks.unlocking(&mut [&mut self.shard]);
+                hooks.unlocking(&[self.index], &mut [&mut self.shard]);
             }
         }
     }
@@ -997,8 +1003,9 @@ impl Drop for Locked<'_> {
         // Runs before the guards are dropped, so every lock is still held.
         if let Some(hooks) = self.store.hooks() {
             if self.guards.iter().any(|(_, shard)| shard.needs_unlock_hook()) {
+                let indexes: Vec<usize> = self.guards.iter().map(|(index, _)| *index).collect();
                 let mut shards: Vec<&mut Shard> = self.shards_mut().collect();
-                hooks.unlocking(&mut shards);
+                hooks.unlocking(&indexes, &mut shards);
             }
         }
     }
