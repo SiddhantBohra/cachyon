@@ -3,13 +3,17 @@
 //! Run with:
 //!
 //! ```text
-//! cargo run --release --example mem_probe [keys] [value-bytes] [ttl|nottl] [shards]
+//! cargo run --release --example mem_probe [keys] [value-bytes] [ttl|spread|clustered|nottl] [shards]
 //! cargo run --release --example mem_probe latency [keys] [shards]
 //! ```
 //!
 //! Loads `keys` keys named like memtier's (`memtier-<n>`) with values of
 //! `value-bytes` bytes through `Engine::execute_at`, exactly as the server
 //! would (each argument is its own `Bytes`, as the RESP parser makes them),
+//! (with `ttl`, every key gets `EX 3600` at the same instant, so all share
+//! one expiry time; with `spread`, each key gets its own millisecond; with
+//! `clustered`, each run of 128 keys shares a millisecond, as when a server
+//! takes 128 writes with the same TTL in each millisecond),
 //! then reports the heap still allocated, per key, grouped by allocation
 //! size so each part of the layout can be attributed. A counting global
 //! allocator, local to this example, does the bookkeeping.
@@ -108,14 +112,34 @@ fn bulk(text: &[u8]) -> Bytes {
     Bytes::copy_from_slice(text)
 }
 
-fn load(engine: &Engine, keys: usize, value: &[u8], ttl: bool) -> Duration {
+/// Which expiry, if any, [`load`] gives the keys.
+#[derive(Clone, Copy, PartialEq)]
+enum Ttl {
+    None,
+    /// The same expiry time for every key.
+    Shared,
+    /// A distinct expiry time for every key.
+    Spread,
+    /// One expiry time for each run of 128 keys.
+    Clustered,
+}
+
+fn load(engine: &Engine, keys: usize, value: &[u8], ttl: Ttl) -> Duration {
     let mut worst = Duration::ZERO;
     for i in 0..keys {
         let key = format!("memtier-{i}");
         let mut args = vec![bulk(b"SET"), bulk(key.as_bytes()), bulk(value)];
-        if ttl {
-            args.push(bulk(b"EX"));
-            args.push(bulk(b"3600"));
+        match ttl {
+            Ttl::None => {}
+            Ttl::Shared => {
+                args.push(bulk(b"EX"));
+                args.push(bulk(b"3600"));
+            }
+            Ttl::Spread | Ttl::Clustered => {
+                let step = if ttl == Ttl::Spread { i } else { i / 128 };
+                args.push(bulk(b"PX"));
+                args.push(bulk(format!("{}", 3_600_000 + step).as_bytes()));
+            }
         }
         let start = Instant::now();
         std::hint::black_box(engine.execute_at(&args, 1_000));
@@ -157,7 +181,12 @@ fn main() {
         .and_then(|n| n.parse().ok())
         .unwrap_or(1_000_000);
     let value_len: usize = args.get(1).and_then(|n| n.parse().ok()).unwrap_or(32);
-    let ttl = args.get(2).map(String::as_str) == Some("ttl");
+    let ttl = match args.get(2).map(String::as_str) {
+        Some("ttl") => Ttl::Shared,
+        Some("spread") => Ttl::Spread,
+        Some("clustered") => Ttl::Clustered,
+        _ => Ttl::None,
+    };
     let shards = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(32);
 
     let engine = Engine::new(Store::new(shards));
@@ -175,7 +204,12 @@ fn main() {
     let per = |x: f64| x / keys as f64;
     println!(
         "{keys} keys, {value_len}-byte values, {}, {shards} shards",
-        if ttl { "with TTL" } else { "no TTL" }
+        match ttl {
+            Ttl::None => "no TTL",
+            Ttl::Shared => "with TTL (one shared expiry)",
+            Ttl::Spread => "with TTL (distinct expiries)",
+            Ttl::Clustered => "with TTL (128 keys per expiry time)",
+        }
     );
     println!(
         "live: {bytes} bytes requested in {count} allocations = {:.1} B/key, {:.2} allocations/key",

@@ -2437,6 +2437,44 @@ mod tests {
         assert_eq!(r.wal.stats().records, 1);
     }
 
+    /// Anything the server accepts as one command (up to
+    /// `MAX_COMMAND_ARGS` arguments) can be logged, snapshotted and read
+    /// back; in particular more than `MAX_ARRAY_LEN`, the cap on nested
+    /// replies, which once capped records too.
+    #[test]
+    fn records_with_more_elements_than_a_reply_array_round_trip() {
+        let tmp = TempDir::new("bigrecord");
+        let mut record = vec![Bytes::from_static(b"SADD"), Bytes::from_static(b"s")];
+        record.extend((0..resp::MAX_ARRAY_LEN).map(|i| Bytes::from(i.to_string())));
+        assert!(record.len() > resp::MAX_ARRAY_LEN);
+        assert!(record.len() as u64 <= resp::MAX_COMMAND_ARGS);
+
+        let log = tmp.0.join("log");
+        let wal = Wal::open(&log, FsyncPolicy::Always).unwrap();
+        wal.append(&record).unwrap();
+        wal.close().unwrap();
+        let mut seen = Vec::new();
+        replay(&log, |r| {
+            seen.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert!(seen == [record.clone()]);
+
+        let snap = tmp.0.join("snap");
+        let mut writer = SnapshotWriter::create(&snap, 7).unwrap();
+        writer.write(&record).unwrap();
+        writer.commit().unwrap();
+        let mut seen = Vec::new();
+        let info = load_snapshot(&snap, |r| {
+            seen.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(info, Some(SnapshotInfo { wal_generation: 7, records: 1 }));
+        assert!(seen == [record]);
+    }
+
     #[test]
     fn wal_file_names_round_trip() {
         let path = wal_path("d", 42);

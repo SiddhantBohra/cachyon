@@ -11,18 +11,20 @@
 //! missing everywhere (lazy expiry); [`Store::sweep`] reclaims the memory of
 //! expired keys nobody reads.
 
+mod packed;
 mod table;
 
 use crate::value::{Value, ValueRef};
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::BuildHasher;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use packed::Packed;
 use table::{table_hash, Block, BlockAddr, Payload, Table, INLINE_MAX};
 
 /// The longest one call of [`Store::sweep`] keeps reclaiming expired keys:
@@ -57,31 +59,87 @@ fn representable(expires_at: Option<u64>) -> Option<u64> {
     expires_at.map(|at| at.min(u64::MAX - 1))
 }
 
-/// Every key of a shard that has an expiry, ordered soonest first, with the
-/// number of keys per expiry time so that "how many have expired by `now`"
-/// costs one step per distinct expiry time rather than one per key.
+/// Every key of a shard that has an expiry, ordered soonest first.
 ///
 /// A key is named by its block's address, which is unique among live blocks
 /// and stays put while the block lives; whenever a block with an expiry is
 /// freed or replaced, its entry here goes too.
+///
+/// Most expiry times belong to one key or a few, and those keys are kept as
+/// (time, address) pairs in one compact ordered set (about 16 bytes a key).
+/// A time shared by more than [`PAIRS_PER_TIME`] keys gets a bucket of its
+/// own, which stores the time once (about 8 bytes a key). Both are
+/// [`Packed`] sets, so every change is O(log n) however the expiry times are
+/// spread: one key among a million sharing a time is found by a search, not
+/// a scan.
 #[derive(Default)]
 struct Expiries {
-    /// (expiry time, block).
-    order: BTreeSet<(u64, BlockAddr)>,
-    /// expiry time -> number of entries of `order` with that time.
-    counts: BTreeMap<u64, usize>,
+    /// (expiry time, key) for every key whose time has no bucket.
+    pairs: Packed<(u64, BlockAddr)>,
+    /// Expiry time -> its keys, for times shared by many keys.
+    buckets: BTreeMap<u64, Packed<BlockAddr>>,
+    /// Entries in `pairs` plus those of every bucket.
+    total: usize,
 }
 
+/// A time with more keys than this moves them from pairs into a bucket of
+/// its own. Under the bound, pairs cost less than a bucket's own overhead.
+/// Tests use a tiny bound so that buckets come and go all the time.
+#[cfg(not(test))]
+const PAIRS_PER_TIME: usize = 64;
+#[cfg(test)]
+const PAIRS_PER_TIME: usize = 4;
+
+/// A bucket that shrinks to this many keys goes back to pairs. It is well
+/// below [`PAIRS_PER_TIME`], so a time whose key count hovers around one
+/// bound does not move back and forth on every change.
+const BUCKET_MIN: usize = PAIRS_PER_TIME / 2;
+
 impl Expiries {
+    /// The pairs with expiry time `at`, from the lowest address up.
+    fn pairs_at(&self, at: u64) -> impl Iterator<Item = (u64, BlockAddr)> + '_ {
+        self.pairs
+            .iter_from(&(at, BlockAddr::LOWEST))
+            .take_while(move |&(time, _)| time == at)
+    }
+
     fn insert(&mut self, at: u64, block: BlockAddr) {
-        if self.order.insert((at, block)) {
-            *self.counts.entry(at).or_insert(0) += 1;
+        self.total += 1;
+        if let Some(bucket) = self.buckets.get_mut(&at) {
+            bucket.insert(block);
+            return;
+        }
+        self.pairs.insert((at, block));
+        if self.pairs_at(at).nth(PAIRS_PER_TIME).is_some() {
+            // One too many: the time's keys move to a bucket (already in
+            // address order).
+            let blocks: Vec<BlockAddr> = self.pairs_at(at).map(|(_, block)| block).collect();
+            for &block in &blocks {
+                self.pairs.remove(&(at, block));
+            }
+            self.buckets.insert(at, Packed::from_sorted(&blocks));
         }
     }
 
     fn remove(&mut self, at: u64, block: BlockAddr) {
-        if self.order.remove(&(at, block)) {
-            self.uncount(at);
+        if let Some(bucket) = self.buckets.get_mut(&at) {
+            if bucket.remove(&block) {
+                self.total -= 1;
+                self.shrunk(at);
+            }
+        } else if self.pairs.remove(&(at, block)) {
+            self.total -= 1;
+        }
+    }
+
+    /// After the bucket for `at` lost a key: one that is down to
+    /// [`BUCKET_MIN`] keys goes back to pairs.
+    fn shrunk(&mut self, at: u64) {
+        if self.buckets[&at].len() <= BUCKET_MIN {
+            let bucket = self.buckets.remove(&at).expect("found above");
+            for block in bucket.iter() {
+                self.pairs.insert((at, block));
+            }
         }
     }
 
@@ -98,43 +156,66 @@ impl Expiries {
         }
     }
 
-    fn uncount(&mut self, at: u64) {
-        if let Some(count) = self.counts.get_mut(&at) {
-            *count -= 1;
-            if *count == 0 {
-                self.counts.remove(&at);
-            }
-        }
-    }
-
     /// Remove and return the soonest entry if it has expired by `now`.
     fn pop_expired(&mut self, now: u64) -> Option<BlockAddr> {
-        match self.order.first() {
-            Some((at, _)) if *at <= now => {}
+        let pair = self.pairs.first().filter(|&(at, _)| at <= now);
+        let bucket = self.buckets.first_key_value().map(|(&at, _)| at);
+        let block = match (pair, bucket) {
+            (Some((at, _)), Some(bucket)) if at <= bucket => self.pairs.pop_first()?.1,
+            (Some(_), None) => self.pairs.pop_first()?.1,
+            (_, Some(at)) if at <= now => {
+                let bucket = self.buckets.get_mut(&at).expect("found above");
+                let block = bucket.pop_last().expect("a bucket is never empty");
+                self.shrunk(at);
+                block
+            }
             _ => return None,
-        }
-        let (at, block) = self.order.pop_first()?;
-        self.uncount(at);
+        };
+        self.total -= 1;
         Some(block)
     }
 
     /// Number of entries whose expiry time has been reached by `now`.
     fn expired_len(&self, now: u64) -> usize {
-        self.counts.range(..=now).map(|(_, count)| count).sum()
+        let pairs = self.pairs.count_while(|&(at, _)| at <= now);
+        let grouped: usize = self
+            .buckets
+            .range(..=now)
+            .map(|(_, bucket)| bucket.len())
+            .sum();
+        pairs + grouped
     }
 
     fn len(&self) -> usize {
-        self.order.len()
+        self.total
     }
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.total == 0
+    }
+
+    /// Every entry, checking on the way the shape of the index.
+    #[cfg(test)]
+    fn entries(&self) -> Vec<(u64, BlockAddr)> {
+        self.pairs.check();
+        let mut entries: Vec<_> = self.pairs.iter().collect();
+        for run in entries.chunk_by(|a, b| a.0 == b.0) {
+            assert!(run.len() <= PAIRS_PER_TIME, "too many pairs on one time");
+        }
+        for (&at, bucket) in &self.buckets {
+            bucket.check();
+            assert!(bucket.len() > BUCKET_MIN);
+            assert!(self.pairs_at(at).next().is_none(), "time {at} is in both");
+            entries.extend(bucket.iter().map(|block| (at, block)));
+        }
+        entries
     }
 
     fn clear(&mut self) {
-        self.order.clear();
-        self.counts.clear();
+        self.pairs = Packed::new();
+        self.buckets.clear();
+        self.total = 0;
     }
 }
 
@@ -1014,6 +1095,7 @@ impl Drop for Locked<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     fn s(text: &'static str) -> Value {
@@ -1032,11 +1114,12 @@ mod tests {
                 .iter()
                 .filter_map(|(_, block)| expiry_entry(block))
                 .collect();
-            assert_eq!(listed, self.expiries.order);
-            assert_eq!(
-                self.expiries.counts.values().sum::<usize>(),
-                self.expiries.len()
-            );
+            let entries = self.expiries.entries();
+            let indexed: BTreeSet<(u64, BlockAddr)> = entries.iter().copied().collect();
+            assert_eq!(listed, indexed);
+            // No entry is listed twice, and the total is right.
+            assert_eq!(indexed.len(), entries.len());
+            assert_eq!(entries.len(), self.expiries.len());
         }
     }
 
@@ -1058,7 +1141,9 @@ mod tests {
         let mut shard = store.lock(b"");
         let mut model: HashMap<Vec<u8>, (Value, Option<u64>)> = HashMap::new();
         let mut now = 1_000u64;
-        for step in 0..30_000u64 {
+        // Shorter under Miri, where the full run takes hours.
+        let steps = if cfg!(miri) { 2_000 } else { 30_000u64 };
+        for step in 0..steps {
             let key = format!("key{}", rng(400)).into_bytes();
             // The model forgets a key whose time has come, as the shard does
             // when the key is next touched.
@@ -1070,7 +1155,10 @@ mod tests {
             }
             let expiry = match rng(6) {
                 0 => Some(now + 1 + rng(40)),
+                // Many keys on one time: its bucket grows and shrinks
+                // through every shape.
                 1 => Some(u64::MAX - 1),
+                2 => Some(now + 50),
                 _ => None,
             };
             match rng(12) {
@@ -1148,7 +1236,7 @@ mod tests {
                 shard.expiring_len(now),
                 live.iter().filter(|(_, (_, at))| at.is_some()).count()
             );
-            if step % 1_000 == 0 {
+            if step % 100 == 0 {
                 shard.check_expiries();
                 let mut seen: Vec<_> = shard
                     .iter_live(now)
@@ -1167,6 +1255,69 @@ mod tests {
         shard.clear();
         shard.check_expiries();
         assert!(shard.is_empty());
+    }
+
+    #[test]
+    fn a_shared_expiry_time_grows_into_a_bucket_and_back() {
+        let store = Store::new(1);
+        let mut shard = store.lock(b"");
+        // A neighbouring time, which must stay in pairs throughout.
+        shard.set(b"other", s("v"), Some(9));
+        let shape = |shard: &Shard| {
+            let pairs = shard.expiries.pairs_at(10).count();
+            match shard.expiries.buckets.get(&10) {
+                None if pairs > 0 => "pairs",
+                None => "none",
+                Some(_) => "bucket",
+            }
+        };
+        // Enough keys for a bucket of several chunks.
+        let keys: Vec<Vec<u8>> = (0..8 * PAIRS_PER_TIME.max(packed::CHUNK))
+            .map(|i| format!("k{i}").into_bytes())
+            .collect();
+        let mut shapes = Vec::new();
+        for key in &keys {
+            shard.set(key, s("v"), Some(10));
+            shard.check_expiries();
+            shapes.push(shape(&shard));
+        }
+        assert_eq!(shapes[0], "pairs");
+        assert_eq!(shapes[PAIRS_PER_TIME - 1], "pairs");
+        assert_eq!(shapes[PAIRS_PER_TIME], "bucket");
+        assert_eq!(shard.expiring_len(9), keys.len());
+        // Shrinking, in a mixed order: still a bucket just under the cap,
+        // pairs again below the lower bound, then nothing.
+        let mut left = keys.len();
+        let stride = 13; // coprime with the number of keys
+        for i in 0..keys.len() {
+            let key = &keys[i * stride % keys.len()];
+            assert!(shard.delete(key, 0));
+            left -= 1;
+            shard.check_expiries();
+            assert_eq!(shard.expiring_len(9), left);
+            let expected = match left {
+                0 => "none",
+                n if n <= BUCKET_MIN => "pairs",
+                _ => "bucket",
+            };
+            assert_eq!(shape(&shard), expected, "{left} keys left");
+        }
+        assert_eq!(shard.expiring_len(8), 1);
+        // The sweeper empties a bucket too, one key at a time, taking the
+        // earlier key first.
+        for key in &keys {
+            shard.set(key, s("v"), Some(10));
+        }
+        shard.set(b"later", s("v"), Some(11));
+        assert_eq!(shard.sweep(10, 1), 1);
+        assert!(!shard.contains(b"other", 0) && shard.contains(b"k0", 0));
+        for left in (0..keys.len()).rev() {
+            assert_eq!(shard.sweep(10, 1), 1);
+            shard.check_expiries();
+            assert_eq!(shard.expiring_len(9), left + 1);
+        }
+        assert_eq!(shard.sweep(10, 1), 0);
+        assert_eq!(shard.expiring_len(10), 1);
     }
 
     #[test]
@@ -1364,12 +1515,10 @@ mod tests {
         assert_eq!(shard.sweep(10, 2), 2);
         assert!(!shard.contains(b"k2", 25));
         assert_eq!((shard.live_len(30), shard.expiring_len(30)), (3, 1));
-        assert_eq!(
-            shard.expiries.counts.values().sum::<usize>(),
-            shard.expiries.len()
-        );
+        shard.check_expiries();
         shard.clear();
-        assert!(shard.expiries.counts.is_empty());
+        assert!(shard.expiries.is_empty());
+        assert!(shard.expiries.pairs.len() == 0 && shard.expiries.buckets.is_empty());
     }
 
     #[test]

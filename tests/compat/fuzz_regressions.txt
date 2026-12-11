@@ -1,9 +1,10 @@
 # Differences from Redis 8.12.2 found by randomised differential testing.
-# Each block is the shortest sequence that reproduces one difference from an
-# empty database. Lines marked DIFFERS mismatch until the defect is fixed.
+# Each block is the shortest sequence that reproduced one difference from an
+# empty database. Blocks 1 and 3-5 are fixed and must keep matching; block 2
+# is a deliberate divergence, and its lines marked DIFFERS still mismatch.
 
-# --- 1. SET does not know the conditional options IFEQ / IFNE (Redis 8.4+).
-# DIFFERS on the three SET lines with a comparison value, and on the final GET.
+# --- 1. SET did not know the conditional options IFEQ / IFNE (Redis 8.4+).
+# Fixed.
 FLUSHALL
 SET fz:s v
 SET fz:s w IFEQ v
@@ -28,9 +29,8 @@ ZRANGE fz:z 0 -1 WITHSCORES
 ZADD fz:small -0 a
 ZSCORE fz:small a
 
-# --- 3. EXPIRE / PEXPIRE "Unsupported option" error echoes the option raw.
-# Redis drops trailing CR/LF and stops at the first NUL byte.
-# DIFFERS on the first, second, fourth and fifth EXPIRE lines.
+# --- 3. EXPIRE / PEXPIRE "Unsupported option" error echoed the option raw;
+# Redis drops trailing CR/LF and stops at the first NUL byte. Fixed.
 FLUSHALL
 SET fz:e v
 EXPIRE fz:e 100 "k\r\n"
@@ -40,13 +40,13 @@ EXPIRE fz:e 100 "\x00\xff"
 PEXPIRE fz:e 100000 LT "ab\x00cd"
 TTL fz:e
 
-# --- 4. CLIENT SETINFO: the "cannot contain spaces" error names the attribute
-# in lower case; Redis repeats it as the client wrote it. DIFFERS on both.
+# --- 4. CLIENT SETINFO: the "cannot contain spaces" error named the attribute
+# in lower case; Redis repeats it as the client wrote it. Fixed.
 CLIENT SETINFO LIB-NAME "a b"
 CLIENT SETINFO Lib-Ver "\x7f"
 
 # --- 5. CLIENT SETNAME / SETINFO: Redis validates the value only up to its
-# first NUL byte, so these are accepted there. DIFFERS on all three.
+# first NUL byte, so these are accepted there (and now here). Fixed.
 CLIENT SETNAME "\x00"
 CLIENT SETNAME "a\x00 b"
 CLIENT SETINFO lib-name "a\x00 b"
