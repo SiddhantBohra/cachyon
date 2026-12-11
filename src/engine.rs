@@ -98,7 +98,7 @@ impl Engine {
     ///
     /// One deliberate difference: when a bad digest meets GET on an existing
     /// string, Redis 8.12.2 sends two replies (the old value, then the digest
-    /// error) and so desynchronises the connection; LarderDB sends only the
+    /// error) and so desynchronises the connection; Cachyon sends only the
     /// error.
     fn set(&self, args: &[Bytes], now: u64) -> Reply {
         let [key, value, options @ ..] = args else {
@@ -693,7 +693,7 @@ mod tests {
         assert_eq!(run(&e, "SET k v IFDEQ abc"), bad);
         assert_eq!(run(&e, "SET k v IFDNE 0123456789abcdef0"), bad);
         assert_eq!(raw(&e, &[b"SET", b"k", b"v", b"IFDEQ", b""]), bad);
-        // Redis sends the old value and then this error; LarderDB one reply.
+        // Redis sends the old value and then this error; Cachyon one reply.
         assert_eq!(run(&e, "SET k v IFDEQ abc GET"), bad);
         assert_eq!(run(&e, "GET k"), bulk("x"));
         // The expiry is checked first, the digest only against a string.

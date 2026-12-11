@@ -1,7 +1,7 @@
-//! Compatibility suite: LarderDB must reply exactly as real Redis does.
+//! Compatibility suite: Cachyon must reply exactly as real Redis does.
 //!
 //! Every script under `tests/compat/` is run, command by command, against a
-//! reference Redis and against a LarderDB server started in-process. Both start
+//! reference Redis and against a Cachyon server started in-process. Both start
 //! empty. The raw RESP replies are compared; every difference is printed with
 //! its file, line, command and both replies, and the test fails at the end with
 //! a count per file.
@@ -9,9 +9,9 @@
 //! # Running
 //!
 //! ```text
-//! docker run --rm -d --name larder-ref-compat -p 6406:6379 redis:8.12.2
-//! LARDER_COMPAT_REDIS=127.0.0.1:6406 cargo test --test compat -- --nocapture
-//! docker stop larder-ref-compat
+//! docker run --rm -d --name cachyon-ref-compat -p 6406:6379 redis:8.12.2
+//! CACHYON_COMPAT_REDIS=127.0.0.1:6406 cargo test --test compat -- --nocapture
+//! docker stop cachyon-ref-compat
 //! ```
 //!
 //! The reference is Redis 8.12.2 as built in the official Debian image
@@ -20,7 +20,7 @@
 //! because glibc is what most deployments run. The Alpine image
 //! (`redis:8.12.2-alpine`, musl) is the same Redis version, and every script
 //! line gets the same reply from both (checked on linux/arm64 with
-//! `LARDER_COMPAT_TARGET`), so no line needs an annotation for the libc. The
+//! `CACHYON_COMPAT_TARGET`), so no line needs an annotation for the libc. The
 //! two builds do differ outside the scripts, in sorted-set scores written as
 //! hexadecimal floats: musl turns one that overflows a double into `inf` and
 //! many that underflow into `0`, where glibc rejects them with `ERR value is
@@ -28,13 +28,13 @@
 //! (`0xFcA8acdAfp-1079`). Do not add such scores to a script without checking
 //! it against both images.
 //!
-//! * `LARDER_COMPAT_REDIS` is the address of the reference Redis. When it is
+//! * `CACHYON_COMPAT_REDIS` is the address of the reference Redis. When it is
 //!   not set, the suite prints a notice and passes without comparing anything,
 //!   so a plain `cargo test` needs no Redis. When it is set but Redis cannot be
 //!   reached, the suite fails.
-//! * `LARDER_COMPAT_ONLY=strings,hashes` (optional) runs only those scripts.
-//! * `LARDER_COMPAT_TARGET=host:port` (optional) compares Redis with the server
-//!   at that address instead of an in-process LarderDB. Pointing it at a second
+//! * `CACHYON_COMPAT_ONLY=strings,hashes` (optional) runs only those scripts.
+//! * `CACHYON_COMPAT_TARGET=host:port` (optional) compares Redis with the server
+//!   at that address instead of an in-process Cachyon. Pointing it at a second
 //!   Redis is how the scripts themselves are checked: that run must show no
 //!   mismatch, otherwise a script depends on ordering, timing or chance.
 //!
@@ -81,9 +81,9 @@
 //!
 //! To send a command whose name starts with `@`, quote it.
 
-use larderdb::engine::Engine;
-use larderdb::server;
-use larderdb::store::Store;
+use cachyon::engine::Engine;
+use cachyon::server;
+use cachyon::store::Store;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -93,9 +93,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-const REDIS_ENV: &str = "LARDER_COMPAT_REDIS";
-const ONLY_ENV: &str = "LARDER_COMPAT_ONLY";
-const TARGET_ENV: &str = "LARDER_COMPAT_TARGET";
+const REDIS_ENV: &str = "CACHYON_COMPAT_REDIS";
+const ONLY_ENV: &str = "CACHYON_COMPAT_ONLY";
+const TARGET_ENV: &str = "CACHYON_COMPAT_TARGET";
 /// How long one server may take to answer one command.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -314,7 +314,7 @@ enum Parsed {
 }
 
 /// Parse one reply from the front of `buf`. Deliberately independent of
-/// `larderdb::resp`, which is part of what is being tested.
+/// `cachyon::resp`, which is part of what is being tested.
 fn parse_reply(buf: &[u8]) -> Parsed {
     let Some(line_end) = buf.windows(2).position(|pair| pair == b"\r\n") else {
         return Parsed::Incomplete;
@@ -518,8 +518,8 @@ impl Conn {
     }
 }
 
-/// Start an empty LarderDB on a random local port.
-async fn start_larder() -> String {
+/// Start an empty Cachyon on a random local port.
+async fn start_cachyon() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let engine = Arc::new(Engine::new(Store::new(4)));
@@ -637,7 +637,7 @@ async fn replies_match_redis() {
     let label = if target.is_some() {
         "target:  "
     } else {
-        "larderdb:"
+        "cachyon:"
     };
 
     let mut summary = String::new();
@@ -654,12 +654,12 @@ async fn replies_match_redis() {
         }
         ran += 1;
         let mut redis = flushed(&redis_addr).await;
-        let mut larder = match &target {
+        let mut cachyon = match &target {
             Some(addr) => flushed(addr).await,
-            None => Conn::new(start_larder().await),
+            None => Conn::new(start_cachyon().await),
         };
 
-        let result = run_script(&lines, &mut redis, &mut larder).await;
+        let result = run_script(&lines, &mut redis, &mut cachyon).await;
         for mismatch in &result.mismatches {
             say(&format!(
                 "MISMATCH tests/compat/{name}:{}: {}\n    redis:    {}\n    {label} {}",
@@ -934,7 +934,7 @@ fn replies_are_printed_escaped() {
     assert!(escape(&[b'x'; 5000]).ends_with("... (5000 bytes in all)"));
 }
 
-/// The whole pipeline without Redis: two LarderDB servers stand in for the two
+/// The whole pipeline without Redis: two Cachyon servers stand in for the two
 /// sides, first in the same state, then deliberately not.
 #[tokio::test]
 async fn harness_finds_differences_between_two_servers() {
@@ -944,14 +944,14 @@ async fn harness_finds_differences_between_two_servers() {
     )
     .unwrap();
 
-    let mut left = Conn::new(start_larder().await);
-    let mut right = Conn::new(start_larder().await);
+    let mut left = Conn::new(start_cachyon().await);
+    let mut right = Conn::new(start_cachyon().await);
     let result = run_script(&script, &mut left, &mut right).await;
     assert_eq!(result.commands, 10);
     assert!(result.mismatches.is_empty(), "{:?}", result.mismatches);
 
-    let mut left = Conn::new(start_larder().await);
-    let mut right = Conn::new(start_larder().await);
+    let mut left = Conn::new(start_cachyon().await);
+    let mut right = Conn::new(start_cachyon().await);
     let seed = words("SET seeded 1");
     assert_eq!(right.run(&seed).await, Outcome::of(b"+OK\r\n"));
     let result = run_script(&script, &mut left, &mut right).await;

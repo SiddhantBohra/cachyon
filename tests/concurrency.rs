@@ -6,9 +6,9 @@
 //! at once, so no reader may ever see the two keys disagree.
 
 use bytes::Bytes;
-use larderdb::engine::Engine;
-use larderdb::resp::Resp;
-use larderdb::store::Store;
+use cachyon::engine::Engine;
+use cachyon::resp::Resp;
+use cachyon::store::Store;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;

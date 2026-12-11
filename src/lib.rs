@@ -1,4 +1,4 @@
-//! LarderDB — an AI-native, in-memory data store speaking RESP2.
+//! Cachyon — an AI-native, in-memory data store speaking RESP2.
 
 pub mod commands;
 pub mod engine;

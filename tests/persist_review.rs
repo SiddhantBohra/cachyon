@@ -7,11 +7,11 @@
 //! code; they pass since the fixes.
 
 use bytes::Bytes;
-use larderdb::persist::{
+use cachyon::persist::{
     corruption, load_snapshot, snapshot_path, wal_path, DataDir, FsyncPolicy, SnapshotWriter,
     Source,
 };
-use larderdb::resp::Resp;
+use cachyon::resp::Resp;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -33,7 +33,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "larderdb-review-{tag}-{}-{nanos}-{}",
+            "cachyon-review-{tag}-{}-{nanos}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -110,8 +110,8 @@ fn per_thread_counts(records: &[Record], threads: usize, context: &str) -> Vec<u
 // A real crash: kill -9 a writing, snapshotting process at arbitrary moments
 // ---------------------------------------------------------------------------
 
-const CHILD_DIR: &str = "LARDER_REVIEW_CRASH_DIR";
-const CHILD_POLICY: &str = "LARDER_REVIEW_CRASH_POLICY";
+const CHILD_DIR: &str = "CACHYON_REVIEW_CRASH_DIR";
+const CHILD_POLICY: &str = "CACHYON_REVIEW_CRASH_POLICY";
 const CRASH_THREADS: usize = 3;
 
 /// Not a test in its own right: the body of the process that
@@ -312,7 +312,7 @@ fn recovery_of_multi_generation_states() {
 
     // An empty snapshot file, or one that is only a header, refuses to start
     // and deletes nothing.
-    for contents in [&b""[..], &b"*3\r\n$17\r\nLARDERDB-SNAPSHOT\r\n$1\r\n1\r\n$1\r\n1\r\n"[..]] {
+    for contents in [&b""[..], &b"*3\r\n$16\r\nCACHYON-SNAPSHOT\r\n$1\r\n1\r\n$1\r\n1\r\n"[..]] {
         let tmp = TempDir::new("emptysnap");
         let dir = tmp.path();
         fs::write(snapshot_path(dir), contents).unwrap();
@@ -330,10 +330,10 @@ fn recovery_of_multi_generation_states() {
     let path = tmp.path().join("s");
     for (count, ok) in [("1", false), ("2", true), ("3", false), ("02", true)] {
         let contents = [
-            encode(&rec(&["LARDERDB-SNAPSHOT", "1", "7"])),
+            encode(&rec(&["CACHYON-SNAPSHOT", "1", "7"])),
             encode(&a),
             encode(&b),
-            encode(&rec(&["LARDERDB-SNAPSHOT-END", count])),
+            encode(&rec(&["CACHYON-SNAPSHOT-END", count])),
         ]
         .concat();
         fs::write(&path, contents).unwrap();
@@ -466,7 +466,7 @@ fn truncated_snapshot_ending_in_a_footer_like_record_is_rejected() {
     let dir = tmp.path();
     let records = vec![
         rec(&["SET", "a", "1"]),
-        rec(&["LARDERDB-SNAPSHOT-END", "1"]),
+        rec(&["CACHYON-SNAPSHOT-END", "1"]),
         rec(&["SET", "b", "2"]),
         rec(&["SET", "c", "3"]),
     ];
@@ -478,7 +478,7 @@ fn truncated_snapshot_ending_in_a_footer_like_record_is_rejected() {
     let bytes = fs::read(snapshot_path(dir)).unwrap();
     let header_len = bytes.len()
         - records.iter().map(|r| encode(r).len()).sum::<usize>()
-        - encode(&rec(&["LARDERDB-SNAPSHOT-END", "4"])).len();
+        - encode(&rec(&["CACHYON-SNAPSHOT-END", "4"])).len();
     let cut = header_len + encode(&records[0]).len() + encode(&records[1]).len();
     fs::write(snapshot_path(dir), &bytes[..cut]).unwrap();
 
@@ -577,9 +577,9 @@ fn snapshot_header_generation_must_be_canonical() {
     let tmp = TempDir::new("plus");
     let path = tmp.path().join("snapshot");
     let contents = [
-        encode(&rec(&["LARDERDB-SNAPSHOT", "1", "+3"])),
+        encode(&rec(&["CACHYON-SNAPSHOT", "1", "+3"])),
         encode(&rec(&["SET", "a", "1"])),
-        encode(&rec(&["LARDERDB-SNAPSHOT-END", "+1"])),
+        encode(&rec(&["CACHYON-SNAPSHOT-END", "+1"])),
     ]
     .concat();
     fs::write(&path, contents).unwrap();

@@ -9,10 +9,10 @@
 //! What real Redis (8.x) does with the same bytes is noted on each test.
 
 use bytes::Bytes;
-use larderdb::engine::Engine;
-use larderdb::resp::{parse_command, ParseError, MAX_LINE_LEN};
-use larderdb::server;
-use larderdb::store::Store;
+use cachyon::engine::Engine;
+use cachyon::resp::{parse_command, ParseError, MAX_LINE_LEN};
+use cachyon::server;
+use cachyon::store::Store;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,7 +71,7 @@ fn inline_limit_does_not_depend_on_read_boundaries() {
 }
 
 /// Redis: `SET k "a b"` typed inline stores `a b`; `"\x41\n"` is `A\n`; `''`
-/// and `""` are empty arguments. LarderDB splits on whitespace only, so the
+/// and `""` are empty arguments. Cachyon splits on whitespace only, so the
 /// quotes are kept as data and `SET k "a b"` becomes a four-argument SET
 /// (reply `-ERR syntax error`).
 #[test]
@@ -87,7 +87,7 @@ fn inline_command_honours_quotes() {
 }
 
 /// Redis: `-ERR Protocol error: unbalanced quotes in request` and the
-/// connection is closed. LarderDB runs the line as a command.
+/// connection is closed. Cachyon runs the line as a command.
 #[test]
 fn inline_command_rejects_unbalanced_quotes() {
     assert!(matches!(
@@ -122,7 +122,7 @@ fn non_bulk_element_is_rejected_as_soon_as_it_is_seen() {
 
 /// Redis accepts up to 2,147,483,647 arguments (checked: `*1048577\r\n` and
 /// `*2147483647\r\n` are left open waiting for arguments, and an `MSET` with
-/// 600,000 pairs succeeds). LarderDB closes the connection with
+/// 600,000 pairs succeeds). Cachyon closes the connection with
 /// `invalid multibulk length` for anything above 1,048,576 (resp.rs:236), so
 /// e.g. `MSET` with more than 524,287 pairs or `DEL`/`SADD` with more than
 /// 1,048,575 keys cannot be sent.
@@ -132,7 +132,7 @@ fn command_may_have_more_than_a_million_arguments() {
 }
 
 /// Redis: any multibulk length <= 0 is an empty command and is skipped
-/// (`*-2\r\n` followed by PING answers `+PONG`). LarderDB accepts only `*-1`
+/// (`*-2\r\n` followed by PING answers `+PONG`). Cachyon accepts only `*-1`
 /// and `*0` and closes the connection for `*-2`.
 #[test]
 fn negative_multibulk_length_is_an_empty_command() {
@@ -140,7 +140,7 @@ fn negative_multibulk_length_is_an_empty_command() {
 }
 
 /// Redis rejects all of these with `invalid multibulk length` /
-/// `invalid bulk length`; LarderDB runs them (resp.rs:147 uses `str::parse`,
+/// `invalid bulk length`; Cachyon runs them (resp.rs:147 uses `str::parse`,
 /// which takes leading zeros and `-0`).
 #[test]
 fn length_headers_must_be_canonical_integers() {

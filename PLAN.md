@@ -1,18 +1,18 @@
-# LarderDB — Implementation Plan
+# Cachyon — Implementation Plan
 
 **Status:** Approved (Dec 10, 2026)
 **Owner:** handoff-ready (intended for a cheaper/other agent to execute)
-**Repo:** `/Users/siddhantbohra/projects/axiomdb` (already scaffolded: `Cargo.toml` exists)
+**Repo:** `/Users/siddhantbohra/projects/cachyon` (already scaffolded: `Cargo.toml` exists)
 
 ---
 
 ## 1. Executive summary
 
-LarderDB is an **AI-native, in-memory data store** written in Rust, shipped as a **single static binary**, speaking the **RESP2 wire protocol** (so `redis-cli` and every existing Redis client library work unchanged).
+Cachyon is an **AI-native, in-memory data store** written in Rust, shipped as a **single static binary**, speaking the **RESP2 wire protocol** (so `redis-cli` and every existing Redis client library work unchanged).
 
-The thesis: AI agents today glue together 3–5 systems — Redis (cache/session), a vector DB (RAG/tool selection), a queue (BullMQ/Redis Streams/SQS), a semantic cache (GPTCache), and an agent-memory layer (Mem0/Zep). LarderDB collapses all of these into **one binary** with first-class commands for each, plus **multi-tenancy**. The differentiation is *unification at the storage/query engine layer*, not raw QPS.
+The thesis: AI agents today glue together 3–5 systems — Redis (cache/session), a vector DB (RAG/tool selection), a queue (BullMQ/Redis Streams/SQS), a semantic cache (GPTCache), and an agent-memory layer (Mem0/Zep). Cachyon collapses all of these into **one binary** with first-class commands for each, plus **multi-tenancy**. The differentiation is *unification at the storage/query engine layer*, not raw QPS.
 
-LarderDB is architected to:
+Cachyon is architected to:
 - **Beat Redis (single-threaded) on throughput** via shared-nothing, thread-per-core sharding (proven approach — Dragonfly/KeyDB do it).
 - **Be stronger than Redis Cluster** via Raft-based replication (linearizable writes), consistent hashing, server-side routing, and cross-range multi-key — all things Redis Cluster explicitly gave up (its own docs admit async replication "does not guarantee strong consistency" and can lose acknowledged writes).
 - **Compete with Dragonfly on the AI-native workload** (vectors/semantic cache) where Dragonfly is newest/weakest, using SIMD distance kernels and quantization — while *matching* (not necessarily beating) Dragonfly's architecture class on generic KV.
@@ -158,7 +158,7 @@ Each phase has a hard exit gate. Do not start the next phase until the gate pass
 ## 8. Suggested crate layout
 
 ```
-larderdb/
+cachyon/
 ├── Cargo.toml
 ├── src/
 │   ├── main.rs          # server binary

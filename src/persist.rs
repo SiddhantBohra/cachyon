@@ -27,7 +27,7 @@
 //! the same for the file and for the tickets (a smaller ticket is earlier in
 //! the file). A caller that needs log order to match the order in which it
 //! applied commands to its own state must therefore call `submit` while still
-//! holding whatever lock ordered the apply (for LarderDB: the shard lock), then
+//! holding whatever lock ordered the apply (for Cachyon: the shard lock), then
 //! release that lock and only then call `wait`, so the fsync is shared with
 //! other writers rather than serialised behind the lock.
 //!
@@ -131,11 +131,11 @@ const READ_CHUNK: usize = 64 * 1024;
 
 const SNAPSHOT_FILE: &str = "snapshot.resp";
 const LOCK_FILE: &str = "LOCK";
-const SNAPSHOT_MAGIC: &[u8] = b"LARDERDB-SNAPSHOT";
-const SNAPSHOT_END: &[u8] = b"LARDERDB-SNAPSHOT-END";
+const SNAPSHOT_MAGIC: &[u8] = b"CACHYON-SNAPSHOT";
+const SNAPSHOT_END: &[u8] = b"CACHYON-SNAPSHOT-END";
 /// Prefixed to a data record whose first element is [`SNAPSHOT_END`] or this
 /// marker, so that no data record can ever be read as the footer.
-const SNAPSHOT_ESCAPE: &[u8] = b"LARDERDB-SNAPSHOT-ESCAPED";
+const SNAPSHOT_ESCAPE: &[u8] = b"CACHYON-SNAPSHOT-ESCAPED";
 const SNAPSHOT_VERSION: &[u8] = b"1";
 
 // ---------------------------------------------------------------------------
@@ -475,7 +475,7 @@ impl Wal {
             last_sync: Instant::now(),
         };
         let thread = thread::Builder::new()
-            .name("larder-wal".into())
+            .name("cachyon-wal".into())
             .spawn(move || writer.run())?;
         Ok(Wal {
             shared,
@@ -960,8 +960,8 @@ fn snapshot_tmp_path(path: &Path) -> PathBuf {
 ///
 /// The file holds a header record, the caller's records, and a footer record;
 /// [`load_snapshot`] checks and strips the two. A caller's record whose first
-/// element is the footer's marker (`LARDERDB-SNAPSHOT-END`) or the escape
-/// marker (`LARDERDB-SNAPSHOT-ESCAPED`) is stored with the escape marker
+/// element is the footer's marker (`CACHYON-SNAPSHOT-END`) or the escape
+/// marker (`CACHYON-SNAPSHOT-ESCAPED`) is stored with the escape marker
 /// prepended, so no record can pass for the footer; `load_snapshot` removes
 /// it again. (Plain [`replay`] reads the file too, and yields header, footer
 /// and escaped records as they are stored.) Such a record therefore cannot
@@ -1859,7 +1859,7 @@ mod tests {
         fn new(tag: &str) -> TempDir {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "larderdb-unit-{tag}-{}-{}",
+                "cachyon-unit-{tag}-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));

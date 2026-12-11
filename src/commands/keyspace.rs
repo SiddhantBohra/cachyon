@@ -380,7 +380,7 @@ fn info(store: &Store, args: &[Bytes], now: u64) -> Reply {
             "# Server\r\n\
              redis_version:{REDIS_VERSION}\r\n\
              redis_mode:standalone\r\n\
-             larder_version:{}\r\n\
+             cachyon_version:{}\r\n\
              os:{} {}\r\n\
              arch_bits:{}\r\n\
              process_id:{}\r\n",

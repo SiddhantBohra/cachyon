@@ -1,16 +1,17 @@
 [package]
-name = "larderdb"
+name = "cachyon"
 version = "0.1.0"
 edition = "2021"
-description = "LarderDB — an AI-native, in-memory data store. Sharded-by-core, RESP-compatible, with native vector search, semantic caching, durable queues, and multi-tenancy."
+description = "Cachyon — an AI-native, in-memory data store. Sharded-by-core, RESP-compatible, with native vector search, semantic caching, durable queues, and multi-tenancy."
 license = "MIT"
+repository = "https://github.com/SiddhantBohra/cachyon"
 
 [[bin]]
-name = "larderdb"
+name = "cachyon"
 path = "src/main.rs"
 
 [[bin]]
-name = "larder-cli"
+name = "cachyon-cli"
 path = "src/bin/cli.rs"
 
 [dependencies]

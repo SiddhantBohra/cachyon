@@ -2,11 +2,11 @@
 //! a failing disk are unit tests inside `src/persist.rs`.)
 
 use bytes::Bytes;
-use larderdb::persist::{
+use cachyon::persist::{
     corruption, load_snapshot, replay, snapshot_path, truncate_to, wal_path, DataDir, FsyncPolicy,
     Recovery, SnapshotInfo, SnapshotWriter, Source, Wal,
 };
-use larderdb::resp::Resp;
+use cachyon::resp::Resp;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ impl TempDir {
             .unwrap()
             .as_nanos();
         let name = format!(
-            "larderdb-persist-{tag}-{}-{nanos}-{}",
+            "cachyon-persist-{tag}-{}-{nanos}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
@@ -99,7 +99,7 @@ fn encode(record: &Record) -> Vec<u8> {
     Resp::bulk_array(record.iter().cloned()).to_bytes().to_vec()
 }
 
-fn read_all(path: &Path) -> (Vec<Record>, larderdb::persist::ReplayReport) {
+fn read_all(path: &Path) -> (Vec<Record>, cachyon::persist::ReplayReport) {
     let mut records = Vec::new();
     let report = replay(path, |r| {
         records.push(r);
@@ -647,9 +647,9 @@ fn snapshot_round_trip() {
 
     // Records that look like the header or footer are just records.
     let tricky = vec![
-        rec(&["LARDERDB-SNAPSHOT-END", "0"]),
-        rec(&["LARDERDB-SNAPSHOT", "1", "99"]),
-        rec(&["LARDERDB-SNAPSHOT-END", "3"]),
+        rec(&["CACHYON-SNAPSHOT-END", "0"]),
+        rec(&["CACHYON-SNAPSHOT", "1", "99"]),
+        rec(&["CACHYON-SNAPSHOT-END", "3"]),
     ];
     write_snapshot(&path, u64::MAX, &tricky);
     let (got, info) = read_snapshot(&path);
@@ -733,9 +733,9 @@ fn damaged_snapshot_is_rejected() {
     // in their place would carry) or like an escaped record.
     let records = vec![
         rec(&["SET", "a", "1"]),
-        rec(&["LARDERDB-SNAPSHOT-END", "1"]),
-        rec(&["LARDERDB-SNAPSHOT-ESCAPED", "LARDERDB-SNAPSHOT-END", "2"]),
-        rec(&["LARDERDB-SNAPSHOT-END", "3"]),
+        rec(&["CACHYON-SNAPSHOT-END", "1"]),
+        rec(&["CACHYON-SNAPSHOT-ESCAPED", "CACHYON-SNAPSHOT-END", "2"]),
+        rec(&["CACHYON-SNAPSHOT-END", "3"]),
         rec(&["SET", "b", "2"]),
     ];
     write_snapshot(&good, 3, &records);
@@ -753,30 +753,30 @@ fn damaged_snapshot_is_rejected() {
     }
     // A footer whose count disagrees with the contents: a whole record lost
     // from the middle, or one added.
-    let footer = encode(&rec(&["LARDERDB-SNAPSHOT-END", "5"]));
+    let footer = encode(&rec(&["CACHYON-SNAPSHOT-END", "5"]));
     let body = &bytes[..bytes.len() - footer.len()];
     assert_eq!(&bytes[body.len()..], &footer[..]);
     for count in ["0", "4", "6"] {
-        let wrong = [body, &encode(&rec(&["LARDERDB-SNAPSHOT-END", count]))[..]].concat();
+        let wrong = [body, &encode(&rec(&["CACHYON-SNAPSHOT-END", count]))[..]].concat();
         let err = load(&wrong).expect_err(&format!("footer count {count}"));
         assert!(corruption(&err).is_some(), "{err}");
     }
     // A footer-like record that was not escaped, followed by more records,
     // is a footer with trailing records, not data.
-    let header = encode(&rec(&["LARDERDB-SNAPSHOT", "1", "3"]));
+    let header = encode(&rec(&["CACHYON-SNAPSHOT", "1", "3"]));
     let unescaped = [
         header.clone(),
-        encode(&rec(&["LARDERDB-SNAPSHOT-END", "0"])),
+        encode(&rec(&["CACHYON-SNAPSHOT-END", "0"])),
         encode(&rec(&["SET", "a", "1"])),
-        encode(&rec(&["LARDERDB-SNAPSHOT-END", "1"])),
+        encode(&rec(&["CACHYON-SNAPSHOT-END", "1"])),
     ]
     .concat();
     assert!(corruption(&load(&unescaped).unwrap_err()).is_some());
     // An escape on a record that needs none is not something the writer makes.
     let needless = [
         header,
-        encode(&rec(&["LARDERDB-SNAPSHOT-ESCAPED", "SET", "a", "1"])),
-        encode(&rec(&["LARDERDB-SNAPSHOT-END", "1"])),
+        encode(&rec(&["CACHYON-SNAPSHOT-ESCAPED", "SET", "a", "1"])),
+        encode(&rec(&["CACHYON-SNAPSHOT-END", "1"])),
     ]
     .concat();
     assert!(corruption(&load(&needless).unwrap_err()).is_some());

@@ -1,10 +1,10 @@
 //! End-to-end tests: a real server on a real socket.
 
 use bytes::{Buf, BytesMut};
-use larderdb::engine::Engine;
-use larderdb::resp::{parse, ParseError, Resp};
-use larderdb::server;
-use larderdb::store::Store;
+use cachyon::engine::Engine;
+use cachyon::resp::{parse, ParseError, Resp};
+use cachyon::server;
+use cachyon::store::Store;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -297,7 +297,7 @@ mod binary {
 
     impl Server {
         fn start() -> Server {
-            let mut child = Command::new(env!("CARGO_BIN_EXE_larderdb"))
+            let mut child = Command::new(env!("CARGO_BIN_EXE_cachyon"))
                 .args(["--port", "0", "--shards", "2"])
                 .env("NO_COLOR", "1")
                 .env("RUST_LOG", "info")
@@ -326,7 +326,7 @@ mod binary {
                 log,
                 lines: Vec::new(),
             };
-            let line = server.wait_for_log("larderdb listening");
+            let line = server.wait_for_log("cachyon listening");
             let addr = line.split("addr=").nth(1).expect("no address logged");
             let port: String = addr
                 .split(':')
@@ -421,7 +421,7 @@ mod binary {
             let status = server.wait();
             assert_eq!(status.code(), Some(0), "SIG{signal}: {status}");
             server.wait_for_log(&format!("received SIG{signal}, shutting down"));
-            server.wait_for_log("larderdb stopped");
+            server.wait_for_log("cachyon stopped");
         }
     }
 
@@ -493,7 +493,7 @@ mod binary {
             .chunks(expected_reply.len())
             .all(|reply| reply == expected_reply));
         assert_eq!(server.wait().code(), Some(0));
-        server.wait_for_log("larderdb stopped");
+        server.wait_for_log("cachyon stopped");
     }
 
     #[test]
@@ -520,7 +520,7 @@ mod binary {
             (&["--shards", "0"], "--shards must be between 1 and 1024"),
             (&["--maxclients", "0"], "--maxclients must be at least 1"),
         ] {
-            let output = Command::new(env!("CARGO_BIN_EXE_larderdb"))
+            let output = Command::new(env!("CARGO_BIN_EXE_cachyon"))
                 .args(args)
                 .args(["--port", "0"])
                 .output()

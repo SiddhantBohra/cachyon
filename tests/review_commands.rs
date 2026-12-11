@@ -6,9 +6,9 @@
 //! The others are checks that pass.
 
 use bytes::Bytes;
-use larderdb::engine::Engine;
-use larderdb::resp::Resp;
-use larderdb::store::Store;
+use cachyon::engine::Engine;
+use cachyon::resp::Resp;
+use cachyon::store::Store;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -124,7 +124,7 @@ fn append_does_not_copy_the_existing_value() {
 /// Redis reads the SCAN cursor with `strtoull` once its strict integer
 /// parser has refused the text, so leading whitespace is accepted (and text
 /// after a NUL byte ignored). Checked against Redis 8.12.2:
-/// `SCAN " 0" COUNT 100` walks from the start; LarderDB answers
+/// `SCAN " 0" COUNT 100` walks from the start; Cachyon answers
 /// `ERR invalid cursor` (`parse_cursor`, src/commands/keyspace.rs:266).
 #[test]
 fn scan_cursor_may_have_leading_whitespace() {
@@ -138,11 +138,11 @@ fn scan_cursor_may_have_leading_whitespace() {
 
 /// In Redis a sorted set that has outgrown its compact encoding (more than
 /// 128 members by default) keeps the sign of a `-0` score: `ZSCORE` answers
-/// `-0`. LarderDB always stores `0` (`score + 0.0`,
+/// `-0`. Cachyon always stores `0` (`score + 0.0`,
 /// src/commands/zsets.rs:125), which matches Redis only for small sets.
 /// Checked against Redis 8.12.2 with a 2,000-member set.
 #[test]
-#[ignore = "deliberate divergence: LarderDB always stores -0 as 0 and does not reproduce Redis's encoding-dependent sign of zero"]
+#[ignore = "deliberate divergence: Cachyon always stores -0 as 0 and does not reproduce Redis's encoding-dependent sign of zero"]
 fn negative_zero_score_in_a_large_sorted_set() {
     let engine = Engine::new(Store::new(4));
     fill_zset(&engine, "z", 200);

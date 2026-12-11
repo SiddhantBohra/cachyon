@@ -3,7 +3,7 @@
 # Syntax and annotations are described at the top of tests/compat.rs.
 
 # ---------------------------------------------------------------------------
-# Part 1: uses only commands LarderDB had from the start.
+# Part 1: uses only commands Cachyon had from the start.
 # ---------------------------------------------------------------------------
 
 # --- unknown commands

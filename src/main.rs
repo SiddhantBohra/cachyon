@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
-use larderdb::engine::Engine;
-use larderdb::server::{self, Options};
-use larderdb::store::Store;
+use cachyon::engine::Engine;
+use cachyon::server::{self, Options};
+use cachyon::store::Store;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 const MAX_SHARDS: usize = 1024;
 
 const USAGE: &str = "\
-Usage: larderdb [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
+Usage: cachyon [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
 
   --bind ADDR       address to listen on (default 127.0.0.1)
   --port PORT       port to listen on (default 6379)
@@ -114,7 +114,7 @@ async fn main() -> Result<()> {
         addr = %listener.local_addr()?,
         shards,
         maxclients = config.max_clients,
-        "larderdb listening"
+        "cachyon listening"
     );
 
     let sweeper = tokio::spawn(server::sweep_expired(Arc::clone(&engine)));
@@ -135,6 +135,6 @@ async fn main() -> Result<()> {
     // before the process exits, and return an error if that fails.
     // -------------------------------------------------------------------------
 
-    tracing::info!("larderdb stopped");
+    tracing::info!("cachyon stopped");
     Ok(())
 }

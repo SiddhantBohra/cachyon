@@ -16,7 +16,7 @@
 //! * `global`  — N threads sharing one `Mutex<HashMap<Bytes, Bytes>>`. This
 //!   separates "more threads" from "sharding": it has the threads but not the
 //!   shards.
-//! * `sharded` — N threads on LarderDB's `Store` with its default shard
+//! * `sharded` — N threads on Cachyon's `Store` with its default shard
 //!   count (`Store::with_default_shards`, as the server uses).
 //!   Unlike the two baselines it also pays for the expiry check and the
 //!   `Value` wrapper on every operation, because that is the real code path.
@@ -43,8 +43,8 @@
 //! add less than the earlier ones.
 
 use bytes::Bytes;
-use larderdb::store::Store;
-use larderdb::value::Value;
+use cachyon::store::Store;
+use cachyon::value::Value;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::hint::black_box;
