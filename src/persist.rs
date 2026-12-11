@@ -388,8 +388,11 @@ fn encode_record(record: &[Bytes], out: &mut BytesMut) -> io::Result<()> {
 pub enum FsyncPolicy {
     /// `append` returns only once the record is written and fsynced.
     Always,
-    /// `append` returns once the record is queued; the writer writes it at once
-    /// and fsyncs about once a second.
+    /// `append` returns once the record is queued; the writer writes it
+    /// within a few milliseconds (see `EVERYSEC_PACE`) and fsyncs about once
+    /// a second. So a crash of the process (not only of the machine) can lose
+    /// the last few milliseconds of accepted records, and a power loss up to
+    /// about a second's worth.
     EverySec,
 }
 

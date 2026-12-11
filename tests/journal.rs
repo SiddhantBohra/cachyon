@@ -311,10 +311,16 @@ fn commands_that_change_nothing_are_not_logged() {
 /// logged command that does not replay to the same state).
 #[test]
 fn random_commands_replay_exactly() {
+    for seed in 0..6 {
+        random_commands_replay_exactly_from(seed);
+    }
+}
+
+fn random_commands_replay_exactly_from(seed: u64) {
     use rand::{Rng, SeedableRng};
     let dir = TempDir::new("random");
     let (engine, journal) = open(dir.path(), 0);
-    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     // {s} {l} {h} {t} {z}: a key that usually holds a string, list, hash,
     // set or sorted set; {k}: any key, for type errors.
     let templates = [
@@ -327,7 +333,12 @@ fn random_commands_replay_exactly() {
         "HINCRBY {h} {f} {n}", "HSET {k} {f} {v}", "SADD {t} {v} {v}", "SREM {t} {v}",
         "SPOP {t}", "SPOP {t} 2", "SADD {k} {v}", "ZADD {z} {n} {f}", "ZADD {z} XX GT CH {n} {f}",
         "ZINCRBY {z} {n} {f}", "ZREM {z} {f}", "ZADD {k} {n} {v}", "MGET {k} {k}",
-        "EXPIRE {l} {n}", "EXPIRE {h} 1", "PEXPIRE {z} {t}",
+        "EXPIRE {l} {n}", "EXPIRE {h} 1", "PEXPIRE {z} {t}", "DECR {s}", "DECRBY {s} {n}",
+        "HMSET {h} {f} {v} {f} {v}", "LPOP {l} 2", "RENAME {k} {k}", "SET {s} {v} EXAT 1",
+        "SET {s} {v} PXAT {t}", "SET {s} {v} GET", "SET {s} {v} IFEQ {v}", "PEXPIRE {s} -1",
+        "SETEX {k} {n} {v}", "INCR {k}", "GETSET {k} {v}", "MSET {k} {v}", "RPOP {k}",
+        "LSET {k} 0 {v}", "LTRIM {k} 0 0", "HDEL {k} {f}", "HINCRBY {k} {f} 1", "SREM {k} {v}",
+        "SPOP {k}", "ZINCRBY {k} 1 {f}", "ZREM {k} {f}", "ZADD {z} INCR {n} {f}",
     ];
     let mut now = T;
     for step in 0..20_000 {
@@ -356,6 +367,9 @@ fn random_commands_replay_exactly() {
         now += rng.gen_range(0..20);
         if step % 500 == 0 {
             engine.store().sweep(now, 5);
+        }
+        if step % 7_919 == 7_918 {
+            run(&engine, now, "FLUSHALL");
         }
         if step % 5_000 == 4_999 {
             journal.snapshot(engine.store()).unwrap();
