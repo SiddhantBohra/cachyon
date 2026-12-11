@@ -356,6 +356,98 @@ fn everysec_sync_makes_everything_readable() {
     assert!(wal.stats().fsyncs >= 1);
 }
 
+/// Lanes: each lane's records reach the file in the order submitted, a
+/// plain `submit` comes after every lane record submitted before it and
+/// before every one submitted after it, rotation splits nothing, and a
+/// lane record's ticket covers it, under both policies.
+#[test]
+fn lane_records_keep_their_order_against_barriers_and_rotations() {
+    for policy in [FsyncPolicy::EverySec, FsyncPolicy::Always] {
+        let tmp = TempDir::new("lanes");
+        let wal = Arc::new(Wal::open(tmp.join("wal.0"), policy).unwrap());
+        let (threads, count) = (6usize, 3_000usize);
+        let stop = Arc::new(AtomicBool::new(false));
+        // Lane `t` gets thread `t`'s records; every so often a thread also
+        // submits a barrier naming how many records it has put in its lane.
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let wal = Arc::clone(&wal);
+                thread::spawn(move || {
+                    for i in 0..count {
+                        let ticket = wal
+                            .submit_to(t * 7, &rec(&["L", &t.to_string(), &i.to_string()]))
+                            .unwrap();
+                        if i % 300 == 299 {
+                            wal.append(&rec(&["B", &t.to_string(), &(i + 1).to_string()]))
+                                .unwrap();
+                        }
+                        if i % 1000 == 0 {
+                            wal.wait(ticket).unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let rotator = {
+            let (wal, stop, dir) = (Arc::clone(&wal), Arc::clone(&stop), tmp.0.clone());
+            thread::spawn(move || {
+                let mut files = vec![dir.join("wal.0")];
+                while !stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(3));
+                    let next = dir.join(format!("wal.{}", files.len()));
+                    wal.rotate(&next).unwrap();
+                    files.push(next);
+                }
+                files
+            })
+        };
+        for h in handles {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        let files = rotator.join().unwrap();
+        // A lane record waited for under `Always` is on disk.
+        wal.sync().unwrap();
+        wal.close().unwrap();
+        assert_eq!(wal.stats().records as usize, threads * count + threads * (count / 300));
+
+        let mut records = Vec::new();
+        for file in &files {
+            let (part, report) = read_all(file);
+            assert!(!report.is_torn());
+            records.extend(part);
+        }
+        let mut seen = vec![0usize; threads];
+        for record in &records {
+            let t: usize = String::from_utf8_lossy(&record[1]).parse().unwrap();
+            let n: usize = String::from_utf8_lossy(&record[2]).parse().unwrap();
+            match &record[0][..] {
+                b"L" => {
+                    assert_eq!(n, seen[t], "{policy:?}: lane {t} out of order");
+                    seen[t] += 1;
+                }
+                _ => assert_eq!(n, seen[t], "{policy:?}: barrier of thread {t} misplaced"),
+            }
+        }
+        assert_eq!(seen, vec![count; threads]);
+    }
+}
+
+/// Under `Always`, waiting for a lane record's ticket means it is fsynced.
+#[test]
+fn a_lane_ticket_is_durable_once_waited_for() {
+    let tmp = TempDir::new("laneticket");
+    let path = tmp.join("wal.log");
+    let wal = Wal::open(&path, FsyncPolicy::Always).unwrap();
+    for i in 0..50 {
+        let ticket = wal.submit_to(i, &rec(&["N", &i.to_string()])).unwrap();
+        wal.wait(ticket).unwrap();
+        assert_eq!(read_all(&path).0.len(), i + 1);
+    }
+    let fsyncs = wal.stats().fsyncs;
+    assert!(fsyncs >= 50, "{fsyncs}");
+}
+
 #[test]
 fn rotation_loses_nothing_under_concurrent_appends() {
     let tmp = TempDir::new("rotate");

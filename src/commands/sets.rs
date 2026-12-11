@@ -76,6 +76,9 @@ fn sadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
         .iter()
         .filter(|member| !set.contains(member) && set.insert(owned(member)))
         .count();
+    if added > 0 {
+        shard.mark_changed();
+    }
     Ok(Resp::Integer(added as i64))
 }
 
@@ -92,6 +95,9 @@ fn srem(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Ok(Resp::Integer(0));
     };
     let removed = members.iter().filter(|member| set.remove(member)).count();
+    if removed > 0 {
+        shard.mark_changed();
+    }
     shard.remove_if_empty(key);
     Ok(Resp::Integer(removed as i64))
 }
@@ -149,6 +155,10 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let Some(count) = count else {
         // A stored set is never empty, but do not rely on it for the index.
         let member = (!set.is_empty()).then(|| set.swap_remove(rng.gen_range(0..set.len())));
+        if let Some(member) = &member {
+            log_popped(key, std::slice::from_ref(member));
+            shard.mark_changed();
+        }
         shard.remove_if_empty(key);
         return Ok(member.map_or(Resp::Null, Resp::Bulk));
     };
@@ -163,7 +173,30 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let popped: Vec<Bytes> = (0..count)
         .map(|_| set.swap_remove(rng.gen_range(0..set.len())))
         .collect();
+    if !popped.is_empty() {
+        log_popped(key, &popped);
+        shard.mark_changed();
+    }
     Ok(Resp::bulk_array(popped))
+}
+
+/// Have the journal log a random pop as what it did: `SREM` of the members
+/// taken. (A pop of the whole set is not random, and is logged as itself.)
+fn log_popped(key: &Bytes, popped: &[Bytes]) {
+    if !crate::journal::recording() || popped.is_empty() {
+        return;
+    }
+    let records = popped
+        .chunks(1024)
+        .map(|members| {
+            let mut record = Vec::with_capacity(members.len() + 2);
+            record.push(Bytes::from_static(b"SREM"));
+            record.push(key.clone());
+            record.extend_from_slice(members);
+            record
+        })
+        .collect();
+    crate::journal::set_effect(records);
 }
 
 /// `SRANDMEMBER key [count]`. A positive count returns up to that many

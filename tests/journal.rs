@@ -1,0 +1,625 @@
+//! In-process tests of the journal: an engine whose changes are logged is
+//! reopened from its data directory, and the recovered store must be exactly
+//! the same, byte for byte, as the one that wrote it. Time is driven by hand.
+
+use bytes::Bytes;
+use cachyon::engine::Engine;
+use cachyon::journal::Journal;
+use cachyon::persist::FsyncPolicy;
+use cachyon::resp::Resp;
+use cachyon::store::Store;
+use cachyon::value::ValueRef;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "cachyon-journal-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&path);
+        TempDir(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An engine journaled to `dir`, with whatever `dir` held recovered.
+fn open(dir: &Path, threshold: u64) -> (Engine, Arc<Journal>) {
+    open_with(Store::new(4), dir, threshold)
+}
+
+fn open_with(store: Store, dir: &Path, threshold: u64) -> (Engine, Arc<Journal>) {
+    let mut engine = Engine::new(store);
+    let (journal, _) = Journal::open(&engine, dir, FsyncPolicy::EverySec, threshold).unwrap();
+    engine.set_journal(Arc::clone(&journal));
+    (engine, journal)
+}
+
+fn run(engine: &Engine, now: u64, line: &str) -> Resp {
+    let args: Vec<Bytes> = line
+        .split_whitespace()
+        .map(|part| Bytes::copy_from_slice(part.as_bytes()))
+        .collect();
+    engine.execute_at(&args, now)
+}
+
+/// Everything the store holds, expired keys included, in a comparable form.
+fn contents(engine: &Engine) -> BTreeMap<Vec<u8>, (String, Option<u64>)> {
+    let store = engine.store();
+    let mut all = BTreeMap::new();
+    for index in 0..store.shard_count() {
+        let shard = store.lock_shard(index);
+        for (key, value, expiry) in shard.iter_all() {
+            let text = match value {
+                ValueRef::String(text) => format!("string {text:?}"),
+                ValueRef::List(list) => format!("list {list:?}"),
+                ValueRef::Hash(hash) => {
+                    let mut pairs: Vec<_> = hash.iter().collect();
+                    pairs.sort();
+                    format!("hash {pairs:?}")
+                }
+                ValueRef::Set(set) => {
+                    let mut members: Vec<_> = set.iter().collect();
+                    members.sort();
+                    format!("set {members:?}")
+                }
+                ValueRef::ZSet(zset) => {
+                    let items: Vec<_> = zset.iter().map(|(m, s)| (m, s.to_bits())).collect();
+                    format!("zset {items:?}")
+                }
+            };
+            all.insert(key.to_vec(), (text, expiry));
+        }
+    }
+    all
+}
+
+/// Close `journal`, reopen `dir` and check the recovered store matches.
+fn reopen_matches(dir: &Path, engine: Engine, journal: Arc<Journal>) -> Engine {
+    let before = contents(&engine);
+    journal.close().unwrap();
+    // The directory stays locked until every handle on it is gone.
+    drop((engine, journal));
+    let (recovered, journal) = open(dir, 0);
+    journal.close().unwrap();
+    assert_eq!(contents(&recovered), before);
+    recovered
+}
+
+const T: u64 = 1_700_000_000_000;
+
+#[test]
+fn every_type_and_expiry_survives_a_reopen() {
+    let dir = TempDir::new("types");
+    let (engine, journal) = open(dir.path(), 0);
+    for line in [
+        "SET s hello EX 100",
+        "SET t world PX 2500 NX",
+        "SET u v KEEPTTL",
+        "SETEX e 30 value",
+        "SETNX n 1",
+        "INCRBY n 41",
+        "APPEND s !",
+        "MSET m1 a m2 b",
+        "RENAME m1 m3",
+        "RPUSH l a b c d",
+        "LPUSH l z",
+        "LPOP l",
+        "RPOP l",
+        "LSET l 0 A",
+        "LTRIM l 0 1",
+        "HSET h f1 v1 f2 v2",
+        "HINCRBY h n 5",
+        "HDEL h f2",
+        "SADD set a b c d e f",
+        "SREM set f",
+        "ZADD z 1.5 a 2 b -inf c 0.1 d",
+        "ZINCRBY z 0.2 d",
+        "ZREM z b",
+        "EXPIRE h 1000",
+        "PEXPIRE l 5000 NX",
+        "PERSIST s",
+        "GETSET g first",
+    ] {
+        assert!(!matches!(run(&engine, T, line), Resp::Error(_)), "{line}");
+    }
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run(&recovered, T, "TTL h"), Resp::Integer(1000));
+    assert_eq!(run(&recovered, T + 500, "PTTL t"), Resp::Integer(2000));
+}
+
+/// A relative expiry counts from when it was set, not from the replay.
+#[test]
+fn relative_expiry_is_logged_as_an_absolute_time() {
+    let dir = TempDir::new("relative");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "SET a v EX 10");
+    run(&engine, T, "SET b v");
+    run(&engine, T, "PEXPIRE b 4000");
+    run(&engine, T, "SETEX c 7 v");
+    // Times already past delete the key, and are logged that way.
+    run(&engine, T, "SET d v");
+    run(&engine, T, "EXPIRE d -1");
+    run(&engine, T, "SET e v");
+    run(&engine, T, "SET e w EXAT 1");
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    let later = T + 3_000;
+    assert_eq!(run(&recovered, later, "PTTL a"), Resp::Integer(7_000));
+    assert_eq!(run(&recovered, later, "PTTL b"), Resp::Integer(1_000));
+    assert_eq!(run(&recovered, later, "PTTL c"), Resp::Integer(4_000));
+    assert_eq!(run(&recovered, later, "EXISTS d e"), Resp::Integer(0));
+}
+
+/// The two sequences that defeat replaying against a clock.
+#[test]
+fn replay_never_expires_keys_itself() {
+    let dir = TempDir::new("clock");
+    let (engine, journal) = open(dir.path(), 0);
+    // Replaying at wall-clock time would drop `l` at the EXPIRE.
+    run(&engine, T, "RPUSH l a");
+    run(&engine, T, "EXPIRE l 1");
+    run(&engine, T + 10, "RPUSH l b");
+    run(&engine, T + 20, "PERSIST l");
+    // Replaying at time zero without the expiry logged would hit WRONGTYPE.
+    run(&engine, T, "SET k v PX 100");
+    run(&engine, T + 200, "RPUSH k a");
+    // The same through the sweeper rather than a command.
+    run(&engine, T, "SET swept v PX 100");
+    engine.store().sweep(T + 200, 1_000);
+    run(&engine, T + 300, "SET swept w NX");
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    let much_later = T + 10_000_000;
+    assert_eq!(
+        run(&recovered, much_later, "LRANGE l 0 -1"),
+        Resp::bulk_array(["a", "b"])
+    );
+    assert_eq!(run(&recovered, much_later, "LRANGE k 0 -1"), Resp::bulk_array(["a"]));
+    assert_eq!(run(&recovered, much_later, "GET swept"), Resp::bulk("w"));
+}
+
+/// Every way a command can meet, and remove, an expired key: each must log
+/// the removal, or a later write would replay against a key the original
+/// did not have.
+#[test]
+fn every_expired_key_removal_is_logged() {
+    let dir = TempDir::new("removals");
+    let (engine, journal) = open(dir.path(), 0);
+    let keys = ["del", "ren", "h", "s", "z", "m1", "m2", "m3", "m4", "g"];
+    for key in keys {
+        run(&engine, T, &format!("SET {key} old PX 10"));
+    }
+    let later = T + 100;
+    run(&engine, later, "DEL del");
+    run(&engine, later, "SETNX del new");
+    run(&engine, later, "RENAME ren elsewhere");
+    run(&engine, later, "SETNX ren new");
+    run(&engine, later, "HSET h f v");
+    run(&engine, later, "SADD s a");
+    run(&engine, later, "ZADD z 1 a");
+    // Several shards locked together.
+    run(&engine, later, "MGET m1 m2 m3 m4");
+    for key in ["m1", "m2", "m3", "m4"] {
+        run(&engine, later, &format!("SETNX {key} new"));
+    }
+    run(&engine, later, "GET g");
+    run(&engine, later, "SET g new NX");
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    let much_later = T + 10_000_000;
+    for key in ["del", "ren", "m1", "m4", "g"] {
+        assert_eq!(run(&recovered, much_later, &format!("GET {key}")), Resp::bulk("new"), "{key}");
+    }
+    assert_eq!(run(&recovered, much_later, "TYPE h"), Resp::simple("hash"));
+    assert_eq!(run(&recovered, much_later, "TYPE s"), Resp::simple("set"));
+    assert_eq!(run(&recovered, much_later, "TYPE z"), Resp::simple("zset"));
+}
+
+#[test]
+fn spop_is_logged_as_what_it_popped() {
+    let dir = TempDir::new("spop");
+    let (engine, journal) = open(dir.path(), 0);
+    let members: Vec<String> = (0..200).map(|i| format!("m{i}")).collect();
+    run(&engine, T, &format!("SADD s {}", members.join(" ")));
+    run(&engine, T, "SPOP s");
+    run(&engine, T, "SPOP s 17");
+    run(&engine, T, "SADD small a b");
+    run(&engine, T, "SPOP small 5");
+    run(&engine, T, "SADD one x");
+    run(&engine, T, "SPOP one");
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run(&recovered, T, "SCARD s"), Resp::Integer(182));
+    assert_eq!(run(&recovered, T, "EXISTS small one"), Resp::Integer(0));
+}
+
+#[test]
+fn commands_that_change_nothing_are_not_logged() {
+    let dir = TempDir::new("noop");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "SET k v");
+    run(&engine, T, "HSET h text abc");
+    run(&engine, T, "RPUSH l a");
+    run(&engine, T, "SADD s a");
+    run(&engine, T, "ZADD z +inf a");
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    for line in [
+        "GET k",
+        "SET k w NX",
+        "SET missing v XX",
+        "DEL missing",
+        "EXPIRE missing 10",
+        "EXPIRE k 10 XX",
+        "PERSIST k",
+        "SREM nothing a",
+        "LPOP nothing",
+        "SPOP nothing",
+        "SETNX k x",
+        "SRANDMEMBER nothing",
+        // Failures after looking a value up for writing.
+        "HINCRBY h text 1",
+        "LSET l 5 x",
+        "LSET nothing 0 x",
+        "SADD k a",
+        "HSET k f v",
+        "LPUSH k a",
+        "ZADD k 1 a",
+        "APPEND l x",
+        "HDEL k f",
+        "SREM k a",
+        "ZREM k a",
+        "LPOP k",
+        "SPOP k",
+        "ZINCRBY z -inf a",
+        // Writes that change nothing.
+        "HDEL h nofield",
+        "SREM s nomember",
+        "ZREM z nomember",
+        "SADD s a",
+        "ZADD z XX 2 nomember",
+        "ZADD z NX 5 a",
+        "LTRIM l 0 -1",
+        "SPOP s 0",
+    ] {
+        run(&engine, T, line);
+    }
+    assert_eq!(records(), before);
+    run(&engine, T, "DEL k missing");
+    assert_eq!(records(), before + 1);
+    journal.close().unwrap();
+}
+
+/// Random writes, reads and failures over a few keys of every type, with
+/// the clock moving, sweeps and snapshots: whatever happened, the reopened
+/// store must be identical. Catches any change that is not logged (or a
+/// logged command that does not replay to the same state).
+#[test]
+fn random_commands_replay_exactly() {
+    for seed in 0..6 {
+        random_commands_replay_exactly_from(seed);
+    }
+}
+
+fn random_commands_replay_exactly_from(seed: u64) {
+    use rand::{Rng, SeedableRng};
+    let dir = TempDir::new("random");
+    let (engine, journal) = open(dir.path(), 0);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    // {s} {l} {h} {t} {z}: a key that usually holds a string, list, hash,
+    // set or sorted set; {k}: any key, for type errors.
+    let templates = [
+        "SET {s} {v}", "SET {s} {v} PX {t}", "SET {s} {v} NX EX 1", "SET {s} {v} XX KEEPTTL",
+        "SETEX {s} 1 {v}", "SETNX {s} {v}", "GETSET {s} {v}", "APPEND {s} {v}", "INCR {s}",
+        "INCRBY {s} {n}", "DEL {k} {k}", "EXPIRE {k} {n}", "PEXPIRE {k} {t} GT", "PERSIST {k}",
+        "RENAME {s} {s}", "MSET {s} {v} {s} {v}", "GET {s}", "EXISTS {k} {k}", "APPEND {k} {v}",
+        "LPUSH {l} {v} {v}", "RPUSH {l} {v}", "LPOP {l}", "RPOP {l} 2", "LSET {l} {n} {v}",
+        "LTRIM {l} {n} {n}", "LPUSH {k} {v}", "HSET {h} {f} {v}", "HDEL {h} {f}",
+        "HINCRBY {h} {f} {n}", "HSET {k} {f} {v}", "SADD {t} {v} {v}", "SREM {t} {v}",
+        "SPOP {t}", "SPOP {t} 2", "SADD {k} {v}", "ZADD {z} {n} {f}", "ZADD {z} XX GT CH {n} {f}",
+        "ZINCRBY {z} {n} {f}", "ZREM {z} {f}", "ZADD {k} {n} {v}", "MGET {k} {k}",
+        "EXPIRE {l} {n}", "EXPIRE {h} 1", "PEXPIRE {z} {t}", "DECR {s}", "DECRBY {s} {n}",
+        "HMSET {h} {f} {v} {f} {v}", "LPOP {l} 2", "RENAME {k} {k}", "SET {s} {v} EXAT 1",
+        "SET {s} {v} PXAT {t}", "SET {s} {v} GET", "SET {s} {v} IFEQ {v}", "PEXPIRE {s} -1",
+        "SETEX {k} {n} {v}", "INCR {k}", "GETSET {k} {v}", "MSET {k} {v}", "RPOP {k}",
+        "LSET {k} 0 {v}", "LTRIM {k} 0 0", "HDEL {k} {f}", "HINCRBY {k} {f} 1", "SREM {k} {v}",
+        "SPOP {k}", "ZINCRBY {k} 1 {f}", "ZREM {k} {f}", "ZADD {z} INCR {n} {f}",
+    ];
+    let mut now = T;
+    for step in 0..20_000 {
+        let template = templates[rng.gen_range(0..templates.len())];
+        let mut line = String::new();
+        let mut rest = template;
+        while let Some(at) = rest.find('{') {
+            line.push_str(&rest[..at]);
+            let end = rest[at..].find('}').unwrap() + at;
+            let part = match &rest[at + 1..end] {
+                kind @ ("s" | "l" | "h" | "t" | "z") => format!("{kind}{}", rng.gen_range(0..4)),
+                "k" => {
+                    let kind = ["s", "l", "h", "t", "z"][rng.gen_range(0..5)];
+                    format!("{kind}{}", rng.gen_range(0..4))
+                }
+                "f" => format!("f{}", rng.gen_range(0..4)),
+                "v" => format!("{}", rng.gen_range(0..1_000)),
+                "n" => format!("{}", rng.gen_range(-3..6)),
+                _ => format!("{}", rng.gen_range(1..400)),
+            };
+            line.push_str(&part);
+            rest = &rest[end + 1..];
+        }
+        line.push_str(rest);
+        run(&engine, now, &line);
+        now += rng.gen_range(0..20);
+        if step % 500 == 0 {
+            engine.store().sweep(now, 5);
+        }
+        if step % 7_919 == 7_918 {
+            run(&engine, now, "FLUSHALL");
+        }
+        if step % 5_000 == 4_999 {
+            journal.snapshot(engine.store()).unwrap();
+        }
+    }
+    reopen_matches(dir.path(), engine, journal);
+}
+
+/// A command with more arguments than a reply array may hold (an `SADD` of
+/// more than a million members) is logged and replayed: the server accepts
+/// it, so failing to log it would stop the server.
+#[test]
+fn a_command_with_over_a_million_arguments_is_logged() {
+    let dir = TempDir::new("huge");
+    let (engine, journal) = open(dir.path(), 0);
+    let mut args = vec![Bytes::from_static(b"SADD"), Bytes::from_static(b"big")];
+    args.extend((0..cachyon::resp::MAX_ARRAY_LEN + 10).map(|i| Bytes::from(i.to_string())));
+    let reply = engine.execute_at(&args, T);
+    assert_eq!(reply, Resp::Integer((cachyon::resp::MAX_ARRAY_LEN + 10) as i64));
+    run(&engine, T, "SREM big 5");
+    reopen_matches(dir.path(), engine, journal);
+}
+
+#[test]
+fn snapshot_then_more_writes() {
+    let dir = TempDir::new("snapshot");
+    let (engine, journal) = open(dir.path(), 0);
+    for i in 0..3_000 {
+        run(&engine, T, &format!("SET key{i} {i}"));
+        run(&engine, T, &format!("RPUSH list {i}"));
+        run(&engine, T, &format!("HSET hash f{i} {i}"));
+        run(&engine, T, &format!("ZADD zset {i}.25 m{i}"));
+    }
+    run(&engine, T, "SADD set a b c");
+    run(&engine, T, "SET short v PX 100");
+    // Expired, never swept: must still be in the snapshot, because a later
+    // record may meet it.
+    let stats = journal.snapshot(engine.store()).unwrap();
+    assert!(stats.records > 4, "{stats:?}");
+    run(&engine, T + 500, "SET short w NX");
+    run(&engine, T + 500, "INCR key7");
+    run(&engine, T + 500, "LPOP list");
+    // A second snapshot replaces the first.
+    journal.snapshot(engine.store()).unwrap();
+    run(&engine, T + 600, "SREM set a");
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run(&recovered, T, "GET key7"), Resp::bulk("8"));
+    assert_eq!(run(&recovered, T, "LLEN list"), Resp::Integer(2_999));
+    assert_eq!(run(&recovered, T + 600, "GET short"), Resp::bulk("w"));
+    let logs = fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().starts_with("wal-"))
+        .count();
+    assert_eq!(logs, 1, "the log files the snapshot covers are deleted");
+}
+
+/// Writers keep running while a snapshot copies shards; the snapshot must
+/// hold exactly the state at its cut, so the reopened store matches.
+#[test]
+fn snapshot_while_writing() {
+    let dir = TempDir::new("concurrent");
+    let (engine, journal) = open(dir.path(), 0);
+    let engine = Arc::new(engine);
+    for i in 0..20_000 {
+        run(&engine, T, &format!("SET k{i} {i}"));
+        // Keys that expire while the snapshots run.
+        run(&engine, T, &format!("SET e{i} {i} PX {}", 1 + i % 50));
+    }
+    // The sweeper removes (and logs) expired keys during the snapshots.
+    let sweeper = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            for step in 0..60 {
+                engine.store().sweep(T + step, 100);
+            }
+        })
+    };
+    let mut writers: Vec<_> = (0..4)
+        .map(|w| {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                for i in 0..5_000 {
+                    run(&engine, T, &format!("INCR k{}", (i * 7 + w) % 20_000));
+                    run(&engine, T, &format!("RPUSH list{w} {i}"));
+                    // Meets expired keys, and creates over them.
+                    run(&engine, T + 25, &format!("SETNX e{} new", (i * 13 + w) % 20_000));
+                }
+            })
+        })
+        .collect();
+    writers.push(sweeper);
+    for _ in 0..3 {
+        journal.snapshot(engine.store()).unwrap();
+    }
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    let engine = Arc::try_unwrap(engine).ok().unwrap();
+    reopen_matches(dir.path(), engine, journal);
+}
+
+#[test]
+fn flushall_and_multi_key_commands() {
+    let dir = TempDir::new("multi");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "MSET a 1 b 2 c 3 d 4");
+    run(&engine, T, "FLUSHALL");
+    run(&engine, T, "MSET a 1 b 2 c 3 d 4");
+    run(&engine, T, "DEL a b missing");
+    run(&engine, T, "RENAME c e");
+    reopen_matches(dir.path(), engine, journal);
+}
+
+#[test]
+fn a_second_open_of_the_same_directory_fails() {
+    let dir = TempDir::new("lock");
+    let (_engine, journal) = open(dir.path(), 0);
+    let other = Engine::new(Store::new(4));
+    let error = Journal::open(&other, dir.path(), FsyncPolicy::EverySec, 0).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ResourceBusy);
+    journal.close().unwrap();
+}
+
+/// How long writers are paused when a snapshot cuts the log of a large
+/// store. Run with `cargo test --release --test journal -- --ignored
+/// --nocapture snapshot_pause`.
+#[test]
+#[ignore]
+fn snapshot_pause_for_a_million_keys() {
+    let dir = TempDir::new("pause");
+    let (engine, journal) = open_with(Store::with_default_shards(), dir.path(), 0);
+    println!("{} shards", engine.store().shard_count());
+    let engine = Arc::new(engine);
+    let started = std::time::Instant::now();
+    for i in 0..1_000_000u32 {
+        let args = [
+            Bytes::from_static(b"SET"),
+            Bytes::from(format!("key:{i:08}")),
+            Bytes::from(format!("value-{i:08}-{}", "x".repeat(20))),
+        ];
+        engine.execute_at(&args, T);
+    }
+    println!("loaded 1M keys in {:?}", started.elapsed());
+    for round in 0..3 {
+        let stats = journal.snapshot(engine.store()).unwrap();
+        println!(
+            "snapshot {round}: pause (all shards locked) {:?}, longest single-shard copy {:?}, total {:?}, {} records",
+            stats.pause, stats.longest_copy, stats.total, stats.records
+        );
+    }
+    let started = std::time::Instant::now();
+    journal.close().unwrap();
+    drop((engine, journal));
+    let (recovered, journal) = open_with(Store::with_default_shards(), dir.path(), 0);
+    println!("reopened 1M keys in {:?}", started.elapsed());
+    assert_eq!(recovered.store().len(), 1_000_000);
+    journal.close().unwrap();
+}
+
+/// Rough write throughput with persistence off, `everysec` and `always`:
+/// threads that each wait for every write (as a client without pipelining
+/// does), and threads that wait once per batch of 32 (pipelining). Run with
+/// `cargo test --release --test journal -- --ignored --nocapture throughput`.
+#[test]
+#[ignore]
+fn throughput_by_fsync_policy() {
+    use std::time::{Duration, Instant};
+    let run_for = Duration::from_secs(
+        std::env::var("PROBE_SECONDS").map_or(1, |s| s.parse().unwrap()),
+    );
+    let threads_list: Vec<usize> = std::env::var("PROBE_THREADS")
+        .map(|t| t.split(',').map(|n| n.parse().unwrap()).collect())
+        .unwrap_or_else(|_| vec![16]);
+    for threads in threads_list {
+        for policy in [None, Some(FsyncPolicy::EverySec), Some(FsyncPolicy::Always)] {
+            let name = policy.map_or("off".to_string(), |p| format!("{p:?}"));
+            if std::env::var("PROBE_POLICY").is_ok_and(|only| !only.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            for batch in [1usize, 32] {
+                let dir = TempDir::new("throughput");
+                let mut engine = Engine::new(Store::with_default_shards());
+                let journal = policy.map(|policy| {
+                    let (journal, _) = Journal::open(&engine, dir.path(), policy, 0).unwrap();
+                    engine.set_journal(Arc::clone(&journal));
+                    journal
+                });
+                let engine = Arc::new(engine);
+                let started = Instant::now();
+                let workers: Vec<_> = (0..threads)
+                    .map(|t| {
+                        let engine = Arc::clone(&engine);
+                        std::thread::spawn(move || {
+                            let value = Bytes::from_static(b"some-value-of-moderate-size");
+                            let mut done = 0u64;
+                            // Time of every 8th batch, from the first command
+                            // to the end of its wait (what a client sees).
+                            let mut latencies = Vec::new();
+                            while started.elapsed() < run_for {
+                                let timed = done.is_multiple_of(8 * batch as u64);
+                                let began = timed.then(Instant::now);
+                                let mut last = None;
+                                for _ in 0..batch {
+                                    let key = Bytes::from(format!("k{t}:{}", done % 10_000));
+                                    let (_, ticket) = engine.execute_deferred(&[
+                                        Bytes::from_static(b"SET"),
+                                        key,
+                                        value.clone(),
+                                    ]);
+                                    last = last.max(ticket);
+                                    done += 1;
+                                }
+                                if let (Some(ticket), Some(journal)) = (last, engine.journal()) {
+                                    journal.wait_blocking(ticket);
+                                }
+                                if let Some(began) = began {
+                                    latencies.push(began.elapsed().as_nanos() as u64);
+                                }
+                            }
+                            (done, latencies)
+                        })
+                    })
+                    .collect();
+                let mut total = 0;
+                let mut latencies = Vec::new();
+                for worker in workers {
+                    let (done, mut timed) = worker.join().unwrap();
+                    total += done;
+                    latencies.append(&mut timed);
+                }
+                let rate = total as f64 / started.elapsed().as_secs_f64();
+                latencies.sort_unstable();
+                let at = |q: f64| {
+                    let index = ((latencies.len() as f64 - 1.0) * q) as usize;
+                    latencies.get(index).map_or(0.0, |&n| n as f64 / 1000.0)
+                };
+                let fsyncs = journal.as_ref().map_or(0, |j| j.dir().wal().stats().fsyncs);
+                println!(
+                    "{threads:>2} threads {:<9} batch {batch:>2}: {:>9.0} writes/s, {fsyncs} fsyncs, \
+                     per wait p50 {:.1} us p99 {:.1} us p99.9 {:.1} us",
+                    name,
+                    rate,
+                    at(0.5),
+                    at(0.99),
+                    at(0.999),
+                );
+                if let Some(journal) = journal {
+                    journal.close().unwrap();
+                }
+            }
+        }
+    }
+}

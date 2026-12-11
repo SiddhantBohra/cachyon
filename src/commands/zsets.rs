@@ -131,6 +131,9 @@ fn zadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
             }
         }
     }
+    if added + updated > 0 {
+        shard.mark_changed();
+    }
     Ok(if incr {
         incr_result.map_or(Resp::Null, score_bulk)
     } else {
@@ -154,6 +157,7 @@ fn zincrby(store: &Store, args: &[Bytes], now: u64) -> Reply {
         // An existing member keeps its stored name; only a new one is copied.
         let member = if old.is_some() { member.clone() } else { owned(member) };
         zset.insert(member, new + 0.0);
+        shard.mark_changed();
     }
     Ok(score_bulk(new))
 }
@@ -172,6 +176,9 @@ fn zrem(store: &Store, args: &[Bytes], now: u64) -> Reply {
         Some(Value::ZSet(zset)) => members.iter().filter(|member| zset.remove(member)).count(),
         Some(_) => return Err(Resp::error(WRONG_TYPE)),
     };
+    if removed > 0 {
+        shard.mark_changed();
+    }
     shard.remove_if_empty(key);
     Ok(Resp::Integer(removed as i64))
 }

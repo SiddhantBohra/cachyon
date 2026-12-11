@@ -1,0 +1,928 @@
+//! Persistence wired into the engine: every change is logged to the
+//! write-ahead log of a [`DataDir`] while the shard locks that ordered it are
+//! held, the log is compacted into a snapshot when it grows, and both are
+//! replayed at startup. The file formats and crash safety live in
+//! [`crate::persist`]; this module decides *what* to log and when.
+//!
+//! # What is logged
+//!
+//! The log holds *effects*: commands that, replayed in log order against the
+//! replayed state, give exactly the state the server had. A command is logged
+//! as itself when that is already true, and rewritten when replaying it could
+//! give a different result:
+//!
+//! * **Relative expiry becomes absolute.** `SET ... EX/PX` becomes
+//!   `SET key value PXAT t`, `SETEX` becomes `SET key value PXAT t`, and
+//!   `EXPIRE`/`PEXPIRE` become `PEXPIREAT key t` (a record only the replayer
+//!   understands). A time that had already passed deleted the key, so it is
+//!   logged as `DEL key`. `SET`'s conditions (`NX`, `XX`, `IFEQ`, ...) and
+//!   `GET` are dropped: the command is logged only if it changed something,
+//!   so the condition held.
+//! * **Randomness is logged as its outcome.** `SPOP` is logged as `SREM` of
+//!   the members it popped (an `SPOP` whose count takes the whole set is
+//!   deterministic and logged as itself); `SRANDMEMBER` writes nothing.
+//! * **Everything else is logged unchanged**, because it is deterministic:
+//!   `INCR`/`INCRBY`/... are kept as themselves (the expiry they keep is
+//!   already an absolute time in the replayed state), as are `APPEND`,
+//!   `GETSET`, `SETNX`, `MSET`, `RENAME`, `PERSIST`, `DEL`, `FLUSHALL`, and
+//!   the hash, list, set and sorted-set writes.
+//! * **Commands that change nothing are not logged**: a failed `NX`, a `DEL`
+//!   of a missing key, an `EXPIRE` blocked by `GT`, an `HINCRBY` on a
+//!   non-number, an `LSET` out of range, a type error, an `SREM` of a missing
+//!   member, ... "Changed" is judged by the store, not the reply: the store's
+//!   own setters and removers mark their shard, and a command that changes a
+//!   value it borrowed with `get_mut`/`get_or_insert_with` marks it with
+//!   [`Shard::mark_changed`] only when it really did (see
+//!   [`Shard::take_changed`]). Since a failed command changes nothing, a
+//!   logged command cannot fail on replay, and replay refuses to start if
+//!   one does.
+//!
+//! # Expiry
+//!
+//! Every key removed because it expired (lazily, by any command that met it,
+//! or by the background sweeper) is logged as `DEL`, under the same lock and
+//! before the command that met it; replay then runs with the clock at zero,
+//! so it never expires anything itself. This is what Redis does, and it is
+//! the choice that is exact here. The alternative, replaying with absolute
+//! times against some clock and dropping keys already expired, goes wrong
+//! whenever the replay clock disagrees with the clock a command saw: replay
+//! at wall-clock time drops a list between `EXPIRE l 1` and a later
+//! `PERSIST l`; replay at the original time of each command still diverges
+//! when a command read the clock, waited for its shard lock, and meanwhile
+//! another thread with a later clock removed a key it then wrote. Logging
+//! the deletes makes the log alone decide when a key stops existing.
+//! Keys that expired but were never removed survive replay with their
+//! absolute expiry in the past, and are simply expired once the server runs.
+//!
+//! # Ordering and durability
+//!
+//! The store calls [`Hooks::unlocking`] before releasing a command's locks,
+//! and the log record is submitted there, so log order is the order in which
+//! commands applied to each key, across shards; a multi-key command
+//! (`MSET`, `RENAME`, `DEL k1 k2`) holds all its shards and is one record.
+//! A record that changed one shard goes to that shard's WAL lane
+//! ([`Wal::submit_to`](crate::persist::Wal::submit_to)): only the records of
+//! a key need to stay in order, and they share its shard, so submitters on
+//! different shards never meet. A multi-shard record is submitted ordered
+//! against every lane.
+//! The caller replies only after [`Journal::wait`] (group commit: many
+//! waiters share one fsync under `always`).
+//!
+//! Any persistence error is fatal: the process logs it and exits at once
+//! ([`fail_stop`]), so no client is told that a write it cannot keep
+//! succeeded.
+//!
+//! # Snapshots
+//!
+//! When the current log file passes the threshold, a background thread
+//! compacts. It fsyncs the log, then locks every shard just long enough to
+//! cut the log ([`DataDir::begin_snapshot`]) and mark every shard as "to be
+//! dumped". From then on, the first lock taken on a marked shard (by any
+//! client, the sweeper, or the snapshot thread walking the shards) first
+//! copies that shard's contents out as snapshot records, then unmarks it: a
+//! shard is always copied before anything after the cut changes it, so the
+//! snapshot holds exactly the state at the cut. Records are written to disk
+//! by the snapshot thread, outside every shard lock. The pause all writers
+//! see is the cut; each shard additionally pauses once for its own copy.
+//!
+//! The snapshot holds the physical contents, expired-but-unswept keys
+//! included, each with its absolute expiry, and is loaded as-is.
+
+use crate::commands::owned;
+use crate::engine::Engine;
+use crate::persist::{DataDir, FsyncPolicy, Recovery, Snapshot, Source, Ticket};
+use crate::resp::Resp;
+use crate::store::{Hooks, Shard, Store};
+use crate::value::{Set, Value, ValueRef, ZSet};
+use bytes::Bytes;
+use parking_lot::{Condvar, Mutex};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Most elements put in one snapshot record or one logged `DEL`/`SREM`;
+/// far below what a record may hold.
+const CHUNK: usize = 1024;
+
+/// How often the snapshot thread checks the size of the log.
+const CHECK_EVERY: Duration = Duration::from_millis(100);
+
+/// Default size the log may reach before it is compacted into a snapshot.
+pub const DEFAULT_SNAPSHOT_THRESHOLD: u64 = 64 * 1024 * 1024;
+
+/// The clock replay runs at: before every expiry, so replay never expires a
+/// key itself (the log says when keys were removed).
+const REPLAY_NOW: u64 = 0;
+
+/// Log and exit. Called on any persistence error: carrying on could tell a
+/// client that a write it cannot keep has succeeded.
+pub fn fail_stop(what: &str, error: &io::Error) -> ! {
+    tracing::error!("{what}: {error}; stopping, since persistence can no longer be trusted");
+    eprintln!("cachyon: {what}: {error}");
+    std::process::exit(1)
+}
+
+// ---------------------------------------------------------------------------
+// The command being executed on this thread
+// ---------------------------------------------------------------------------
+
+/// What the store's unlock hook needs to log the running command.
+///
+/// The hook is called by the store, which knows nothing of commands, deep
+/// inside whatever command module is running; passing the arguments down to
+/// it would mean threading them through every store call. So
+/// [`Journal::record`] parks them here instead, as a raw pointer, since a
+/// thread-local cannot hold a borrow.
+///
+/// # Invariant
+///
+/// `args` points to the slice `record` was given, which outlives the call;
+/// `CURRENT` is `Some` only while that call is running, on its own thread:
+///
+/// * `record` sets it on entry and a [`ClearCurrent`] guard clears it on
+///   every exit, panics included;
+/// * `execute` is a plain synchronous `FnOnce`, so there is no `.await`
+///   between set and clear: the command cannot be suspended and resumed on
+///   another thread, nor another command run on this one meanwhile;
+/// * `record` is not re-entrant (a debug assertion checks nothing is set on
+///   entry), so an inner call cannot clear the outer one's context early.
+///
+/// The pointer is only read in [`Hooks::unlocking`], called synchronously
+/// from inside `execute`; outside `record` the hook finds `None` and logs
+/// nothing. `journal::tests::current_is_cleared_even_if_the_command_panics`
+/// checks the clearing.
+struct Current {
+    /// The command's arguments (see the invariant above).
+    args: *const [Bytes],
+    now: u64,
+    /// Records to log instead of the rewritten command (see [`set_effect`]).
+    effect: Option<Vec<Vec<Bytes>>>,
+    /// The command's record has been submitted.
+    logged: bool,
+    /// The last record submitted for this command.
+    ticket: Option<Ticket>,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
+}
+
+/// Whether a command on this thread is being journaled, so it should report
+/// its effect with [`set_effect`] if it has to.
+pub fn recording() -> bool {
+    CURRENT.with(|current| current.borrow().is_some())
+}
+
+/// Log `records` for the running command instead of the command itself.
+/// Call it while holding the locks the command changes the store under.
+pub fn set_effect(records: Vec<Vec<Bytes>>) {
+    CURRENT.with(|current| {
+        if let Some(current) = current.borrow_mut().as_mut() {
+            current.effect = Some(records);
+        }
+    });
+}
+
+/// Clears [`CURRENT`] even if the command panics.
+struct ClearCurrent;
+
+impl Drop for ClearCurrent {
+    fn drop(&mut self) {
+        CURRENT.with(|current| current.borrow_mut().take());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The journal
+// ---------------------------------------------------------------------------
+
+/// How the server persists: the data directory, plus the snapshot machinery.
+pub struct Journal {
+    dir: DataDir,
+    policy: FsyncPolicy,
+    /// Log size that triggers a snapshot; 0 means never.
+    threshold: u64,
+    /// Set at shutdown: later changes (a sweep still finishing) are not
+    /// logged.
+    closed: AtomicBool,
+    /// One snapshot at a time.
+    snapshotting: Mutex<()>,
+    /// A snapshot is waiting for some shards to be copied.
+    dumping: AtomicBool,
+    /// Per shard: still to be copied into the snapshot in progress.
+    pending: Box<[AtomicBool]>,
+    /// Where copied shards go, while a snapshot is in progress.
+    dumps: Mutex<Option<mpsc::Sender<Vec<Vec<Bytes>>>>>,
+    stop: Mutex<bool>,
+    wake: Condvar,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    /// Woken each time a waiter has written the log for the others: see
+    /// [`Journal::wait`].
+    led: Arc<tokio::sync::Notify>,
+}
+
+/// What [`Journal::snapshot`] did.
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotStats {
+    /// How long every shard was locked at once.
+    pub pause: Duration,
+    /// The longest a single shard was locked to be copied.
+    pub longest_copy: Duration,
+    /// The whole snapshot, from start to commit.
+    pub total: Duration,
+    /// Records written.
+    pub records: u64,
+}
+
+impl Journal {
+    /// Open `dir`, recovering its contents into `engine` (which must be
+    /// empty and not yet journaled), and return the journal to install with
+    /// [`Engine::set_journal`]. If this fails, `engine` holds partial state
+    /// and must be thrown away.
+    pub fn open(
+        engine: &Engine,
+        dir: impl AsRef<Path>,
+        policy: FsyncPolicy,
+        snapshot_threshold: u64,
+    ) -> io::Result<(Arc<Journal>, Recovery)> {
+        let store = engine.store();
+        let (dir, recovery) = DataDir::open(dir, policy, |source, record| match source {
+            Source::Snapshot => load_record(store, &record),
+            Source::Wal => {
+                // Only commands that changed something are logged, and a
+                // command that fails changes nothing: replayed against the
+                // same state, a logged command cannot fail.
+                match replay(engine, &record) {
+                    Resp::Error(message) => {
+                        Err(corrupt_record(&String::from_utf8_lossy(&message)))
+                    }
+                    _ => Ok(()),
+                }
+            }
+        })?;
+        let journal = Journal {
+            dir,
+            policy,
+            threshold: snapshot_threshold,
+            closed: AtomicBool::new(false),
+            snapshotting: Mutex::new(()),
+            dumping: AtomicBool::new(false),
+            pending: (0..store.shard_count()).map(|_| AtomicBool::new(false)).collect(),
+            dumps: Mutex::new(None),
+            stop: Mutex::new(false),
+            wake: Condvar::new(),
+            thread: Mutex::new(None),
+            led: Arc::new(tokio::sync::Notify::new()),
+        };
+        let led = Arc::clone(&journal.led);
+        journal.dir.wal().on_led(move || led.notify_waiters());
+        Ok((Arc::new(journal), recovery))
+    }
+
+    pub fn policy(&self) -> FsyncPolicy {
+        self.policy
+    }
+
+    pub fn dir(&self) -> &DataDir {
+        &self.dir
+    }
+
+    /// Run `execute` (one command, `args`, at time `now`) with its changes
+    /// logged. Returns its reply and the ticket to [`wait`](Journal::wait)
+    /// for before sending the reply, if it logged anything.
+    pub fn record(
+        &self,
+        args: &[Bytes],
+        now: u64,
+        execute: impl FnOnce() -> Resp,
+    ) -> (Resp, Option<Ticket>) {
+        CURRENT.with(|current| {
+            let mut current = current.borrow_mut();
+            debug_assert!(current.is_none(), "Journal::record is not re-entrant");
+            *current = Some(Current {
+                args: args as *const [Bytes],
+                now,
+                effect: None,
+                logged: false,
+                ticket: None,
+            })
+        });
+        let clear = ClearCurrent;
+        let reply = execute();
+        let ticket = CURRENT.with(|current| current.borrow().as_ref().and_then(|c| c.ticket));
+        drop(clear);
+        (reply, ticket)
+    }
+
+    /// Block until the record behind `ticket` is as durable as the fsync
+    /// policy promises. Exits the process if it never can be.
+    pub fn wait_blocking(&self, ticket: Ticket) {
+        if let Err(error) = self.dir.wal().wait(ticket) {
+            fail_stop("write-ahead log", &error);
+        }
+    }
+
+    /// [`wait_blocking`](Journal::wait_blocking) without blocking an async
+    /// worker, so other connections keep running and join the same group
+    /// commit. Under `everysec` the caller writes the log itself (a `write`
+    /// of whatever is pending, a few microseconds) unless another caller
+    /// is doing so, in which case it yields until that one is done. Under
+    /// `always` the wait (usually a shared fsync) runs on the blocking pool.
+    pub async fn wait(self: &Arc<Self>, ticket: Ticket) {
+        match self.policy {
+            FsyncPolicy::EverySec => loop {
+                // Registered before looking, so a wake-up in between is kept.
+                let led = self.led.notified();
+                tokio::pin!(led);
+                led.as_mut().enable();
+                match self.dir.wal().try_wait(ticket) {
+                    Ok(true) => return,
+                    Ok(false) => led.await,
+                    Err(error) => fail_stop("write-ahead log", &error),
+                }
+            },
+            FsyncPolicy::Always => {
+                let journal = Arc::clone(self);
+                let waited =
+                    tokio::task::spawn_blocking(move || journal.wait_blocking(ticket)).await;
+                if let Err(error) = waited {
+                    fail_stop("waiting for the write-ahead log", &io::Error::other(error));
+                }
+            }
+        }
+    }
+
+    /// Log `record`. `lane` is the shard it changed, if it changed only
+    /// one: records of one shard are submitted under its lock, so they need
+    /// only stay in order among themselves, which a WAL lane does at no
+    /// shared cost. A record that spans shards is ordered against all of
+    /// them.
+    fn submit(&self, lane: Option<usize>, record: &[Bytes]) -> Option<Ticket> {
+        let wal = self.dir.wal();
+        let submitted = match lane {
+            Some(lane) => wal.submit_to(lane, record),
+            None => wal.submit(record),
+        };
+        match submitted {
+            Ok(ticket) => Some(ticket),
+            // A sweep that was still running when the server stopped.
+            Err(_) if self.closed.load(Ordering::Acquire) => None,
+            Err(error) => fail_stop("write-ahead log", &error),
+        }
+    }
+
+    // ---- background snapshots ----------------------------------------------
+
+    /// Start the thread that snapshots `engine`'s store whenever the log
+    /// passes the threshold.
+    pub fn start(self: &Arc<Self>, engine: Arc<Engine>) -> io::Result<()> {
+        let journal = Arc::clone(self);
+        let thread = std::thread::Builder::new()
+            .name("cachyon-snapshot".into())
+            .spawn(move || journal.run_snapshots(&engine))?;
+        *self.thread.lock() = Some(thread);
+        Ok(())
+    }
+
+    fn run_snapshots(&self, engine: &Engine) {
+        loop {
+            {
+                let mut stop = self.stop.lock();
+                if !*stop {
+                    self.wake.wait_for(&mut stop, CHECK_EVERY);
+                }
+                if *stop {
+                    return;
+                }
+            }
+            if self.threshold == 0 {
+                continue;
+            }
+            let size = std::fs::metadata(self.dir.wal().path()).map_or(0, |m| m.len());
+            if size < self.threshold {
+                continue;
+            }
+            match self.snapshot(engine.store()) {
+                Ok(stats) => tracing::info!(
+                    log_bytes = size,
+                    records = stats.records,
+                    pause_us = stats.pause.as_micros() as u64,
+                    longest_shard_copy_us = stats.longest_copy.as_micros() as u64,
+                    total_ms = stats.total.as_millis() as u64,
+                    "snapshot written"
+                ),
+                Err(error) => fail_stop("snapshot", &error),
+            }
+        }
+    }
+
+    /// Write a snapshot of `store` (which must be the store this journal is
+    /// installed on) and drop the log it covers. See the module docs.
+    pub fn snapshot(&self, store: &Store) -> io::Result<SnapshotStats> {
+        let _one = self.snapshotting.lock();
+        let started = Instant::now();
+        // Most of the log's fsync happens here, outside every lock; the cut
+        // below then only has to fsync what arrived since.
+        self.dir.wal().sync()?;
+
+        let (sender, receiver) = mpsc::channel();
+        let cut = Instant::now();
+        let mut snapshot = {
+            let _all = store.lock_all();
+            let snapshot = self.dir.begin_snapshot()?;
+            *self.dumps.lock() = Some(sender);
+            for pending in self.pending.iter() {
+                pending.store(true, Ordering::Relaxed);
+            }
+            self.dumping.store(true, Ordering::Release);
+            snapshot
+        };
+        let pause = cut.elapsed();
+        // However this ends, stop copying shards.
+        let _done = StopDumping(self);
+
+        let mut records = 0u64;
+        let mut longest_copy = Duration::ZERO;
+        let mut write = |snapshot: &mut Snapshot, batch: Vec<Vec<Bytes>>| -> io::Result<()> {
+            for record in batch {
+                snapshot.write(&record)?;
+                records += 1;
+            }
+            Ok(())
+        };
+        for index in 0..store.shard_count() {
+            // Copies the shard unless someone else already has.
+            let copy = Instant::now();
+            drop(store.lock_shard(index));
+            longest_copy = longest_copy.max(copy.elapsed());
+            for batch in receiver.try_iter() {
+                write(&mut snapshot, batch)?;
+            }
+        }
+        // Every shard has been copied, and each copy sent while its lock was
+        // held, so everything is in the channel now.
+        self.dumping.store(false, Ordering::Release);
+        *self.dumps.lock() = None;
+        for batch in receiver.try_iter() {
+            write(&mut snapshot, batch)?;
+        }
+        snapshot.commit()?;
+        Ok(SnapshotStats {
+            pause,
+            longest_copy,
+            total: started.elapsed(),
+            records,
+        })
+    }
+
+    /// Stop the snapshot thread (letting a snapshot in progress finish),
+    /// then flush, fsync and close the log. Call once no command can run.
+    pub fn close(&self) -> io::Result<()> {
+        *self.stop.lock() = true;
+        self.wake.notify_all();
+        if let Some(thread) = self.thread.lock().take() {
+            if thread.join().is_err() {
+                tracing::error!("the snapshot thread panicked");
+            }
+        }
+        self.closed.store(true, Ordering::Release);
+        self.dir.close()
+    }
+}
+
+/// Ends a snapshot's copying phase, even on error.
+struct StopDumping<'a>(&'a Journal);
+
+impl Drop for StopDumping<'_> {
+    fn drop(&mut self) {
+        self.0.dumping.store(false, Ordering::Release);
+        *self.0.dumps.lock() = None;
+    }
+}
+
+impl std::fmt::Debug for Journal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Journal")
+            .field("dir", &self.dir)
+            .field("policy", &self.policy)
+            .field("threshold", &self.threshold)
+            .finish()
+    }
+}
+
+impl Hooks for Journal {
+    fn locked(&self, index: usize, shard: &mut Shard) {
+        if !self.dumping.load(Ordering::Acquire) {
+            return;
+        }
+        // Read and cleared only under this shard's lock.
+        if !self.pending[index].swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let records = dump_shard(shard);
+        if let Some(dumps) = &*self.dumps.lock() {
+            let _ = dumps.send(records);
+        }
+    }
+
+    fn unlocking(&self, indexes: &[usize], shards: &mut [&mut Shard]) {
+        let lane = match indexes {
+            [index] => Some(*index),
+            _ => None,
+        };
+        let mut changed = false;
+        let mut expired = Vec::new();
+        for shard in shards.iter_mut() {
+            changed |= shard.take_changed();
+            expired.append(&mut shard.take_expired());
+        }
+        let mut ticket = None;
+        // Keys a command found expired were gone before it ran.
+        for keys in expired.chunks(CHUNK) {
+            let mut record = Vec::with_capacity(keys.len() + 1);
+            record.push(Bytes::from_static(b"DEL"));
+            record.extend_from_slice(keys);
+            ticket = self.submit(lane, &record).or(ticket);
+        }
+        CURRENT.with(|current| {
+            let mut current = current.borrow_mut();
+            let Some(current) = current.as_mut() else {
+                if changed {
+                    tracing::debug!("a change outside any command was not logged");
+                }
+                return;
+            };
+            if changed && !current.logged {
+                current.logged = true;
+                // SAFETY: `args` is valid while `CURRENT` is set; see
+                // `Journal::record`.
+                let args = unsafe { &*current.args };
+                match current.effect.take() {
+                    Some(records) => {
+                        for record in records {
+                            ticket = self.submit(lane, &record).or(ticket);
+                        }
+                    }
+                    None => {
+                        let rewritten = effect_of(args, current.now);
+                        let record = rewritten.as_deref().unwrap_or(args);
+                        ticket = self.submit(lane, record).or(ticket);
+                    }
+                }
+            } else if changed {
+                tracing::error!("a command changed the store under two separate locks");
+            }
+            current.ticket = ticket.or(current.ticket);
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rewriting commands into effects
+// ---------------------------------------------------------------------------
+
+fn bytes(text: &str) -> Bytes {
+    Bytes::copy_from_slice(text.as_bytes())
+}
+
+/// The record to log for `args`, which ran at `now` and changed the store,
+/// if it is not `args` itself.
+fn effect_of(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
+    let (name, rest) = args.split_first()?;
+    let is = |command: &[u8]| name.eq_ignore_ascii_case(command);
+    if is(b"SET") {
+        rewrite_set(rest, now)
+    } else if is(b"SETEX") {
+        match rest {
+            [key, seconds, value] => crate::engine::parse_i64(seconds)
+                .and_then(|seconds| crate::engine::deadline(seconds, 1000, now))
+                .map(|at| set_at(key, value, at, now)),
+            _ => None,
+        }
+    } else if is(b"EXPIRE") {
+        rewrite_expire(rest, 1000, now)
+    } else if is(b"PEXPIRE") {
+        rewrite_expire(rest, 1, now)
+    } else {
+        None
+    }
+}
+
+/// `SET key value PXAT at`, or `DEL key` if `at` had already passed.
+fn set_at(key: &Bytes, value: &Bytes, at: u64, now: u64) -> Vec<Bytes> {
+    if at <= now {
+        vec![Bytes::from_static(b"DEL"), key.clone()]
+    } else {
+        vec![
+            Bytes::from_static(b"SET"),
+            key.clone(),
+            value.clone(),
+            Bytes::from_static(b"PXAT"),
+            bytes(&at.to_string()),
+        ]
+    }
+}
+
+/// `SET key value [options]` that took effect: `SET key value` with an
+/// absolute expiry, `KEEPTTL`, or nothing.
+fn rewrite_set(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
+    let [key, value, options @ ..] = args else {
+        return None;
+    };
+    if options.is_empty() {
+        return None;
+    }
+    let mut keep_ttl = false;
+    // (milliseconds per unit, relative to now?, amount)
+    let mut expire: Option<(i64, bool, &Bytes)> = None;
+    let mut options = options.iter();
+    // The same walk as the engine's; the options were valid, since the
+    // command changed something.
+    while let Some(option) = options.next() {
+        let name = crate::engine::c_str(option).to_ascii_uppercase();
+        match name.as_slice() {
+            b"KEEPTTL" => keep_ttl = true,
+            b"IFEQ" | b"IFNE" | b"IFDEQ" | b"IFDNE" => {
+                options.next();
+            }
+            b"EX" => expire = Some((1000, true, options.next()?)),
+            b"PX" => expire = Some((1, true, options.next()?)),
+            b"EXAT" => expire = Some((1000, false, options.next()?)),
+            b"PXAT" => expire = Some((1, false, options.next()?)),
+            _ => {}
+        }
+    }
+    let Some((scale, relative, amount)) = expire else {
+        let mut record = vec![Bytes::from_static(b"SET"), key.clone(), value.clone()];
+        if keep_ttl {
+            record.push(Bytes::from_static(b"KEEPTTL"));
+        }
+        return Some(record);
+    };
+    let amount = crate::engine::parse_i64(amount)?;
+    let at = if relative {
+        crate::engine::deadline(amount, scale, now)?
+    } else {
+        u64::try_from(amount.checked_mul(scale)?).ok()?
+    };
+    Some(set_at(key, value, at, now))
+}
+
+/// `EXPIRE`/`PEXPIRE key amount [options]` that took effect: the absolute
+/// time, or `DEL key` if it had already passed.
+fn rewrite_expire(args: &[Bytes], scale: i64, now: u64) -> Option<Vec<Bytes>> {
+    let [key, amount, ..] = args else {
+        return None;
+    };
+    let target = crate::engine::parse_i64(amount)?
+        .checked_mul(scale)
+        .and_then(|millis| i64::try_from(now).ok()?.checked_add(millis))?;
+    Some(match u64::try_from(target) {
+        Ok(at) if at > now => vec![
+            Bytes::from_static(b"PEXPIREAT"),
+            key.clone(),
+            bytes(&at.to_string()),
+        ],
+        _ => vec![Bytes::from_static(b"DEL"), key.clone()],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Replay
+// ---------------------------------------------------------------------------
+
+fn corrupt_record(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("bad record: {what}"))
+}
+
+/// Apply one logged record.
+fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
+    if let [name, key, at] = record {
+        if name.as_ref() == b"PEXPIREAT" {
+            let at = std::str::from_utf8(at).ok().and_then(|at| at.parse::<u64>().ok());
+            return match at {
+                Some(at) if engine.store().lock(key).set_expiry(key, Some(at), REPLAY_NOW) => {
+                    Resp::ok()
+                }
+                _ => Resp::error("ERR bad PEXPIREAT record (bad time or missing key)"),
+            };
+        }
+    }
+    engine.execute_at(record, REPLAY_NOW)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot records
+// ---------------------------------------------------------------------------
+//
+// One key is one or more records `[type, key, expiry, data...]`, where the
+// expiry is empty for none or absolute milliseconds, and a collection's
+// elements are split over records of at most `CHUNK` elements, each adding
+// to the key the previous ones made:
+//
+//   STRING key expiry value
+//   LIST   key expiry item...            (front to back)
+//   HASH   key expiry field value...
+//   SET    key expiry member...
+//   ZSET   key expiry member score-bits...  (f64::to_bits, in decimal)
+
+/// The records that rebuild everything in `shard`, expired keys included.
+fn dump_shard(shard: &Shard) -> Vec<Vec<Bytes>> {
+    let mut records = Vec::new();
+    for (key, value, expiry) in shard.iter_all() {
+        let key = Bytes::copy_from_slice(key);
+        let expiry = expiry.map_or_else(Bytes::new, |at| bytes(&at.to_string()));
+        let head = |kind: &'static [u8]| {
+            let mut record = Vec::with_capacity(CHUNK + 3);
+            record.push(Bytes::from_static(kind));
+            record.push(key.clone());
+            record.push(expiry.clone());
+            record
+        };
+        // Splits `elements` into records of at most CHUNK elements each.
+        let mut chunked = |kind: &'static [u8], elements: &mut dyn Iterator<Item = Bytes>| {
+            let mut record = head(kind);
+            for element in elements {
+                record.push(element);
+                if record.len() >= CHUNK + 3 {
+                    records.push(std::mem::replace(&mut record, head(kind)));
+                }
+            }
+            if record.len() > 3 {
+                records.push(record);
+            }
+        };
+        match value {
+            ValueRef::String(text) => {
+                let mut record = head(b"STRING");
+                record.push(Bytes::copy_from_slice(text));
+                records.push(record);
+            }
+            ValueRef::List(list) => chunked(b"LIST", &mut list.iter().cloned()),
+            ValueRef::Hash(hash) => chunked(
+                b"HASH",
+                &mut hash.iter().flat_map(|(f, v)| [f.clone(), v.clone()]),
+            ),
+            ValueRef::Set(set) => chunked(b"SET", &mut set.iter().cloned()),
+            ValueRef::ZSet(zset) => chunked(
+                b"ZSET",
+                &mut zset
+                    .iter()
+                    .flat_map(|(member, score)| [member.clone(), bytes(&score.to_bits().to_string())]),
+            ),
+        }
+    }
+    records
+}
+
+/// Apply one snapshot record to `store` (not yet journaled).
+fn load_record(store: &Store, record: &[Bytes]) -> io::Result<()> {
+    let [kind, key, expiry, data @ ..] = record else {
+        return Err(corrupt_record("too short"));
+    };
+    let expiry = if expiry.is_empty() {
+        None
+    } else {
+        let at = std::str::from_utf8(expiry).ok().and_then(|at| at.parse::<u64>().ok());
+        Some(at.ok_or_else(|| corrupt_record("bad expiry"))?)
+    };
+    let mut shard = store.lock(key);
+    let existing = shard.get_mut(key, REPLAY_NOW);
+    match (kind.as_ref(), existing) {
+        (b"STRING", None) => match data {
+            [value] => shard.set_string(key, value, expiry),
+            _ => return Err(corrupt_record("string")),
+        },
+        (b"LIST", None) => {
+            shard.set(key, Value::List(data.iter().map(|e| owned(e)).collect()), expiry);
+        }
+        (b"LIST", Some(Value::List(list))) => list.extend(data.iter().map(|e| owned(e))),
+        (b"HASH", existing) => {
+            if data.len() % 2 != 0 {
+                return Err(corrupt_record("hash"));
+            }
+            let pairs = data.chunks(2).map(|pair| (owned(&pair[0]), owned(&pair[1])));
+            match existing {
+                None => shard.set(key, Value::Hash(pairs.collect::<HashMap<_, _>>()), expiry),
+                Some(Value::Hash(hash)) => hash.extend(pairs),
+                Some(_) => return Err(corrupt_record("hash after another type")),
+            }
+        }
+        (b"SET", None) => shard.set(key, Value::Set(data.iter().map(|e| owned(e)).collect::<Set>()), expiry),
+        (b"SET", Some(Value::Set(set))) => set.extend(data.iter().map(|e| owned(e))),
+        (b"ZSET", existing) => {
+            if data.len() % 2 != 0 {
+                return Err(corrupt_record("zset"));
+            }
+            let mut fresh = ZSet::new();
+            let zset = match existing {
+                None => &mut fresh,
+                Some(Value::ZSet(zset)) => zset,
+                Some(_) => return Err(corrupt_record("zset after another type")),
+            };
+            for pair in data.chunks(2) {
+                let bits = std::str::from_utf8(&pair[1])
+                    .ok()
+                    .and_then(|bits| bits.parse::<u64>().ok())
+                    .ok_or_else(|| corrupt_record("zset score"))?;
+                zset.insert(owned(&pair[0]), f64::from_bits(bits));
+            }
+            if !fresh.is_empty() {
+                shard.set(key, Value::ZSet(fresh), expiry);
+            }
+        }
+        _ => return Err(corrupt_record("unknown type, or a key repeated")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The context `record` parks for the unlock hook (a raw pointer to the
+    /// arguments) must not outlive the call, even when the command panics:
+    /// otherwise the next change on this thread would read freed arguments.
+    #[test]
+    fn current_is_cleared_even_if_the_command_panics() {
+        let dir = std::env::temp_dir().join(format!(
+            "cachyon-journal-current-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine = Engine::new(crate::store::Store::new(4));
+        let (journal, _) = Journal::open(&engine, &dir, FsyncPolicy::EverySec, 0).unwrap();
+        engine.set_journal(Arc::clone(&journal));
+        let records = || journal.dir().wal().stats().records;
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let args = args("SET k v");
+            journal.record(&args, 0, || {
+                assert!(recording());
+                panic!("a command panics");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert!(!recording());
+
+        // A change outside any command finds no context and logs nothing.
+        {
+            let mut shard = engine.store().lock(b"k");
+            shard.set_string(b"k", b"v", None);
+        }
+        assert_eq!(records(), 0);
+
+        // The next command logs its own arguments.
+        assert_eq!(engine.execute_at(&args("SET a b"), 0), Resp::ok());
+        assert_eq!(records(), 1);
+        assert!(!recording());
+        drop(engine);
+        journal.close().unwrap();
+        drop(journal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn args(line: &str) -> Vec<Bytes> {
+        line.split_whitespace().map(bytes).collect()
+    }
+
+    fn effect(line: &str, now: u64) -> String {
+        let args = args(line);
+        let record = effect_of(&args, now).unwrap_or(args);
+        let parts: Vec<String> = record
+            .iter()
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect();
+        parts.join(" ")
+    }
+
+    #[test]
+    fn relative_expiries_become_absolute() {
+        assert_eq!(effect("SET k v EX 10", 1_000), "SET k v PXAT 11000");
+        assert_eq!(effect("set k v px 10 nx get", 1_000), "SET k v PXAT 1010");
+        assert_eq!(effect("SET k v EXAT 5", 1_000), "SET k v PXAT 5000");
+        assert_eq!(effect("SET k v PXAT 999", 1_000), "DEL k");
+        assert_eq!(effect("SET k v KEEPTTL XX", 1_000), "SET k v KEEPTTL");
+        assert_eq!(effect("SET k v IFEQ old", 1_000), "SET k v");
+        // An operand that looks like an option is still an operand.
+        assert_eq!(effect("SET k v IFEQ EX PX 5", 1_000), "SET k v PXAT 1005");
+        assert_eq!(effect("SETEX k 3 v", 1_000), "SET k v PXAT 4000");
+        assert_eq!(effect("EXPIRE k 2 GT", 1_000), "PEXPIREAT k 3000");
+        assert_eq!(effect("PEXPIRE k 2", 1_000), "PEXPIREAT k 1002");
+        assert_eq!(effect("EXPIRE k 0", 1_000), "DEL k");
+        assert_eq!(effect("PEXPIRE k -9223372036854775807", 1_000), "DEL k");
+    }
+
+    #[test]
+    fn deterministic_commands_are_logged_unchanged() {
+        for line in ["INCR n", "INCRBY n 5", "RPUSH l a b", "HSET h f v", "MSET a 1 b 2", "DEL a"] {
+            assert_eq!(effect(line, 1_000), line);
+        }
+    }
+}

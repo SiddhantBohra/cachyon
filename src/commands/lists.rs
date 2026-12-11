@@ -86,7 +86,9 @@ fn push(store: &Store, name: &str, args: &[Bytes], front: bool, now: u64) -> Rep
             list.push_back(owned(value));
         }
     }
-    Ok(Resp::Integer(list.len() as i64))
+    let len = list.len();
+    shard.mark_changed();
+    Ok(Resp::Integer(len as i64))
 }
 
 /// `LPOP key [count]` / `RPOP key [count]`
@@ -119,8 +121,12 @@ fn pop(store: &Store, name: &str, args: &[Bytes], front: bool, now: u64) -> Repl
             list.pop_back()
         }
     };
-    let reply = match count {
-        None => take().map_or(Resp::Null, Resp::Bulk),
+    let (reply, changed) = match count {
+        None => {
+            let value = take();
+            let changed = value.is_some();
+            (value.map_or(Resp::Null, Resp::Bulk), changed)
+        }
         Some(count) => {
             let mut popped = Vec::new();
             for _ in 0..count {
@@ -129,9 +135,13 @@ fn pop(store: &Store, name: &str, args: &[Bytes], front: bool, now: u64) -> Repl
                     None => break,
                 }
             }
-            Resp::Array(popped)
+            let changed = !popped.is_empty();
+            (Resp::Array(popped), changed)
         }
     };
+    if changed {
+        shard.mark_changed();
+    }
     shard.remove_if_empty(key);
     Ok(reply)
 }
@@ -203,6 +213,7 @@ fn lset(store: &Store, args: &[Bytes], now: u64) -> Reply {
         .and_then(|at| list.get_mut(at))
         .ok_or_else(|| Resp::error(INDEX_OUT_OF_RANGE))?;
     *slot = owned(element);
+    shard.mark_changed();
     Ok(Resp::ok())
 }
 
@@ -219,12 +230,16 @@ fn ltrim(store: &Store, args: &[Bytes], now: u64) -> Reply {
         Some(Value::List(list)) => list,
         Some(_) => return Err(Resp::error(WRONG_TYPE)),
     };
+    let before = list.len();
     match clamp_range(start, stop, list.len()) {
         Some((from, to)) => {
             list.truncate(to);
             list.drain(..from);
         }
         None => list.clear(),
+    }
+    if list.len() != before {
+        shard.mark_changed();
     }
     shard.remove_if_empty(key);
     Ok(Resp::ok())

@@ -12,10 +12,7 @@ Cachyon is an **AI-native, in-memory data store** written in Rust, shipped as a 
 
 The thesis: AI agents today glue together 3–5 systems — Redis (cache/session), a vector DB (RAG/tool selection), a queue (BullMQ/Redis Streams/SQS), a semantic cache (GPTCache), and an agent-memory layer (Mem0/Zep). Cachyon collapses all of these into **one binary** with first-class commands for each, plus **multi-tenancy**. The differentiation is *unification at the storage/query engine layer*, not raw QPS.
 
-Cachyon is architected to:
-- **Beat Redis (single-threaded) on throughput** via shared-nothing, thread-per-core sharding (proven approach — Dragonfly/KeyDB do it).
-- **Be stronger than Redis Cluster** via Raft-based replication (linearizable writes), consistent hashing, server-side routing, and cross-range multi-key — all things Redis Cluster explicitly gave up (its own docs admit async replication "does not guarantee strong consistency" and can lose acknowledged writes).
-- **Compete with Dragonfly on the AI-native workload** (vectors/semantic cache) where Dragonfly is newest/weakest, using SIMD distance kernels and quantization — while *matching* (not necessarily beating) Dragonfly's architecture class on generic KV.
+The aim is to be the best store for this job on its own terms, not to beat any particular system.
 
 ---
 
@@ -44,13 +41,13 @@ Cachyon is architected to:
 ## 4. Architecture (three layers)
 
 ```
-┌─ Layer 3: Distribution (beat Redis Cluster) ────────────────────┐
+┌─ Layer 3: Distribution ─────────────────────────────────────────┐
 │  Raft per range · consistent hashing + vnodes · server-side     │
 │  routing · cross-range multi-key · auto-rebalance               │
 ├─ Layer 2: AI-native primitives (the wedge) ─────────────────────┤
 │  HNSW + SIMD · semantic cache · durable queues · memory ·       │
 │  multi-tenancy/quotas · pluggable embeddings                    │
-├─ Layer 1: Single-node engine (beat Redis) ──────────────────────┤
+├─ Layer 1: Single-node engine ───────────────────────────────────┤
 │  thread-per-core shards · VLL-style multi-key coherence ·       │
 │  Dash-style table · WAL + fork-less snapshot · TTL · RESP2      │
 └─────────────────────────────────────────────────────────────────┘
@@ -181,24 +178,25 @@ cachyon/
 
 ## 9. Persistence model (v1)
 
-Implemented in `src/persist.rs`; its module docs are the authority. Wiring it into the server (which commands are logged, what a snapshot contains, the fsync setting, `SAVE`/`BGSAVE`) is in progress and not described here. Summary of the module:
+Implemented in `src/persist.rs` (storage format and recovery) and `src/journal.rs` (wiring into the server); their module docs are the authority. Summary:
 
 - **Records:** one record is one command, a RESP array of bulk strings exactly as a client would send it (no wrapper). Files are records back to back. Any command the server accepts (up to `MAX_COMMAND_ARGS` arguments, `MAX_BULK_LEN` bytes each) can be logged. No checksums: replay detects damage only where the bytes stop being valid RESP.
-- **WAL:** a series of generation files `wal-<generation>.log` in the data directory. One background writer thread with group commit; fsync policy `Always` (an append returns once the record is fsynced; concurrent appenders share fsyncs) or `EverySec` (returns once queued; fsync about once a second). Fail-stop: the first failed write or fsync poisons the log for good, with no retry.
+- **WAL:** a series of generation files `wal-<generation>.log` in the data directory. Group commit: `Wal::submit` fixes a record's place in the log, `Wal::wait` blocks until it is safe; the first waiter writes everything pending for all waiters, and a background thread writes records nobody waits for. Fsync policy `Always` (wait returns once the record is fsynced; concurrent waiters share fsyncs) or `EverySec` (returns once the record is `write()`n to the file; fsync about once a second). Fail-stop: the first failed write or fsync poisons the log for good, with no retry.
 - **Snapshot:** `snapshot.resp`, a header record naming the first WAL generation it does *not* contain, the data records, and a footer record holding the record count (data records that could be mistaken for the footer are escaped). Written to `snapshot.resp.tmp`, fsynced, renamed into place, directory fsynced.
 - **Taking a snapshot** (`DataDir::begin_snapshot` → `write` → `commit`): cut the log (fsync `wal-G`, start `wal-(G+1)`), write the snapshot with header `G+1`, publish it, then delete `wal-g` for `g <= G`. Commands are not idempotent, so this ordering guarantees each is applied exactly once after any crash.
 - **Startup** (`DataDir::open`): take an exclusive lock on the directory; delete any `.tmp`; load the snapshot (a missing header or footer is an error); delete WAL generations it covers; replay the rest in order. A torn final record is truncated away only in the last non-empty generation; damage anywhere else is an error. Append to the highest generation.
 - **Caller rules** (the module cannot check them): call `Wal::submit` while still holding the lock that ordered the apply (the shard lock), then release it and `wait`, so log order matches apply order and fsyncs are shared. Call `begin_snapshot` while holding a lock that excludes every `submit` (all shard locks), and capture the state to dump before releasing it, so the snapshot holds exactly the records accepted before the cut.
+- **Server wiring:** wired into the server by `src/journal.rs`. Every command that changes the store is logged as its effect (relative expiries as absolute times, SPOP as SREM, expired-key removals as DEL); commands that change nothing are not logged. Records are submitted under the shard lock and a write is acknowledged only once its record is safe under `--appendfsync` (needs `--dir`): `always` waits for the fsync; `everysec` (the default) waits for the `write()` to the log file and fsyncs about once a second, so killing the process loses no acknowledged write and only an OS crash or power loss can lose up to about a second. A snapshot is taken in the background when the log passes `--snapshot-threshold`, with a pause of a few milliseconds. There is no `SAVE`/`BGSAVE` yet.
 - **Queue semantics note** (for when queues land): log `QPUSH`, `QACK`, `QNACK`; do **not** log `QPOP` (transient lease) — this yields correct at-least-once redelivery after crash.
 
 ---
 
-## 10. Performance strategy (the "beat Redis / try Dragonfly" plan)
+## 10. Performance strategy
 
-1. **Beat Redis:** sharded-by-core hot path with no global lock. Redis is single-threaded; this is a structural win.
-2. **Match Dragonfly's class on KV:** adopt VLL (lock-free multi-key) + Dash-style table + fork-less snapshot in P3.
-3. **Beat Dragonfly on vectors:** SIMD distance kernels, int8/binary quantization, embedding-shaped memory layout. Dragonfly's vector search is its newest surface.
-4. **Guardrail:** never publish a benchmark without hardware + methodology. Any "we beat X" claim must be reproducible or it's marketing and will be torn apart.
+1. **Throughput:** sharded-by-core hot path with no global lock, so throughput grows with cores.
+2. **KV engine:** adopt VLL (lock-free multi-key) + Dash-style table + fork-less snapshot in P3.
+3. **Vectors:** SIMD distance kernels, int8/binary quantization, embedding-shaped memory layout.
+4. **Guardrail:** never publish a benchmark without hardware + methodology. Any performance claim must be reproducible or it's marketing and will be torn apart.
 
 ---
 

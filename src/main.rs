@@ -1,7 +1,10 @@
 use anyhow::{bail, Context, Result};
 use cachyon::engine::Engine;
+use cachyon::journal::{Journal, DEFAULT_SNAPSHOT_THRESHOLD};
+use cachyon::persist::FsyncPolicy;
 use cachyon::server::{self, Options};
 use cachyon::store::Store;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
@@ -11,20 +14,57 @@ const MAX_SHARDS: usize = 1024;
 
 const USAGE: &str = "\
 Usage: cachyon [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
+               [--dir PATH [--appendfsync always|everysec] [--snapshot-threshold SIZE]]
 
   --bind ADDR       address to listen on (default 127.0.0.1)
   --port PORT       port to listen on (default 6379)
   --shards N        number of shards, 1 to 1024 (default: 8 per CPU core)
   --maxclients N    most clients connected at once (default 10000)
 
+Persistence (off unless --dir is given):
+  --dir PATH        keep data in PATH (created if missing): a write-ahead log
+                    of every change, compacted now and then into a snapshot;
+                    both are replayed at startup. One server per directory.
+  --appendfsync always|everysec
+                    always: reply to a write only once it is fsynced (writes
+                    arriving together share one fsync); everysec (default):
+                    reply once it is written to the log file, and fsync
+                    about once a second, so killing the server loses no
+                    acknowledged write, but an OS crash or power failure
+                    can lose up to about a second of them
+  --snapshot-threshold SIZE
+                    compact the log into a snapshot once it reaches SIZE
+                    bytes (suffixes k, m, g; default 64m; 0 never compacts)
+
 SIGTERM or SIGINT shuts the server down: it stops accepting clients, lets each
-connection finish its running command and send its replies, then exits.";
+connection finish its running command and send its replies, flushes and
+fsyncs the log, then exits.";
 
 struct Config {
     bind: String,
     port: u16,
     shards: Option<usize>,
     max_clients: usize,
+    dir: Option<PathBuf>,
+    fsync: FsyncPolicy,
+    snapshot_threshold: u64,
+}
+
+/// A size in bytes: digits, optionally followed by k, m or g (powers of 1024,
+/// with or without a trailing b).
+fn parse_size(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    let lower = lower.strip_suffix('b').unwrap_or(&lower);
+    let (digits, scale) = match lower.char_indices().last()? {
+        (at, 'k') => (&lower[..at], 1 << 10),
+        (at, 'm') => (&lower[..at], 1 << 20),
+        (at, 'g') => (&lower[..at], 1 << 30),
+        _ => (lower, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()?.checked_mul(scale)
 }
 
 fn parse_args() -> Result<Config> {
@@ -33,7 +73,11 @@ fn parse_args() -> Result<Config> {
         port: 6379,
         shards: None,
         max_clients: server::DEFAULT_MAX_CLIENTS,
+        dir: None,
+        fsync: FsyncPolicy::EverySec,
+        snapshot_threshold: DEFAULT_SNAPSHOT_THRESHOLD,
     };
+    let mut needs_dir = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let mut value = || args.next().with_context(|| format!("{flag} needs a value"));
@@ -54,12 +98,30 @@ fn parse_args() -> Result<Config> {
                 }
                 config.max_clients = max;
             }
+            "--dir" => config.dir = Some(PathBuf::from(value()?)),
+            "--appendfsync" => {
+                needs_dir = Some("--appendfsync");
+                config.fsync = match value()?.to_ascii_lowercase().as_str() {
+                    "always" => FsyncPolicy::Always,
+                    "everysec" => FsyncPolicy::EverySec,
+                    other => bail!("--appendfsync must be always or everysec, not '{other}'"),
+                }
+            }
+            "--snapshot-threshold" => {
+                needs_dir = Some("--snapshot-threshold");
+                let text = value()?;
+                config.snapshot_threshold = parse_size(&text)
+                    .with_context(|| format!("invalid --snapshot-threshold '{text}'"))?;
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
             }
             other => bail!("unknown argument '{other}'\n{USAGE}"),
         }
+    }
+    if let (Some(flag), None) = (needs_dir, &config.dir) {
+        bail!("{flag} needs --dir");
     }
     Ok(config)
 }
@@ -105,7 +167,35 @@ async fn main() -> Result<()> {
         None => Store::with_default_shards(),
     };
     let shards = store.shard_count();
-    let engine = Arc::new(Engine::new(store));
+    let mut engine = Engine::new(store);
+    // Recover before listening. On failure the partial state is dropped and
+    // the server does not start.
+    let journal = match &config.dir {
+        None => None,
+        Some(dir) => {
+            let started = std::time::Instant::now();
+            let (journal, recovery) =
+                Journal::open(&engine, dir, config.fsync, config.snapshot_threshold)
+                    .with_context(|| format!("cannot recover from {}", dir.display()))?;
+            tracing::info!(
+                dir = %dir.display(),
+                snapshot_records = recovery.snapshot_records,
+                log_records = recovery.wal_records,
+                truncated_bytes = recovery.truncated_bytes,
+                keys = engine.store().len(),
+                ms = started.elapsed().as_millis() as u64,
+                "recovered"
+            );
+            engine.set_journal(Arc::clone(&journal));
+            Some(journal)
+        }
+    };
+    let engine = Arc::new(engine);
+    if let Some(journal) = &journal {
+        journal
+            .start(Arc::clone(&engine))
+            .context("cannot start the snapshot thread")?;
+    }
 
     let listener = TcpListener::bind((config.bind.as_str(), config.port))
         .await
@@ -130,10 +220,11 @@ async fn main() -> Result<()> {
 
     // ---- Final persistence hook -------------------------------------------
     // Every connection is closed and the sweeper has stopped, so the data set
-    // is quiescent here. When persistence is wired into the engine, flush and
-    // fsync the write-ahead log (or write a final snapshot) at this point,
-    // before the process exits, and return an error if that fails.
+    // is quiescent here: flush and fsync the write-ahead log before exiting.
     // -------------------------------------------------------------------------
+    if let Some(journal) = &journal {
+        journal.close().context("cannot flush the write-ahead log")?;
+    }
 
     tracing::info!("cachyon stopped");
     Ok(())
