@@ -1146,6 +1146,22 @@ mod tests {
     }
 
     #[test]
+    fn next_does_not_depend_on_read_boundaries() {
+        let wire = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+        let mut input = BytesMut::new();
+        let mut parser = CommandParser::new();
+        for (i, &byte) in wire.iter().enumerate() {
+            input.extend_from_slice(&[byte]);
+            let got = parser.next(&mut input).unwrap().map(|args| args.to_vec());
+            if i + 1 < wire.len() {
+                assert_eq!(got, None, "cut at {}", i + 1);
+            } else {
+                assert_eq!(got, Some(vec![b(b"SET"), b(b"k"), b(b"v")]));
+            }
+        }
+    }
+
+    #[test]
     fn next_does_not_allocate_once_warm() {
         let wire = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
         let mut input = BytesMut::with_capacity(wire.len() * 2);
