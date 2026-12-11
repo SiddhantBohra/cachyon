@@ -19,6 +19,18 @@ CLIENTS=${CLIENTS:-50}
 
 echo "client: $(nproc) CPUs visible, $(grep -c ^processor /proc/cpuinfo) in cpuinfo"
 echo "client: $(grep -m1 'model name' /proc/cpuinfo)"
+echo "client: kernel $(uname -r) $(uname -m)"
+echo "client: $(grep -m1 'cpu MHz' /proc/cpuinfo | tr -s '\t ' ' ')"
+echo "client: $(grep -m1 'cache size' /proc/cpuinfo | tr -s '\t ' ' ')"
+echo "client: threads per core $(grep -m1 'siblings' /proc/cpuinfo | awk '{print $3}') siblings / $(grep -m1 'cpu cores' /proc/cpuinfo | awk '{print $4}') cores"
+echo "client: $(grep -E '^(MemTotal|MemAvailable|SwapTotal)' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
+echo "client: cgroup cpu.max=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo n/a) memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
+echo "client: cpu flags $(grep -m1 '^flags' /proc/cpuinfo | grep -o -w -E 'avx512f|avx2|sse4_2|aes|hypervisor' | tr '\n' ' ')"
+echo "client: hypervisor $(cat /sys/class/dmi/id/sys_vendor 2>/dev/null) $(cat /sys/class/dmi/id/product_name 2>/dev/null)"
+if [ "${INFO_ONLY:-0}" = 1 ]; then
+  echo "BENCH DONE (info only)"
+  exec sleep infinity
+fi
 
 for t in $TARGETS; do
   name=${t%%=*}; host=${t#*=}
