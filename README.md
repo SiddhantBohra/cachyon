@@ -49,6 +49,35 @@ choose explicitly. The exit status is 0 on success, 1 if the server answered
 any command with an error, and 2 for a usage or connection problem. Run
 `cachyon-cli --help` for every option.
 
+### Measuring: `bench` and `latency`
+
+`cachyon-cli` can load a server and time it, so you can compare Cachyon with
+Redis on your own machine. Both tools speak plain RESP and work against
+either server:
+
+```sh
+cachyon-cli bench                                  # 100k requests, SET:GET 1:10, 50 clients
+cachyon-cli -p 6380 bench -t set,get -P 16 --duration 10
+cachyon-cli bench --ratio 1:1 -d 1024 --preload --json
+cachyon-cli latency                                # PING round trips, like redis-cli --latency
+cachyon-cli latency -n 1000 -i 0 --json
+```
+
+`bench` reports ops/s and the average, p50, p99, p99.9 and maximum latency
+for each command and overall, plus the number of error replies. It runs
+`--clients` connections on `--threads` OS threads with `--pipeline` requests
+in flight each, and times every request from writing it to reading its
+reply. Tests are `set`, `get`, `incr`, `lpush`, `hset`, `ping` and `mixed`;
+`cachyon-cli bench --help` lists every option.
+
+The tool names are recognized only as the first word after the options and
+only in lower case. To send a command, or use a key, literally named `bench`
+or `latency`, end the options with `--`: `cachyon-cli -- bench`.
+
+Run the generator on cores the server is not using (or on another machine),
+and compare servers with the same options: on a shared or busy machine the
+numbers say more about the machine than about the server.
+
 ## Test
 
 ```sh

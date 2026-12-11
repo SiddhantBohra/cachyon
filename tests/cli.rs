@@ -305,3 +305,193 @@ fn large_replies_and_large_commands_together() {
     assert!(lines[..40].iter().all(|l| *l == big));
     assert!(lines[40..].iter().all(|l| *l == "OK"));
 }
+
+/// The number after `"name":` in a line of the bench's JSON report, the
+/// first one at or after `from`.
+fn json_number(text: &str, from: &str, name: &str) -> f64 {
+    let start = text.find(from).unwrap_or_else(|| panic!("{from} not in {text}"));
+    let key = format!("\"{name}\":");
+    let at = start + text[start..].find(&key).unwrap_or_else(|| panic!("{name} not in {text}")) + key.len();
+    let end = text[at..].find([',', '}']).unwrap() + at;
+    text[at..end].parse().unwrap()
+}
+
+#[test]
+fn bench_sends_every_request_exactly_once() {
+    let port = start_server(|_| {});
+    let out = cli(
+        port,
+        &["bench", "-t", "incr", "-k", "1", "-n", "5000", "-c", "4", "-T", "2", "-P", "16", "--json"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert_eq!(json_number(&report, "\"INCR\"", "requests"), 5000.0);
+    assert_eq!(json_number(&report, "\"INCR\"", "errors"), 0.0);
+    assert_eq!(stdout(&cli(port, &["GET", "counter:0"])), "5000\n");
+}
+
+#[test]
+fn bench_json_report_is_consistent() {
+    let port = start_server(|_| {});
+    let out = cli(
+        port,
+        &["--json", "bench", "-t", "mixed,ping", "--ratio", "1:3", "-n", "4000", "-c", "8", "-P", "4"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert_eq!(report.lines().count(), 1, "{report}");
+    assert!(report.starts_with("{\"tests\":[{\"test\":\"mixed\""), "{report}");
+    assert!(report.contains("{\"test\":\"ping\""), "{report}");
+    let sets = json_number(&report, "\"SET\"", "requests");
+    let gets = json_number(&report, "\"GET\"", "requests");
+    assert_eq!(sets + gets, 4000.0);
+    // About a quarter SETs: far outside chance if the ratio were ignored.
+    assert!((700.0..1300.0).contains(&sets), "{sets} SETs");
+    for command in ["\"SET\"", "\"GET\"", "\"ALL\"", "\"PING\""] {
+        let p = |name| json_number(&report, command, name);
+        assert!(p("min_ms") <= p("p50_ms"), "{command}");
+        assert!(p("p50_ms") <= p("p99_ms"), "{command}");
+        assert!(p("p99_ms") <= p("p999_ms"), "{command}");
+        assert!(p("p999_ms") <= p("max_ms"), "{command}");
+        assert!(p("ops_per_sec") > 0.0, "{command}");
+    }
+}
+
+#[test]
+fn bench_preload_fills_the_key_space_with_ttls() {
+    let port = start_server(|_| {});
+    let out = cli(
+        port,
+        &["bench", "--preload", "-k", "100", "-t", "get", "-n", "500", "-d", "10", "--ttl", "1000"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.starts_with("Preloaded 100 keys"), "{text}");
+    assert!(text.contains("== get =="), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("GET ")), "{text}");
+    assert_eq!(stdout(&cli(port, &["DBSIZE"])), "100\n");
+    assert_eq!(stdout(&cli(port, &["GET", "key:42"])), format!("{}\n", "x".repeat(10)));
+    let ttl: i64 = stdout(&cli(port, &["TTL", "key:99"])).trim().parse().unwrap();
+    assert!((990..=1000).contains(&ttl), "{ttl}");
+}
+
+#[test]
+fn bench_counts_error_replies_and_exits_1() {
+    let port = start_server(|engine| {
+        engine.execute(&[
+            Bytes::from_static(b"SET"),
+            Bytes::from_static(b"counter:0"),
+            Bytes::from_static(b"text"),
+        ]);
+    });
+    let out = cli(port, &["bench", "-t", "incr", "-k", "1", "-n", "100", "-c", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(json_number(&stdout(&out), "\"INCR\"", "errors"), 100.0);
+}
+
+/// A server that answers each pipeline of four PINGs one reply at a time,
+/// 10 ms apart: each request must get its own latency, not the batch's.
+#[test]
+fn bench_times_each_pipelined_request_separately() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut received = Vec::new();
+        let mut buf = [0; 1024];
+        loop {
+            let n = socket.read(&mut buf).unwrap();
+            if n == 0 {
+                return;
+            }
+            received.extend_from_slice(&buf[..n]);
+            // PING encodes to 14 bytes; wait for a whole batch.
+            while received.len() >= 4 * 14 {
+                received.drain(..4 * 14);
+                for _ in 0..4 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    socket.write_all(b"+PONG\r\n").unwrap();
+                }
+            }
+        }
+    });
+    let out = cli(port, &["bench", "-t", "ping", "-c", "1", "-P", "4", "-n", "8", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    let min = json_number(&report, "\"PING\"", "min_ms");
+    let max = json_number(&report, "\"PING\"", "max_ms");
+    let avg = json_number(&report, "\"PING\"", "avg_ms");
+    // Replies come 10, 20, 30 and 40 ms after each batch is sent. Timing
+    // the whole batch would make every request ~40 ms; sleeps may overshoot
+    // on a busy machine, so check the spread rather than exact values.
+    assert!(min >= 10.0, "min {min}: {report}");
+    assert!(max >= 40.0, "max {max}: {report}");
+    assert!(max - min >= 20.0, "min {min}, max {max}: {report}");
+    assert!(avg >= 25.0 && avg < max - 5.0, "avg {avg}: {report}");
+}
+
+#[test]
+fn a_command_named_like_a_tool_runs_after_double_dash() {
+    let port = start_server(|_| {});
+    let out = cli(port, &["--", "bench"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("unknown command 'bench'"), "{}", stderr(&out));
+    assert_eq!(stdout(&cli(port, &["SET", "bench", "1"])), "OK\n");
+    assert_eq!(stdout(&cli(port, &["--", "GET", "bench"])), "1\n");
+    let help = cli(port, &["bench", "--help"]);
+    assert!(help.status.success());
+    assert!(stdout(&help).starts_with("Usage: cachyon-cli [-h HOST] [-p PORT] bench"));
+    let main_help = stdout(&cli(port, &["--help"]));
+    assert!(main_help.contains("cachyon-cli -- bench"), "{main_help}");
+    let bad = cli(port, &["bench", "--bogus"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(stderr(&bad).contains("Try 'cachyon-cli bench --help'"), "{}", stderr(&bad));
+}
+
+#[test]
+fn latency_prints_min_avg_max() {
+    let port = start_server(|_| {});
+    let out = cli(port, &["latency", "-n", "20", "-i", "0"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.starts_with("min: "), "{text}");
+    assert!(text.ends_with(" (20 samples) ms\n"), "{text}");
+    let out = cli(port, &["latency", "-n", "5", "-i", "0.001", "--json"]);
+    let json = stdout(&out);
+    assert_eq!(json_number(&json, "{", "samples"), 5.0);
+    let p = |name| json_number(&json, "{", name);
+    assert!(p("min_ms") <= p("avg_ms") && p("avg_ms") <= p("max_ms"), "{json}");
+    // Unreachable server: a connection error, exit 2.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert_eq!(cli(closed, &["latency", "-n", "1"]).status.code(), Some(2));
+    assert_eq!(cli(closed, &["bench", "-n", "1"]).status.code(), Some(2));
+}
+
+/// A pipeline of large values is more than the socket buffers hold both
+/// ways: the bench must read replies while it writes, or both sides wait.
+#[test]
+fn bench_large_pipelined_values_do_not_deadlock() {
+    let port = start_server(|_| {});
+    let out = cli(
+        port,
+        &["bench", "--preload", "-k", "4", "--ratio", "1:1", "-d", "300000", "-P", "32", "-c", "1", "-n", "128", "--json"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = stdout(&out);
+    assert_eq!(json_number(&report, "\"ALL\"", "requests"), 128.0);
+    assert_eq!(json_number(&report, "\"ALL\"", "errors"), 0.0);
+    assert_eq!(cli(port, &["GET", "key:3"]).stdout.len(), 300_000 + 1);
+}
+
+#[test]
+fn bench_runs_for_a_duration() {
+    let port = start_server(|_| {});
+    let started = Instant::now();
+    let out = cli(port, &["bench", "-t", "set", "--duration", "0.3", "-c", "4", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    let report = stdout(&out);
+    assert!(json_number(&report, "\"SET\"", "requests") > 0.0, "{report}");
+    let seconds = json_number(&report, "{\"test\"", "seconds");
+    assert!((0.3..5.0).contains(&seconds), "{report}");
+}
