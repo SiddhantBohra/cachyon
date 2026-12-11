@@ -181,7 +181,7 @@ cachyon/
 
 ## 9. Persistence model (v1)
 
-Implemented in `src/persist.rs`; its module docs are the authority. Summary:
+Implemented in `src/persist.rs`; its module docs are the authority. Wiring it into the server (which commands are logged, what a snapshot contains, the fsync setting, `SAVE`/`BGSAVE`) is in progress and not described here. Summary of the module:
 
 - **Records:** one record is one command, a RESP array of bulk strings exactly as a client would send it (no wrapper). Files are records back to back. Any command the server accepts (up to `MAX_COMMAND_ARGS` arguments, `MAX_BULK_LEN` bytes each) can be logged. No checksums: replay detects damage only where the bytes stop being valid RESP.
 - **WAL:** a series of generation files `wal-<generation>.log` in the data directory. One background writer thread with group commit; fsync policy `Always` (an append returns once the record is fsynced; concurrent appenders share fsyncs) or `EverySec` (returns once queued; fsync about once a second). Fail-stop: the first failed write or fsync poisons the log for good, with no retry.
