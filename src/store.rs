@@ -58,191 +58,87 @@ fn representable(expires_at: Option<u64>) -> Option<u64> {
     expires_at.map(|at| at.min(u64::MAX - 1))
 }
 
-/// Every key of a shard that has an expiry, grouped by expiry time and
-/// ordered soonest first, so that "how many have expired by `now`" costs one
-/// step per distinct expiry time rather than one per key.
+/// Every key of a shard that has an expiry, ordered soonest first.
 ///
 /// A key is named by its block's address, which is unique among live blocks
 /// and stays put while the block lives; whenever a block with an expiry is
 /// freed or replaced, its entry here goes too.
 ///
-/// Most expiry times belong to a single key, so a time with one key is a
-/// plain (time, address) pair in a compact ordered set ([`Packed`], about 16
-/// bytes a key); only a time shared by two or more keys pays for a
-/// [`Bucket`], where each further key costs about 8 bytes. A time is in at
-/// most one of the two. Every change is O(log n) whatever the spread of
-/// expiry times: a bucket is searched linearly only while it is small, and a
-/// large one is a `Packed` set of its own.
+/// Most expiry times belong to one key or a few, and those keys are kept as
+/// (time, address) pairs in one compact ordered set (about 16 bytes a key).
+/// A time shared by more than [`PAIRS_PER_TIME`] keys gets a bucket of its
+/// own, which stores the time once (about 8 bytes a key). Both are
+/// [`Packed`] sets, so every change is O(log n) however the expiry times are
+/// spread: one key among a million sharing a time is found by a search, not
+/// a scan.
 #[derive(Default)]
 struct Expiries {
-    /// (expiry time, the one key that has it).
-    single: Packed<(u64, BlockAddr)>,
-    /// Expiry time -> the keys that have it (always two or more).
-    many: BTreeMap<u64, Bucket>,
-    /// Entries in `single` plus all entries of every `many` bucket.
+    /// (expiry time, key) for every key whose time has no bucket.
+    pairs: Packed<(u64, BlockAddr)>,
+    /// Expiry time -> its keys, for times shared by many keys.
+    buckets: BTreeMap<u64, Packed<BlockAddr>>,
+    /// Entries in `pairs` plus those of every bucket.
     total: usize,
 }
 
-/// A bucket holding more keys than this is kept as a [`Packed`] set. Below
-/// it, a linear search of a `Vec` costs about what a search of the set
-/// does. Tests use a tiny bound so that every kind of bucket and every
-/// conversion between them is exercised.
+/// A time with more keys than this moves them from pairs into a bucket of
+/// its own. Under the bound, pairs cost less than a bucket's own overhead.
+/// Tests use a tiny bound so that buckets come and go all the time.
 #[cfg(not(test))]
-const BUCKET_VEC_MAX: usize = 32;
+const PAIRS_PER_TIME: usize = 64;
 #[cfg(test)]
-const BUCKET_VEC_MAX: usize = 4;
+const PAIRS_PER_TIME: usize = 4;
 
-/// A `Packed` bucket that shrinks to this many keys goes back to a `Vec`. It is
-/// well below [`BUCKET_VEC_MAX`], so a bucket whose size hovers around one
-/// bound does not convert back and forth on every change.
-const BUCKET_TREE_MIN: usize = BUCKET_VEC_MAX / 2;
-
-/// The keys sharing one expiry time, in no particular order.
-enum Bucket {
-    /// At most [`BUCKET_VEC_MAX`] keys.
-    Vec(Vec<BlockAddr>),
-    /// More than [`BUCKET_TREE_MIN`] keys.
-    Tree(Packed<BlockAddr>),
-}
-
-impl Bucket {
-    fn pair(first: BlockAddr, second: BlockAddr) -> Bucket {
-        Bucket::Vec(vec![first, second])
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Bucket::Vec(blocks) => blocks.len(),
-            Bucket::Tree(blocks) => blocks.len(),
-        }
-    }
-
-    /// Add `block`, which is not in the bucket yet.
-    fn insert(&mut self, block: BlockAddr) {
-        match self {
-            Bucket::Vec(blocks) => {
-                blocks.push(block);
-                if blocks.len() > BUCKET_VEC_MAX {
-                    blocks.sort_unstable();
-                    *self = Bucket::Tree(Packed::from_sorted(blocks));
-                }
-            }
-            Bucket::Tree(blocks) => {
-                blocks.insert(block);
-            }
-        }
-    }
-
-    /// Remove `block`. Returns whether it was there.
-    fn remove(&mut self, block: BlockAddr) -> bool {
-        match self {
-            Bucket::Vec(blocks) => {
-                let Some(i) = blocks.iter().position(|&b| b == block) else {
-                    return false;
-                };
-                blocks.swap_remove(i);
-                Self::trim(blocks);
-                true
-            }
-            Bucket::Tree(blocks) => {
-                let removed = blocks.remove(&block);
-                self.settle();
-                removed
-            }
-        }
-    }
-
-    /// Remove and return any one key.
-    fn pop(&mut self) -> Option<BlockAddr> {
-        match self {
-            Bucket::Vec(blocks) => {
-                let block = blocks.pop();
-                Self::trim(blocks);
-                block
-            }
-            Bucket::Tree(blocks) => {
-                let block = blocks.pop_last();
-                self.settle();
-                block
-            }
-        }
-    }
-
-    /// The bucket's key, if it has exactly one.
-    fn only(&self) -> Option<BlockAddr> {
-        match self {
-            Bucket::Vec(blocks) if blocks.len() == 1 => Some(blocks[0]),
-            _ => None,
-        }
-    }
-
-    /// Give back a `Vec`'s spare room once it is mostly empty.
-    fn trim(blocks: &mut Vec<BlockAddr>) {
-        if blocks.capacity() > 4 * blocks.len().max(1) {
-            blocks.shrink_to(2 * blocks.len());
-        }
-    }
-
-    /// Turn a `Packed` set that has shrunk to [`BUCKET_TREE_MIN`] keys back
-    /// into a `Vec`.
-    fn settle(&mut self) {
-        if let Bucket::Tree(blocks) = self {
-            if blocks.len() <= BUCKET_TREE_MIN {
-                *self = Bucket::Vec(blocks.iter().collect());
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn iter(&self) -> Box<dyn Iterator<Item = BlockAddr> + '_> {
-        match self {
-            Bucket::Vec(blocks) => Box::new(blocks.iter().copied()),
-            Bucket::Tree(blocks) => Box::new(blocks.iter()),
-        }
-    }
-}
+/// A bucket that shrinks to this many keys goes back to pairs. It is well
+/// below [`PAIRS_PER_TIME`], so a time whose key count hovers around one
+/// bound does not move back and forth on every change.
+const BUCKET_MIN: usize = PAIRS_PER_TIME / 2;
 
 impl Expiries {
-    /// The key in `single` with expiry time `at`, if there is one.
-    fn single_at(&self, at: u64) -> Option<BlockAddr> {
-        let (time, block) = self.single.first_from(&(at, BlockAddr::LOWEST))?;
-        (time == at).then_some(block)
+    /// The pairs with expiry time `at`, from the lowest address up.
+    fn pairs_at(&self, at: u64) -> impl Iterator<Item = (u64, BlockAddr)> + '_ {
+        self.pairs
+            .iter_from(&(at, BlockAddr::LOWEST))
+            .take_while(move |&(time, _)| time == at)
     }
 
     fn insert(&mut self, at: u64, block: BlockAddr) {
-        if let Some(blocks) = self.many.get_mut(&at) {
-            blocks.insert(block);
-        } else if let Some(first) = self.single_at(at) {
-            self.single.remove(&(at, first));
-            self.many.insert(at, Bucket::pair(first, block));
-        } else {
-            self.single.insert((at, block));
-        }
         self.total += 1;
+        if let Some(bucket) = self.buckets.get_mut(&at) {
+            bucket.insert(block);
+            return;
+        }
+        self.pairs.insert((at, block));
+        if self.pairs_at(at).nth(PAIRS_PER_TIME).is_some() {
+            // One too many: the time's keys move to a bucket (already in
+            // address order).
+            let blocks: Vec<BlockAddr> = self.pairs_at(at).map(|(_, block)| block).collect();
+            for &block in &blocks {
+                self.pairs.remove(&(at, block));
+            }
+            self.buckets.insert(at, Packed::from_sorted(&blocks));
+        }
     }
 
     fn remove(&mut self, at: u64, block: BlockAddr) {
-        if let Some(blocks) = self.many.get_mut(&at) {
-            if blocks.remove(block) {
+        if let Some(bucket) = self.buckets.get_mut(&at) {
+            if bucket.remove(&block) {
                 self.total -= 1;
                 self.shrunk(at);
             }
-        } else if self.single.remove(&(at, block)) {
+        } else if self.pairs.remove(&(at, block)) {
             self.total -= 1;
         }
     }
 
-    /// After the bucket for `at` lost a key: a bucket of one is cheaper
-    /// inline, and an empty one goes.
+    /// After the bucket for `at` lost a key: one that is down to
+    /// [`BUCKET_MIN`] keys goes back to pairs.
     fn shrunk(&mut self, at: u64) {
-        let Some(blocks) = self.many.get(&at) else {
-            return;
-        };
-        if let Some(last) = blocks.only() {
-            self.many.remove(&at);
-            self.single.insert((at, last));
-        } else if blocks.len() == 0 {
-            self.many.remove(&at);
+        if self.buckets[&at].len() <= BUCKET_MIN {
+            let bucket = self.buckets.remove(&at).expect("found above");
+            for block in bucket.iter() {
+                self.pairs.insert((at, block));
+            }
         }
     }
 
@@ -261,24 +157,18 @@ impl Expiries {
 
     /// Remove and return the soonest entry if it has expired by `now`.
     fn pop_expired(&mut self, now: u64) -> Option<BlockAddr> {
-        let single = self.single.first();
-        let at = match (single, self.many.first_key_value()) {
-            (Some((a, _)), Some((b, _))) => a.min(*b),
-            (Some((a, _)), None) => a,
-            (None, Some((b, _))) => *b,
-            (None, None) => return None,
-        };
-        if at > now {
-            return None;
-        }
-        let block = match single {
-            Some((time, _)) if time == at => self.single.pop_first().expect("found above").1,
-            _ => {
-                let blocks = self.many.get_mut(&at).expect("a time is in one map");
-                let block = blocks.pop().expect("a bucket is never empty");
+        let pair = self.pairs.first().filter(|&(at, _)| at <= now);
+        let bucket = self.buckets.first_key_value().map(|(&at, _)| at);
+        let block = match (pair, bucket) {
+            (Some((at, _)), Some(bucket)) if at <= bucket => self.pairs.pop_first()?.1,
+            (Some(_), None) => self.pairs.pop_first()?.1,
+            (_, Some(at)) if at <= now => {
+                let bucket = self.buckets.get_mut(&at).expect("found above");
+                let block = bucket.pop_last().expect("a bucket is never empty");
                 self.shrunk(at);
                 block
             }
+            _ => return None,
         };
         self.total -= 1;
         Some(block)
@@ -286,13 +176,13 @@ impl Expiries {
 
     /// Number of entries whose expiry time has been reached by `now`.
     fn expired_len(&self, now: u64) -> usize {
-        let singles = self.single.count_while(|&(at, _)| at <= now);
+        let pairs = self.pairs.count_while(|&(at, _)| at <= now);
         let grouped: usize = self
-            .many
+            .buckets
             .range(..=now)
-            .map(|(_, blocks)| blocks.len())
+            .map(|(_, bucket)| bucket.len())
             .sum();
-        singles + grouped
+        pairs + grouped
     }
 
     fn len(&self) -> usize {
@@ -304,32 +194,26 @@ impl Expiries {
         self.total == 0
     }
 
-    /// Every entry, checking on the way the shape of every bucket.
+    /// Every entry, checking on the way the shape of the index.
     #[cfg(test)]
     fn entries(&self) -> Vec<(u64, BlockAddr)> {
-        self.single.check();
-        let mut entries: Vec<_> = self.single.iter().collect();
-        assert!(
-            entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
-            "two keys of one time are both single"
-        );
-        for (&at, blocks) in &self.many {
-            assert!(self.single_at(at).is_none(), "time {at} is in both maps");
-            match blocks {
-                Bucket::Vec(list) => assert!((2..=BUCKET_VEC_MAX).contains(&list.len())),
-                Bucket::Tree(set) => {
-                    set.check();
-                    assert!(set.len() > BUCKET_TREE_MIN);
-                }
-            }
-            entries.extend(blocks.iter().map(|block| (at, block)));
+        self.pairs.check();
+        let mut entries: Vec<_> = self.pairs.iter().collect();
+        for run in entries.chunk_by(|a, b| a.0 == b.0) {
+            assert!(run.len() <= PAIRS_PER_TIME, "too many pairs on one time");
+        }
+        for (&at, bucket) in &self.buckets {
+            bucket.check();
+            assert!(bucket.len() > BUCKET_MIN);
+            assert!(self.pairs_at(at).next().is_none(), "time {at} is in both");
+            entries.extend(bucket.iter().map(|block| (at, block)));
         }
         entries
     }
 
     fn clear(&mut self) {
-        self.single = Packed::new();
-        self.many.clear();
+        self.pairs = Packed::new();
+        self.buckets.clear();
         self.total = 0;
     }
 }
@@ -1161,17 +1045,21 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_expiry_time_grows_into_a_tree_and_back() {
+    fn a_shared_expiry_time_grows_into_a_bucket_and_back() {
         let store = Store::new(1);
         let mut shard = store.lock(b"");
-        let shape = |shard: &Shard| match shard.expiries.many.get(&10) {
-            None if shard.expiries.single_at(10).is_some() => "single",
-            None => "none",
-            Some(Bucket::Vec(_)) => "vec",
-            Some(Bucket::Tree(_)) => "tree",
+        // A neighbouring time, which must stay in pairs throughout.
+        shard.set(b"other", s("v"), Some(9));
+        let shape = |shard: &Shard| {
+            let pairs = shard.expiries.pairs_at(10).count();
+            match shard.expiries.buckets.get(&10) {
+                None if pairs > 0 => "pairs",
+                None => "none",
+                Some(_) => "bucket",
+            }
         };
         // Enough keys for a bucket of several chunks.
-        let keys: Vec<Vec<u8>> = (0..8 * BUCKET_VEC_MAX.max(packed::CHUNK))
+        let keys: Vec<Vec<u8>> = (0..8 * PAIRS_PER_TIME.max(packed::CHUNK))
             .map(|i| format!("k{i}").into_bytes())
             .collect();
         let mut shapes = Vec::new();
@@ -1180,13 +1068,12 @@ mod tests {
             shard.check_expiries();
             shapes.push(shape(&shard));
         }
-        assert_eq!(shapes[0], "single");
-        assert_eq!(shapes[BUCKET_VEC_MAX - 1], "vec");
-        assert_eq!(shapes[BUCKET_VEC_MAX], "tree");
+        assert_eq!(shapes[0], "pairs");
+        assert_eq!(shapes[PAIRS_PER_TIME - 1], "pairs");
+        assert_eq!(shapes[PAIRS_PER_TIME], "bucket");
         assert_eq!(shard.expiring_len(9), keys.len());
-        // Shrinking, in a mixed order: still a tree just under the cap, a
-        // Vec again below the lower bound, then a single entry, then
-        // nothing.
+        // Shrinking, in a mixed order: still a bucket just under the cap,
+        // pairs again below the lower bound, then nothing.
         let mut left = keys.len();
         let stride = 13; // coprime with the number of keys
         for i in 0..keys.len() {
@@ -1197,17 +1084,20 @@ mod tests {
             assert_eq!(shard.expiring_len(9), left);
             let expected = match left {
                 0 => "none",
-                1 => "single",
-                n if n <= BUCKET_TREE_MIN => "vec",
-                _ => "tree",
+                n if n <= BUCKET_MIN => "pairs",
+                _ => "bucket",
             };
             assert_eq!(shape(&shard), expected, "{left} keys left");
         }
-        // The sweeper empties a tree bucket too, one key at a time.
+        assert_eq!(shard.expiring_len(8), 1);
+        // The sweeper empties a bucket too, one key at a time, taking the
+        // earlier key first.
         for key in &keys {
             shard.set(key, s("v"), Some(10));
         }
         shard.set(b"later", s("v"), Some(11));
+        assert_eq!(shard.sweep(10, 1), 1);
+        assert!(!shard.contains(b"other", 0) && shard.contains(b"k0", 0));
         for left in (0..keys.len()).rev() {
             assert_eq!(shard.sweep(10, 1), 1);
             shard.check_expiries();
@@ -1415,7 +1305,7 @@ mod tests {
         shard.check_expiries();
         shard.clear();
         assert!(shard.expiries.is_empty());
-        assert!(shard.expiries.single.len() == 0 && shard.expiries.many.is_empty());
+        assert!(shard.expiries.pairs.len() == 0 && shard.expiries.buckets.is_empty());
     }
 
     #[test]

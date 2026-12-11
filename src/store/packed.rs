@@ -260,18 +260,21 @@ impl<T: Ord + Copy> Packed<T> {
         Some(value)
     }
 
-    /// The least value at least `bound`.
-    pub(super) fn first_from(&self, bound: &T) -> Option<T> {
-        let mut after = match self.chunk_of(bound) {
+    /// The values from the least at least `bound` up.
+    pub(super) fn iter_from(&self, bound: &T) -> impl Iterator<Item = T> + '_ {
+        let mut chunks = match self.chunk_of(bound) {
             Some(key) => self.chunks.range(key..),
             None => self.chunks.range(..),
         };
-        let (_, chunk) = after.next()?;
-        let at = chunk.partition_point(|value| value < bound);
-        match chunk.get(at) {
-            Some(&value) => Some(value),
-            None => after.next().map(|(_, chunk)| chunk[0]),
-        }
+        let first = chunks.next().map(|(_, chunk)| {
+            let at = chunk.partition_point(|value| value < bound);
+            &chunk[at..]
+        });
+        first
+            .into_iter()
+            .chain(chunks.map(|(_, chunk)| chunk.as_slice()))
+            .flatten()
+            .copied()
     }
 
     /// How many values pass `pred`, which must hold for every value below
@@ -344,7 +347,7 @@ mod tests {
             let mut ascending = 0;
             for _ in 0..20_000 {
                 let probe = rng(range);
-                assert_eq!(set.first_from(&probe), model.range(probe..).next().copied());
+                assert!(set.iter_from(&probe).take(9).eq(model.range(probe..).take(9).copied()));
                 assert_eq!(set.count_while(|&v| v < probe), model.range(..probe).count());
                 assert_eq!(set.first(), model.first().copied());
                 match rng(9) {

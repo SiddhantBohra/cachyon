@@ -18,7 +18,9 @@
 //! 4. deletes each key, in shuffled order;
 //! 5. loads them again and sweeps them one by one once they have expired.
 //!
-//! and prints the slowest single operation and the total time of each step.
+//! and prints the slowest single operation, the 99.9th percentile and the
+//! total time of each step. The slowest single operation is noisy (a table
+//! resize, or the thread being descheduled); the percentile is not.
 //! Each operation takes the shard lock as the server does.
 
 use bytes::Bytes;
@@ -29,16 +31,25 @@ use std::time::{Duration, Instant};
 const NOW: u64 = 1_000;
 const DEADLINE: u64 = 3_601_000;
 
-/// Times every call of `op` over `items`: (slowest, total).
-fn timed<T>(items: &[T], mut op: impl FnMut(&T)) -> (Duration, Duration) {
-    let mut worst = Duration::ZERO;
+/// The times of one step: every call, and the whole.
+struct Times {
+    calls: Vec<Duration>,
+    total: Duration,
+}
+
+/// Times every call of `op` over `items`.
+fn timed<T>(items: &[T], mut op: impl FnMut(&T)) -> Times {
+    let mut calls = Vec::with_capacity(items.len());
     let started = Instant::now();
     for item in items {
         let start = Instant::now();
         op(item);
-        worst = worst.max(start.elapsed());
+        calls.push(start.elapsed());
     }
-    (worst, started.elapsed())
+    Times {
+        calls,
+        total: started.elapsed(),
+    }
 }
 
 fn shuffled(keys: &[Bytes], seed: u64) -> Vec<Bytes> {
@@ -53,8 +64,15 @@ fn shuffled(keys: &[Bytes], seed: u64) -> Vec<Bytes> {
     keys
 }
 
-fn report(step: &str, (worst, total): (Duration, Duration)) {
-    println!("  {step:<10} slowest {worst:>12?}  total {total:>12?}");
+fn report(step: &str, mut times: Times) {
+    times.calls.sort_unstable();
+    let at = |q: f64| times.calls[((times.calls.len() - 1) as f64 * q) as usize];
+    println!(
+        "  {step:<10} slowest {:>11.3?}  p99.9 {:>9.3?}  total {:>10.3?}",
+        at(1.0),
+        at(0.999),
+        times.total
+    );
 }
 
 fn run(keys: usize, shards: usize, shared: bool) {
