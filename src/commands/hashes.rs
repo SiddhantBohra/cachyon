@@ -3,7 +3,7 @@
 use crate::engine::{NOT_INTEGER, Reply, WRONG_TYPE, parse_i64, wrong_arity};
 use crate::resp::Resp;
 use crate::store::{Shard, Store};
-use crate::value::Value;
+use crate::value::{Value, ValueRef};
 use bytes::Bytes;
 use std::collections::HashMap;
 
@@ -34,7 +34,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
 fn read_hash<'a>(shard: &'a mut Shard, key: &[u8], now: u64) -> Result<Option<&'a Hash>, Resp> {
     match shard.get(key, now) {
         None => Ok(None),
-        Some(Value::Hash(hash)) => Ok(Some(hash)),
+        Some(ValueRef::Hash(hash)) => Ok(Some(hash)),
         Some(_) => Err(Resp::error(WRONG_TYPE)),
     }
 }

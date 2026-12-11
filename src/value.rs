@@ -17,25 +17,71 @@ pub enum Value {
 impl Value {
     /// The name `TYPE` reports for this value.
     pub fn type_name(&self) -> &'static str {
-        match self {
-            Value::String(_) => "string",
-            Value::List(_) => "list",
-            Value::Hash(_) => "hash",
-            Value::Set(_) => "set",
-            Value::ZSet(_) => "zset",
-        }
+        self.view().type_name()
     }
 
     /// True for a collection with no elements. Such a key must be deleted,
     /// because an empty collection and a missing key are the same thing to
     /// clients. Strings are never "empty" in this sense.
     pub fn is_empty_collection(&self) -> bool {
+        self.view().is_empty_collection()
+    }
+
+    /// This value as a [`ValueRef`].
+    pub fn view(&self) -> ValueRef<'_> {
         match self {
-            Value::String(_) => false,
-            Value::List(l) => l.is_empty(),
-            Value::Hash(h) => h.is_empty(),
-            Value::Set(s) => s.is_empty(),
-            Value::ZSet(z) => z.is_empty(),
+            Value::String(s) => ValueRef::String(s),
+            Value::List(l) => ValueRef::List(l),
+            Value::Hash(h) => ValueRef::Hash(h),
+            Value::Set(s) => ValueRef::Set(s),
+            Value::ZSet(z) => ValueRef::ZSet(z),
+        }
+    }
+}
+
+/// A borrowed view of a stored value, as [`crate::store::Shard::get`] lends
+/// it. The store keeps short strings packed into the key's entry rather than
+/// as a [`Value`], so a string is lent as plain bytes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ValueRef<'a> {
+    String(&'a [u8]),
+    List(&'a VecDeque<Bytes>),
+    Hash(&'a HashMap<Bytes, Bytes>),
+    Set(&'a Set),
+    ZSet(&'a ZSet),
+}
+
+impl ValueRef<'_> {
+    /// The name `TYPE` reports for this value.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            ValueRef::String(_) => "string",
+            ValueRef::List(_) => "list",
+            ValueRef::Hash(_) => "hash",
+            ValueRef::Set(_) => "set",
+            ValueRef::ZSet(_) => "zset",
+        }
+    }
+
+    /// See [`Value::is_empty_collection`].
+    pub fn is_empty_collection(&self) -> bool {
+        match self {
+            ValueRef::String(_) => false,
+            ValueRef::List(l) => l.is_empty(),
+            ValueRef::Hash(h) => h.is_empty(),
+            ValueRef::Set(s) => s.is_empty(),
+            ValueRef::ZSet(z) => z.is_empty(),
+        }
+    }
+
+    /// An owned copy.
+    pub fn to_value(&self) -> Value {
+        match *self {
+            ValueRef::String(s) => Value::String(Bytes::copy_from_slice(s)),
+            ValueRef::List(l) => Value::List(l.clone()),
+            ValueRef::Hash(h) => Value::Hash(h.clone()),
+            ValueRef::Set(s) => Value::Set(s.clone()),
+            ValueRef::ZSet(z) => Value::ZSet(z.clone()),
         }
     }
 }

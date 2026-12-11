@@ -3,7 +3,7 @@
 use crate::engine::{parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
 use crate::resp::Resp;
 use crate::store::{Shard, Store};
-use crate::value::{Set, Value};
+use crate::value::{Set, Value, ValueRef};
 use bytes::Bytes;
 use rand::Rng;
 use std::collections::HashSet;
@@ -38,7 +38,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
 fn read_set<'a>(shard: &'a mut Shard, key: &[u8], now: u64) -> Result<Option<&'a Set>, Resp> {
     match shard.get(key, now) {
         None => Ok(None),
-        Some(Value::Set(set)) => Ok(Some(set)),
+        Some(ValueRef::Set(set)) => Ok(Some(set)),
         Some(_) => Err(Resp::error(WRONG_TYPE)),
     }
 }
