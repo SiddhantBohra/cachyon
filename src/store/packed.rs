@@ -5,8 +5,10 @@
 //! ascending order (a full leaf is split near its middle and its left half
 //! never grows again), which is how block addresses and expiry times mostly
 //! arrive. Here an insert that overflows a chunk at its end starts a new
-//! chunk instead, so ascending inserts fill chunks completely, and a value
-//! costs little more than its own size. Every operation is O(log n): one
+//! chunk instead, so ascending inserts fill chunks completely; an insert
+//! inside a full chunk first passes a value to a neighbour with room; and a
+//! chunk's allocation grows in small steps. So a value costs little more
+//! than its own size. Every operation is O(log n): one
 //! map search, then a binary search and a move of at most [`CHUNK`] values
 //! inside one chunk.
 
@@ -51,10 +53,7 @@ impl<T> Default for Packed<T> {
 
 impl<T: Ord + Copy> Packed<T> {
     pub(super) fn new() -> Packed<T> {
-        Packed {
-            chunks: BTreeMap::new(),
-            len: 0,
-        }
+        Packed::default()
     }
 
     /// A set of the values of `sorted`, which must be sorted, without
