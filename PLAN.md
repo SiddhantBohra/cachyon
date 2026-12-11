@@ -181,10 +181,15 @@ cachyon/
 
 ## 9. Persistence model (v1)
 
-- **WAL:** every mutating command appended as a RESP array `["__WAL__", <tenant>, <cmd>, <args…>]`. Group-commit background writer; fsync policy configurable (`always` / `everysec`).
-- **Snapshot:** `SAVE`/`BGSAVE` write a logical dump (replayable commands: `TENANT CREATE`, `SET`+`EXPIRE`, `QPUSH`, `SEMSET`), then truncate the WAL.
-- **Startup:** load snapshot (if present), then replay WAL. Deterministic — queue ids and HNSW structure need not match exactly, only final state must be correct.
-- **Queue semantics note:** log `QPUSH`, `QACK`, `QNACK`; do **not** log `QPOP` (transient lease) — this yields correct at-least-once redelivery after crash.
+Implemented in `src/persist.rs`; its module docs are the authority. Summary:
+
+- **Records:** one record is one command, a RESP array of bulk strings exactly as a client would send it (no wrapper). Files are records back to back. Any command the server accepts (up to `MAX_COMMAND_ARGS` arguments, `MAX_BULK_LEN` bytes each) can be logged. No checksums: replay detects damage only where the bytes stop being valid RESP.
+- **WAL:** a series of generation files `wal-<generation>.log` in the data directory. One background writer thread with group commit; fsync policy `Always` (an append returns once the record is fsynced; concurrent appenders share fsyncs) or `EverySec` (returns once queued; fsync about once a second). Fail-stop: the first failed write or fsync poisons the log for good, with no retry.
+- **Snapshot:** `snapshot.resp`, a header record naming the first WAL generation it does *not* contain, the data records, and a footer record holding the record count (data records that could be mistaken for the footer are escaped). Written to `snapshot.resp.tmp`, fsynced, renamed into place, directory fsynced.
+- **Taking a snapshot** (`DataDir::begin_snapshot` → `write` → `commit`): cut the log (fsync `wal-G`, start `wal-(G+1)`), write the snapshot with header `G+1`, publish it, then delete `wal-g` for `g <= G`. Commands are not idempotent, so this ordering guarantees each is applied exactly once after any crash.
+- **Startup** (`DataDir::open`): take an exclusive lock on the directory; delete any `.tmp`; load the snapshot (a missing header or footer is an error); delete WAL generations it covers; replay the rest in order. A torn final record is truncated away only in the last non-empty generation; damage anywhere else is an error. Append to the highest generation.
+- **Caller rules** (the module cannot check them): call `Wal::submit` while still holding the lock that ordered the apply (the shard lock), then release it and `wait`, so log order matches apply order and fsyncs are shared. Call `begin_snapshot` while holding a lock that excludes every `submit` (all shard locks), and capture the state to dump before releasing it, so the snapshot holds exactly the records accepted before the cut.
+- **Queue semantics note** (for when queues land): log `QPUSH`, `QACK`, `QNACK`; do **not** log `QPOP` (transient lease) — this yields correct at-least-once redelivery after crash.
 
 ---
 
