@@ -1,9 +1,15 @@
-# Sets: SADD SREM SMEMBERS SISMEMBER SCARD SPOP SRANDMEMBER SUNION SINTER SDIFF.
+# Sets: SADD SREM SMEMBERS SISMEMBER SMISMEMBER SCARD SPOP SRANDMEMBER SMOVE
+# SINTERCARD SUNION SINTER SDIFF SUNIONSTORE SINTERSTORE SDIFFSTORE SSCAN.
 # Syntax and annotations are described at the top of tests/compat.rs.
 #
 # Member order is never compared (@unordered). Where a command picks members at
 # random its reply is not compared (@skip), and the lines after it only look at
 # things that do not depend on which members were picked.
+#
+# SSCAN is only scripted with a COUNT at or above the member count: Redis walks
+# a small set in one step whatever COUNT says, while Cachyon pages through every
+# set, so a smaller COUNT would return a cursor and some of the members where
+# Redis returns them all. Both promise no particular cursor values.
 
 # --- missing key
 SREM missing a
@@ -76,6 +82,18 @@ SMEMBERS
 SMEMBERS a b
 @unordered smembers s1
 
+# --- SMISMEMBER
+SADD ms1 a b c
+SMISMEMBER ms1 a
+SMISMEMBER ms1 a zz c
+SMISMEMBER ms1 a a
+SMISMEMBER missing a
+SMISMEMBER missing a b
+SADD ms2 1
+SMISMEMBER ms2 1 01 2
+SMISMEMBER ms1
+SMISMEMBER
+
 # --- SREM
 SADD r1 a b c d e
 SREM r1 a
@@ -96,6 +114,35 @@ DBSIZE
 srem r2 a
 SREM
 SREM r2
+
+# --- SMOVE
+SADD mv1 a b c
+SADD mv2 d
+SMOVE mv1 mv2 a
+@unordered SMEMBERS mv1
+@unordered SMEMBERS mv2
+SMOVE mv1 mv2 zz
+SMOVE mv1 mv2 b
+SMOVE mv1 mv2 c
+EXISTS mv1
+@unordered SMEMBERS mv2
+SMOVE mv1 mv2 a
+SMOVE missing mv3 a
+EXISTS mv3
+SADD mv4 x
+SMOVE mv4 mv4 x
+SMEMBERS mv4
+SMOVE mv4 mv4 zz
+SMOVE mv4 mv2 x
+EXISTS mv4
+@unordered SMEMBERS mv2
+SMOVE mv2 mv2 d
+TTL mv2
+SMOVE mv1
+SMOVE mv1 mv2
+SMOVE mv1 mv2 a b
+smove mv2 mv3 d
+@unordered SMEMBERS mv3
 
 # --- SPOP
 SADD p1 only
@@ -200,6 +247,123 @@ SDIFF
 SCARD u1
 SCARD u2
 
+# --- SINTERCARD
+SADD ic1 a b c d
+SADD ic2 c d e
+SADD ic3 d f
+SINTERCARD 1 ic1
+SINTERCARD 2 ic1 ic2
+SINTERCARD 3 ic1 ic2 ic3
+SINTERCARD 2 ic1 missing
+SINTERCARD 2 missing ic1
+SINTERCARD 2 ic1 ic1
+SINTERCARD 2 ic1 ic2 LIMIT 0
+SINTERCARD 2 ic1 ic2 LIMIT 1
+SINTERCARD 2 ic1 ic2 LIMIT 2
+SINTERCARD 2 ic1 ic2 LIMIT 100
+SINTERCARD 2 ic1 ic2 limit 1
+SINTERCARD 0 ic1
+SINTERCARD -1 ic1
+SINTERCARD abc ic1
+SINTERCARD +1 ic1
+SINTERCARD 01 ic1
+SINTERCARD 1.5 ic1
+SINTERCARD 9223372036854775808 ic1
+SINTERCARD 4 ic1 ic2
+SINTERCARD 3 ic1 ic2
+SINTERCARD 1 ic1 ic2
+SINTERCARD 2 ic1 ic2 LIMIT -1
+SINTERCARD 2 ic1 ic2 LIMIT abc
+SINTERCARD 2 ic1 ic2 LIMIT
+SINTERCARD 2 ic1 ic2 LIMIT 1 1
+SINTERCARD 2 ic1 ic2 BOGUS 1
+SINTERCARD
+SINTERCARD 1
+SCARD ic1
+SCARD ic2
+
+# --- SUNIONSTORE / SINTERSTORE / SDIFFSTORE
+SADD st1 a b c d
+SADD st2 c d e
+SADD st3 d f
+SUNIONSTORE st4 st1 st2
+@unordered SMEMBERS st4
+TYPE st4
+SINTERSTORE st4 st1 st2
+@unordered SMEMBERS st4
+SDIFFSTORE st4 st1 st2
+@unordered SMEMBERS st4
+SUNIONSTORE st4 st1 missing
+@unordered SMEMBERS st4
+SINTERSTORE st4 st1 missing
+EXISTS st4
+SDIFFSTORE st4 missing
+EXISTS st4
+SUNIONSTORE st1 st1 st2
+@unordered SMEMBERS st1
+SDIFFSTORE st5 st1 st2
+@unordered SMEMBERS st5
+SINTERSTORE st5 st5 st2
+@unordered SMEMBERS st5
+SUNIONSTORE st6 missing
+EXISTS st6
+SUNIONSTORE st7 st7
+EXISTS st7
+SET st8 string
+SUNIONSTORE st8 st2
+TYPE st8
+@unordered SMEMBERS st8
+SET st9 string
+SINTERSTORE st9 missing
+EXISTS st9
+SADD st10 a
+EXPIRE st10 100
+TTL st10
+SUNIONSTORE st10 st1
+TTL st10
+SUNIONSTORE
+SUNIONSTORE st11
+SINTERSTORE
+SINTERSTORE st11
+SDIFFSTORE
+SDIFFSTORE st11
+sunionstore st11 st2
+@unordered SMEMBERS st11
+SCARD st1
+
+# --- SSCAN (a COUNT far above the member count returns everything at once)
+SADD scan1 a b c
+SADD scan2 m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17
+SADD scan2 m18 m19 m20 m21 m22 m23 m24 m25
+@unordered SSCAN scan1 0
+@unordered SSCAN scan1 0 COUNT 1000
+@unordered SSCAN scan2 0 COUNT 1000
+@unordered SSCAN scan1 0 MATCH * COUNT 1000
+@unordered SSCAN scan1 0 MATCH b COUNT 1000
+@unordered SSCAN scan1 0 MATCH b* COUNT 1000
+@unordered SSCAN scan1 0 MATCH [ab] COUNT 1000
+@unordered SSCAN scan1 0 MATCH nomatch COUNT 1000
+@unordered SSCAN scan1 0 COUNT 1000 MATCH a
+@unordered sscan scan1 0 count 1000
+SSCAN missing 0
+SSCAN missing 0 BOGUS
+SSCAN scan1 abc
+SSCAN scan1 -1
+SSCAN scan1 18446744073709551616
+SSCAN scan1 0 BOGUS
+SSCAN scan1 0 BOGUS x
+SSCAN scan1 0 COUNT
+SSCAN scan1 0 COUNT 0
+SSCAN scan1 0 COUNT -1
+SSCAN scan1 0 COUNT abc
+SSCAN scan1 0 MATCH
+SSCAN scan1 0 TYPE set
+SSCAN scan1 0 NOVALUES
+SSCAN
+SSCAN scan1
+SCARD scan1
+SCARD scan2
+
 # --- a larger set
 SADD big m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m20 m21 m22 m23 m24 m25
 SCARD big
@@ -236,6 +400,16 @@ SDIFF str u1
 SINTER missing str
 SINTER str missing
 SDIFF missing str
+SMISMEMBER str a
+SMOVE str u1 a
+SMOVE u1 str a
+SINTERCARD 1 str
+SINTERCARD 2 u1 str
+SSCAN str 0
+SUNIONSTORE dst u1 str
+SINTERSTORE dst u1 str
+SDIFFSTORE dst str u1
+EXISTS dst
 GET str
 TYPE str
 LPUSH lst a
@@ -250,6 +424,9 @@ SISMEMBER zs a
 SPOP str abc
 SPOP str -1
 SRANDMEMBER str abc
+SINTERCARD 2 u1 str LIMIT -1
+SSCAN str abc
+SSCAN str 0 COUNT 0
 
 # --- other commands on a set
 SADD o1 a

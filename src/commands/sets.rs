@@ -1,13 +1,15 @@
 //! Set commands.
 
-use crate::engine::{parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
+use crate::engine::{c_str, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
+use crate::commands::keyspace::glob_match;
 use crate::commands::owned;
 use crate::resp::Resp;
-use crate::store::{Shard, Store};
+use crate::store::{Locked, Shard, Store};
 use crate::value::{Set, Value, ValueRef};
 use bytes::Bytes;
 use rand::Rng;
 use std::collections::HashSet;
+use std::hash::Hasher;
 
 const SPOP_COUNT: &str = "ERR value is out of range, must be positive";
 /// Most members `SRANDMEMBER` returns for a negative (repeating) count.
@@ -15,6 +17,15 @@ const MAX_REPEATED_MEMBERS: u64 = crate::resp::MAX_ARRAY_LEN as u64;
 const REPEAT_COUNT_TOO_LARGE: &str = "ERR value is out of range, count must be at least -1048576";
 const SRANDMEMBER_COUNT: &str =
     "ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807";
+/// `SINTERCARD`'s errors, worded as Redis words them.
+const SINTERCARD_NUMKEYS: &str = "ERR numkeys should be greater than 0";
+const SINTERCARD_TOO_MANY_KEYS: &str = "ERR Number of keys can't be greater than number of args";
+const SINTERCARD_LIMIT: &str = "ERR LIMIT can't be negative";
+/// NOVALUES is an `HSCAN` option; Redis reads it for every `*SCAN`, so `SSCAN`
+/// must refuse it with this wording rather than a syntax error.
+const NOVALUES_ONLY_HSCAN: &str = "ERR NOVALUES option can only be used in HSCAN";
+/// Members one `SSCAN` call examines by default.
+const SSCAN_COUNT: usize = 10;
 
 /// Run `name` (already upper-cased) if it is one of this module's commands;
 /// return `None` if it is not.
@@ -23,13 +34,20 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"SADD" => sadd(store, args, now),
         b"SREM" => srem(store, args, now),
         b"SMEMBERS" => smembers(store, args, now),
+        b"SMISMEMBER" => smismember(store, args, now),
         b"SISMEMBER" => sismember(store, args, now),
+        b"SMOVE" => smove(store, args, now),
         b"SCARD" => scard(store, args, now),
         b"SPOP" => spop(store, args, now),
         b"SRANDMEMBER" => srandmember(store, args, now),
         b"SUNION" => combine(store, "sunion", Combine::Union, args, now),
         b"SINTER" => combine(store, "sinter", Combine::Inter, args, now),
         b"SDIFF" => combine(store, "sdiff", Combine::Diff, args, now),
+        b"SUNIONSTORE" => store_combine(store, "sunionstore", Combine::Union, args, now),
+        b"SINTERSTORE" => store_combine(store, "sinterstore", Combine::Inter, args, now),
+        b"SDIFFSTORE" => store_combine(store, "sdiffstore", Combine::Diff, args, now),
+        b"SINTERCARD" => sintercard(store, args, now),
+        b"SSCAN" => sscan(store, args, now),
         _ => return None,
     })
 }
@@ -100,6 +118,66 @@ fn srem(store: &Store, args: &[Bytes], now: u64) -> Reply {
     }
     shard.remove_if_empty(key);
     Ok(Resp::Integer(removed as i64))
+}
+
+/// `SMISMEMBER key member [member ...]`: 0 or 1 per member, in argument
+/// order.
+fn smismember(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, members @ ..] = args else {
+        return Err(wrong_arity("smismember"));
+    };
+    if members.is_empty() {
+        return Err(wrong_arity("smismember"));
+    }
+    let mut shard = store.lock(key);
+    let set = read_set(&mut shard, key, now)?;
+    Ok(Resp::Array(
+        members
+            .iter()
+            .map(|member| Resp::Integer(set.is_some_and(|set| set.contains(member)) as i64))
+            .collect(),
+    ))
+}
+
+/// `SMOVE src dst member`: 1 when the member was taken out of `src` and put
+/// into `dst`, 0 when there was nothing to move.
+fn smove(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [src, dst, member] = args else {
+        return Err(wrong_arity("smove"));
+    };
+    let mut locked = store.lock_many(&[src, dst]);
+    // A missing source moves nothing, and answers 0 before the destination is
+    // looked at.
+    let Some(source) = read_set(locked.shard(src), src, now)? else {
+        return Ok(Resp::Integer(0));
+    };
+    let present = source.contains(member);
+    // Once the source exists, the destination must be a set too, even when the
+    // member is not there to move.
+    read_set(locked.shard(dst), dst, now)?;
+    // Moving a member into the set it is already in changes nothing.
+    if src == dst {
+        return Ok(Resp::Integer(present as i64));
+    }
+    if !present {
+        return Ok(Resp::Integer(0));
+    }
+    if let Some(set) = write_set(locked.shard(src), src, now)? {
+        set.remove(member);
+    }
+    locked.shard(src).mark_changed();
+    // An empty set must not be left behind as `src`.
+    locked.shard(src).remove_if_empty(src);
+    let shard = locked.shard(dst);
+    let Value::Set(set) = shard.get_or_insert_with(dst, now, || Value::Set(Set::new())) else {
+        // Unreachable: the destination was type-checked above.
+        return Err(Resp::error(WRONG_TYPE));
+    };
+    let added = set.insert(owned(member));
+    if added {
+        shard.mark_changed();
+    }
+    Ok(Resp::Integer(1))
 }
 
 /// `SMEMBERS key`
@@ -256,15 +334,17 @@ enum Combine {
     Diff,
 }
 
-/// SUNION, SINTER and SDIFF: combine the sets under `keys`, with a missing key
-/// counting as an empty set.
-fn combine(store: &Store, name: &str, how: Combine, keys: &[Bytes], now: u64) -> Reply {
-    if keys.is_empty() {
-        return Err(wrong_arity(name));
-    }
-    let mut locked = store.lock_many(keys);
-    // Every key is type-checked before anything is computed, so a wrong-type
-    // key is an error even when the result is already known to be empty.
+/// The members of the combination of the sets under `keys`, which `locked`
+/// must already hold. A missing key counts as an empty set.
+///
+/// Every key is type-checked before anything is computed, so a wrong-type key
+/// is an error even when the result is already known to be empty.
+fn combine_members(
+    locked: &mut Locked<'_>,
+    how: Combine,
+    keys: &[Bytes],
+    now: u64,
+) -> Result<HashSet<Bytes>, Resp> {
     for key in keys {
         read_set(locked.shard(key), key, now)?;
     }
@@ -285,12 +365,210 @@ fn combine(store: &Store, name: &str, how: Combine, keys: &[Bytes], now: u64) ->
             (Combine::Union | Combine::Diff, None) => {}
         }
     }
+    Ok(result)
+}
+
+/// SUNION, SINTER and SDIFF: combine the sets under `keys`.
+fn combine(store: &Store, name: &str, how: Combine, keys: &[Bytes], now: u64) -> Reply {
+    if keys.is_empty() {
+        return Err(wrong_arity(name));
+    }
+    let mut locked = store.lock_many(keys);
+    let result = combine_members(&mut locked, how, keys, now)?;
     Ok(Resp::bulk_array(result))
+}
+
+/// SUNIONSTORE, SINTERSTORE and SDIFFSTORE: `dst key [key ...]` replaces
+/// `dst` with the combination and replies with the number of members it now
+/// has.
+fn store_combine(store: &Store, name: &str, how: Combine, args: &[Bytes], now: u64) -> Reply {
+    let [dst, keys @ ..] = args else {
+        return Err(wrong_arity(name));
+    };
+    if keys.is_empty() {
+        return Err(wrong_arity(name));
+    }
+    let mut locked = store.lock_many(args);
+    let result = combine_members(&mut locked, how, keys, now)?;
+    let len = result.len();
+    let shard = locked.shard(dst);
+    if len == 0 {
+        // An empty result leaves no key behind, whatever `dst` held before:
+        // its type is not checked, since it is about to be replaced.
+        shard.remove(dst, now);
+    } else {
+        // The destination is replaced outright, so the old value's expiry goes
+        // with the old value.
+        shard.set(dst, Value::Set(result.into_iter().collect()), None);
+    }
+    Ok(Resp::Integer(len as i64))
+}
+
+/// `SINTERCARD numkeys key [key ...] [LIMIT limit]`: the cardinality of the
+/// intersection, counted no further than `limit` (0 counts it all).
+fn sintercard(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [numkeys, rest @ ..] = args else {
+        return Err(wrong_arity("sintercard"));
+    };
+    if rest.is_empty() {
+        return Err(wrong_arity("sintercard"));
+    }
+    let numkeys = parse_i64(numkeys)
+        .filter(|numkeys| *numkeys >= 1)
+        .and_then(|numkeys| usize::try_from(numkeys).ok())
+        .ok_or_else(|| Resp::error(SINTERCARD_NUMKEYS))?;
+    if numkeys > rest.len() {
+        return Err(Resp::error(SINTERCARD_TOO_MANY_KEYS));
+    }
+    let (keys, options) = rest.split_at(numkeys);
+    let limit = match options {
+        [] => 0,
+        [option, value] if c_str(option).eq_ignore_ascii_case(b"LIMIT") => parse_i64(value)
+            .filter(|limit| *limit >= 0)
+            .ok_or_else(|| Resp::error(SINTERCARD_LIMIT))?,
+        _ => return Err(Resp::error(SYNTAX)),
+    };
+    let mut locked = store.lock_many(keys);
+    // The whole intersection is built and then capped at `limit`, rather than
+    // stopping at it: the reply is the same, and the set algebra stays in one
+    // place.
+    let len = combine_members(&mut locked, Combine::Inter, keys, now)?.len();
+    let capped = if limit > 0 {
+        len.min(usize::try_from(limit).unwrap_or(usize::MAX))
+    } else {
+        len
+    };
+    Ok(Resp::Integer(capped as i64))
+}
+
+/// A member's fixed place in the `SSCAN` order: a hash of its own bytes, so it
+/// does not move when other members come and go.
+fn member_position(member: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(member);
+    hasher.finish()
+}
+
+/// `SSCAN key cursor [MATCH pattern] [COUNT count]`
+///
+/// The same walk as `SCAN`, over one set's members: a member's place in the
+/// order is [`member_position`], the cursor is the first place not yet
+/// visited, and a call returns the next members from there. A member present
+/// for the whole walk is therefore returned exactly once, and the walk ends
+/// with cursor `0`. `COUNT` (default 10) is how many members one call
+/// examines, so `MATCH` can leave a call with fewer members, or none. The
+/// cursor values differ from Redis's, which promises nothing about them, and
+/// like SCAN's they do not survive a restart.
+fn sscan(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, cursor, options @ ..] = args else {
+        return Err(wrong_arity("sscan"));
+    };
+    let cursor = parse_cursor(cursor).ok_or_else(|| Resp::error("ERR invalid cursor"))?;
+    let mut shard = store.lock(key);
+    // Redis answers a missing key before it reads the options, so no option is
+    // reported as wrong for one.
+    let Some(set) = read_set(&mut shard, key, now)? else {
+        return Ok(scan_reply(0, Vec::new()));
+    };
+    let (pattern, budget) = scan_options(options)?;
+    // A member's position is taken before the pattern is applied, so `budget`
+    // counts members examined, as in SCAN.
+    let mut candidates: Vec<(u64, &Bytes)> = set
+        .iter()
+        .map(|member| (member_position(member), member))
+        .filter(|(position, _)| *position >= cursor)
+        .collect();
+    let mut next = 0;
+    if candidates.len() > budget {
+        candidates.sort_unstable_by_key(|(position, _)| *position);
+        let last = candidates[budget - 1].0;
+        // Members that share the last position are returned together, so a
+        // cursor never points into the middle of such a group.
+        let group = candidates
+            .iter()
+            .take_while(|(position, _)| *position <= last)
+            .count();
+        candidates.truncate(group);
+        next = last.checked_add(1).unwrap_or(0);
+    }
+    let members = candidates
+        .into_iter()
+        .filter(|&(_, member)| pattern.is_none_or(|pattern| glob_match(pattern, member)))
+        .map(|(_, member)| member.clone())
+        .collect();
+    Ok(scan_reply(next, members))
+}
+
+/// `SSCAN`'s `[MATCH pattern] [COUNT count]` options, as the pattern and how
+/// many members one call examines.
+fn scan_options(options: &[Bytes]) -> Result<(Option<&Bytes>, usize), Resp> {
+    let (mut pattern, mut count) = (None, SSCAN_COUNT);
+    let mut index = 0;
+    while index < options.len() {
+        let option = &options[index];
+        match c_str(option).to_ascii_uppercase().as_slice() {
+            b"MATCH" | b"COUNT" => {
+                let Some(value) = options.get(index + 1) else {
+                    return Err(Resp::error(SYNTAX));
+                };
+                if c_str(option).eq_ignore_ascii_case(b"MATCH") {
+                    pattern = Some(value);
+                } else {
+                    let value = parse_i64(value).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+                    if value < 1 {
+                        return Err(Resp::error(SYNTAX));
+                    }
+                    count = usize::try_from(value).unwrap_or(usize::MAX);
+                }
+                index += 2;
+            }
+            b"NOVALUES" => return Err(Resp::error(NOVALUES_ONLY_HSCAN)),
+            _ => return Err(Resp::error(SYNTAX)),
+        }
+    }
+    Ok((pattern, count))
+}
+
+/// `SSCAN`'s reply: the next cursor and the members found.
+fn scan_reply(next: u64, members: Vec<Bytes>) -> Resp {
+    Resp::Array(vec![Resp::bulk(next.to_string()), Resp::bulk_array(members)])
+}
+
+/// A scan cursor, read as Redis's `string2ull` reads it: the text is a C
+/// string, a canonical integer must not be negative, and anything else goes
+/// to `strtoull` (leading white space and an optional sign, then decimal
+/// digits, with a negative value wrapped modulo 2^64). SCAN's cursor parser
+/// is private to [`crate::commands::keyspace`], so this is its twin; the two
+/// must agree, since a client passes SSCAN cursors back as they were given.
+fn parse_cursor(text: &[u8]) -> Option<u64> {
+    let text = c_str(text);
+    if let Some(value) = parse_i64(text) {
+        return u64::try_from(value).ok();
+    }
+    let start = text
+        .iter()
+        .position(|&byte| !matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))?;
+    let text = &text[start..];
+    let (negative, digits) = match text {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, text),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let magnitude = digits.iter().try_fold(0u64, |value, &digit| {
+        value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+    })?;
+    Some(if negative { magnitude.wrapping_neg() } else { magnitude })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SPOP_COUNT, SRANDMEMBER_COUNT};
+    use super::{
+        NOVALUES_ONLY_HSCAN, SINTERCARD_LIMIT, SINTERCARD_NUMKEYS, SINTERCARD_TOO_MANY_KEYS,
+        SPOP_COUNT, SRANDMEMBER_COUNT,
+    };
     use crate::commands::testutil::{bulk, bulks, engine, is_error, run, run_at, NOW};
     use crate::engine::{Engine, NOT_INTEGER, SYNTAX, WRONG_TYPE};
     use crate::resp::Resp;
@@ -323,6 +601,52 @@ mod tests {
         is_error(reply, &format!("ERR wrong number of arguments for '{name}' command"))
     }
 
+    /// The cursor and the members of an SSCAN reply, the members sorted.
+    fn scanned(reply: Resp) -> (String, Vec<String>) {
+        let Resp::Array(mut parts) = reply else {
+            panic!("expected an array, got {reply:?}");
+        };
+        assert_eq!(parts.len(), 2);
+        let found = sorted(parts.pop().unwrap());
+        let Some(Resp::Bulk(cursor)) = parts.pop() else {
+            panic!("the cursor is not a bulk string");
+        };
+        (String::from_utf8(cursor.to_vec()).unwrap(), found)
+    }
+
+    /// Every member `SSCAN key` hands out before the cursor returns to 0,
+    /// sorted.
+    fn scan_all(e: &Engine, key: &str, options: &str) -> Vec<String> {
+        let mut seen = Vec::new();
+        let mut cursor = "0".to_string();
+        for _ in 0..100_000 {
+            let (next, found) = scanned(run(e, &format!("SSCAN {key} {cursor} {options}")));
+            seen.extend(found);
+            if next == "0" {
+                seen.sort();
+                return seen;
+            }
+            cursor = next;
+        }
+        panic!("SSCAN did not finish");
+    }
+
+    /// `count` keys that land on distinct shards, so a command over them
+    /// really spans shards.
+    fn spread(e: &Engine, count: usize) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        let mut candidate = 0;
+        while keys.len() < count {
+            let key = format!("spread{candidate}");
+            candidate += 1;
+            let shard = e.store().shard_index(key.as_bytes());
+            if keys.iter().all(|taken| e.store().shard_index(taken.as_bytes()) != shard) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
     #[test]
     fn sadd_smembers_scard_sismember() {
         let e = engine();
@@ -353,6 +677,15 @@ mod tests {
         assert_eq!(run(&e, "SUNION missing"), empty());
         assert_eq!(run(&e, "SINTER missing other"), empty());
         assert_eq!(run(&e, "SDIFF missing other"), empty());
+        assert_eq!(run(&e, "SMISMEMBER missing a b"), Resp::Array(vec![Resp::Integer(0), Resp::Integer(0)]));
+        assert_eq!(run(&e, "SMOVE missing other a"), Resp::Integer(0));
+        assert_eq!(run(&e, "SINTERCARD 1 missing"), Resp::Integer(0));
+        assert_eq!(
+            run(&e, "SSCAN missing 0"),
+            Resp::Array(vec![Resp::bulk("0"), empty()])
+        );
+        assert_eq!(run(&e, "SUNIONSTORE newdst missing"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXISTS newdst"), Resp::Integer(0));
         assert_eq!(run(&e, "DBSIZE"), Resp::Integer(0));
     }
 
@@ -376,6 +709,22 @@ mod tests {
             ("SUNION", "sunion"),
             ("SINTER", "sinter"),
             ("SDIFF", "sdiff"),
+            ("SMISMEMBER", "smismember"),
+            ("SMISMEMBER s", "smismember"),
+            ("SMOVE", "smove"),
+            ("SMOVE s", "smove"),
+            ("SMOVE s t", "smove"),
+            ("SMOVE s t m x", "smove"),
+            ("SINTERCARD", "sintercard"),
+            ("SINTERCARD 1", "sintercard"),
+            ("SSCAN", "sscan"),
+            ("SSCAN s", "sscan"),
+            ("SUNIONSTORE", "sunionstore"),
+            ("SUNIONSTORE dst", "sunionstore"),
+            ("SINTERSTORE", "sinterstore"),
+            ("SINTERSTORE dst", "sinterstore"),
+            ("SDIFFSTORE", "sdiffstore"),
+            ("SDIFFSTORE dst", "sdiffstore"),
         ] {
             assert!(arity(&run(&e, line), name), "{line}");
         }
@@ -407,10 +756,20 @@ mod tests {
             "SINTER str missing",
             "SDIFF missing str",
             "SDIFF s str",
+            "SMISMEMBER str a",
+            "SMOVE str other a",
+            "SMOVE s str a",
+            "SINTERCARD 1 str",
+            "SSCAN str 0",
+            "SUNIONSTORE dst s str",
+            "SINTERSTORE dst s str",
+            "SDIFFSTORE dst str s",
         ] {
             assert_eq!(run(&e, line), Resp::error(WRONG_TYPE), "{line}");
         }
         assert_eq!(run(&e, "GET str"), bulk("x"));
+        assert_eq!(members(&e, "SMEMBERS s"), ["a"]);
+        assert_eq!(run(&e, "EXISTS dst"), Resp::Integer(0));
         assert_eq!(run(&e, "DBSIZE"), Resp::Integer(2));
     }
 
@@ -600,6 +959,310 @@ mod tests {
         // The sources are untouched and nothing was created.
         assert_eq!(members(&e, "SMEMBERS s"), ["a", "b", "c"]);
         assert_eq!(run(&e, "DBSIZE"), Resp::Integer(3));
+    }
+
+    #[test]
+    fn smismember_answers_one_per_member() {
+        let e = engine();
+        run(&e, "SADD s a b");
+        assert_eq!(
+            run(&e, "SMISMEMBER s a zz b a"),
+            Resp::Array(vec![
+                Resp::Integer(1),
+                Resp::Integer(0),
+                Resp::Integer(1),
+                Resp::Integer(1),
+            ])
+        );
+        assert_eq!(run(&e, "SCARD s"), Resp::Integer(2));
+    }
+
+    #[test]
+    fn smove_moves_a_member_and_leaves_no_empty_set() {
+        let e = engine();
+        run(&e, "SADD src a b");
+        run(&e, "SADD dst c");
+        assert_eq!(run(&e, "SMOVE src dst a"), Resp::Integer(1));
+        assert_eq!(members(&e, "SMEMBERS src"), ["b"]);
+        assert_eq!(members(&e, "SMEMBERS dst"), ["a", "c"]);
+        // A member that is not there, and a missing source, move nothing.
+        assert_eq!(run(&e, "SMOVE src dst zz"), Resp::Integer(0));
+        assert_eq!(run(&e, "SMOVE missing dst a"), Resp::Integer(0));
+        // The destination is created when it does not exist, and the source
+        // is deleted once its last member has gone.
+        assert_eq!(run(&e, "SMOVE src dst b"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS src"), Resp::Integer(0));
+        assert_eq!(members(&e, "SMEMBERS dst"), ["a", "b", "c"]);
+        // A member already in the destination still leaves the source.
+        run(&e, "SADD src a");
+        assert_eq!(run(&e, "SMOVE src dst a"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS src"), Resp::Integer(0));
+        assert_eq!(run(&e, "SCARD dst"), Resp::Integer(3));
+        // Moving into the set the member is already in only reports it.
+        assert_eq!(run(&e, "SMOVE dst dst a"), Resp::Integer(1));
+        assert_eq!(run(&e, "SMOVE dst dst zz"), Resp::Integer(0));
+        assert_eq!(run(&e, "SCARD dst"), Resp::Integer(3));
+    }
+
+    #[test]
+    fn smove_checks_the_destination_type_once_the_source_exists() {
+        let e = engine();
+        run(&e, "SET str x");
+        run(&e, "SADD src a");
+        // The member is absent, but the destination is still a wrong type.
+        assert_eq!(run(&e, "SMOVE src str zz"), Resp::error(WRONG_TYPE));
+        // The source's type is the first error when both are wrong.
+        assert_eq!(run(&e, "SMOVE str str a"), Resp::error(WRONG_TYPE));
+        // A missing source is answered before the destination is looked at.
+        assert_eq!(run(&e, "SMOVE missing str a"), Resp::Integer(0));
+        // A type error moved nothing.
+        assert_eq!(members(&e, "SMEMBERS src"), ["a"]);
+        assert_eq!(run(&e, "GET str"), bulk("x"));
+    }
+
+    #[test]
+    fn store_variants_replace_the_destination() {
+        let e = engine();
+        run(&e, "SADD s a b c");
+        run(&e, "SADD t b c d");
+        assert_eq!(run(&e, "SUNIONSTORE u s t"), Resp::Integer(4));
+        assert_eq!(members(&e, "SMEMBERS u"), ["a", "b", "c", "d"]);
+        assert_eq!(run(&e, "SINTERSTORE i s t"), Resp::Integer(2));
+        assert_eq!(members(&e, "SMEMBERS i"), ["b", "c"]);
+        assert_eq!(run(&e, "SDIFFSTORE d s t"), Resp::Integer(1));
+        assert_eq!(members(&e, "SMEMBERS d"), ["a"]);
+        // The destination may also be a source.
+        assert_eq!(run(&e, "SUNIONSTORE s s t"), Resp::Integer(4));
+        assert_eq!(members(&e, "SMEMBERS s"), ["a", "b", "c", "d"]);
+        assert_eq!(run(&e, "SDIFFSTORE s s t"), Resp::Integer(1));
+        assert_eq!(members(&e, "SMEMBERS s"), ["a"]);
+        // A source is untouched by a store into another key.
+        assert_eq!(members(&e, "SMEMBERS t"), ["b", "c", "d"]);
+    }
+
+    #[test]
+    fn store_variants_replace_the_value_type_and_expiry() {
+        let e = engine();
+        run(&e, "SADD s a b");
+        run(&e, "SET dst string");
+        run(&e, "EXPIRE dst 100");
+        assert_eq!(run(&e, "SUNIONSTORE dst s"), Resp::Integer(2));
+        assert_eq!(run(&e, "TYPE dst"), Resp::simple("set"));
+        assert_eq!(run(&e, "TTL dst"), Resp::Integer(-1));
+        // The same when the destination is also the source.
+        run(&e, "EXPIRE dst 100");
+        assert_eq!(run(&e, "SUNIONSTORE dst dst"), Resp::Integer(2));
+        assert_eq!(run(&e, "TTL dst"), Resp::Integer(-1));
+    }
+
+    #[test]
+    fn store_variants_delete_an_empty_destination() {
+        let e = engine();
+        run(&e, "SADD dst a");
+        assert_eq!(run(&e, "SINTERSTORE dst missing"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXISTS dst"), Resp::Integer(0));
+        // The destination's own type does not stand in the way of that.
+        run(&e, "SET dst string");
+        assert_eq!(run(&e, "SINTERSTORE dst missing"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXISTS dst"), Resp::Integer(0));
+        // Only the wrong type of a source is an error.
+        run(&e, "SADD dst a");
+        assert_eq!(run(&e, "SINTERSTORE dst dst missing"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXISTS dst"), Resp::Integer(0));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(0));
+    }
+
+    #[test]
+    fn sintercard_counts_the_intersection() {
+        let e = engine();
+        run(&e, "SADD s a b c");
+        run(&e, "SADD t b c d");
+        run(&e, "SADD u c e");
+        assert_eq!(run(&e, "SINTERCARD 1 s"), Resp::Integer(3));
+        assert_eq!(run(&e, "SINTERCARD 2 s t"), Resp::Integer(2));
+        assert_eq!(run(&e, "SINTERCARD 3 s t u"), Resp::Integer(1));
+        assert_eq!(run(&e, "SINTERCARD 2 s s"), Resp::Integer(3));
+        assert_eq!(run(&e, "SINTERCARD 2 s missing"), Resp::Integer(0));
+        // A LIMIT of 0 counts the whole intersection; a smaller one caps it.
+        assert_eq!(run(&e, "SINTERCARD 2 s t LIMIT 0"), Resp::Integer(2));
+        assert_eq!(run(&e, "SINTERCARD 2 s t LIMIT 1"), Resp::Integer(1));
+        assert_eq!(run(&e, "SINTERCARD 2 s t limit 5"), Resp::Integer(2));
+        assert_eq!(run(&e, "SINTERCARD 1 s LIMIT 9223372036854775807"), Resp::Integer(3));
+        // Nothing was created or changed.
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(3));
+    }
+
+    #[test]
+    fn sintercard_argument_errors() {
+        let e = engine();
+        run(&e, "SADD s a");
+        run(&e, "SET str x");
+        for numkeys in ["0", "-1", "abc", "+1", "01", "1.5", "9223372036854775808"] {
+            assert_eq!(
+                run(&e, &format!("SINTERCARD {numkeys} s")),
+                Resp::error(SINTERCARD_NUMKEYS),
+                "{numkeys}"
+            );
+        }
+        assert_eq!(run(&e, "SINTERCARD 9 s"), Resp::error(SINTERCARD_TOO_MANY_KEYS));
+        assert_eq!(
+            run(&e, "SINTERCARD 2 s t BLAH 1"),
+            Resp::error(SYNTAX)
+        );
+        assert_eq!(run(&e, "SINTERCARD 1 s t"), Resp::error(SYNTAX));
+        assert_eq!(run(&e, "SINTERCARD 2 s t LIMIT"), Resp::error(SYNTAX));
+        assert_eq!(run(&e, "SINTERCARD 2 s t LIMIT 1 extra"), Resp::error(SYNTAX));
+        for limit in ["-1", "abc", "+1", "01", "9223372036854775808"] {
+            assert_eq!(
+                run(&e, &format!("SINTERCARD 2 s t LIMIT {limit}")),
+                Resp::error(SINTERCARD_LIMIT),
+                "{limit}"
+            );
+        }
+        // The options are read before the keys are.
+        assert_eq!(
+            run(&e, "SINTERCARD 2 s str LIMIT -1"),
+            Resp::error(SINTERCARD_LIMIT)
+        );
+        // Every key's type is read before a missing one ends the count.
+        assert_eq!(run(&e, "SINTERCARD 2 missing str"), Resp::error(WRONG_TYPE));
+    }
+
+    #[test]
+    fn sscan_walks_every_member_exactly_once() {
+        let e = engine();
+        let expected: Vec<String> = (0..40).map(|i| format!("m{i:02}")).collect();
+        run(&e, &format!("SADD s {}", expected.join(" ")));
+        // A COUNT short of the whole set hands back fewer members and a cursor
+        // to carry on from.
+        let (next, first) = scanned(run(&e, "SSCAN s 0 COUNT 4"));
+        assert_ne!(next, "0");
+        assert_eq!(first.len(), 4);
+        // One member per call, and every call has to be followed to the end.
+        assert_eq!(scan_all(&e, "s", "COUNT 1"), expected);
+        assert_eq!(scan_all(&e, "s", "COUNT 7"), expected);
+        assert_eq!(scan_all(&e, "s", ""), expected);
+        assert_eq!(scan_all(&e, "s", "COUNT 1000"), expected);
+        // Any cursor is accepted, including one past every member.
+        let (next, _) = scanned(run(&e, "SSCAN s 18446744073709551615"));
+        assert_eq!(next, "0");
+        // A walk is a read: the set is untouched.
+        assert_eq!(run(&e, "SCARD s"), Resp::Integer(40));
+    }
+
+    #[test]
+    fn sscan_filters_with_match() {
+        let e = engine();
+        run(&e, "SADD s aa ab ba bb");
+        assert_eq!(scan_all(&e, "s", "MATCH a* COUNT 1"), ["aa", "ab"]);
+        assert_eq!(scan_all(&e, "s", "MATCH b? COUNT 1"), ["ba", "bb"]);
+        assert_eq!(scan_all(&e, "s", "MATCH *"), ["aa", "ab", "ba", "bb"]);
+        assert_eq!(scan_all(&e, "s", "MATCH none* COUNT 1"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn sscan_returns_a_member_that_stays_exactly_once() {
+        let e = engine();
+        let stable: Vec<String> = (0..20).map(|i| format!("stay{i:02}")).collect();
+        run(&e, &format!("SADD s {}", stable.join(" ")));
+        let mut seen = Vec::new();
+        let mut cursor = "0".to_string();
+        let mut changes = 0;
+        let mut finished = false;
+        for _ in 0..100_000 {
+            let (next, found) = scanned(run(&e, &format!("SSCAN s {cursor} COUNT 2")));
+            seen.extend(found);
+            // Members coming and going mid-walk may be missed or repeated, but
+            // must not disturb the ones that stay.
+            if changes < 30 {
+                run(&e, &format!("SADD s extra{changes}"));
+                changes += 1;
+            } else if changes < 60 {
+                run(&e, &format!("SREM s extra{}", changes - 30));
+                changes += 1;
+            }
+            if next == "0" {
+                finished = true;
+                break;
+            }
+            cursor = next;
+        }
+        assert!(finished, "the walk did not end");
+        let mut stays: Vec<String> = seen
+            .into_iter()
+            .filter(|member| member.starts_with("stay"))
+            .collect();
+        stays.sort();
+        assert_eq!(stays, stable);
+    }
+
+    #[test]
+    fn sscan_answers_a_missing_key_before_reading_the_options() {
+        let e = engine();
+        let nothing = Resp::Array(vec![Resp::bulk("0"), empty()]);
+        assert_eq!(run(&e, "SSCAN missing 0"), nothing);
+        assert_eq!(run(&e, "SSCAN missing 0 BOGUS"), nothing);
+        assert_eq!(run(&e, "SSCAN missing 0 COUNT 0"), nothing);
+        // An expired key is a missing key.
+        run(&e, "SADD s a");
+        run(&e, "PEXPIRE s 100");
+        assert_eq!(run_at(&e, NOW + 100, "SSCAN s 0"), nothing);
+    }
+
+    #[test]
+    fn sscan_errors() {
+        let e = engine();
+        run(&e, "SADD s a");
+        run(&e, "SET str x");
+        // The cursor is read before the key is looked at ...
+        for line in [
+            "SSCAN s abc",
+            "SSCAN missing abc",
+            "SSCAN str abc",
+            "SSCAN s -1",
+            "SSCAN s 18446744073709551616",
+        ] {
+            assert_eq!(run(&e, line), Resp::error("ERR invalid cursor"), "{line}");
+        }
+        // ... the key before the options are ...
+        assert_eq!(run(&e, "SSCAN str 0 BOGUS"), Resp::error(WRONG_TYPE));
+        // ... and the options last.
+        for line in [
+            "SSCAN s 0 BOGUS",
+            "SSCAN s 0 BOGUS x",
+            "SSCAN s 0 MATCH",
+            "SSCAN s 0 COUNT",
+            "SSCAN s 0 COUNT 0",
+            "SSCAN s 0 COUNT -1",
+            "SSCAN s 0 COUNT 1 1",
+            "SSCAN s 0 TYPE set",
+        ] {
+            assert_eq!(run(&e, line), Resp::error(SYNTAX), "{line}");
+        }
+        assert_eq!(run(&e, "SSCAN s 0 COUNT abc"), Resp::error(NOT_INTEGER));
+        // NOVALUES belongs to HSCAN, and Redis says so for every *SCAN.
+        assert_eq!(run(&e, "SSCAN s 0 NOVALUES"), Resp::error(NOVALUES_ONLY_HSCAN));
+        assert_eq!(run(&e, "SSCAN s 0 novalues"), Resp::error(NOVALUES_ONLY_HSCAN));
+    }
+
+    #[test]
+    fn multi_key_set_commands_span_shards() {
+        let e = engine();
+        let keys = spread(&e, 3);
+        let (a, b, dst) = (&keys[0], &keys[1], &keys[2]);
+        run(&e, &format!("SADD {a} x shared"));
+        run(&e, &format!("SADD {b} y shared"));
+        assert_eq!(run(&e, &format!("SINTERCARD 2 {a} {b}")), Resp::Integer(1));
+        assert_eq!(run(&e, &format!("SINTERCARD 2 {a} {b} LIMIT 1")), Resp::Integer(1));
+        assert_eq!(run(&e, &format!("SMOVE {a} {b} x")), Resp::Integer(1));
+        assert_eq!(members(&e, &format!("SMEMBERS {b}")), ["shared", "x", "y"]);
+        assert_eq!(run(&e, &format!("SUNIONSTORE {dst} {a} {b}")), Resp::Integer(3));
+        assert_eq!(members(&e, &format!("SMEMBERS {dst}")), ["shared", "x", "y"]);
+        // A destination on a third shard, holding the source's own members.
+        assert_eq!(run(&e, &format!("SDIFFSTORE {a} {a} {b}")), Resp::Integer(0));
+        assert_eq!(run(&e, &format!("EXISTS {a}")), Resp::Integer(0));
+        assert_eq!(run(&e, &format!("SINTERSTORE {a} {b} {dst}")), Resp::Integer(3));
+        assert_eq!(members(&e, &format!("SMEMBERS {a}")), ["shared", "x", "y"]);
     }
 
     #[test]
