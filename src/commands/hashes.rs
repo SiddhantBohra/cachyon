@@ -1,30 +1,58 @@
 //! Hash commands.
 
-use crate::engine::{NOT_INTEGER, Reply, WRONG_TYPE, parse_i64, wrong_arity};
+use crate::engine::{NOT_INTEGER, Reply, SYNTAX, WRONG_TYPE, c_str, parse_i64, wrong_arity};
+use crate::commands::keyspace::glob_match;
 use crate::commands::owned;
 use crate::resp::Resp;
 use crate::store::{Shard, Store};
 use crate::value::{Value, ValueRef};
 use bytes::Bytes;
+use rand::Rng;
 use std::collections::HashMap;
 
 type Hash = HashMap<Bytes, Bytes>;
+
+const NOT_FLOAT: &str = "ERR value is not a valid float";
+const NAN_OR_INFINITY: &str = "ERR value is NaN or Infinity";
+const HASH_NOT_FLOAT: &str = "ERR hash value is not a float";
+const INCREMENT_NAN_OR_INFINITY: &str = "ERR increment would produce NaN or Infinity";
+const INVALID_CURSOR: &str = "ERR invalid cursor";
+const FIELDS_MISSING: &str =
+    "ERR Mandatory argument FIELDS is missing or not at the right position";
+const FIELDS_COUNT: &str = "ERR Number of fields must be a positive integer";
+const FIELDS_COUNT_MISMATCH: &str =
+    "ERR The `numfields` parameter must match the number of arguments";
+/// Redis's wording, including the missing word, for a count of `i64::MIN`.
+const HRANDFIELD_COUNT: &str =
+    "ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807";
+
+/// Most fields one `HRANDFIELD` may repeat. A reply no protocol can carry is
+/// refused rather than built, as `SRANDMEMBER` does for its repeated count.
+const MAX_REPEATED_FIELDS: u64 = crate::resp::MAX_ARRAY_LEN as u64;
+const REPEAT_COUNT_TOO_LARGE: &str =
+    "ERR value is out of range, count must be at least -1048576";
 
 /// Run `name` (already upper-cased) if it is one of this module's commands;
 /// return `None` if it is not.
 pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> Option<Reply> {
     let reply = match name {
         b"HSET" => hset(store, "hset", args, now).map(|added| Resp::Integer(added as i64)),
+        b"HSETNX" => hsetnx(store, args, now),
         b"HMSET" => hset(store, "hmset", args, now).map(|_| Resp::ok()),
         b"HGET" => hget(store, args, now),
         b"HMGET" => hmget(store, args, now),
+        b"HGETDEL" => hgetdel(store, args, now),
         b"HDEL" => hdel(store, args, now),
         b"HGETALL" => hgetall(store, args, now),
         b"HLEN" => hlen(store, args, now),
+        b"HSTRLEN" => hstrlen(store, args, now),
         b"HEXISTS" => hexists(store, args, now),
         b"HINCRBY" => hincrby(store, args, now),
+        b"HINCRBYFLOAT" => hincrbyfloat(store, args, now),
         b"HKEYS" => hkeys(store, args, now),
         b"HVALS" => hvals(store, args, now),
+        b"HSCAN" => hscan(store, args, now),
+        b"HRANDFIELD" => hrandfield(store, args, now),
         _ => return None,
     };
     Some(reply)
@@ -77,6 +105,23 @@ fn hset(store: &Store, name: &str, args: &[Bytes], now: u64) -> Result<usize, Re
     Ok(added)
 }
 
+/// `HSETNX key field value`: set the field only if it does not exist yet.
+fn hsetnx(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, field, value] = args else {
+        return Err(wrong_arity("hsetnx"));
+    };
+    let mut shard = store.lock(key);
+    // An existing field keeps its value, so this call changes (and logs)
+    // nothing.
+    if read_hash(&mut shard, key, now)?.is_some_and(|hash| hash.contains_key(field)) {
+        return Ok(Resp::Integer(0));
+    }
+    let hash = write_hash(&mut shard, key, now)?;
+    hash.insert(owned(field), owned(value));
+    shard.mark_changed();
+    Ok(Resp::Integer(1))
+}
+
 fn hget(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let [key, field] = args else {
         return Err(wrong_arity("hget"));
@@ -97,6 +142,53 @@ fn hmget(store: &Store, args: &[Bytes], now: u64) -> Reply {
             .map_or(Resp::Null, |value| Resp::Bulk(value.clone()))
     });
     Ok(Resp::Array(values.collect()))
+}
+
+/// `HGETDEL key FIELDS numfield field [field ...]`: the value of each named
+/// field (nil for one that is missing), removing those that existed.
+fn hgetdel(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, fields_keyword, count, fields @ ..] = args else {
+        return Err(wrong_arity("hgetdel"));
+    };
+    // Redis's arity for this command already requires one field.
+    if fields.is_empty() {
+        return Err(wrong_arity("hgetdel"));
+    }
+    let mut shard = store.lock(key);
+    // Redis looks the key up before it reads the rest of the arguments, so a
+    // wrong type is reported even when FIELDS is misspelt.
+    let _ = read_hash(&mut shard, key, now)?;
+    if !c_str(fields_keyword).eq_ignore_ascii_case(b"FIELDS") {
+        return Err(Resp::error(FIELDS_MISSING));
+    }
+    let count = parse_i64(count)
+        .and_then(|count| usize::try_from(count).ok())
+        .filter(|&count| count > 0)
+        .ok_or_else(|| Resp::error(FIELDS_COUNT))?;
+    if count != fields.len() {
+        return Err(Resp::error(FIELDS_COUNT_MISMATCH));
+    }
+    let mut values = Vec::with_capacity(fields.len());
+    let mut removed = 0;
+    if let Some(Value::Hash(hash)) = shard.get_mut(key, now) {
+        for field in fields {
+            match hash.remove(field) {
+                Some(value) => {
+                    removed += 1;
+                    values.push(Resp::Bulk(value));
+                }
+                // A field named twice is gone the second time.
+                None => values.push(Resp::Null),
+            }
+        }
+    } else {
+        values.extend(fields.iter().map(|_| Resp::Null));
+    }
+    if removed > 0 {
+        shard.mark_changed();
+    }
+    shard.remove_if_empty(key);
+    Ok(Resp::Array(values))
 }
 
 fn hdel(store: &Store, args: &[Bytes], now: u64) -> Reply {
@@ -142,6 +234,18 @@ fn hlen(store: &Store, args: &[Bytes], now: u64) -> Reply {
     Ok(Resp::Integer(len as i64))
 }
 
+/// `HSTRLEN key field`: the length in bytes of the field's value.
+fn hstrlen(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, field] = args else {
+        return Err(wrong_arity("hstrlen"));
+    };
+    let mut shard = store.lock(key);
+    let len = read_hash(&mut shard, key, now)?
+        .and_then(|hash| hash.get(field))
+        .map_or(0, Bytes::len);
+    Ok(Resp::Integer(len as i64))
+}
+
 fn hexists(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let [key, field] = args else {
         return Err(wrong_arity("hexists"));
@@ -180,6 +284,41 @@ fn hincrby(store: &Store, args: &[Bytes], now: u64) -> Reply {
     Ok(Resp::Integer(next))
 }
 
+/// `HINCRBYFLOAT key field increment`
+fn hincrbyfloat(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, field, increment] = args else {
+        return Err(wrong_arity("hincrbyfloat"));
+    };
+    // The increment is validated before the key is looked at.
+    let increment = parse_float(increment).ok_or_else(|| Resp::error(NOT_FLOAT))?;
+    if increment.is_infinite() {
+        return Err(Resp::error(NAN_OR_INFINITY));
+    }
+    let mut shard = store.lock(key);
+    // Work out the new value before touching the store, so that a failure
+    // changes nothing and creates no key.
+    let current = match read_hash(&mut shard, key, now)?.and_then(|hash| hash.get(field)) {
+        None => 0.0,
+        Some(text) => parse_float(text).ok_or_else(|| Resp::error(HASH_NOT_FLOAT))?,
+    };
+    let value = current + increment;
+    // An infinite sum is refused, whether the increment or the stored value
+    // brought the infinity in.
+    if value.is_infinite() {
+        return Err(Resp::error(INCREMENT_NAN_OR_INFINITY));
+    }
+    let text = Bytes::from(format_float(value));
+    let hash = write_hash(&mut shard, key, now)?;
+    match hash.get_mut(field) {
+        Some(slot) => *slot = text.clone(),
+        None => {
+            hash.insert(owned(field), text.clone());
+        }
+    }
+    shard.mark_changed();
+    Ok(Resp::Bulk(text))
+}
+
 fn hkeys(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let [key] = args else {
         return Err(wrong_arity("hkeys"));
@@ -198,10 +337,293 @@ fn hvals(store: &Store, args: &[Bytes], now: u64) -> Reply {
     Ok(Resp::bulk_array(hash.into_iter().flat_map(Hash::values).cloned()))
 }
 
+/// `HSCAN key cursor [MATCH pattern] [COUNT count] [NOVALUES]`
+///
+/// The reply is `[next cursor, [field, value ...]]`, or fields alone with
+/// NOVALUES; the walk is over when the next cursor is `0`. The walk follows
+/// `SCAN` (`commands::keyspace::scan`): a field's place in a total order is
+/// the hash of its name, the cursor is the first place not yet visited, and
+/// each call examines about COUNT fields (default 10), so with MATCH a call
+/// can return fewer fields, or none, before the end.
+///
+/// Redis answers a hash small enough to be listpack-encoded in one call
+/// whatever COUNT says, and its cursors for a large one follow its hash
+/// table's buckets; a client walking a large hash therefore sees different
+/// intermediate cursors here. Both walks visit every field once.
+///
+/// Weaknesses, as with SCAN: each call reads the whole hash under its
+/// shard's lock, so a call costs O(fields) whatever COUNT is, and the walk is
+/// not a snapshot, so a field added, removed or renamed during it may or may
+/// not be returned.
+fn hscan(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, cursor, options @ ..] = args else {
+        return Err(wrong_arity("hscan"));
+    };
+    let cursor = parse_cursor(cursor).ok_or_else(|| Resp::error(INVALID_CURSOR))?;
+    let mut shard = store.lock(key);
+    // Redis answers a missing key before it reads the options, so
+    // `HSCAN missing 0 BOGUS` is `[0, []]` and not a syntax error.
+    let Some(hash) = read_hash(&mut shard, key, now)? else {
+        return Ok(scan_reply(0, Vec::new()));
+    };
+    let mut pattern: Option<&Bytes> = None;
+    let mut count: usize = 10;
+    let mut novalues = false;
+    let mut rest = options;
+    // NOVALUES is a bare flag while MATCH and COUNT take a value, so the
+    // options are not read as pairs. A repeated MATCH or COUNT replaces the
+    // earlier one, as in Redis.
+    while let [option, tail @ ..] = rest {
+        match c_str(option).to_ascii_uppercase().as_slice() {
+            b"MATCH" => {
+                let [value, more @ ..] = tail else {
+                    return Err(Resp::error(SYNTAX));
+                };
+                pattern = Some(value);
+                rest = more;
+            }
+            b"COUNT" => {
+                let [value, more @ ..] = tail else {
+                    return Err(Resp::error(SYNTAX));
+                };
+                let value = parse_i64(value).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+                if value < 1 {
+                    return Err(Resp::error(SYNTAX));
+                }
+                count = usize::try_from(value).unwrap_or(usize::MAX);
+                rest = more;
+            }
+            b"NOVALUES" => {
+                novalues = true;
+                rest = tail;
+            }
+            _ => return Err(Resp::error(SYNTAX)),
+        }
+    }
+
+    let mut candidates: Vec<(u64, &Bytes, &Bytes)> = hash
+        .iter()
+        .map(|(field, value)| (field_position(field), field, value))
+        .filter(|(position, ..)| *position >= cursor)
+        .collect();
+    candidates.sort_unstable_by_key(|&(position, ..)| position);
+    // If the rest of the hash is more than the budget allows, stop after the
+    // field at the budget's position, taking the whole group of fields that
+    // share that position so that a cursor never points into the middle of
+    // one.
+    let stop_after = (candidates.len() > count).then(|| candidates[count - 1].0);
+    let end = stop_after.map_or(candidates.len(), |last| {
+        candidates.partition_point(|(position, ..)| *position <= last)
+    });
+    let next = match stop_after {
+        Some(last) if last < u64::MAX => last + 1,
+        _ => 0,
+    };
+    let mut items = Vec::with_capacity(end);
+    for &(_, field, value) in &candidates[..end] {
+        if pattern.is_none_or(|pattern| glob_match(pattern, field)) {
+            items.push(field.clone());
+            if !novalues {
+                items.push(value.clone());
+            }
+        }
+    }
+    Ok(scan_reply(next, items))
+}
+
+/// `HRANDFIELD key [count [WITHVALUES]]`. Without a count the reply is one
+/// field or nil; with one it is always an array. A positive count returns
+/// distinct fields (at most all of them); a negative one returns exactly
+/// `|count|` fields, repeating them.
+fn hrandfield(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let (key, count, with_values) = match args {
+        [] => return Err(wrong_arity("hrandfield")),
+        [key] => (key, None, false),
+        [key, count] => (key, Some(count), false),
+        [key, count, with_values] => {
+            if !c_str(with_values).eq_ignore_ascii_case(b"WITHVALUES") {
+                return Err(Resp::error(SYNTAX));
+            }
+            (key, Some(count), true)
+        }
+        _ => return Err(Resp::error(SYNTAX)),
+    };
+    // The count is read before the key is looked at, as in Redis.
+    let count = match count {
+        None => None,
+        Some(count) => Some(parse_i64(count).ok_or_else(|| Resp::error(NOT_INTEGER))?),
+    };
+    // `-count` would overflow, so Redis refuses the smallest i64 instead.
+    if count == Some(i64::MIN) {
+        return Err(Resp::error(HRANDFIELD_COUNT));
+    }
+    let mut shard = store.lock(key);
+    let empty = || {
+        if count.is_some() {
+            Resp::Array(Vec::new())
+        } else {
+            Resp::Null
+        }
+    };
+    let Some(hash) = read_hash(&mut shard, key, now)? else {
+        return Ok(empty());
+    };
+    let entries: Vec<(&Bytes, &Bytes)> = hash.iter().collect();
+    if entries.is_empty() {
+        return Ok(empty());
+    }
+    let mut rng = rand::thread_rng();
+    let Some(count) = count else {
+        let (field, _) = entries[rng.gen_range(0..entries.len())];
+        return Ok(Resp::Bulk(field.clone()));
+    };
+    let picked: Vec<(&Bytes, &Bytes)> = if count >= 0 {
+        let wanted = usize::try_from(count).unwrap_or(usize::MAX);
+        if wanted >= entries.len() {
+            entries
+        } else {
+            // Distinct positions, uniformly: O(wanted) expected.
+            rand::seq::index::sample(&mut rng, entries.len(), wanted)
+                .into_iter()
+                .map(|at| entries[at])
+                .collect()
+        }
+    } else {
+        // With repeats: independent uniform draws. Building billions of
+        // elements under the shard lock would exhaust memory, so a count no
+        // reply could carry is refused.
+        if count.unsigned_abs() > MAX_REPEATED_FIELDS {
+            return Err(Resp::error(REPEAT_COUNT_TOO_LARGE));
+        }
+        (0..count.unsigned_abs())
+            .map(|_| entries[rng.gen_range(0..entries.len())])
+            .collect()
+    };
+    let mut items = Vec::with_capacity(picked.len() * if with_values { 2 } else { 1 });
+    for (field, value) in picked {
+        items.push(field.clone());
+        if with_values {
+            items.push(value.clone());
+        }
+    }
+    Ok(Resp::bulk_array(items))
+}
+
+/// A field's place in `HSCAN`'s total order (FNV-1a), which, unlike `SCAN`'s
+/// per-store seeded hash, does not change between processes, so a cursor
+/// means the same thing after a restart.
+fn field_position(field: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in field {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// An `HSCAN` reply: the next cursor and what this step found.
+fn scan_reply(next: u64, items: Vec<Bytes>) -> Resp {
+    Resp::Array(vec![
+        Resp::Bulk(Bytes::from(next.to_string())),
+        Resp::bulk_array(items),
+    ])
+}
+
+/// A SCAN or HSCAN cursor, read as Redis's `string2ull` reads it. The text is
+/// a C string (it ends at the first NUL). A canonical integer (see
+/// [`parse_i64`]) must not be negative; anything else goes to `strtoull`,
+/// which skips leading white space, takes an optional sign and then decimal
+/// digits up to the end, refuses a magnitude above `u64::MAX`, and wraps a
+/// negative value modulo 2^64. So `-1` is refused but `-01`, ` 7` and `+7`
+/// are accepted. This is `SCAN`'s parser, kept here because `HSCAN` must read
+/// a cursor the same way.
+fn parse_cursor(text: &[u8]) -> Option<u64> {
+    let text = c_str(text);
+    if let Some(value) = parse_i64(text) {
+        return u64::try_from(value).ok();
+    }
+    let start = text
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))?;
+    let text = &text[start..];
+    let (negative, digits) = match text {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, text),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let magnitude = digits.iter().try_fold(0u64, |value, &digit| {
+        value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+    })?;
+    Some(if negative {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    })
+}
+
+/// What Redis's `string2ld` accepts, as a double: a decimal number that fills
+/// the whole text (no surrounding space) or an infinity written `inf`,
+/// `+inf`, `-inf` or `infinity` in any case. `None` for `nan`, for a text no
+/// number fills, and for a number a double cannot hold: C's `strtod` reports
+/// those as out of range and Redis refuses them. Redis reads a `long double`,
+/// so magnitudes and hexadecimal floats beyond a double's reach are refused
+/// here that it accepts.
+fn parse_float(text: &[u8]) -> Option<f64> {
+    let text = std::str::from_utf8(text).ok()?;
+    let (sign, body) = match text.as_bytes() {
+        [b'-', rest @ ..] => (-1.0, rest),
+        [b'+', rest @ ..] => (1.0, rest),
+        _ => (1.0, text.as_bytes()),
+    };
+    if body.eq_ignore_ascii_case(b"inf") || body.eq_ignore_ascii_case(b"infinity") {
+        return Some(sign * f64::INFINITY);
+    }
+    let value: f64 = text.parse().ok()?;
+    if value.is_nan() {
+        return None;
+    }
+    if value.is_infinite() {
+        return None;
+    }
+    // A non-zero mantissa that rounded to zero underflowed.
+    let zero_from_non_zero = value == 0.0
+        && body
+            .iter()
+            .take_while(|&&byte| !matches!(byte, b'e' | b'E'))
+            .any(|&byte| matches!(byte, b'1'..=b'9'));
+    if zero_from_non_zero {
+        return None;
+    }
+    Some(value)
+}
+
+/// A number the way `HINCRBYFLOAT` writes it: fixed notation (never an
+/// exponent), no trailing zeros, and `-0` written `0`. The text is the
+/// shortest one that reads back as the same double, which is what a client
+/// can round-trip. Redis prints 17 decimals of a long double instead, so the
+/// two differ where a long double carries digits a double does not (`1/3`
+/// prints seventeen threes there and sixteen here) and where Redis's
+/// 17-decimal window rounds a tiny value to `0` and Cachyon keeps it.
+fn format_float(value: f64) -> String {
+    let text = format!("{value}");
+    if text == "-0" {
+        return "0".to_string();
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{
+        FIELDS_COUNT, FIELDS_COUNT_MISMATCH, FIELDS_MISSING, HASH_NOT_FLOAT, HRANDFIELD_COUNT,
+        INCREMENT_NAN_OR_INFINITY, INVALID_CURSOR, NAN_OR_INFINITY, NOT_FLOAT,
+        REPEAT_COUNT_TOO_LARGE,
+    };
     use crate::commands::testutil::{NOW, bulk, bulks, engine, is_error, run, run_at};
-    use crate::engine::Engine;
+    use crate::engine::{Engine, NOT_INTEGER, SYNTAX};
     use crate::resp::Resp;
 
     const WRONG_TYPE_PREFIX: &str = "WRONGTYPE Operation against a key holding the wrong kind";
@@ -239,6 +661,44 @@ mod tests {
 
     fn pair(field: &str, value: &str) -> (String, String) {
         (field.to_string(), value.to_string())
+    }
+
+    /// Run a command whose arguments may be empty or contain spaces.
+    fn exec(engine: &Engine, args: &[&str]) -> Resp {
+        let args: Vec<bytes::Bytes> = args
+            .iter()
+            .map(|arg| bytes::Bytes::copy_from_slice(arg.as_bytes()))
+            .collect();
+        engine.execute_at(&args, NOW)
+    }
+
+    /// An HSCAN reply as its next cursor and the fields/values it returned.
+    fn scan_reply(reply: Resp) -> (String, Vec<String>) {
+        let Resp::Array(mut parts) = reply else {
+            panic!("not an array: {reply:?}");
+        };
+        let Resp::Array(batch) = parts.pop().expect("no array") else {
+            panic!("not an array: {parts:?}");
+        };
+        let Resp::Bulk(cursor) = parts.pop().expect("no cursor") else {
+            panic!("not a bulk string: {parts:?}");
+        };
+        (String::from_utf8(cursor.to_vec()).unwrap(), items(Resp::Array(batch)))
+    }
+
+    /// Walk an HSCAN to the end, collecting every field and value it returned.
+    fn scan_all(e: &Engine, key: &str, options: &str) -> Vec<String> {
+        let mut cursor = "0".to_string();
+        let mut found = Vec::new();
+        for _ in 0..1_000 {
+            let (next, batch) = scan_reply(run(e, &format!("HSCAN {key} {cursor} {options}")));
+            found.extend(batch);
+            if next == "0" {
+                return found;
+            }
+            cursor = next;
+        }
+        panic!("the walk did not end");
     }
 
     fn arity_error(e: &Engine, line: &str) {
@@ -480,6 +940,9 @@ mod tests {
         run(&e, "HSET h b 2");
         run(&e, "HMSET h c 3");
         run(&e, "HINCRBY h n 1");
+        run(&e, "HINCRBYFLOAT h f 1.5");
+        run(&e, "HSETNX h g 1");
+        run(&e, "HGETDEL h b");
         run(&e, "HDEL h a");
         assert_eq!(run(&e, "TTL h"), Resp::Integer(100));
     }
@@ -518,5 +981,428 @@ mod tests {
             thread.join().unwrap();
         }
         assert_eq!(run(&e, "HGET h n"), bulk("8000"));
+    }
+
+    #[test]
+    fn hsetnx_sets_only_missing_fields() {
+        let e = engine();
+        assert_eq!(run(&e, "HSETNX h f v"), Resp::Integer(1));
+        assert_eq!(run(&e, "HGET h f"), bulk("v"));
+        assert_eq!(run(&e, "HSETNX h f other"), Resp::Integer(0));
+        assert_eq!(run(&e, "HGET h f"), bulk("v"));
+        assert_eq!(run(&e, "HSETNX h g w"), Resp::Integer(1));
+        assert_eq!(pairs(&e, "h"), vec![pair("f", "v"), pair("g", "w")]);
+        // A write keeps the key's expiry; a new key has none.
+        run(&e, "EXPIRE h 100");
+        assert_eq!(run(&e, "HSETNX h new x"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL h"), Resp::Integer(100));
+        // A refused call leaves a string key alone.
+        run(&e, "SET s v");
+        assert!(is_error(&run(&e, "HSETNX s f v"), WRONG_TYPE_PREFIX));
+        assert_eq!(run(&e, "GET s"), bulk("v"));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(2));
+        for line in ["HSETNX", "HSETNX h", "HSETNX h f", "HSETNX h f v extra"] {
+            arity_error(&e, line);
+        }
+        assert_eq!(run(&e, "hsetnx fresh f v"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL fresh"), Resp::Integer(-1));
+    }
+
+    #[test]
+    fn hstrlen_counts_value_bytes() {
+        let e = engine();
+        assert_eq!(exec(&e, &["HSET", "h", "f", "abc", "empty", ""]), Resp::Integer(2));
+        assert_eq!(run(&e, "HSTRLEN h f"), Resp::Integer(3));
+        assert_eq!(run(&e, "HSTRLEN h empty"), Resp::Integer(0));
+        assert_eq!(run(&e, "HSTRLEN h nope"), Resp::Integer(0));
+        assert_eq!(run(&e, "HSTRLEN nokey f"), Resp::Integer(0));
+        // Bytes, not characters: two bytes for `é` and three for `世`.
+        assert_eq!(exec(&e, &["HSET", "h", "bin", "é世"]), Resp::Integer(1));
+        assert_eq!(run(&e, "HSTRLEN h bin"), Resp::Integer(5));
+        run(&e, "SET s v");
+        assert!(is_error(&run(&e, "HSTRLEN s f"), WRONG_TYPE_PREFIX));
+        arity_error(&e, "HSTRLEN h");
+        arity_error(&e, "HSTRLEN h f x");
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(2));
+    }
+
+    #[test]
+    fn hincrbyfloat_writes_canonical_text() {
+        let e = engine();
+        // Creates the key and the field.
+        assert_eq!(run(&e, "HINCRBYFLOAT h f 1.5"), bulk("1.5"));
+        assert_eq!(run(&e, "HINCRBYFLOAT h f 1.5"), bulk("3"));
+        assert_eq!(run(&e, "HGET h f"), bulk("3"));
+        assert_eq!(run(&e, "HLEN h"), Resp::Integer(1));
+        assert_eq!(run(&e, "HINCRBYFLOAT h f 0"), bulk("3"));
+        // No exponent, no trailing zeros, no -0.
+        assert_eq!(run(&e, "HINCRBYFLOAT h small 0.00000000025"), bulk("0.00000000025"));
+        assert_eq!(run(&e, "HINCRBYFLOAT h fine 1e-17"), bulk("0.00000000000000001"));
+        assert_eq!(run(&e, "HINCRBYFLOAT h big 1e20"), bulk("100000000000000000000"));
+        assert_eq!(run(&e, "HINCRBYFLOAT h neg -0.5"), bulk("-0.5"));
+        assert_eq!(run(&e, "HINCRBYFLOAT h neg 0.5"), bulk("0"));
+        assert_eq!(run(&e, "HINCRBYFLOAT h padded 007"), bulk("7"));
+        // A double, not Redis's long double: the text is the shortest that
+        // reads back as the same double, so a sum can carry double rounding,
+        // a long fraction loses a digit Redis's 17-decimal rendering keeps,
+        // and a value below 1e-17 is kept where Redis prints 0.
+        assert_eq!(run(&e, "HINCRBYFLOAT h third 0.1"), bulk("0.1"));
+        assert_eq!(run(&e, "HINCRBYFLOAT h third 0.2"), bulk("0.30000000000000004"));
+        assert_eq!(
+            run(&e, "HINCRBYFLOAT h frac 0.333333333333333333333"),
+            bulk("0.3333333333333333")
+        );
+        assert_eq!(
+            run(&e, "HINCRBYFLOAT h tiny 1e-30"),
+            bulk("0.000000000000000000000000000001")
+        );
+        // A stored value is read as a float too, and keeps its text.
+        run(&e, "HSET h text 2");
+        assert_eq!(run(&e, "HINCRBYFLOAT h text 0.5"), bulk("2.5"));
+        assert_eq!(run(&e, "HGET h text"), bulk("2.5"));
+    }
+
+    #[test]
+    fn hincrbyfloat_errors_change_nothing() {
+        let e = engine();
+        run(&e, "HSET h float 1.5 text abc inf inf nan nan");
+        for increment in ["abc", "", "1.5e", "nan", "-nan", "1e400", "1e-400", "0x10"] {
+            assert_eq!(
+                exec(&e, &["HINCRBYFLOAT", "h", "float", increment]),
+                Resp::error(NOT_FLOAT),
+                "{increment:?}"
+            );
+        }
+        for increment in ["inf", "-inf", "+inf", "Infinity", "-INFINITY"] {
+            assert_eq!(
+                exec(&e, &["HINCRBYFLOAT", "h", "float", increment]),
+                Resp::error(NAN_OR_INFINITY),
+                "{increment}"
+            );
+        }
+        for field in ["text", "nan"] {
+            assert_eq!(
+                run(&e, &format!("HINCRBYFLOAT h {field} 1")),
+                Resp::error(HASH_NOT_FLOAT),
+                "{field}"
+            );
+        }
+        assert_eq!(
+            run(&e, "HINCRBYFLOAT h inf 1"),
+            Resp::error(INCREMENT_NAN_OR_INFINITY)
+        );
+        assert_eq!(
+            run(&e, "HINCRBYFLOAT h inf -1"),
+            Resp::error(INCREMENT_NAN_OR_INFINITY)
+        );
+        // A failed call creates neither the key nor the field.
+        assert_eq!(run(&e, "HINCRBYFLOAT nokey f abc"), Resp::error(NOT_FLOAT));
+        assert_eq!(run(&e, "EXISTS nokey"), Resp::Integer(0));
+        assert_eq!(pairs(&e, "h").len(), 4);
+        // The increment is read before the type of the key.
+        run(&e, "SET s v");
+        assert!(is_error(&run(&e, "HINCRBYFLOAT s f 1"), WRONG_TYPE_PREFIX));
+        assert_eq!(run(&e, "HINCRBYFLOAT s f abc"), Resp::error(NOT_FLOAT));
+        arity_error(&e, "HINCRBYFLOAT s f");
+        arity_error(&e, "HINCRBYFLOAT s f 1 2");
+    }
+
+    #[test]
+    fn hgetdel_returns_values_and_removes_fields() {
+        let e = engine();
+        run(&e, "HSET h a 1 b 2 c 3");
+        assert_eq!(
+            run(&e, "HGETDEL h FIELDS 2 a zz"),
+            Resp::Array(vec![bulk("1"), Resp::Null])
+        );
+        assert_eq!(pairs(&e, "h"), vec![pair("b", "2"), pair("c", "3")]);
+        // A field named twice is returned once and is missing the second time.
+        assert_eq!(
+            run(&e, "HGETDEL h FIELDS 3 c c zz"),
+            Resp::Array(vec![bulk("3"), Resp::Null, Resp::Null])
+        );
+        // Removing the last field removes the key.
+        assert_eq!(run(&e, "HGETDEL h fields 1 b"), Resp::Array(vec![bulk("2")]));
+        assert_eq!(run(&e, "EXISTS h"), Resp::Integer(0));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(0));
+        // A missing key answers a nil per field, and the keyword's case does
+        // not matter.
+        assert_eq!(
+            run(&e, "HGETDEL nokey fields 2 a b"),
+            Resp::Array(vec![Resp::Null, Resp::Null])
+        );
+        run(&e, "HSET k f v");
+        assert_eq!(run(&e, "HGETDEL k FiElDs 1 f"), Resp::Array(vec![bulk("v")]));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+    }
+
+    #[test]
+    fn hgetdel_argument_errors() {
+        let e = engine();
+        run(&e, "HSET h a 1");
+        for line in [
+            "HGETDEL",
+            "HGETDEL h",
+            "HGETDEL h fields",
+            "HGETDEL h fields 1",
+        ] {
+            arity_error(&e, line);
+        }
+        for count in ["0", "-1", "abc", "+1", "01"] {
+            assert_eq!(
+                run(&e, &format!("HGETDEL h fields {count} a")),
+                Resp::error(FIELDS_COUNT),
+                "{count}"
+            );
+        }
+        for line in ["HGETDEL h fields 2 a", "HGETDEL h fields 1 a b"] {
+            assert_eq!(run(&e, line), Resp::error(FIELDS_COUNT_MISMATCH), "{line}");
+        }
+        for line in ["HGETDEL h bogus 1 a", "HGETDEL h FIELDSY 1 a"] {
+            assert_eq!(run(&e, line), Resp::error(FIELDS_MISSING), "{line}");
+        }
+        // The key's type is checked before the rest of the arguments.
+        run(&e, "SET s v");
+        for line in ["HGETDEL s bogus 1 a", "HGETDEL s fields 2 a", "HGETDEL s fields abc a"] {
+            assert!(is_error(&run(&e, line), WRONG_TYPE_PREFIX), "{line}");
+        }
+        // Nothing was removed by the failed calls.
+        assert_eq!(pairs(&e, "h"), vec![pair("a", "1")]);
+    }
+
+    #[test]
+    fn hscan_walks_every_field_once() {
+        let e = engine();
+        assert_eq!(
+            scan_reply(run(&e, "HSCAN nokey 0")),
+            ("0".to_string(), Vec::new())
+        );
+        for i in 0..50 {
+            run(&e, &format!("HSET h f{i} v{i}"));
+        }
+        let all = scan_all(&e, "h", "");
+        let mut fields: Vec<String> = all.iter().step_by(2).cloned().collect();
+        let values: Vec<String> = all.iter().skip(1).step_by(2).cloned().collect();
+        assert_eq!(fields.len(), 50);
+        assert_eq!(values.len(), 50);
+        fields.sort();
+        fields.dedup();
+        assert_eq!(fields.len(), 50, "a field came back twice");
+        // Each value stays with its field.
+        for pair in all.chunks(2) {
+            assert_eq!(pair[1], format!("v{}", &pair[0][1..]));
+        }
+        // COUNT bounds one step; tiny steps still see every field exactly
+        // once, and the shape of a step is the same.
+        let (next, first) = scan_reply(run(&e, "HSCAN h 0 COUNT 1"));
+        assert_ne!(next, "0");
+        assert_eq!(first.len(), 2);
+        assert_eq!(scan_all(&e, "h", "COUNT 1").len(), 100);
+        assert_eq!(scan_all(&e, "h", "COUNT 250").len(), 100);
+        assert_eq!(scan_all(&e, "h", "count 3").len(), 100);
+        // NOVALUES returns the fields alone.
+        let fields_only = scan_all(&e, "h", "NOVALUES");
+        assert_eq!(fields_only.len(), 50);
+    }
+
+    #[test]
+    fn hscan_match_filters_the_fields() {
+        let e = engine();
+        for i in 0..20 {
+            run(&e, &format!("HSET h f{i} v{i}"));
+        }
+        run(&e, "HSET h other x");
+        let mut matched = sorted(scan_all(&e, "h", "MATCH f1* NOVALUES"));
+        let mut expected: Vec<String> = (10..20).map(|i| format!("f{i}")).collect();
+        expected.push("f1".to_string());
+        expected.sort();
+        assert_eq!(matched, expected);
+        // MATCH filters what is returned, not what is examined, so a walk
+        // with no matches still ends.
+        assert_eq!(scan_all(&e, "h", "MATCH nothing*"), Vec::<String>::new());
+        // The value of a matched field comes with it; the pattern itself is
+        // case-sensitive while the option name is not.
+        assert_eq!(scan_all(&e, "h", "match other*"), ["other", "x"]);
+        assert_eq!(scan_all(&e, "h", "MATCH OTH*"), Vec::<String>::new());
+        // The pair is not split across calls, even one field at a time.
+        matched = sorted(scan_all(&e, "h", "MATCH f1* NOVALUES COUNT 1"));
+        assert_eq!(matched.len(), 11);
+    }
+
+    #[test]
+    fn hscan_errors() {
+        let e = engine();
+        run(&e, "HSET h a 1");
+        for cursor in ["abc", "-1", "", "1e3", "18446744073709551616"] {
+            assert_eq!(
+                exec(&e, &["HSCAN", "h", cursor]),
+                Resp::error(INVALID_CURSOR),
+                "{cursor:?}"
+            );
+        }
+        for line in ["HSCAN", "HSCAN h"] {
+            arity_error(&e, line);
+        }
+        assert_eq!(run(&e, "HSCAN h 0 COUNT 0"), Resp::error(SYNTAX));
+        assert_eq!(run(&e, "HSCAN h 0 COUNT -1"), Resp::error(SYNTAX));
+        assert_eq!(run(&e, "HSCAN h 0 COUNT abc"), Resp::error(NOT_INTEGER));
+        assert_eq!(run(&e, "HSCAN h 0 BOGUS 1"), Resp::error(SYNTAX));
+        assert_eq!(run(&e, "HSCAN h 0 MATCH"), Resp::error(SYNTAX));
+        assert_eq!(run(&e, "HSCAN h 0 NOVALUES 1"), Resp::error(SYNTAX));
+        // SCAN's cursor grammar and the flag that may repeat or repeat, and
+        // the whole hash fits in one step.
+        assert_eq!(
+            scan_reply(run(&e, "HSCAN h +0")),
+            ("0".to_string(), vec!["a".to_string(), "1".to_string()])
+        );
+        assert_eq!(scan_reply(run(&e, "HSCAN h 00")).0, "0");
+        assert_eq!(
+            scan_reply(run(&e, "HSCAN h 0 NOVALUES NOVALUES")),
+            ("0".to_string(), vec!["a".to_string()])
+        );
+        // A cursor past every field ends the walk at once.
+        assert_eq!(
+            scan_reply(run(&e, "HSCAN h 18446744073709551615")),
+            ("0".to_string(), Vec::new())
+        );
+        // A missing key is answered before the options are read.
+        assert_eq!(
+            scan_reply(run(&e, "HSCAN nokey 0 BOGUS 1")),
+            ("0".to_string(), Vec::new())
+        );
+        assert_eq!(
+            scan_reply(run(&e, "HSCAN nokey 0 COUNT 0")),
+            ("0".to_string(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn hrandfield_returns_one_field_or_a_counted_selection() {
+        let e = engine();
+        run(&e, "HSET h a 1 b 2 c 3");
+        let fields = ["a", "b", "c"];
+        let value_of = |field: &str| (fields.iter().position(|f| *f == field).unwrap() + 1).to_string();
+        // Without a count: one field of the hash.
+        for _ in 0..20 {
+            let Resp::Bulk(field) = run(&e, "HRANDFIELD h") else {
+                panic!("not a bulk string");
+            };
+            let field = String::from_utf8(field.to_vec()).unwrap();
+            assert!(fields.contains(&field.as_str()), "{field}");
+        }
+        // A positive count is distinct and capped at the hash's size.
+        assert_eq!(run(&e, "HRANDFIELD h 0"), Resp::Array(Vec::new()));
+        assert_eq!(sorted(items(run(&e, "HRANDFIELD h 3"))), ["a", "b", "c"]);
+        assert_eq!(sorted(items(run(&e, "HRANDFIELD h 9"))), ["a", "b", "c"]);
+        let two = items(run(&e, "HRANDFIELD h 2"));
+        let distinct: std::collections::HashSet<&String> = two.iter().collect();
+        assert_eq!(distinct.len(), 2, "a positive count repeated a field");
+        // A negative count repeats, and is exact.
+        let repeated = items(run(&e, "HRANDFIELD h -7"));
+        assert_eq!(repeated.len(), 7);
+        assert!(repeated.iter().all(|field| fields.contains(&field.as_str())));
+        // WITHVALUES interleaves each field with its value.
+        let interleaved = items(run(&e, "HRANDFIELD h 2 WITHVALUES"));
+        assert_eq!(interleaved.len(), 4);
+        for pair in interleaved.chunks(2) {
+            assert_eq!(pair[1], value_of(&pair[0]));
+        }
+        let repeated_pairs = items(run(&e, "HRANDFIELD h -5 withvalues"));
+        assert_eq!(repeated_pairs.len(), 10);
+        for pair in repeated_pairs.chunks(2) {
+            assert_eq!(pair[1], value_of(&pair[0]));
+        }
+        // A missing key answers nil, or an empty array when a count is given.
+        assert_eq!(run(&e, "HRANDFIELD nokey"), Resp::Null);
+        for count in ["0", "3", "-3"] {
+            assert_eq!(
+                run(&e, &format!("HRANDFIELD nokey {count}")),
+                Resp::Array(Vec::new()),
+                "{count}"
+            );
+        }
+        assert_eq!(run(&e, "EXISTS nokey"), Resp::Integer(0));
+    }
+
+    #[test]
+    fn hrandfield_errors() {
+        let e = engine();
+        run(&e, "HSET h a 1");
+        arity_error(&e, "HRANDFIELD");
+        for line in [
+            "HRANDFIELD h 1 2",
+            "HRANDFIELD h 1 WITHVALUES extra",
+            "HRANDFIELD h 1 BOGUS",
+        ] {
+            assert_eq!(run(&e, line), Resp::error(SYNTAX), "{line}");
+        }
+        for count in ["abc", "-0", "+1", "9223372036854775808"] {
+            assert_eq!(
+                run(&e, &format!("HRANDFIELD h {count}")),
+                Resp::error(NOT_INTEGER),
+                "{count}"
+            );
+        }
+        assert_eq!(
+            run(&e, "HRANDFIELD h -9223372036854775808"),
+            Resp::error(HRANDFIELD_COUNT)
+        );
+        // A repeated count no reply could carry is refused.
+        assert_eq!(
+            run(&e, "HRANDFIELD h -1048577"),
+            Resp::error(REPEAT_COUNT_TOO_LARGE)
+        );
+        // The count is read before the key is looked at.
+        run(&e, "SET s v");
+        assert_eq!(run(&e, "HRANDFIELD s 1 BOGUS"), Resp::error(SYNTAX));
+        assert_eq!(run(&e, "HRANDFIELD s abc"), Resp::error(NOT_INTEGER));
+        assert!(is_error(&run(&e, "HRANDFIELD s 1"), WRONG_TYPE_PREFIX));
+        assert!(is_error(&run(&e, "HRANDFIELD s"), WRONG_TYPE_PREFIX));
+        // Nothing was created by the failures.
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(2));
+        assert_eq!(pairs(&e, "h"), vec![pair("a", "1")]);
+    }
+
+    #[test]
+    fn new_commands_reject_wrong_type() {
+        let e = engine();
+        run(&e, "SET s v");
+        for line in [
+            "HSETNX s f v",
+            "HSTRLEN s f",
+            "HINCRBYFLOAT s f 1",
+            "HSCAN s 0",
+            "HRANDFIELD s",
+            "HRANDFIELD s 2",
+            "HGETDEL s fields 1 f",
+        ] {
+            let reply = run(&e, line);
+            assert!(is_error(&reply, WRONG_TYPE_PREFIX), "{line}: {reply:?}");
+        }
+        assert_eq!(run(&e, "GET s"), bulk("v"));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(1));
+    }
+
+    #[test]
+    fn new_commands_see_an_expired_hash_as_missing() {
+        let e = engine();
+        run(&e, "HSET h a 1");
+        run(&e, "EXPIRE h 10");
+        let later = NOW + 10_000;
+        assert_eq!(run_at(&e, later, "HSTRLEN h a"), Resp::Integer(0));
+        assert_eq!(
+            scan_reply(run_at(&e, later, "HSCAN h 0")),
+            ("0".to_string(), Vec::new())
+        );
+        assert_eq!(run_at(&e, later, "HRANDFIELD h"), Resp::Null);
+        assert_eq!(
+            run_at(&e, later, "HGETDEL h fields 1 a"),
+            Resp::Array(vec![Resp::Null])
+        );
+        // A write starts a fresh hash with no expiry.
+        assert_eq!(run_at(&e, later, "HINCRBYFLOAT h f 1.5"), bulk("1.5"));
+        assert_eq!(run_at(&e, later, "TTL h"), Resp::Integer(-1));
+        assert_eq!(run_at(&e, later, "HSETNX h f other"), Resp::Integer(0));
+        assert_eq!(run_at(&e, later, "HGET h f"), bulk("1.5"));
     }
 }
