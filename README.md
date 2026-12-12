@@ -90,19 +90,20 @@ numbers say more about the machine than about the server.
 
 ## Benchmarks
 
-On separate 4 vCPU / 4 GB cloud VMs (Railway, AMD EPYC 9655P), with
-64-command batches over 200 connections:
+Every server on the same 8 vCPU cloud VM (Railway, AMD EPYC 9655P), one at a
+time, driven from a second VM by redis-benchmark and memtier_benchmark; median
+of 3 rounds. Thousands of operations per second:
 
-| Server | SET/sec | GET/sec | SET p99 |
-|---|---:|---:|---:|
-| **Cachyon** | **1.05M** | **1.14M** | **25 ms** |
-| Dragonfly | 849k | 927k | 50 ms |
-| Valkey 9.2, 4 I/O threads | 630k | 647k | 37 ms |
-| Redis 8.12, 1 thread | 509k | 559k | 41 ms |
-| Redis 8.12, 4 I/O threads | 477k | 584k | 58 ms |
+| Workload | Cachyon | Redis 8.12, 1 thread | Redis 8.12, 7 I/O threads | Valkey 9.2, 7 I/O threads | Dragonfly, 8 threads (epoll) |
+|---|---:|---:|---:|---:|---:|
+| SET, batches of 64 | **1,086** | 513 | 452 | 429 | 1,030 |
+| GET, batches of 64 | **1,132** | 611 | 631 | 580 | 950 |
+| 1:10 SET:GET, batches of 16 | **1,026** | 574 | 773 | 484 | 620 |
+| SET, unbatched | 69 | 61 | **73** | **73** | 61 |
 
-Unbatched, all five are within about 15% of each other, limited by the
-network round trip. Machines, method, caveats and the laptop runs (including
+Batched, Cachyon leads and is limited by the network (about 1.2 Gbit/s), not
+its CPU. Unbatched, it is about 10% behind Redis and Valkey with I/O threads.
+Machines, method, every workload, caveats and the laptop runs (including
 persistence and a `kill -9` crash test) are in
 [docs/benchmarks](docs/benchmarks/README.md).
 
