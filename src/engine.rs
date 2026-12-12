@@ -8,6 +8,7 @@ use crate::store::{now_ms, Store};
 use crate::value::ValueRef;
 use bytes::Bytes;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A command either produces a reply or fails with an error reply; using
 /// `Result` lets handlers bail out with `?`.
@@ -131,6 +132,7 @@ impl Engine {
             b"PTTL" => self.ttl("pttl", rest, 1, now),
             b"PERSIST" => self.persist(rest, now),
             b"DBSIZE" => self.dbsize(rest),
+            b"TIME" => self.time_(rest),
             other => commands::dispatch(&self.store, other, rest, now)
                 .unwrap_or_else(|| Err(unknown_command(name, rest))),
         };
@@ -152,6 +154,21 @@ impl Engine {
         }
     }
 
+    /// `TIME`: the server clock as `[unix seconds, microseconds]`. It reads
+    /// the clock itself rather than the command's `now`, because a client
+    /// asking for the time wants the time the request was served.
+    fn time_(&self, args: &[Bytes]) -> Reply {
+        match args {
+            [] => {
+                let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                Ok(Resp::Array(vec![
+                    Resp::Bulk(Bytes::from(since.as_secs().to_string())),
+                    Resp::Bulk(Bytes::from(since.subsec_micros().to_string())),
+                ]))
+            }
+            _ => Err(wrong_arity("time")),
+        }
+    }
     /// `SET key value [NX|XX|IFEQ value|IFNE value|IFDEQ digest|IFDNE digest]
     /// [GET] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]`
     ///
@@ -1122,5 +1139,21 @@ mod tests {
         assert_eq!(run(&e, "GET s"), Resp::Bulk(Bytes::copy_from_slice(long.as_bytes())));
         assert_eq!(run(&e, "HGET h k"), Resp::Bulk(Bytes::copy_from_slice(long.as_bytes())));
         assert_eq!(run(&e, "LINDEX l 1"), Resp::Bulk(Bytes::copy_from_slice(long.as_bytes())));
+    }
+
+    #[test]
+    fn time_reports_two_number_strings() {
+        let e = engine();
+        let Resp::Array(parts) = run(&e, "TIME") else { panic!("TIME did not return an array") };
+        assert_eq!(parts.len(), 2);
+        for part in parts {
+            let Resp::Bulk(text) = part else { panic!("TIME element is not a bulk string") };
+            let text = String::from_utf8_lossy(&text);
+            assert!(text.parse::<u64>().is_ok(), "{text:?} is not a number");
+        }
+        assert_eq!(
+            run(&e, "TIME x"),
+            Resp::error("ERR wrong number of arguments for 'time' command")
+        );
     }
 }
