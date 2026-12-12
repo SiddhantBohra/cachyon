@@ -1,9 +1,9 @@
-# Server commands: PING ECHO DBSIZE, then INFO SELECT CLIENT.
+# Server commands: PING ECHO DBSIZE, then INFO SELECT CLIENT HELLO AUTH RESET CONFIG.
 # Syntax and annotations are described at the top of tests/compat.rs.
 #
-# Left out on purpose: SAVE, BGSAVE, SHUTDOWN, QUIT, CONFIG, DEBUG, MONITOR,
-# HELLO, SUBSCRIBE and CLIENT REPLY/KILL/PAUSE. They stop or reconfigure the
-# reference server, or change how replies are framed.
+# Left out on purpose: SAVE, BGSAVE, SHUTDOWN, QUIT, DEBUG, MONITOR, SUBSCRIBE
+# and CLIENT REPLY/KILL/PAUSE. They stop or reconfigure the reference server,
+# or change how replies are framed.
 
 # ---------------------------------------------------------------------------
 # Part 1: uses only PING ECHO DBSIZE SET DEL INCR EXPIRE.
@@ -144,3 +144,105 @@ CLIENT GETREDIR
 CLIENT BOGUS
 CLIENT bogus a b
 CLIENT
+# ---------------------------------------------------------------------------
+# Part 3: HELLO, AUTH, RESET and CONFIG
+# ---------------------------------------------------------------------------
+
+# --- HELLO
+# The full reply names the modules loaded and the id of this connection, so
+# those two differ: Cachyon loads no modules and numbers its own connections.
+# Only the reply type is compared.
+@type HELLO
+@type HELLO 2
+# HELLO 3 is left out: the reference would switch this connection to RESP3 and
+# frame every reply after it differently. Cachyon refuses it with NOPROTO,
+# which is what tells a client to speak RESP2 (resp.rs speaks nothing else).
+@type HELLO 2 AUTH default secret
+HELLO 1
+HELLO 0
+HELLO -1
+HELLO 4
+HELLO abc
+HELLO 1.5
+HELLO 2.0
+HELLO +2
+HELLO 02
+HELLO 2 extra
+HELLO 2 BOGUS
+HELLO 2 SETNAME
+HELLO 2 AUTH
+HELLO 2 AUTH default
+HELLO 2 SETNAME a b
+HELLO 2 SETNAME "new\nline"
+HELLO 2 AUTH other x
+HELLO 2 SETNAME "a b" AUTH nope secret
+# A HELLO that sets the name is left out: the name belongs to this connection
+# and only this connection's CLIENT GETNAME would show it (see the cargo tests).
+
+# --- AUTH
+# No password is configured and the default user is nopass, so these are the
+# replies the reference gives out of the box.
+AUTH
+AUTH secret
+AUTH ""
+AUTH default secret
+AUTH DEFAULT anything
+AUTH default ""
+AUTH root secret
+AUTH default secret extra
+auth default secret
+
+# --- RESET
+# RESET replies the same everywhere; what it clears is this connection's name,
+# which only CLIENT GETNAME shows (see the cargo tests).
+RESET
+reset
+RESET extra
+
+# --- CONFIG GET
+# Only settings whose value is a constant of Cachyon are reported. A name is
+# matched without regard to case and echoed as the client spelled it; a name
+# that matches nothing is an empty array, not an error.
+CONFIG GET maxmemory
+CONFIG GET maxmemory-policy
+CONFIG GET requirepass
+CONFIG GET timeout
+CONFIG GET notify-keyspace-events
+CONFIG GET MAXMEMORY
+CONFIG GET MaxMemory
+CONFIG GET nosuch
+CONFIG GET nosuch1 nosuch2
+CONFIG GET maxmemory nosuch
+CONFIG GET maxmemory maxmemory
+CONFIG GET ""
+# The two values that differ by design: Cachyon has one database and takes no
+# scheduled save, so its numbers cannot be the reference's.
+@type CONFIG GET databases
+@type CONFIG GET save
+# A wildcard is left out: it returns every parameter of the server it asks, so
+# the two lists differ by construction.
+CONFIG GET
+CONFIG
+CONFIG BOGUS
+CONFIG bogus x
+
+# --- CONFIG SET
+# Every setting is immutable here, so nothing is ever reconfigured. Lines whose
+# reference reply is a +OK are left out, since they would change the shared
+# reference server for the rest of the run.
+CONFIG SET databases 1
+CONFIG SET databases 16
+CONFIG SET nosuch 1
+CONFIG SET nosuch 1 x
+CONFIG SET
+CONFIG SET maxmemory
+
+# --- CLIENT
+# The name lives in this connection, so the lines that show it back are in the
+# cargo tests. These are the replies that do not depend on it.
+CLIENT SETNAME "\x7f"
+CLIENT SETNAME "a\tb"
+CLIENT SETINFO lib-name ""
+CLIENT SETINFO LIB-VER ""
+CLIENT SETINFO LIB-NAME "a b"
+CLIENT SETINFO lib-ver 1.0

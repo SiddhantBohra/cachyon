@@ -1,7 +1,8 @@
 //! Remaining string, key-space and server commands.
 //!
 //! Strings: APPEND, GETSET, SETNX, SETEX, MGET, MSET, DIGEST.
-//! Key space: TYPE, RENAME, KEYS, SCAN, FLUSHDB, FLUSHALL.
+//! Key space: TYPE, RENAME, KEYS, SCAN, FLUSHDB, FLUSHALL, UNLINK, TOUCH.
+//! Expiry: EXPIREAT, PEXPIREAT, EXPIRETIME, PEXPIRETIME.
 //! Server: SELECT, INFO, CLIENT.
 
 use crate::engine::{
@@ -16,8 +17,9 @@ use bytes::{Bytes, BytesMut};
 /// Redis refuses to build a string longer than this (`proto-max-bulk-len`).
 const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
 
-/// The Redis version INFO claims, for clients that check compatibility.
-const REDIS_VERSION: &str = "7.4.0";
+/// The Redis version INFO claims, for clients that check compatibility. HELLO
+/// reports the same string (see `crate::server`).
+pub(crate) const REDIS_VERSION: &str = "7.4.0";
 
 /// Run `name` (already upper-cased) if it is one of this module's commands;
 /// return `None` if it is not.
@@ -35,6 +37,12 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"KEYS" => keys(store, args, now),
         b"SCAN" => scan(store, args, now),
         b"FLUSHDB" | b"FLUSHALL" => flush(store, args),
+        b"UNLINK" => unlink(store, args, now),
+        b"TOUCH" => touch(store, args, now),
+        b"EXPIREAT" => expireat("expireat", store, args, 1000, now),
+        b"PEXPIREAT" => expireat("pexpireat", store, args, 1, now),
+        b"EXPIRETIME" => expiretime("expiretime", store, args, 1000, now),
+        b"PEXPIRETIME" => expiretime("pexpiretime", store, args, 1, now),
         b"SELECT" => select(args),
         b"INFO" => info(store, args, now),
         b"CLIENT" => client(args),
@@ -347,6 +355,119 @@ fn flush(store: &Store, args: &[Bytes]) -> Reply {
     Ok(Resp::ok())
 }
 
+/// `UNLINK key [key ...]`: DEL. Redis documents it as freeing the values in
+/// the background so that removing a big collection does not block the server;
+/// nothing here frees anything later, so the keys go at once and a client
+/// cannot tell the two apart.
+fn unlink(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    if args.is_empty() {
+        return Err(wrong_arity("unlink"));
+    }
+    let mut locked = store.lock_many(args);
+    let removed = args
+        .iter()
+        .filter(|key| locked.shard(key).delete(key, now))
+        .count();
+    Ok(Resp::Integer(removed as i64))
+}
+
+/// `TOUCH key [key ...]`: how many of the keys exist, duplicates counted, the
+/// way EXISTS counts them. Redis also resets each key's idle time, which
+/// matters only to its eviction and LRU bookkeeping; nothing here evicts, so
+/// the count is all TOUCH does.
+fn touch(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    if args.is_empty() {
+        return Err(wrong_arity("touch"));
+    }
+    let mut locked = store.lock_many(args);
+    let found = args
+        .iter()
+        .filter(|key| locked.shard(key).contains(key, now))
+        .count();
+    Ok(Resp::Integer(found as i64))
+}
+
+// ----------------------------------------------------------------- expiry
+
+/// `EXPIREAT key unix-seconds [NX|XX|GT|LT]` and
+/// `PEXPIREAT key unix-milliseconds [...]`: EXPIRE and PEXPIRE with an
+/// absolute deadline, `scale` being 1000 or 1. A deadline already reached
+/// deletes the key, exactly as a relative time of 0 does.
+fn expireat(name: &str, store: &Store, args: &[Bytes], scale: i64, now: u64) -> Reply {
+    let [key, when, options @ ..] = args else {
+        return Err(wrong_arity(name));
+    };
+    let (mut nx, mut xx, mut gt, mut lt) = (false, false, false, false);
+    for option in options {
+        match c_str(option).to_ascii_uppercase().as_slice() {
+            b"NX" => nx = true,
+            b"XX" => xx = true,
+            b"GT" => gt = true,
+            b"LT" => lt = true,
+            _ => {
+                let mut message = b"ERR Unsupported option ".to_vec();
+                message.extend_from_slice(c_str(option));
+                return Err(error_from_bytes(&message));
+            }
+        }
+    }
+    if nx && (xx || gt || lt) {
+        return Err(Resp::error(
+            "ERR NX and XX, GT or LT options at the same time are not compatible",
+        ));
+    }
+    if gt && lt {
+        return Err(Resp::error(
+            "ERR GT and LT options at the same time are not compatible",
+        ));
+    }
+    let when = parse_i64(when).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+    // Redis refuses a time whose conversion to milliseconds overflows before
+    // it looks the key up.
+    let deadline = when.checked_mul(scale).ok_or_else(|| invalid_expire(name))?;
+
+    let mut shard = store.lock(key);
+    let Some(current) = shard.expiry(key, now) else {
+        return Ok(Resp::Integer(0));
+    };
+    // A key with no expiry counts as living for ever, so GT never applies to
+    // it and LT always does.
+    let blocked = match current {
+        None => xx || gt,
+        Some(current) => {
+            let current = i64::try_from(current).unwrap_or(i64::MAX);
+            nx || (gt && deadline <= current) || (lt && deadline >= current)
+        }
+    };
+    if blocked {
+        return Ok(Resp::Integer(0));
+    }
+    match u64::try_from(deadline) {
+        Ok(at) if at > now => {
+            shard.set_expiry(key, Some(at), now);
+        }
+        _ => {
+            shard.remove(key, now);
+        }
+    }
+    Ok(Resp::Integer(1))
+}
+
+/// `EXPIRETIME key` and `PEXPIRETIME key`: the deadline of the key's expiry in
+/// seconds or milliseconds, -2 for a missing key and -1 for a key with no
+/// expiry. Seconds are rounded to the nearest one, as TTL rounds them.
+fn expiretime(name: &str, store: &Store, args: &[Bytes], scale: u64, now: u64) -> Reply {
+    let [key] = args else {
+        return Err(wrong_arity(name));
+    };
+    let deadline = match store.lock(key).expiry(key, now) {
+        None => -2,
+        Some(None) => -1,
+        Some(Some(at)) => ((at + scale / 2) / scale) as i64,
+    };
+    Ok(Resp::Integer(deadline))
+}
+
 // ----------------------------------------------------------------- server
 
 /// `SELECT index`: only database 0 exists.
@@ -403,9 +524,14 @@ fn info(store: &Store, args: &[Bytes], now: u64) -> Reply {
     Ok(Resp::bulk(sections.join("\r\n")))
 }
 
-/// `CLIENT SETNAME|GETNAME|SETINFO|ID`. The server keeps no per-connection
-/// state yet, so names and library info are validated and then dropped,
-/// GETNAME always answers null, and every connection reports the same id.
+/// `CLIENT SETNAME|GETNAME|SETINFO|ID` answered without connection state.
+///
+/// The server answers CLIENT itself, from the state it keeps for each
+/// connection (see [`crate::server`]), because that is the only place a name
+/// can be remembered. This is what an engine asked directly — with no
+/// connection behind the command — can answer: names and library info are
+/// validated and then dropped, GETNAME is always null, and every caller gets
+/// the same id.
 fn client(args: &[Bytes]) -> Reply {
     let [subcommand, rest @ ..] = args else {
         return Err(wrong_arity("client"));
@@ -413,9 +539,7 @@ fn client(args: &[Bytes]) -> Reply {
     match (subcommand.to_ascii_uppercase().as_slice(), rest) {
         (b"SETNAME", [name]) => {
             if !is_plain_token(c_str(name)) {
-                return Err(Resp::error(
-                    "ERR Client names cannot contain spaces, newlines or special characters.",
-                ));
+                return Err(token_error(b"Client names"));
             }
             Ok(Resp::ok())
         }
@@ -423,42 +547,58 @@ fn client(args: &[Bytes]) -> Reply {
         (b"GETNAME", []) => Ok(Resp::Null),
         (b"GETNAME", _) => Err(wrong_arity("client|getname")),
         (b"SETINFO", [attribute, value]) => {
-            // Redis reads both as C strings and repeats the attribute as the
-            // client spelled it.
             let attribute = c_str(attribute);
-            if !attribute.eq_ignore_ascii_case(b"lib-name")
-                && !attribute.eq_ignore_ascii_case(b"lib-ver")
-            {
-                let message = [b"ERR Unrecognized option '", attribute, b"'"].concat();
-                return Err(error_from_bytes(&message));
+            if !is_library_attribute(attribute) {
+                return Err(attribute_error(attribute));
             }
             if !is_plain_token(c_str(value)) {
-                let message = [
-                    b"ERR ",
-                    attribute,
-                    b" cannot contain spaces, newlines or special characters.",
-                ]
-                .concat();
-                return Err(error_from_bytes(&message));
+                return Err(token_error(attribute));
             }
             Ok(Resp::ok())
         }
         (b"SETINFO", _) => Err(wrong_arity("client|setinfo")),
         (b"ID", []) => Ok(Resp::Integer(1)),
         (b"ID", _) => Err(wrong_arity("client|id")),
-        _ => {
-            let name = c_str(subcommand);
-            let name = &name[..name.len().min(128)];
-            let message = [b"ERR unknown subcommand '", name, b"'. Try CLIENT HELP."].concat();
-            Err(error_from_bytes(&message))
-        }
+        _ => Err(unknown_client_subcommand(subcommand)),
     }
 }
 
 /// Redis's rule for client names and library info: printable ASCII with no
 /// spaces. The empty string is allowed (it clears the name).
-fn is_plain_token(text: &[u8]) -> bool {
+pub(crate) fn is_plain_token(text: &[u8]) -> bool {
     text.iter().all(|byte| (b'!'..=b'~').contains(byte))
+}
+
+/// True for the two attributes CLIENT SETINFO knows.
+pub(crate) fn is_library_attribute(attribute: &[u8]) -> bool {
+    attribute.eq_ignore_ascii_case(b"lib-name") || attribute.eq_ignore_ascii_case(b"lib-ver")
+}
+
+/// The error for a value that is not a valid client name or library string
+/// (see [`is_plain_token`]). `label` is what Redis calls the value: `Client
+/// names`, or the SETINFO attribute as the client spelled it.
+pub(crate) fn token_error(label: &[u8]) -> Resp {
+    let message = [
+        b"ERR ",
+        label,
+        b" cannot contain spaces, newlines or special characters.",
+    ]
+    .concat();
+    error_from_bytes(&message)
+}
+
+/// The error for a CLIENT SETINFO attribute this server does not know.
+pub(crate) fn attribute_error(attribute: &[u8]) -> Resp {
+    let message = [b"ERR Unrecognized option '", attribute, b"'"].concat();
+    error_from_bytes(&message)
+}
+
+/// The error for a CLIENT subcommand this server does not have.
+pub(crate) fn unknown_client_subcommand(subcommand: &[u8]) -> Resp {
+    let name = c_str(subcommand);
+    let name = &name[..name.len().min(128)];
+    let message = [b"ERR unknown subcommand '", name, b"'. Try CLIENT HELP."].concat();
+    error_from_bytes(&message)
 }
 
 // ------------------------------------------------------------------- glob
@@ -1660,6 +1800,199 @@ mod tests {
             assert_eq!(run(&e, &format!("{command} bogus")), Resp::error("ERR syntax error"));
             assert_eq!(run(&e, &format!("{command} ASYNC SYNC")), Resp::error("ERR syntax error"));
             assert_eq!(run(&e, "GET a"), bulk("1"));
+        }
+    }
+
+    // ------------------------------------------------------ unlink, touch
+
+    #[test]
+    fn unlink_is_del() {
+        let e = engine();
+        assert_eq!(run(&e, "UNLINK missing"), Resp::Integer(0));
+        run(&e, "MSET a 1 b 2");
+        assert_eq!(run(&e, "UNLINK a missing b"), Resp::Integer(2));
+        assert_eq!(run(&e, "EXISTS a b"), Resp::Integer(0));
+        // A repeated key counts once, as it does for DEL.
+        run(&e, "SET d v");
+        assert_eq!(run(&e, "UNLINK d d d"), Resp::Integer(1));
+        // Any type goes.
+        run(&e, "RPUSH l a");
+        assert_eq!(run(&e, "UNLINK l"), Resp::Integer(1));
+        assert_eq!(run(&e, "TYPE l"), Resp::simple("none"));
+        // An expired key was already gone.
+        run(&e, "SET gone v PX 10");
+        assert_eq!(run_at(&e, NOW + 10, "UNLINK gone"), Resp::Integer(0));
+        assert_eq!(
+            run(&e, "unlink"),
+            Resp::error("ERR wrong number of arguments for 'unlink' command")
+        );
+    }
+
+    #[test]
+    fn touch_counts_the_keys_that_exist() {
+        let e = engine();
+        assert_eq!(run(&e, "TOUCH missing"), Resp::Integer(0));
+        run(&e, "SET a 1");
+        assert_eq!(run(&e, "TOUCH a"), Resp::Integer(1));
+        // Duplicates are counted, as EXISTS counts them.
+        assert_eq!(run(&e, "TOUCH a a missing a"), Resp::Integer(3));
+        // Any type counts, and touching changes nothing.
+        e.store().lock(b"l").set(b"l", Value::List([Bytes::from("a")].into()), None);
+        assert_eq!(run(&e, "TOUCH l a missing"), Resp::Integer(2));
+        assert_eq!(run(&e, "TYPE l"), Resp::simple("list"));
+        // An expired key is gone, whether or not it was swept.
+        run(&e, "SET gone v PX 10");
+        assert_eq!(run_at(&e, NOW + 10, "TOUCH gone"), Resp::Integer(0));
+        assert_eq!(run(&e, "touch"), Resp::error("ERR wrong number of arguments for 'touch' command"));
+    }
+
+    // ------------------------------------------------------ expireat family
+
+    #[test]
+    fn expireat_sets_an_absolute_deadline() {
+        let e = engine();
+        assert_eq!(run(&e, "EXPIREAT missing 1800000000"), Resp::Integer(0));
+        assert_eq!(run(&e, "PEXPIREAT missing 1800000000000"), Resp::Integer(0));
+        // Commands run at `NOW`, which is 1000 s.
+        run(&e, "SET k v");
+        assert_eq!(run(&e, "EXPIREAT k 1100"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(100));
+        assert_eq!(run(&e, "EXPIRETIME k"), Resp::Integer(1100));
+        assert_eq!(run(&e, "PEXPIRETIME k"), Resp::Integer(1_100_000));
+        assert_eq!(run_at(&e, NOW + 99_999, "GET k"), bulk("v"));
+        assert_eq!(run_at(&e, NOW + 100_000, "GET k"), Resp::Null);
+
+        // A deadline already reached deletes the key and still reports 1.
+        run(&e, "SET k v");
+        assert_eq!(run(&e, "EXPIREAT k 1000"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+        run(&e, "SET k v");
+        assert_eq!(run(&e, "PEXPIREAT k 999999"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXPIREAT k 1100"), Resp::Integer(0));
+
+        // The expiry is type-independent, as EXPIRE's is.
+        e.store().lock(b"l").set(b"l", Value::List([Bytes::from("a")].into()), None);
+        assert_eq!(run(&e, "EXPIREAT l 1100"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL l"), Resp::Integer(100));
+    }
+
+    #[test]
+    fn expireat_options() {
+        let e = engine();
+        run(&e, "SET k v");
+        // NX applies only without a deadline, XX only with one.
+        assert_eq!(run(&e, "EXPIREAT k 1100 NX"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXPIREAT k 1200 NX"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXPIREAT k 1200 XX"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXPIRETIME k"), Resp::Integer(1200));
+        // GT and LT compare the deadlines.
+        assert_eq!(run(&e, "EXPIREAT k 1100 GT"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXPIREAT k 1300 GT"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXPIREAT k 1400 LT"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXPIREAT k 1100 lt"), Resp::Integer(1));
+        // A key with no deadline counts as living for ever: GT never applies
+        // to it and LT always does.
+        run(&e, "SET plain v");
+        assert_eq!(run(&e, "EXPIREAT plain 1100 GT"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXPIREAT plain 1100 LT"), Resp::Integer(1));
+        assert_eq!(run(&e, "PEXPIREAT plain 1200000 NX"), Resp::Integer(0));
+        assert_eq!(run(&e, "PEXPIREAT plain 1200000 XX"), Resp::Integer(1));
+        assert_eq!(run(&e, "PEXPIRETIME plain"), Resp::Integer(1_200_000));
+        // A past deadline still has to pass the option to take effect.
+        assert_eq!(run(&e, "EXPIREAT plain 500 GT"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXISTS plain"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXPIREAT plain 500 LT"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS plain"), Resp::Integer(0));
+    }
+
+    #[test]
+    fn expireat_errors() {
+        let e = engine();
+        run(&e, "SET k v");
+        for line in ["EXPIREAT k 1100 NX XX", "EXPIREAT k 1100 NX GT", "EXPIREAT k 1100 NX LT"] {
+            assert_eq!(
+                run(&e, line),
+                Resp::error("ERR NX and XX, GT or LT options at the same time are not compatible"),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            run(&e, "EXPIREAT k 1100 GT LT"),
+            Resp::error("ERR GT and LT options at the same time are not compatible")
+        );
+        assert_eq!(
+            run(&e, "PEXPIREAT k 1100 BOGUS"),
+            Resp::error("ERR Unsupported option BOGUS")
+        );
+        // Options are read before the time, as EXPIRE reads them.
+        assert_eq!(
+            run(&e, "EXPIREAT k abc BOGUS"),
+            Resp::error("ERR Unsupported option BOGUS")
+        );
+        for bad in ["abc", "1.5", "+1100", "01100", "9223372036854775808"] {
+            assert!(is_error(&run(&e, &format!("EXPIREAT k {bad}")), NOT_INTEGER), "{bad}");
+        }
+        assert!(is_error(&raw(&e, &[b"EXPIREAT", b"k", b""]), NOT_INTEGER));
+        // A time whose conversion to milliseconds overflows is refused before
+        // the key is looked up, as Redis does.
+        for bad in ["9223372036854776", "9223372036854775807", "-9223372036854776"] {
+            for key in ["k", "missing"] {
+                assert_eq!(
+                    run(&e, &format!("EXPIREAT {key} {bad}")),
+                    Resp::error("ERR invalid expire time in 'expireat' command"),
+                    "{key} {bad}"
+                );
+            }
+        }
+        // PEXPIREAT takes the milliseconds as they are, so nothing overflows.
+        assert_eq!(run(&e, "PEXPIREAT k 9223372036854775807"), Resp::Integer(1));
+        assert_eq!(run(&e, "PEXPIRETIME k"), Resp::Integer(i64::MAX));
+        assert_eq!(run(&e, "PEXPIREAT k -9223372036854775808"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+        // -9223372036854775 seconds is the smallest EXPIREAT that fits.
+        run(&e, "SET k v");
+        assert_eq!(run(&e, "EXPIREAT k -9223372036854775"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+
+        for (line, name) in [
+            ("EXPIREAT", "expireat"),
+            ("EXPIREAT k", "expireat"),
+            ("PEXPIREAT", "pexpireat"),
+            ("PEXPIREAT k", "pexpireat"),
+            ("EXPIRETIME", "expiretime"),
+            ("EXPIRETIME a b", "expiretime"),
+            ("PEXPIRETIME", "pexpiretime"),
+            ("PEXPIRETIME a b", "pexpiretime"),
+        ] {
+            assert_eq!(
+                run(&e, line),
+                Resp::error(format!("ERR wrong number of arguments for '{name}' command")),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn expiretime_rounds_seconds_to_the_nearest() {
+        let e = engine();
+        assert_eq!(run(&e, "EXPIRETIME missing"), Resp::Integer(-2));
+        assert_eq!(run(&e, "PEXPIRETIME missing"), Resp::Integer(-2));
+        run(&e, "SET k v");
+        assert_eq!(run(&e, "EXPIRETIME k"), Resp::Integer(-1));
+        assert_eq!(run(&e, "PEXPIRETIME k"), Resp::Integer(-1));
+        // Checked against Redis 8.12.2: a deadline 499 ms into a second is
+        // reported as that second and 500 ms into one as the next.
+        for (deadline, seconds) in [
+            (1800000000499i64, 1800000000),
+            (1800000000500, 1800000001),
+            (1800000000999, 1800000001),
+            (1800000001000, 1800000001),
+        ] {
+            run(&e, "SET k v");
+            assert_eq!(run(&e, &format!("PEXPIREAT k {deadline}")), Resp::Integer(1));
+            assert_eq!(run(&e, "PEXPIRETIME k"), Resp::Integer(deadline));
+            assert_eq!(run(&e, "EXPIRETIME k"), Resp::Integer(seconds), "{deadline}");
         }
     }
 

@@ -1,5 +1,5 @@
-# Keys and expiry: DEL EXISTS EXPIRE PEXPIRE TTL PTTL PERSIST, then KEYS SCAN
-# TYPE RENAME FLUSHDB FLUSHALL.
+# Keys and expiry: DEL EXISTS EXPIRE PEXPIRE TTL PTTL PERSIST EXPIREAT PEXPIREAT
+# EXPIRETIME PEXPIRETIME UNLINK TOUCH, then KEYS SCAN TYPE RENAME FLUSHDB FLUSHALL.
 # Syntax and annotations are described at the top of tests/compat.rs.
 
 # ---------------------------------------------------------------------------
@@ -433,3 +433,137 @@ FLUSHALL BOGUS
 FLUSHDB ASYNC SYNC
 FLUSHALL ASYNC SYNC
 DBSIZE
+# ---------------------------------------------------------------------------
+# Part 3: UNLINK, TOUCH and the absolute-expiry commands
+# ---------------------------------------------------------------------------
+
+# --- UNLINK (DEL whose values Redis frees later in the background; nothing
+# here does work later, so it removes the keys at once and replies the same)
+UNLINK missing
+SET un1 v
+UNLINK un1
+UNLINK un1
+GET un1
+SET un2 v
+SET un3 v
+UNLINK un2 missing un3
+SET un4 v
+UNLINK un4 un4 un4
+SET un5 v
+UNLINK un5 missing
+SET "" v
+UNLINK ""
+SET "un 6" v
+UNLINK "un 6"
+unlink missing
+UNLINK
+
+# --- TOUCH (how many of the keys exist, duplicates counted, as EXISTS counts
+# them; nothing here evicts, so the count is all it does)
+TOUCH missing
+SET tc1 v
+TOUCH tc1
+TOUCH tc1 tc1 missing
+LPUSH tc2 a
+TOUCH tc2
+TOUCH tc1 tc2
+touch tc1
+TOUCH
+SET tc3 v PX 60
+@sleep 200
+TOUCH tc3
+EXISTS tc3
+
+# --- EXPIREAT / PEXPIREAT take an absolute deadline, so EXPIRETIME and
+# PEXPIRETIME report it back without depending on the clock
+SET ea1 v
+EXPIREAT ea1 1900000000
+EXPIRETIME ea1
+PEXPIRETIME ea1
+SET ea2 v
+PEXPIREAT ea2 1900000000499
+PEXPIRETIME ea2
+EXPIRETIME ea2
+SET ea3 v
+PEXPIREAT ea3 1900000000500
+PEXPIRETIME ea3
+EXPIRETIME ea3
+
+# --- a deadline already reached deletes the key
+SET ea4 v
+EXPIREAT ea4 1
+EXISTS ea4
+GET ea4
+EXPIRETIME ea4
+SET ea5 v
+PEXPIREAT ea5 1
+EXISTS ea5
+SET ea6 v
+EXPIREAT ea6 -1
+EXISTS ea6
+SET ea7 v
+EXPIREAT ea7 -9223372036854775
+EXISTS ea7
+EXPIREAT missing 1900000000
+PEXPIREAT missing 1900000000000
+
+# --- options
+SET eo1 v
+EXPIREAT eo1 1900000000 NX
+EXPIREAT eo1 1900000001 NX
+EXPIREAT eo1 1900000001 XX
+EXPIREAT eo1 1900000002 GT
+EXPIREAT eo1 1900000001 GT
+EXPIREAT eo1 1900000003 LT
+EXPIREAT eo1 1900000002 LT
+EXPIRETIME eo1
+SET eo2 v
+EXPIREAT eo2 1900000002 GT
+EXPIREAT eo2 1900000002 LT
+EXPIREAT eo2 1900000002 NX
+EXPIREAT eo2 1900000003 NX
+PEXPIREAT eo2 1900000004000 XX
+PEXPIRETIME eo2
+PEXPIREAT eo2 1 GT
+EXISTS eo2
+EXPIREAT eo2 1900000000 nx xx
+EXPIREAT eo2 1900000000 NX GT
+EXPIREAT eo2 1900000000 GT LT
+EXPIREAT eo2 1900000000 BOGUS
+EXPIREAT eo2 abc
+EXPIREAT eo2 ""
+EXPIREAT eo2 1.5
+EXPIREAT eo2 +1900000000
+EXPIREAT eo2 01900000000
+EXPIREAT eo2 9223372036854776
+EXPIREAT eo2 9223372036854775807
+EXPIREAT missing 9223372036854776
+PEXPIREAT eo2 abc
+PEXPIREAT eo2 9223372036854775807
+PEXPIRETIME eo2
+PEXPIREAT eo2 1
+EXISTS eo2
+
+# --- EXPIRETIME and PEXPIRETIME on a key without a deadline
+EXPIRETIME missing
+PEXPIRETIME missing
+SET et1 v
+EXPIRETIME et1
+PEXPIRETIME et1
+
+# --- arity
+EXPIREAT
+EXPIREAT k
+PEXPIREAT
+PEXPIREAT k
+EXPIRETIME
+EXPIRETIME a b
+PEXPIRETIME
+PEXPIRETIME a b
+
+# --- the deadline of any type of key
+LPUSH el1 a
+EXPIREAT el1 1900000000
+EXPIRETIME el1
+TOUCH el1
+UNLINK el1
