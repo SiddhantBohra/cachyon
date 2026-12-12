@@ -1,4 +1,5 @@
-# Strings: SET GET INCR DECR INCRBY DECRBY, then APPEND GETSET SETNX MGET MSET SETEX.
+# Strings: SET GET INCR DECR INCRBY DECRBY, then APPEND GETSET SETNX MGET MSET SETEX,
+# then STRLEN GETRANGE SUBSTR SETRANGE GETDEL GETEX INCRBYFLOAT MSETNX PSETEX DELEX.
 # Syntax and annotations are described at the top of tests/compat.rs.
 
 # ---------------------------------------------------------------------------
@@ -383,3 +384,323 @@ SETEX sx1 10
 SETEX sx1 10 v extra
 setex sx5 100 v
 TTL sx5
+
+# ---------------------------------------------------------------------------
+# Part 4: STRLEN GETRANGE SUBSTR SETRANGE GETDEL GETEX INCRBYFLOAT MSETNX
+#         PSETEX DELEX.
+# ---------------------------------------------------------------------------
+
+# --- STRLEN
+STRLEN sl_missing
+SET sl1 hello
+STRLEN sl1
+SET sl1 ""
+STRLEN sl1
+SET sl2 "\x00\x01\xfe\xff"
+STRLEN sl2
+RPUSH sl_list a b
+STRLEN sl_list
+STRLEN
+STRLEN sl1 sl2
+
+# --- GETRANGE, and SUBSTR which is the same command
+SET gr1 "Hello World"
+GETRANGE gr1 0 4
+GETRANGE gr1 -5 -1
+GETRANGE gr1 0 -1
+GETRANGE gr1 0 0
+GETRANGE gr1 -1 -1
+GETRANGE gr1 5 3
+GETRANGE gr1 100 200
+GETRANGE gr1 -100 100
+GETRANGE gr1 0 -100
+GETRANGE gr1 10 10
+GETRANGE gr1 11 11
+GETRANGE gr1 -11 -11
+GETRANGE gr1 -12 -1
+GETRANGE gr1 -1 -11
+GETRANGE gr1 -100 -200
+GETRANGE gr1 -5 1
+GETRANGE gr_missing 0 -1
+GETRANGE gr_missing 0 100
+GETRANGE gr1 abc 1
+GETRANGE gr1 0 abc
+GETRANGE gr_missing abc abc
+GETRANGE gr1 9223372036854775808 1
+GETRANGE gr1 0
+GETRANGE gr1
+GETRANGE gr1 0 1 2
+GETRANGE sl_list 0 1
+SUBSTR gr1 0 4
+SUBSTR gr1 -5 -1
+SUBSTR gr1 -100 -200
+SUBSTR gr1 0
+SUBSTR gr1 0 1 2
+
+# --- SETRANGE
+SETRANGE srg1 5 hello
+GET srg1
+STRLEN srg1
+SETRANGE srg1 0 X
+GET srg1
+SETRANGE srg1 10 world
+GET srg1
+SETRANGE srg_gap 3 hi
+GET srg_gap
+SETRANGE srg_empty 5 ""
+EXISTS srg_empty
+SET srg_keep abc
+SETRANGE srg_keep 1 ""
+GET srg_keep
+SET srg_ttl v EX 100
+SETRANGE srg_ttl 1 xx
+GET srg_ttl
+TTL srg_ttl
+SET srg_bin "ab"
+SETRANGE srg_bin 1 "\x00\xff"
+GET srg_bin
+STRLEN srg_bin
+SETRANGE srg1 -1 x
+SETRANGE srg_gap -1 ""
+SETRANGE srg1 abc x
+SETRANGE srg1 1.5 x
+SETRANGE srg1 9223372036854775808 x
+SETRANGE srg1 536870912 x
+SETRANGE srg_gap 1000000000 x
+SETRANGE srg_gap 1000000000 ""
+SETRANGE sl_list 0 x
+SETRANGE sl_list 0 ""
+SETRANGE srg1
+SETRANGE srg1 0
+SETRANGE srg1 0 a b
+
+# --- GETDEL
+GETDEL gd_missing
+SET gd1 v
+GETDEL gd1
+EXISTS gd1
+SET gd2 ""
+GETDEL gd2
+EXISTS gd2
+SET gd3 v EX 100
+GETDEL gd3
+EXISTS gd3
+RPUSH gd_list a
+GETDEL gd_list
+EXISTS gd_list
+GETDEL
+GETDEL gd1 gd2
+
+# --- GETEX
+GETEX gx_missing
+SET gx1 v
+GETEX gx1
+TTL gx1
+GETEX gx1 EX 100
+TTL gx1
+GETEX gx1 PX 100000
+@within=200 PTTL gx1
+GETEX gx1 PERSIST
+TTL gx1
+GETEX gx1 PERSIST PERSIST
+TTL gx1
+SET gx2 v
+GETEX gx2 EXAT 99999999999
+TTL gx2
+GETEX gx2 PXAT 99999999999999
+@within=200 PTTL gx2
+SET gx3 v
+GETEX gx3 EXAT 1
+EXISTS gx3
+SET gx4 v
+GETEX gx4 PXAT 1
+EXISTS gx4
+GETEX gx_missing BOGUS
+GETEX gx_missing EX 0
+GETEX gx_missing EX abc
+GETEX gx_missing EX
+GETEX gx_missing EX 1 PERSIST
+GETEX gx_missing persist
+SET gx5 v
+GETEX gx5 EX
+GETEX gx5 BOGUS
+GETEX gx5 EX abc
+GETEX gx5 EX 0
+GETEX gx5 EX -1
+GETEX gx5 PX 0
+GETEX gx5 EXAT 0
+GETEX gx5 EXAT -5
+GETEX gx5 PXAT 0
+GETEX gx5 EX 1 PX 2
+GETEX gx5 EX 1 PERSIST
+GETEX gx5 PERSIST EX 1
+GETEX gx5 EX 5 extra
+GETEX gx5 EX 10 EX 20
+TTL gx5
+GETEX gx5 PERSIST
+TTL gx5
+RPUSH gx_list a
+GETEX gx_list
+GETEX gx_list EX abc
+GETEX gx_list BOGUS
+GETEX
+GETEX gx5
+
+# --- INCRBYFLOAT
+INCRBYFLOAT fl1 1.5
+INCRBYFLOAT fl1 1
+INCRBYFLOAT fl1 -0.5
+INCRBYFLOAT fl2 0.1
+INCRBYFLOAT fl2 0.2
+GET fl2
+INCRBYFLOAT fl3 1e-18
+GET fl3
+INCRBYFLOAT fl4 -0.0
+INCRBYFLOAT fl5 0.5
+INCRBYFLOAT fl5 0.25
+INCRBYFLOAT fl5 -0.75
+INCRBYFLOAT fl6 5
+INCRBYFLOAT fl6 -5
+INCRBYFLOAT fl7 nan
+INCRBYFLOAT fl7 NaN
+INCRBYFLOAT fl7 inf
+INCRBYFLOAT fl7 -inf
+INCRBYFLOAT fl7 +inf
+INCRBYFLOAT fl7 infinity
+INCRBYFLOAT fl7 ""
+INCRBYFLOAT fl7 abc
+INCRBYFLOAT fl7 1e
+INCRBYFLOAT fl7 1.5x
+INCRBYFLOAT fl7 " 1"
+EXISTS fl7
+SET fl8 inf
+INCRBYFLOAT fl8 1
+SET fl9 nan
+INCRBYFLOAT fl9 1
+SET fl10 "+1.5"
+INCRBYFLOAT fl10 1
+SET fl11 1.5 EX 100
+INCRBYFLOAT fl11 1
+TTL fl11
+RPUSH fl_list a
+INCRBYFLOAT fl_list 1
+INCRBYFLOAT
+INCRBYFLOAT fl1
+INCRBYFLOAT fl1 1 2
+INCRBYFLOAT fl_missing 0.5
+
+# --- MSETNX
+MSETNX mn1 a mn2 b
+MGET mn1 mn2
+MSETNX mn3 c mn1 d
+EXISTS mn3
+GET mn1
+MSETNX mn1 x mn1 y
+GET mn1
+MSETNX mn_e "" "" mn_f
+MGET mn_e mn_f
+RPUSH mn_list a
+MSETNX mn5 x mn_list y
+EXISTS mn5
+MSETNX mn6 v
+TTL mn6
+MSETNX
+MSETNX mn7
+MSETNX mn7 a mn8
+MSETNX mn7 a mn8 b mn9
+
+# --- PSETEX
+PSETEX px1 100000 v
+GET px1
+TTL px1
+PSETEX px1 50000 w
+GET px1
+TTL px1
+PSETEX px2 100000 ""
+GET px2
+STRLEN px2
+SET px3 old
+PSETEX px3 0 new
+GET px3
+PSETEX px4 0 v
+PSETEX px4 -1 v
+PSETEX px4 abc v
+PSETEX px4 1.5 v
+PSETEX px4 "" v
+PSETEX px4 9223372036854775807 v
+PSETEX px4 9223372036854775806 v
+EXISTS px4
+RPUSH px_list a
+PSETEX px_list 100000 v
+TYPE px_list
+PSETEX
+PSETEX px5
+PSETEX px5 10
+PSETEX px5 10 v extra
+psetex px6 100000 v
+GET px6
+
+# --- DELEX
+DELEX dx_missing
+SET dx1 v
+DELEX dx1
+EXISTS dx1
+DELEX dx1
+RPUSH dx_list a
+DELEX dx_list
+TYPE dx_list
+SET dx2 hello
+DELEX dx2 IFEQ hello
+EXISTS dx2
+SET dx2 hello
+DELEX dx2 IFEQ nope
+EXISTS dx2
+DELEX dx2 IFNE nope
+EXISTS dx2
+SET dx2 hello
+DELEX dx2 IFNE hello
+EXISTS dx2
+DELEX dx_missing IFEQ hello
+DELEX dx_missing IFNE hello
+DELEX dx_missing IFDEQ 9555e8555c62dcfd
+DELEX dx_missing IFDNE 9555e8555c62dcfd
+DELEX dx_missing IFDEQ abc
+SET dx3 hello
+DELEX dx3 IFDEQ 9555e8555c62dcfd
+EXISTS dx3
+SET dx3 hello
+DELEX dx3 IFDEQ 9555E8555C62DCFD
+EXISTS dx3
+SET dx3 hello
+DELEX dx3 IFDNE 9555e8555c62dcfd
+EXISTS dx3
+DELEX dx3 IFDNE 0000000000000000
+EXISTS dx3
+DELEX dx3 IFDEQ abc
+DELEX dx3 IFDEQ 0123456789abcdef0
+DELEX dx3 IFDEQ gggggggggggggggg
+EXISTS dx3
+SET dx4 ""
+DELEX dx4 IFEQ ""
+EXISTS dx4
+SET dx4 ""
+DELEX dx4 IFNE ""
+EXISTS dx4
+SET dx5 v EX 100
+DELEX dx5
+EXISTS dx5
+RPUSH dx_list2 a
+DELEX dx_list2 IFEQ a
+DELEX dx_list2 IFNE a
+DELEX dx_list2 IFDEQ 9555e8555c62dcfd
+DELEX dx_list2 IFDEQ abc
+DELEX dx_list2
+EXISTS dx_list2
+DELEX
+DELEX dx1 extra
+DELEX dx1 IFEQ a extra
+DELEX dx1 IFEQ a IFNE b
+DELEX dx_missing BOGUS v
+SET dx6 hello
+DELEX dx6 IfEq hello
+EXISTS dx6

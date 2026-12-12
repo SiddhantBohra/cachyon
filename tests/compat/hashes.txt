@@ -1,4 +1,5 @@
-# Hashes: HSET HGET HMSET HMGET HDEL HGETALL HLEN HEXISTS HINCRBY HKEYS HVALS.
+# Hashes: HSET HGET HMSET HMGET HDEL HGETALL HLEN HEXISTS HINCRBY HKEYS HVALS,
+# and HSETNX HSTRLEN HINCRBYFLOAT HGETDEL HSCAN HRANDFIELD.
 # Syntax and annotations are described at the top of tests/compat.rs.
 
 # --- missing key
@@ -226,3 +227,216 @@ HLEN he2
 HSET he2 g w
 HGETALL he2
 TTL he2
+
+# --- HSETNX
+HSETNX hn1 f v
+HSETNX hn1 f other
+HGET hn1 f
+HSETNX hn1 g w
+HLEN hn1
+HSETNX hn1 "" ""
+HGET hn1 ""
+HSETNX hn1 "" other
+HSETNX hn2 f v
+TYPE hn2
+hsetnx hn2 g w
+@pairs HGETALL hn2
+HSETNX
+HSETNX hn1
+HSETNX hn1 f
+HSETNX hn1 f v extra
+EXISTS hn3
+
+# --- HSTRLEN
+HSTRLEN hs1 f
+HSTRLEN hs2 f
+HSET hs1 f "abc def"
+HSTRLEN hs1 f
+HSET hs1 empty ""
+HSTRLEN hs1 empty
+HSET hs1 bin "\x00\xff\r\n"
+HSTRLEN hs1 bin
+HSTRLEN
+HSTRLEN hs1
+HSTRLEN hs1 f g
+
+# --- HINCRBYFLOAT
+HINCRBYFLOAT hf1 f 1.5
+HINCRBYFLOAT hf1 f 1.5
+HGET hf1 f
+HINCRBYFLOAT hf1 f 0
+HINCRBYFLOAT hf1 neg -0.5
+HINCRBYFLOAT hf1 neg 0.5
+HINCRBYFLOAT hf1 int 5
+HINCRBYFLOAT hf1 big 1e20
+HINCRBYFLOAT hf1 small 0.00000000025
+HINCRBYFLOAT hf1 fine 1e-17
+HINCRBYFLOAT hf1 frac 0.3333333333333333
+HINCRBYFLOAT hf1 half 0.5
+HINCRBYFLOAT hf1 plusarg +5
+HINCRBYFLOAT hf1 dotarg .5
+HINCRBYFLOAT hf1 intarg 5.
+HSET hf1 text abc
+HINCRBYFLOAT hf1 text 1
+HGET hf1 text
+HSET hf1 spaced " 5"
+HINCRBYFLOAT hf1 spaced 1
+HSET hf1 plus +5
+HINCRBYFLOAT hf1 plus 1
+HSET hf1 zeros 007
+HINCRBYFLOAT hf1 zeros 1
+HSET hf1 nan nan
+HINCRBYFLOAT hf1 nan 1
+HSET hf1 inf inf
+HINCRBYFLOAT hf1 inf 1
+HSET hf1 bigint 9223372036854775807
+# An integer above 2^53 has no exact double, so Cachyon's text differs.
+@skip HINCRBYFLOAT hf1 bigint 1
+HINCRBYFLOAT hf1 f abc
+HINCRBYFLOAT hf1 f ""
+HINCRBYFLOAT hf1 f nan
+HINCRBYFLOAT hf1 f NaN
+HINCRBYFLOAT hf1 f inf
+HINCRBYFLOAT hf1 f -inf
+HINCRBYFLOAT hf1 f Infinity
+HINCRBYFLOAT hf1 f 1.5e
+HINCRBYFLOAT hf1 f +5
+HINCRBYFLOAT hf1 f .5
+HINCRBYFLOAT hf1 f 5.
+hincrbyfloat hf1 f 1
+HINCRBYFLOAT
+HINCRBYFLOAT hf1
+HINCRBYFLOAT hf1 f
+HINCRBYFLOAT hf1 f 1 2
+HINCRBYFLOAT hf2 f abc
+EXISTS hf2
+
+# --- HGETDEL
+HSET hg1 a 1 b 2 c 3
+HGETDEL hg1 FIELDS 2 a zz
+HGET hg1 a
+@unordered HGETALL hg1
+HGETDEL hg1 FiElDs 3 c c zz
+@unordered HGETALL hg1
+HGETDEL hg1 fields 1 b
+EXISTS hg1
+HGETDEL nokey fields 2 a b
+HGETDEL nokey FIELDS 1 a
+HSET hg2 a 1
+HGETDEL hg2 fields 0 a
+HGETDEL hg2 fields -1 a
+HGETDEL hg2 fields abc a
+HGETDEL hg2 fields +1 a
+HGETDEL hg2 fields 01 a
+HGETDEL hg2 fields 2 a
+HGETDEL hg2 fields 1 a b
+HGETDEL hg2 bogus 1 a
+HGETDEL hg2 fields
+HGETDEL hg2
+HGETDEL
+HGET hg2 a
+HGETDEL hg2 fields 1 a
+EXISTS hg2
+
+# --- HSCAN
+HSET hc1 f1 v1 f2 v2 f3 v3
+@unordered HSCAN hc1 0
+@unordered HSCAN hc1 0 NOVALUES
+@unordered HSCAN hc1 0 novalues
+@unordered HSCAN hc1 0 MATCH f2*
+@unordered HSCAN hc1 0 MATCH f2* NOVALUES
+@unordered HSCAN hc1 +0
+@unordered HSCAN hc1 00
+HSCAN hc1 0 MATCH nothing*
+HSCAN missing 0
+HSCAN missing 0 novalues
+HSCAN missing 0 BOGUS 1
+HSCAN missing 0 COUNT 0
+HSCAN hc1 abc
+HSCAN hc1 -1
+HSCAN hc1 ""
+HSCAN hc1 1e3
+# A listpack hash answers any cursor with everything; Cachyon's walk starts
+# at the field hash, so the largest cursor is already past the end.
+@skip HSCAN hc1 18446744073709551615
+HSCAN hc1 0 COUNT 0
+HSCAN hc1 0 COUNT -1
+HSCAN hc1 0 COUNT abc
+HSCAN hc1 0 BOGUS 1
+HSCAN hc1 0 MATCH
+HSCAN hc1 0 NOVALUES 1
+HSCAN
+HSCAN hc1
+HSET hc2 short v
+HSET hc2 long "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123"
+@skip HSCAN hc2 0 COUNT 1
+# A small hash comes back in one call from Redis (listpack encoding) whatever
+# COUNT says, and a large one is walked by its hash table's buckets, which
+# Cachyon does not have; its cursors are its own, so the steps below differ.
+@skip HSCAN hc1 0 COUNT 1
+@skip HSCAN hc1 1
+
+# --- HRANDFIELD
+HSET hr1 a 1 b 2 c 3
+@skip HRANDFIELD hr1
+@skip HRANDFIELD hr1 1
+@skip HRANDFIELD hr1 2
+@skip HRANDFIELD hr1 -2
+HRANDFIELD hr1 0
+@unordered HRANDFIELD hr1 3
+@unordered HRANDFIELD hr1 9
+@unordered HRANDFIELD hr1 3 WITHVALUES
+@unordered HRANDFIELD hr1 9 withvalues
+HRANDFIELD missing
+HRANDFIELD missing 3
+HRANDFIELD missing 0
+HRANDFIELD missing -2
+HRANDFIELD
+HRANDFIELD hr1 abc
+HRANDFIELD hr1 -0
+HRANDFIELD hr1 +1
+HRANDFIELD hr1 1 2
+HRANDFIELD hr1 1 BOGUS
+HRANDFIELD hr1 1 WITHVALUES extra
+HRANDFIELD hr1 -9223372036854775808
+EXISTS missing
+
+# --- wrong type, for every new command
+SET str v
+HSETNX str f v
+HSTRLEN str f
+HINCRBYFLOAT str f 1
+HSCAN str 0
+HRANDFIELD str
+HRANDFIELD str 3
+HGETDEL str fields 1 f
+HGETDEL str bogus 1 a
+HGETDEL str fields abc a
+GET str
+TYPE str
+# which error comes first: the argument or the type
+HINCRBYFLOAT str f abc
+HRANDFIELD str abc
+HSCAN str abc
+
+# --- expiry is kept by the new writes, and a fresh hash has none
+HSET hx1 f v
+EXPIRE hx1 100
+HSETNX hx1 g w
+TTL hx1
+HINCRBYFLOAT hx1 f 1
+TTL hx1
+HGETDEL hx1 f
+TTL hx1
+HSET hx2 f v
+PEXPIRE hx2 50
+@sleep 150
+HSETNX hx2 f v
+HSTRLEN hx2 f
+HGETDEL hx2 f
+EXISTS hx2
+HRANDFIELD hx2
+HSCAN hx2 0
+TTL hx2
+HINCRBYFLOAT hx2 f 1.5
+TTL hx2

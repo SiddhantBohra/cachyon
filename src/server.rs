@@ -1,12 +1,18 @@
 //! The TCP server: accepts connections and runs each client's commands.
 
+use crate::commands::keyspace::{
+    attribute_error, glob_match, is_library_attribute, is_plain_token, token_error,
+    unknown_client_subcommand, REDIS_VERSION,
+};
+use crate::commands::owned;
+use crate::engine::{c_str, error_from_bytes, parse_i64, wrong_arity, Reply, SYNTAX};
 use crate::engine::Engine;
 use crate::resp::{CommandParser, ParseError, Resp};
 use crate::store::now_ms;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -293,6 +299,8 @@ async fn handle(
     // The latest log record behind a reply in `output`: replies may only be
     // sent once it is durable (always `None` without persistence).
     let mut unsynced = None;
+    // What the connection commands (HELLO, AUTH, RESET, CLIENT) answer from.
+    let mut client = Client::new();
     // Waits for shutdown while the connection waits for input. Created once
     // and reused: waiting registers the connection with the shutdown signal,
     // whose waiter list is shared by every connection behind one lock, so
@@ -321,9 +329,14 @@ async fn handle(
                         socket.write_all(&output).await?;
                         return Ok(Close::Linger);
                     }
-                    let (reply, ticket) = engine.execute_deferred(args);
-                    reply.encode(&mut output);
-                    unsynced = unsynced.max(ticket);
+                    match connection_command(&mut client, args) {
+                        Some(reply) => reply.encode(&mut output),
+                        None => {
+                            let (reply, ticket) = engine.execute_deferred(args);
+                            reply.encode(&mut output);
+                            unsynced = unsynced.max(ticket);
+                        }
+                    }
                     if output.len() >= FLUSH_AT {
                         engine.durable(unsynced.take()).await;
                         socket.write_all(&output).await?;
@@ -360,6 +373,357 @@ async fn handle(
             _ = &mut stopping => return Ok(Close::Now),
         }
     }
+}
+
+// ------------------------------------------------- connection commands
+
+/// What the server remembers about one connection: the state the connection
+/// commands read and write. The engine knows nothing about connections, so
+/// HELLO, AUTH, RESET and CLIENT are answered here instead.
+struct Client {
+    /// Reported by CLIENT ID and HELLO; unique among the connections of one
+    /// run of the server.
+    id: u64,
+    /// CLIENT SETNAME, which RESET clears. An empty name is no name.
+    name: Option<Bytes>,
+    /// CLIENT SETINFO's lib-name and lib-ver, which RESET leaves alone.
+    /// Nothing reports them back yet (only CLIENT INFO and CLIENT LIST would,
+    /// and Cachyon has neither), so the tests are their only reader.
+    #[cfg_attr(not(test), allow(dead_code))]
+    lib_name: Option<Bytes>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    lib_ver: Option<Bytes>,
+}
+
+/// Where the next connection id comes from. Redis hands them out in order from
+/// 1 and does not reuse them while the server runs.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+impl Client {
+    fn new() -> Client {
+        Client {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            name: None,
+            lib_name: None,
+            lib_ver: None,
+        }
+    }
+
+    /// The id as a reply: RESP integers are signed, and an id that no longer
+    /// fits is reported as the largest one instead of wrapping.
+    fn id(&self) -> i64 {
+        i64::try_from(self.id).unwrap_or(i64::MAX)
+    }
+
+    /// Remember `name` (an empty name clears it). The argument is a slice of
+    /// the connection's read buffer, so it is copied: see [`owned`].
+    fn set_name(&mut self, name: &Bytes) {
+        self.name = (!name.is_empty()).then(|| owned(name));
+    }
+}
+
+/// Answer `args` if the server owns it — the connection commands (HELLO, AUTH,
+/// RESET, CLIENT) and CONFIG — and return the reply; `None` means the engine
+/// runs the command. None of these touch the store, so answering them here
+/// keeps them out of the journal.
+fn connection_command(client: &mut Client, args: &[Bytes]) -> Option<Resp> {
+    let (name, rest) = args.split_first()?;
+    let reply = if name.eq_ignore_ascii_case(b"HELLO") {
+        hello(client, rest)
+    } else if name.eq_ignore_ascii_case(b"AUTH") {
+        auth(rest)
+    } else if name.eq_ignore_ascii_case(b"RESET") {
+        reset(client, rest)
+    } else if name.eq_ignore_ascii_case(b"CLIENT") {
+        client_command(client, rest)
+    } else if name.eq_ignore_ascii_case(b"CONFIG") {
+        config(rest)
+    } else {
+        return None;
+    };
+    Some(reply.unwrap_or_else(|error| error))
+}
+
+/// `HELLO [protover [AUTH user pass] [SETNAME name]]`
+///
+/// The reply describes the connection and the server, its version the one INFO
+/// reports. RESP3 is refused with `NOPROTO`: [`crate::resp`] speaks RESP2 only,
+/// and a client told NOPROTO falls back to RESP2, which is the truth here,
+/// where an array dressed up as a map would desynchronise it.
+fn hello(client: &mut Client, args: &[Bytes]) -> Reply {
+    let mut options = args;
+    if let Some((version, rest)) = args.split_first() {
+        // The version is read as a canonical integer (so `+2` and `02` are
+        // refused) and comes before any option.
+        match parse_i64(version) {
+            None => {
+                return Err(Resp::error(
+                    "ERR Protocol version is not an integer or out of range",
+                ))
+            }
+            Some(2) => options = rest,
+            Some(_) => return Err(Resp::error("NOPROTO unsupported protocol version")),
+        }
+    }
+    let mut setname: Option<&Bytes> = None;
+    let mut credentials: Option<(&Bytes, &Bytes)> = None;
+    // As in Redis, a repeated option is accepted and the last one wins.
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let name = c_str(option);
+        match name.to_ascii_uppercase().as_slice() {
+            b"AUTH" => match (options.next(), options.next()) {
+                (Some(user), Some(secret)) => credentials = Some((user, secret)),
+                _ => return Err(hello_option_error(name)),
+            },
+            b"SETNAME" => match options.next() {
+                Some(value) => setname = Some(value),
+                None => return Err(hello_option_error(name)),
+            },
+            _ => return Err(hello_option_error(name)),
+        }
+    }
+    // Nothing is applied until every option has been checked, so a HELLO that
+    // fails leaves the connection exactly as it was: checking the name first,
+    // as Redis does, so a bad name is reported even when the password is
+    // wrong too.
+    if let Some(name) = setname {
+        if !is_plain_token(c_str(name)) {
+            return Err(token_error(b"Client names"));
+        }
+    }
+    if let Some((user, secret)) = credentials {
+        check_password(user, secret)?;
+    }
+    if let Some(name) = setname {
+        client.set_name(name);
+    }
+    Ok(hello_reply(client))
+}
+
+/// HELLO's reply: what Redis sends, with no modules loaded.
+fn hello_reply(client: &Client) -> Resp {
+    Resp::Array(vec![
+        Resp::bulk("server"),
+        Resp::bulk("redis"),
+        Resp::bulk("version"),
+        Resp::bulk(REDIS_VERSION),
+        Resp::bulk("proto"),
+        Resp::Integer(2),
+        Resp::bulk("id"),
+        Resp::Integer(client.id()),
+        Resp::bulk("mode"),
+        Resp::bulk("standalone"),
+        Resp::bulk("role"),
+        Resp::bulk("master"),
+        Resp::bulk("modules"),
+        Resp::Array(Vec::new()),
+    ])
+}
+
+/// HELLO's error for an option it cannot read, naming it as the client wrote
+/// it.
+fn hello_option_error(option: &[u8]) -> Resp {
+    let message = [b"ERR Syntax error in HELLO option '", option, b"'"].concat();
+    error_from_bytes(&message)
+}
+
+/// `AUTH [username] password`. No password is configured and the default user
+/// is `nopass`, so Redis's rules are what a client sees: the bare form asks for
+/// a password that does not exist, a lone password can never match, `default`
+/// accepts any password, and any other user does not exist. The arguments are
+/// never stored, logged or echoed back.
+fn auth(args: &[Bytes]) -> Reply {
+    match args {
+        [] => Err(wrong_arity("auth")),
+        [_password] => Err(Resp::error(
+            "ERR AUTH <password> called without any password configured for the default user. \
+             Are you sure your configuration is correct?",
+        )),
+        [user, secret] => check_password(user, secret),
+        _ => Err(Resp::error(SYNTAX)),
+    }
+}
+
+/// What `AUTH user password` answers, given that the default user is `nopass`
+/// and no other user exists. The name is compared as the bytes that were sent
+/// (not cut at a NUL, not folded in case), as Redis compares an ACL user name.
+fn check_password(user: &[u8], _password: &[u8]) -> Reply {
+    if user == b"default" {
+        Ok(Resp::ok())
+    } else {
+        Err(Resp::error(
+            "WRONGPASS invalid username-password pair or user is disabled.",
+        ))
+    }
+}
+
+/// `RESET`: forget the connection name, keeping the library info. Redis also
+/// drops the connection's subscriptions, MULTI state and selected database
+/// here; Cachyon has none of those, and its only database is 0.
+fn reset(client: &mut Client, args: &[Bytes]) -> Reply {
+    if !args.is_empty() {
+        return Err(wrong_arity("reset"));
+    }
+    client.name = None;
+    Ok(Resp::simple("RESET"))
+}
+
+/// `CLIENT SETNAME|GETNAME|SETINFO|ID`, from the connection's state. The same
+/// commands answered without a connection live in [`crate::commands::keyspace`].
+fn client_command(client: &mut Client, args: &[Bytes]) -> Reply {
+    let [subcommand, rest @ ..] = args else {
+        return Err(wrong_arity("client"));
+    };
+    match (subcommand.to_ascii_uppercase().as_slice(), rest) {
+        (b"SETNAME", [name]) => {
+            if !is_plain_token(c_str(name)) {
+                return Err(token_error(b"Client names"));
+            }
+            client.set_name(name);
+            Ok(Resp::ok())
+        }
+        (b"SETNAME", _) => Err(wrong_arity("client|setname")),
+        (b"GETNAME", []) => Ok(client.name.clone().map_or(Resp::Null, Resp::Bulk)),
+        (b"GETNAME", _) => Err(wrong_arity("client|getname")),
+        (b"SETINFO", [attribute, value]) => {
+            // Redis reads both as C strings and repeats the attribute as the
+            // client spelled it.
+            let attribute = c_str(attribute);
+            if !is_library_attribute(attribute) {
+                return Err(attribute_error(attribute));
+            }
+            if !is_plain_token(c_str(value)) {
+                return Err(token_error(attribute));
+            }
+            let value = owned(c_str(value));
+            if attribute.eq_ignore_ascii_case(b"lib-name") {
+                client.lib_name = Some(value);
+            } else {
+                client.lib_ver = Some(value);
+            }
+            Ok(Resp::ok())
+        }
+        (b"SETINFO", _) => Err(wrong_arity("client|setinfo")),
+        (b"ID", []) => Ok(Resp::Integer(client.id())),
+        (b"ID", _) => Err(wrong_arity("client|id")),
+        _ => Err(unknown_client_subcommand(subcommand)),
+    }
+}
+
+/// The settings CONFIG GET reports, as (name, value). Only settings whose value
+/// is a constant of this server are here, so that every reply is true: the
+/// store holds one database, never evicts and has no memory limit, nothing is
+/// scheduled, and no password or keyspace notification is configured. Settings
+/// that describe how the server was started or what the store currently does
+/// (the port, the data directory, maxclients, appendfsync) are left out on
+/// purpose: a parameter that is not here simply does not match, where an
+/// invented value would be a lie.
+const CONFIGURATION: &[(&str, &str)] = &[
+    ("databases", "1"),
+    ("maxmemory", "0"),
+    ("maxmemory-policy", "noeviction"),
+    ("notify-keyspace-events", ""),
+    ("requirepass", ""),
+    ("save", ""),
+    ("timeout", "0"),
+];
+
+/// `CONFIG GET` reads [`CONFIGURATION`]; `CONFIG SET` is refused, because every
+/// setting Cachyon has is fixed.
+fn config(args: &[Bytes]) -> Reply {
+    let [subcommand, rest @ ..] = args else {
+        return Err(wrong_arity("config"));
+    };
+    match subcommand.to_ascii_uppercase().as_slice() {
+        b"GET" if !rest.is_empty() => Ok(config_get(rest)),
+        b"GET" => Err(wrong_arity("config|get")),
+        b"SET" => config_set(rest),
+        _ => {
+            let name = c_str(subcommand);
+            let name = &name[..name.len().min(128)];
+            let message = [b"ERR unknown subcommand '", name, b"'. Try CONFIG HELP."].concat();
+            Err(error_from_bytes(&message))
+        }
+    }
+}
+
+/// `CONFIG GET pattern [pattern ...]`: a flat array of name/value pairs, in
+/// pattern order and each parameter once. A pattern with no wildcard is looked
+/// up as it is and echoed as the client spelled it, so a client can see which
+/// name it asked for; a pattern with one is matched against the names, which
+/// are reported in lower case. An unknown name matches nothing, which is not an
+/// error.
+fn config_get(patterns: &[Bytes]) -> Resp {
+    let mut found = Vec::new();
+    let mut reported: Vec<&'static str> = Vec::new();
+    for pattern in patterns {
+        let pattern = c_str(pattern);
+        let wildcard = pattern.iter().any(|byte| matches!(byte, b'*' | b'?' | b'['));
+        if wildcard {
+            for (name, value) in CONFIGURATION {
+                if config_matches(pattern, name) && !reported.contains(name) {
+                    reported.push(name);
+                    found.push(Resp::bulk(*name));
+                    found.push(Resp::bulk(*value));
+                }
+            }
+        } else if let Some((name, value)) = parameter(pattern) {
+            if !reported.contains(&name) {
+                reported.push(name);
+                found.push(Resp::Bulk(Bytes::copy_from_slice(pattern)));
+                found.push(Resp::bulk(value));
+            }
+        }
+    }
+    Resp::Array(found)
+}
+
+/// Does the glob `pattern` match the config name `name`? Names are matched
+/// without regard to case, as Redis matches them.
+fn config_matches(pattern: &[u8], name: &str) -> bool {
+    glob_match(&pattern.to_ascii_lowercase(), name.as_bytes())
+}
+
+/// The parameter called `name`, compared without regard to case.
+fn parameter(name: &[u8]) -> Option<(&'static str, &'static str)> {
+    CONFIGURATION
+        .iter()
+        .copied()
+        .find(|(parameter, _)| parameter.as_bytes().eq_ignore_ascii_case(name))
+}
+
+/// `CONFIG SET name value [name value ...]`: always refused, because every
+/// setting Cachyon has is fixed — given on the command line, or describing the
+/// store itself. A client is told the change did not happen instead of being
+/// told +OK, which would be a lie.
+fn config_set(args: &[Bytes]) -> Reply {
+    // One name without a value is Redis's arity error; an odd number of
+    // arguments after that is a syntax error.
+    if args.len() < 2 {
+        return Err(wrong_arity("config|set"));
+    }
+    if !args.len().is_multiple_of(2) {
+        return Err(Resp::error(SYNTAX));
+    }
+    // As in Redis, the first name decides the reply.
+    let name = c_str(&args[0]);
+    if parameter(name).is_none() {
+        let message = [
+            b"ERR Unknown option or number of arguments for CONFIG SET - '",
+            name,
+            b"'",
+        ]
+        .concat();
+        return Err(error_from_bytes(&message));
+    }
+    let message = [
+        b"ERR CONFIG SET failed (possibly related to argument '",
+        name,
+        b"') - can't set immutable config",
+    ]
+    .concat();
+    Err(error_from_bytes(&message))
 }
 
 #[cfg(test)]
@@ -515,5 +879,397 @@ mod tests {
         assert_eq!(allocations_per_command(&engine, &["GET", "missing"]), 0.0);
         // The reply to a hit is a copy of the value, made under the lock.
         assert_eq!(allocations_per_command(&engine, &["GET", "k"]), 1.0);
+    }
+
+    // ------------------------------------------------- connection commands
+
+    /// Run a command as [`handle`] does, from a whitespace-separated line.
+    fn connection(client: &mut Client, line: &str) -> Option<Resp> {
+        let parts: Vec<&[u8]> = line.split_whitespace().map(str::as_bytes).collect();
+        connection_raw(client, &parts)
+    }
+
+    /// Run a command as [`handle`] does, from arguments given as they are (for
+    /// NULs and spaces, which a line cannot show).
+    fn connection_raw(client: &mut Client, parts: &[&[u8]]) -> Option<Resp> {
+        let args: Vec<Bytes> = parts.iter().map(|part| Bytes::copy_from_slice(part)).collect();
+        connection_command(client, &args)
+    }
+
+    /// A flat array reply, as CONFIG GET sends one.
+    fn pairs(items: &[&str]) -> Option<Resp> {
+        let items = items.iter().map(|item| Resp::Bulk(Bytes::copy_from_slice(item.as_bytes())));
+        Some(Resp::Array(items.collect()))
+    }
+
+    #[test]
+    fn hello_describes_the_connection_and_the_server() {
+        let mut client = Client::new();
+        let Some(Resp::Array(fields)) = connection(&mut client, "HELLO 2") else {
+            panic!("HELLO did not return an array");
+        };
+        let mut fields = fields.into_iter();
+        let mut pairs = Vec::new();
+        while let (Some(Resp::Bulk(name)), Some(value)) = (fields.next(), fields.next()) {
+            pairs.push((String::from_utf8(name.to_vec()).unwrap(), value));
+        }
+        let expected = vec![
+            ("server".to_string(), Resp::bulk("redis")),
+            ("version".to_string(), Resp::bulk(REDIS_VERSION)),
+            ("proto".to_string(), Resp::Integer(2)),
+            ("id".to_string(), Resp::Integer(client.id())),
+            ("mode".to_string(), Resp::bulk("standalone")),
+            ("role".to_string(), Resp::bulk("master")),
+            ("modules".to_string(), Resp::Array(Vec::new())),
+        ];
+        assert_eq!(pairs, expected);
+        // HELLO with no protocol keeps the one the connection speaks, and an
+        // id of its own for each connection.
+        let mut other = Client::new();
+        let Some(Resp::Array(fields)) = connection(&mut other, "HELLO") else {
+            panic!("HELLO did not return an array");
+        };
+        assert_eq!(fields.len(), 14);
+        assert_eq!(fields[3], Resp::bulk(REDIS_VERSION));
+        assert_eq!(fields[5], Resp::Integer(2));
+        assert_eq!(fields[7], Resp::Integer(other.id()));
+        assert_ne!(other.id(), client.id());
+        assert_eq!(connection(&mut client, "CLIENT ID"), Some(Resp::Integer(client.id())));
+        // HELLO's version must be the one INFO reports: clients compare them.
+        let engine = Engine::new(Store::new(1));
+        let info = engine.execute_at(&[Bytes::from("INFO"), Bytes::from("server")], 0);
+        let Resp::Bulk(info) = info else { panic!("INFO did not return a bulk string") };
+        let info = String::from_utf8(info.to_vec()).unwrap();
+        assert!(info.contains(&format!("redis_version:{REDIS_VERSION}")), "{info}");
+    }
+
+    #[test]
+    fn hello_refuses_the_protocols_it_does_not_speak() {
+        let mut client = Client::new();
+        for line in ["HELLO 1", "HELLO 0", "HELLO -1", "HELLO 3", "HELLO 4", "hello 255"] {
+            assert_eq!(
+                connection(&mut client, line),
+                Some(Resp::error("NOPROTO unsupported protocol version")),
+                "{line}"
+            );
+        }
+        for line in ["HELLO abc", "HELLO 1.5", "HELLO 2.0", "HELLO +2", "HELLO 02"] {
+            assert_eq!(
+                connection(&mut client, line),
+                Some(Resp::error("ERR Protocol version is not an integer or out of range")),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            connection_raw(&mut client, &[b"HELLO", b""]),
+            Some(Resp::error("ERR Protocol version is not an integer or out of range"))
+        );
+    }
+
+    #[test]
+    fn hello_refuses_options_it_cannot_read() {
+        let mut client = Client::new();
+        // Each is reported as the client spelled it.
+        for (line, option) in [
+            ("HELLO 2 extra", "extra"),
+            ("HELLO 2 BOGUS", "BOGUS"),
+            ("HELLO 2 SETNAME", "SETNAME"),
+            ("HELLO 2 setname", "setname"),
+            ("HELLO 2 SETNAME a b", "b"),
+            ("HELLO 2 AUTH", "AUTH"),
+            ("HELLO 2 AUTH default", "AUTH"),
+            ("HELLO 2 AUTH default secret extra", "extra"),
+        ] {
+            let expected = Resp::error(format!("ERR Syntax error in HELLO option '{option}'"));
+            assert_eq!(connection(&mut client, line), Some(expected), "{line}");
+        }
+        // The version is checked before any option.
+        assert_eq!(
+            connection(&mut client, "HELLO abc BOGUS"),
+            Some(Resp::error("ERR Protocol version is not an integer or out of range"))
+        );
+    }
+
+    #[test]
+    fn hello_applies_its_options_only_when_it_succeeds() {
+        let mut client = Client::new();
+        assert!(matches!(
+            connection(&mut client, "HELLO 2 SETNAME conn AUTH default secret"),
+            Some(Resp::Array(_))
+        ));
+        assert_eq!(connection(&mut client, "CLIENT GETNAME"), Some(Resp::bulk("conn")));
+        // A failed AUTH leaves the name alone, whichever order they came in.
+        let wrongpass = Some(Resp::error(
+            "WRONGPASS invalid username-password pair or user is disabled.",
+        ));
+        for line in [
+            "HELLO 2 SETNAME other AUTH nope secret",
+            "HELLO 2 AUTH nope secret SETNAME other",
+        ] {
+            assert_eq!(connection(&mut client, line), wrongpass.clone(), "{line}");
+            assert_eq!(connection(&mut client, "CLIENT GETNAME"), Some(Resp::bulk("conn")));
+        }
+        // A name that is refused is reported before a password is checked, and
+        // an unreadable option ends the walk before anything is applied.
+        assert_eq!(
+            connection_raw(&mut client, &[b"HELLO", b"2", b"SETNAME", b"a b"]),
+            Some(Resp::error(
+                "ERR Client names cannot contain spaces, newlines or special characters."
+            ))
+        );
+        assert_eq!(
+            connection(&mut client, "HELLO 2 SETNAME fresh BOGUS"),
+            Some(Resp::error("ERR Syntax error in HELLO option 'BOGUS'"))
+        );
+        assert_eq!(connection(&mut client, "CLIENT GETNAME"), Some(Resp::bulk("conn")));
+        // A repeated option is accepted and the last one wins.
+        assert!(matches!(
+            connection(&mut client, "HELLO 2 SETNAME a SETNAME b"),
+            Some(Resp::Array(_))
+        ));
+        assert_eq!(connection(&mut client, "CLIENT GETNAME"), Some(Resp::bulk("b")));
+        // An empty name clears it.
+        assert!(matches!(
+            connection_raw(&mut client, &[b"HELLO", b"2", b"SETNAME", b""]),
+            Some(Resp::Array(_))
+        ));
+        assert_eq!(connection(&mut client, "CLIENT GETNAME"), Some(Resp::Null));
+    }
+
+    #[test]
+    fn auth_rules() {
+        let mut client = Client::new();
+        assert_eq!(
+            connection(&mut client, "AUTH"),
+            Some(Resp::error("ERR wrong number of arguments for 'auth' command"))
+        );
+        assert_eq!(
+            connection(&mut client, "AUTH secret"),
+            Some(Resp::error(
+                "ERR AUTH <password> called without any password configured for the default user. \
+                 Are you sure your configuration is correct?"
+            ))
+        );
+        assert_eq!(connection(&mut client, "AUTH default secret"), Some(Resp::ok()));
+        assert_eq!(connection_raw(&mut client, &[b"AUTH", b"default", b""]), Some(Resp::ok()));
+        // The user name is compared exactly: neither its case nor a NUL in it
+        // is forgiven, as Redis compares an ACL user name.
+        for user in [&b"DEFAULT"[..], b"Default", b"default\0x", b"default ", b"" ] {
+            assert_eq!(
+                connection_raw(&mut client, &[b"AUTH", user, b"secret"]),
+                Some(Resp::error(
+                    "WRONGPASS invalid username-password pair or user is disabled."
+                )),
+                "{user:?}"
+            );
+        }
+        assert_eq!(
+            connection(&mut client, "auth default secret extra"),
+            Some(Resp::error("ERR syntax error"))
+        );
+    }
+
+    #[test]
+    fn client_name_is_remembered() {
+        let mut client = Client::new();
+        assert_eq!(connection(&mut client, "CLIENT GETNAME"), Some(Resp::Null));
+        assert_eq!(connection(&mut client, "CLIENT SETNAME conn-1"), Some(Resp::ok()));
+        assert_eq!(connection(&mut client, "client setname conn-2"), Some(Resp::ok()));
+        assert_eq!(connection(&mut client, "CLIENT GETNAME"), Some(Resp::bulk("conn-2")));
+        // The whole argument is kept, NULs included; only what is before the
+        // first NUL is checked.
+        assert_eq!(
+            connection_raw(&mut client, &[b"CLIENT", b"SETNAME", b"a\0b"]),
+            Some(Resp::ok())
+        );
+        assert_eq!(
+            connection_raw(&mut client, &[b"CLIENT", b"GETNAME"]),
+            Some(Resp::Bulk(Bytes::from_static(b"a\0b")))
+        );
+        assert_eq!(
+            connection_raw(&mut client, &[b"CLIENT", b"SETNAME", b"ok\0 with space"]),
+            Some(Resp::ok())
+        );
+        // An empty name clears it; a name that is not printable ASCII with no
+        // spaces is refused and the old name stays.
+        assert_eq!(connection_raw(&mut client, &[b"CLIENT", b"SETNAME", b""]), Some(Resp::ok()));
+        assert_eq!(connection(&mut client, "CLIENT GETNAME"), Some(Resp::Null));
+        connection(&mut client, "CLIENT SETNAME keep");
+        for name in [&b"a b"[..], b"a\nb", b"\x7f", "caf\u{e9}".as_bytes()] {
+            assert_eq!(
+                connection_raw(&mut client, &[b"CLIENT", b"SETNAME", name]),
+                Some(Resp::error(
+                    "ERR Client names cannot contain spaces, newlines or special characters."
+                )),
+                "{name:?}"
+            );
+        }
+        assert_eq!(connection(&mut client, "CLIENT GETNAME"), Some(Resp::bulk("keep")));
+    }
+
+    #[test]
+    fn client_library_info_is_kept_until_reset_clears_the_name() {
+        let mut client = Client::new();
+        assert_eq!(connection(&mut client, "CLIENT SETINFO lib-name redis-py"), Some(Resp::ok()));
+        assert_eq!(connection(&mut client, "CLIENT SETINFO LIB-VER 5.0.1"), Some(Resp::ok()));
+        assert_eq!(client.lib_name.as_deref(), Some(&b"redis-py"[..]));
+        assert_eq!(client.lib_ver.as_deref(), Some(&b"5.0.1"[..]));
+        // Redis keeps the value as a C string.
+        assert_eq!(
+            connection_raw(&mut client, &[b"CLIENT", b"SETINFO", b"lib-name", b"f\0o"]),
+            Some(Resp::ok())
+        );
+        assert_eq!(client.lib_name.as_deref(), Some(&b"f"[..]));
+        assert_eq!(
+            connection(&mut client, "CLIENT SETINFO bogus x"),
+            Some(Resp::error("ERR Unrecognized option 'bogus'"))
+        );
+        assert_eq!(
+            connection_raw(&mut client, &[b"CLIENT", b"SETINFO", b"lib-ver", b"a b"]),
+            Some(Resp::error(
+                "ERR lib-ver cannot contain spaces, newlines or special characters."
+            ))
+        );
+        // RESET forgets the name and keeps the library info, as Redis does.
+        connection(&mut client, "CLIENT SETNAME conn");
+        assert_eq!(connection(&mut client, "RESET"), Some(Resp::simple("RESET")));
+        assert_eq!(connection(&mut client, "CLIENT GETNAME"), Some(Resp::Null));
+        assert_eq!(client.lib_name.as_deref(), Some(&b"f"[..]));
+        assert_eq!(client.lib_ver.as_deref(), Some(&b"5.0.1"[..]));
+        assert_eq!(
+            connection(&mut client, "RESET extra"),
+            Some(Resp::error("ERR wrong number of arguments for 'reset' command"))
+        );
+    }
+
+    #[test]
+    fn client_errors() {
+        let mut client = Client::new();
+        assert_eq!(
+            connection(&mut client, "CLIENT"),
+            Some(Resp::error("ERR wrong number of arguments for 'client' command"))
+        );
+        for (line, name) in [
+            ("CLIENT SETNAME", "client|setname"),
+            ("CLIENT SETNAME a b", "client|setname"),
+            ("CLIENT GETNAME x", "client|getname"),
+            ("CLIENT ID x", "client|id"),
+            ("CLIENT SETINFO lib-name", "client|setinfo"),
+            ("CLIENT SETINFO", "client|setinfo"),
+        ] {
+            let expected = Resp::error(format!("ERR wrong number of arguments for '{name}' command"));
+            assert_eq!(connection(&mut client, line), Some(expected), "{line}");
+        }
+        assert_eq!(
+            connection(&mut client, "CLIENT BOGUS"),
+            Some(Resp::error("ERR unknown subcommand 'BOGUS'. Try CLIENT HELP."))
+        );
+        assert_eq!(
+            connection_raw(&mut client, &[b"CLIENT", b"SETNAME\0x", b"foo"]),
+            Some(Resp::error("ERR unknown subcommand 'SETNAME'. Try CLIENT HELP."))
+        );
+    }
+
+    #[test]
+    fn config_get_reports_the_constant_settings() {
+        let mut client = Client::new();
+        for (line, name, value) in [
+            ("CONFIG GET maxmemory", "maxmemory", "0"),
+            ("CONFIG GET maxmemory-policy", "maxmemory-policy", "noeviction"),
+            ("CONFIG GET requirepass", "requirepass", ""),
+            ("CONFIG GET timeout", "timeout", "0"),
+            ("CONFIG GET notify-keyspace-events", "notify-keyspace-events", ""),
+            ("CONFIG GET save", "save", ""),
+            ("CONFIG GET databases", "databases", "1"),
+        ] {
+            assert_eq!(connection(&mut client, line), pairs(&[name, value]), "{line}");
+        }
+        // Names are matched without regard to case, and a plain name is echoed
+        // as the client spelled it.
+        assert_eq!(connection(&mut client, "CONFIG GET MAXMEMORY"), pairs(&["MAXMEMORY", "0"]));
+        assert_eq!(connection(&mut client, "CONFIG GET MaxMemory"), pairs(&["MaxMemory", "0"]));
+        // A wildcard reports the names in lower case, in table order.
+        assert_eq!(
+            connection(&mut client, "CONFIG GET maxmemory*"),
+            pairs(&["maxmemory", "0", "maxmemory-policy", "noeviction"])
+        );
+        assert_eq!(
+            connection(&mut client, "CONFIG GET *base*"),
+            pairs(&["databases", "1"])
+        );
+        // An unknown name matches nothing, which is not an error, and each
+        // parameter is reported once, in pattern order.
+        assert_eq!(connection(&mut client, "CONFIG GET nosuch"), Some(Resp::Array(vec![])));
+        assert_eq!(
+            connection(&mut client, "CONFIG GET nosuch1 nosuch2"),
+            Some(Resp::Array(vec![]))
+        );
+        assert_eq!(
+            connection(&mut client, "CONFIG GET timeout maxmemory timeout"),
+            pairs(&["timeout", "0", "maxmemory", "0"])
+        );
+        assert_eq!(
+            connection_raw(&mut client, &[b"CONFIG", b"GET", b""]),
+            Some(Resp::Array(vec![]))
+        );
+        assert_eq!(
+            connection(&mut client, "CONFIG GET"),
+            Some(Resp::error("ERR wrong number of arguments for 'config|get' command"))
+        );
+        assert_eq!(
+            connection(&mut client, "CONFIG"),
+            Some(Resp::error("ERR wrong number of arguments for 'config' command"))
+        );
+        assert_eq!(
+            connection(&mut client, "CONFIG BOGUS"),
+            Some(Resp::error("ERR unknown subcommand 'BOGUS'. Try CONFIG HELP."))
+        );
+    }
+
+    #[test]
+    fn config_set_is_refused() {
+        let mut client = Client::new();
+        let immutable = |name: &str| {
+            Some(Resp::error(format!(
+                "ERR CONFIG SET failed (possibly related to argument '{name}') - can't set \
+                 immutable config"
+            )))
+        };
+        assert_eq!(connection(&mut client, "CONFIG SET databases 1"), immutable("databases"));
+        assert_eq!(connection(&mut client, "CONFIG SET maxmemory 100"), immutable("maxmemory"));
+        assert_eq!(
+            connection(&mut client, "CONFIG SET timeout 0 save x"),
+            immutable("timeout")
+        );
+        assert_eq!(
+            connection(&mut client, "CONFIG SET nosuch 1"),
+            Some(Resp::error(
+                "ERR Unknown option or number of arguments for CONFIG SET - 'nosuch'"
+            ))
+        );
+        // An odd number of arguments is a syntax error, before any name is
+        // looked at.
+        assert_eq!(
+            connection(&mut client, "CONFIG SET nosuch 1 x"),
+            Some(Resp::error("ERR syntax error"))
+        );
+        for line in ["CONFIG SET", "CONFIG SET maxmemory"] {
+            assert_eq!(
+                connection(&mut client, line),
+                Some(Resp::error("ERR wrong number of arguments for 'config|set' command")),
+                "{line}"
+            );
+        }
+        // Nothing was changed by any of them.
+        let mut client = Client::new();
+        assert_eq!(connection(&mut client, "CONFIG GET maxmemory"), pairs(&["maxmemory", "0"]));
+    }
+
+    #[test]
+    fn other_commands_go_to_the_engine() {
+        let mut client = Client::new();
+        for line in ["GET k", "SET k v", "UNLINK k", "PING", "INFO", "QUIT", "CONF"] {
+            assert_eq!(connection(&mut client, line), None, "{line}");
+        }
     }
 }

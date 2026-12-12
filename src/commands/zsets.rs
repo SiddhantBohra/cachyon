@@ -1,7 +1,8 @@
 //! Sorted-set commands.
 
-use crate::engine::{parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
+use crate::commands::keyspace::glob_match;
 use crate::commands::owned;
+use crate::engine::{c_str, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
 use crate::resp::Resp;
 use crate::store::{Shard, Store};
 use crate::value::{Value, ValueRef, ZSet};
@@ -10,6 +11,7 @@ use bytes::Bytes;
 const NOT_FLOAT: &str = "ERR value is not a valid float";
 const NAN_RESULT: &str = "ERR resulting score is not a number (NaN)";
 const BAD_BOUND: &str = "ERR min or max is not a float";
+const INVALID_CURSOR: &str = "ERR invalid cursor";
 
 /// Run `name` (already upper-cased) if it is one of this module's commands;
 /// return `None` if it is not.
@@ -21,9 +23,18 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"ZREVRANGE" => zrange("zrevrange", true, store, args, now),
         b"ZSCORE" => zscore(store, args, now),
         b"ZCARD" => zcard(store, args, now),
-        b"ZRANK" => zrank(store, args, now),
+        b"ZRANK" => zrank("zrank", false, store, args, now),
+        b"ZREVRANK" => zrank("zrevrank", true, store, args, now),
         b"ZINCRBY" => zincrby(store, args, now),
-        b"ZRANGEBYSCORE" => zrangebyscore(store, args, now),
+        b"ZRANGEBYSCORE" => rangebyscore("zrangebyscore", false, store, args, now),
+        b"ZREVRANGEBYSCORE" => rangebyscore("zrevrangebyscore", true, store, args, now),
+        b"ZCOUNT" => zcount(store, args, now),
+        b"ZREMRANGEBYSCORE" => zremrangebyscore(store, args, now),
+        b"ZREMRANGEBYRANK" => zremrangebyrank(store, args, now),
+        b"ZPOPMIN" => zpop("zpopmin", false, store, args, now),
+        b"ZPOPMAX" => zpop("zpopmax", true, store, args, now),
+        b"ZMSCORE" => zmscore(store, args, now),
+        b"ZSCAN" => zscan(store, args, now),
         _ => return None,
     })
 }
@@ -203,8 +214,9 @@ fn zcard(store: &Store, args: &[Bytes], now: u64) -> Reply {
     Ok(Resp::Integer(len as i64))
 }
 
-/// `ZRANK key member [WITHSCORE]`
-fn zrank(store: &Store, args: &[Bytes], now: u64) -> Reply {
+/// `ZRANK key member [WITHSCORE]` and `ZREVRANK`, which counts from the
+/// top-scoring member instead.
+fn zrank(name: &str, reverse: bool, store: &Store, args: &[Bytes], now: u64) -> Reply {
     let (key, member, with_score) = match args {
         [key, member] => (key, member, false),
         [key, member, option] => {
@@ -213,11 +225,14 @@ fn zrank(store: &Store, args: &[Bytes], now: u64) -> Reply {
             }
             (key, member, true)
         }
-        _ => return Err(wrong_arity("zrank")),
+        _ => return Err(wrong_arity(name)),
     };
     let mut shard = store.lock(key);
-    let found = read_zset(&mut shard, key, now)?
-        .and_then(|zset| Some((zset.rank(member)?, zset.score(member)?)));
+    let found = read_zset(&mut shard, key, now)?.and_then(|zset| {
+        let rank = zset.rank(member)?;
+        let score = zset.score(member)?;
+        Some((if reverse { zset.len() - 1 - rank } else { rank }, score))
+    });
     Ok(match (found, with_score) {
         (Some((rank, _)), false) => Resp::Integer(rank as i64),
         (Some((rank, score)), true) => {
@@ -262,21 +277,30 @@ fn zrange(name: &str, reverse: bool, store: &Store, args: &[Bytes], now: u64) ->
     let Some(zset) = read_zset(&mut shard, key, now)? else {
         return Ok(Resp::Array(Vec::new()));
     };
-    // Negative indexes count from the end; then clamp to the set.
-    let len = zset.len() as i64;
+    let (start, stop) = rank_range(zset.len(), start, stop);
+    if start >= stop {
+        return Ok(Resp::Array(Vec::new()));
+    }
+    Ok(if reverse {
+        // The same ranks counted from the end.
+        let len = zset.len();
+        range_reply(zset.range(len - stop, len - start).rev(), with_scores)
+    } else {
+        range_reply(zset.range(start, stop), with_scores)
+    })
+}
+
+/// The ranks `start..stop` (half open) that a pair of rank arguments select:
+/// a negative index counts from the end, and the result is clamped to `len`.
+/// An empty range comes back as `start >= stop`.
+fn rank_range(len: usize, start: i64, stop: i64) -> (usize, usize) {
+    let len = len as i64;
     let start = if start < 0 { (start + len).max(0) } else { start };
     let stop = if stop < 0 { stop + len } else { stop.min(len - 1) };
     if start > stop || start >= len {
-        return Ok(Resp::Array(Vec::new()));
+        return (0, 0);
     }
-    let (start, stop) = (start as usize, stop as usize);
-    Ok(if reverse {
-        // Ranks counted from the end, as ascending ranks.
-        let len = len as usize;
-        range_reply(zset.range(len - 1 - stop, len - start).rev(), with_scores)
-    } else {
-        range_reply(zset.range(start, stop + 1), with_scores)
-    })
+    (start as usize, stop as usize + 1)
 }
 
 /// One end of a score range.
@@ -285,36 +309,50 @@ struct Bound {
     exclusive: bool,
 }
 
-/// `ZRANGEBYSCORE key min max [WITHSCORES] [LIMIT offset count]`
-fn zrangebyscore(store: &Store, args: &[Bytes], now: u64) -> Reply {
-    let [key, min, max, options @ ..] = args else {
-        return Err(wrong_arity("zrangebyscore"));
-    };
-    // Redis reads the options before the bounds, so their errors come first.
-    let mut with_scores = false;
-    let mut limit: Option<(i64, i64)> = None;
+/// The options `ZRANGEBYSCORE` and `ZREVRANGEBYSCORE` accept.
+struct ScoreRange {
+    with_scores: bool,
+    limit: Option<(i64, i64)>,
+}
+
+/// Read a BYSCORE range command's options. Redis reads them before the
+/// bounds, so their errors come first.
+fn parse_score_range(options: &[Bytes]) -> Result<ScoreRange, Resp> {
+    let mut range = ScoreRange { with_scores: false, limit: None };
     let mut options = options.iter();
     while let Some(option) = options.next() {
         if option.eq_ignore_ascii_case(b"WITHSCORES") {
-            with_scores = true;
+            range.with_scores = true;
         } else if option.eq_ignore_ascii_case(b"LIMIT") {
             let (Some(offset), Some(count)) = (options.next(), options.next()) else {
                 return Err(Resp::error(SYNTAX));
             };
             let offset = parse_i64(offset).ok_or_else(|| Resp::error(NOT_INTEGER))?;
             let count = parse_i64(count).ok_or_else(|| Resp::error(NOT_INTEGER))?;
-            limit = Some((offset, count));
+            // The last LIMIT wins, as in Redis.
+            range.limit = Some((offset, count));
         } else {
             return Err(Resp::error(SYNTAX));
         }
     }
-    let min = parse_bound(min).ok_or_else(|| Resp::error(BAD_BOUND))?;
-    let max = parse_bound(max).ok_or_else(|| Resp::error(BAD_BOUND))?;
+    Ok(range)
+}
 
-    let mut shard = store.lock(key);
-    let Some(zset) = read_zset(&mut shard, key, now)? else {
-        return Ok(Resp::Array(Vec::new()));
-    };
+/// The ranks `start..stop` (ascending, half open) of the members scoring
+/// between `min` and `max`, after LIMIT and, if `reverse`, selected from the
+/// top. Both ends are found by score in O(log n).
+fn score_ranks(
+    zset: &ZSet,
+    min: &Bound,
+    max: &Bound,
+    limit: Option<(i64, i64)>,
+    reverse: bool,
+) -> (usize, usize) {
+    let first = zset.count_below(min.score, min.exclusive);
+    let end = zset.count_below(max.score, !max.exclusive);
+    if first >= end {
+        return (first, first);
+    }
     // A negative offset selects nothing; a negative count means no limit.
     let (skip, take) = match limit {
         None => (0, usize::MAX),
@@ -324,16 +362,293 @@ fn zrangebyscore(store: &Store, args: &[Bytes], now: u64) -> Reply {
             usize::try_from(count).unwrap_or(usize::MAX),
         ),
     };
-    // The members in range are those ranked from `first` up to `end`; both
-    // are found by score in O(log n).
-    let first = zset.count_below(min.score, min.exclusive);
-    let end = zset.count_below(max.score, !max.exclusive);
-    if first >= end {
-        return Ok(Resp::Array(Vec::new()));
+    if reverse {
+        let stop = end - skip.min(end - first);
+        (stop.saturating_sub(take).max(first), stop)
+    } else {
+        let start = first.saturating_add(skip).min(end);
+        (start, start.saturating_add(take).min(end))
     }
-    let start = first.saturating_add(skip).min(end);
-    let stop = start.saturating_add(take).min(end);
-    Ok(range_reply(zset.range(start, stop), with_scores))
+}
+
+/// `ZRANGEBYSCORE key min max [WITHSCORES] [LIMIT offset count]` and
+/// `ZREVRANGEBYSCORE key max min [...]`, which differs only in the direction
+/// and so in the order of the bounds.
+fn rangebyscore(name: &str, reverse: bool, store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, first, second, options @ ..] = args else {
+        return Err(wrong_arity(name));
+    };
+    let ScoreRange { with_scores, limit } = parse_score_range(options)?;
+    let (min, max) = if reverse { (second, first) } else { (first, second) };
+    let min = parse_bound(min).ok_or_else(|| Resp::error(BAD_BOUND))?;
+    let max = parse_bound(max).ok_or_else(|| Resp::error(BAD_BOUND))?;
+
+    let mut shard = store.lock(key);
+    let Some(zset) = read_zset(&mut shard, key, now)? else {
+        return Ok(Resp::Array(Vec::new()));
+    };
+    let (start, stop) = score_ranks(zset, &min, &max, limit, reverse);
+    Ok(if reverse {
+        range_reply(zset.range(start, stop).rev(), with_scores)
+    } else {
+        range_reply(zset.range(start, stop), with_scores)
+    })
+}
+
+/// `ZCOUNT key min max`: how many members score in the range.
+fn zcount(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, min, max] = args else {
+        return Err(wrong_arity("zcount"));
+    };
+    let min = parse_bound(min).ok_or_else(|| Resp::error(BAD_BOUND))?;
+    let max = parse_bound(max).ok_or_else(|| Resp::error(BAD_BOUND))?;
+    let mut shard = store.lock(key);
+    let count = read_zset(&mut shard, key, now)?.map_or(0, |zset| {
+        let (start, stop) = score_ranks(zset, &min, &max, None, false);
+        stop - start
+    });
+    Ok(Resp::Integer(count as i64))
+}
+
+/// Remove the members ranked `start..stop` and return how many were removed.
+fn remove_range(zset: &mut ZSet, start: usize, stop: usize) -> usize {
+    let members: Vec<Bytes> = zset
+        .range(start, stop)
+        .map(|(member, _)| member.clone())
+        .collect();
+    for member in &members {
+        zset.remove(member);
+    }
+    members.len()
+}
+
+/// `ZREMRANGEBYSCORE key min max`: removes the members scoring in the range
+/// and answers with how many there were.
+fn zremrangebyscore(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, min, max] = args else {
+        return Err(wrong_arity("zremrangebyscore"));
+    };
+    let min = parse_bound(min).ok_or_else(|| Resp::error(BAD_BOUND))?;
+    let max = parse_bound(max).ok_or_else(|| Resp::error(BAD_BOUND))?;
+    let mut shard = store.lock(key);
+    let removed = match shard.get_mut(key, now) {
+        None => 0,
+        Some(Value::ZSet(zset)) => {
+            let (start, stop) = score_ranks(zset, &min, &max, None, false);
+            remove_range(zset, start, stop)
+        }
+        Some(_) => return Err(Resp::error(WRONG_TYPE)),
+    };
+    if removed > 0 {
+        shard.mark_changed();
+    }
+    shard.remove_if_empty(key);
+    Ok(Resp::Integer(removed as i64))
+}
+
+/// `ZREMRANGEBYRANK key start stop`: removes the members with those ranks
+/// and answers with how many there were.
+fn zremrangebyrank(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, start, stop] = args else {
+        return Err(wrong_arity("zremrangebyrank"));
+    };
+    let start = parse_i64(start).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+    let stop = parse_i64(stop).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+    let mut shard = store.lock(key);
+    let removed = match shard.get_mut(key, now) {
+        None => 0,
+        Some(Value::ZSet(zset)) => {
+            let (start, stop) = rank_range(zset.len(), start, stop);
+            remove_range(zset, start, stop)
+        }
+        Some(_) => return Err(Resp::error(WRONG_TYPE)),
+    };
+    if removed > 0 {
+        shard.mark_changed();
+    }
+    shard.remove_if_empty(key);
+    Ok(Resp::Integer(removed as i64))
+}
+
+/// `ZPOPMIN key [count]` and `ZPOPMAX key [count]`: the members with the
+/// lowest (or highest) scores, as flat member, score pairs.
+fn zpop(name: &str, reverse: bool, store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, rest @ ..] = args else {
+        return Err(wrong_arity(name));
+    };
+    // The count is read before the key is looked at, as in Redis; zero pops
+    // nothing but is not an error.
+    let count = match rest {
+        [] => 1,
+        [count] => parse_i64(count)
+            .filter(|&count| count >= 0)
+            .ok_or_else(|| Resp::error("ERR value is out of range, must be positive"))?,
+        _ => return Err(Resp::error(SYNTAX)),
+    };
+    let mut shard = store.lock(key);
+    let popped = match shard.get_mut(key, now) {
+        None => Vec::new(),
+        Some(Value::ZSet(zset)) => {
+            let len = zset.len();
+            let take = usize::try_from(count).unwrap_or(usize::MAX).min(len);
+            let (start, stop) = if reverse { (len - take, len) } else { (0, take) };
+            let mut popped: Vec<(Bytes, f64)> = zset
+                .range(start, stop)
+                .map(|(member, score)| (member.clone(), score))
+                .collect();
+            if reverse {
+                popped.reverse();
+            }
+            for (member, _) in &popped {
+                zset.remove(member);
+            }
+            popped
+        }
+        Some(_) => return Err(Resp::error(WRONG_TYPE)),
+    };
+    if !popped.is_empty() {
+        shard.mark_changed();
+        shard.remove_if_empty(key);
+    }
+    let mut reply = Vec::with_capacity(popped.len() * 2);
+    for (member, score) in popped {
+        reply.push(Resp::Bulk(member));
+        reply.push(score_bulk(score));
+    }
+    Ok(Resp::Array(reply))
+}
+
+/// `ZMSCORE key member [member ...]`: one score or nil per member.
+fn zmscore(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, members @ ..] = args else {
+        return Err(wrong_arity("zmscore"));
+    };
+    if members.is_empty() {
+        return Err(wrong_arity("zmscore"));
+    }
+    let mut shard = store.lock(key);
+    let zset = read_zset(&mut shard, key, now)?;
+    Ok(Resp::Array(
+        members
+            .iter()
+            .map(|member| {
+                zset.and_then(|zset| zset.score(member))
+                    .map_or(Resp::Null, score_bulk)
+            })
+            .collect(),
+    ))
+}
+
+/// `ZSCAN key cursor [MATCH pattern] [COUNT count]`: cursor plus the member,
+/// score pairs that come next.
+///
+/// Like [`crate::commands::keyspace`]'s SCAN, the members are visited in a
+/// fixed order and the cursor is the first place not visited yet, so a walk
+/// ends with cursor 0. Here that order is the set's own (score, member)
+/// order and the place is a rank, so COUNT bounds how many members one call
+/// examines. The same weaknesses follow: the walk is not a snapshot, and a
+/// member added or removed before the cursor shifts the members behind it,
+/// so it may be returned twice or missed.
+fn zscan(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, cursor, options @ ..] = args else {
+        return Err(wrong_arity("zscan"));
+    };
+    let cursor = parse_scan_cursor(cursor).ok_or_else(|| Resp::error(INVALID_CURSOR))?;
+    let mut shard = store.lock(key);
+    // Redis answers a missing key with an empty scan reply, and reports a
+    // wrong type, before it looks at the options at all.
+    let Some(zset) = read_zset(&mut shard, key, now)? else {
+        return Ok(empty_scan());
+    };
+    let (pattern, count) = parse_scan_options(options)?;
+    let start = usize::try_from(cursor).unwrap_or(usize::MAX);
+    let stop = start.saturating_add(count).min(zset.len());
+    if start >= stop {
+        return Ok(empty_scan());
+    }
+    let mut found = Vec::new();
+    for (member, score) in zset.range(start, stop) {
+        if pattern.is_none_or(|pattern| member_matches(pattern, member)) {
+            found.push(Resp::Bulk(member.clone()));
+            found.push(score_bulk(score));
+        }
+    }
+    let next = if stop == zset.len() { 0 } else { stop as u64 };
+    Ok(scan_reply(next, found))
+}
+
+/// The reply to a scan call: cursor plus whatever was found.
+fn scan_reply(cursor: u64, found: Vec<Resp>) -> Resp {
+    Resp::Array(vec![
+        Resp::bulk(cursor.to_string()),
+        Resp::Array(found),
+    ])
+}
+
+/// A scan call with nothing left to visit.
+fn empty_scan() -> Resp {
+    scan_reply(0, Vec::new())
+}
+
+/// The MATCH and COUNT options of a scan command, in any order; a repeated
+/// option replaces the earlier one.
+fn parse_scan_options(options: &[Bytes]) -> Result<(Option<&Bytes>, usize), Resp> {
+    let mut pattern = None;
+    let mut count = 10;
+    for option in options.chunks(2) {
+        let [option, value] = option else {
+            return Err(Resp::error(SYNTAX));
+        };
+        match c_str(option).to_ascii_uppercase().as_slice() {
+            b"MATCH" => pattern = Some(value),
+            b"COUNT" => {
+                // COUNT is how many members to examine; 0 and below are
+                // refused rather than read as "no limit".
+                let value = parse_i64(value).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+                if value < 1 {
+                    return Err(Resp::error(SYNTAX));
+                }
+                count = usize::try_from(value).unwrap_or(usize::MAX);
+            }
+            _ => return Err(Resp::error(SYNTAX)),
+        }
+    }
+    Ok((pattern, count))
+}
+
+/// True if `member` matches a ZSCAN `pattern`. As in KEYS and SCAN, the
+/// pattern `*` is special-cased: Redis lets it match the empty member, which
+/// the shared matcher does not.
+fn member_matches(pattern: &[u8], member: &[u8]) -> bool {
+    pattern == b"*" || glob_match(pattern, member)
+}
+
+/// A ZSCAN cursor, read exactly as the SCAN cursor is. That parser is
+/// private to [`crate::commands::keyspace`], so this is the same `string2ull`
+/// reading: a C string, with leading white space and a sign allowed, and a
+/// negative value wrapping modulo 2^64 (so `-1` and `-01` are refused, but
+/// ` 7` and `+7` are accepted).
+fn parse_scan_cursor(text: &[u8]) -> Option<u64> {
+    let text = c_str(text);
+    if let Some(value) = parse_i64(text) {
+        return u64::try_from(value).ok();
+    }
+    let start = text
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))?;
+    let text = &text[start..];
+    let (negative, digits) = match text {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, text),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let magnitude = digits.iter().try_fold(0u64, |value, &digit| {
+        value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+    })?;
+    Some(if negative { magnitude.wrapping_neg() } else { magnitude })
 }
 
 // ---------------------------------------------------------------------------
@@ -923,8 +1238,19 @@ mod tests {
             "ZCARD s",
             "ZRANK s a",
             "ZRANK s a WITHSCORE",
+            "ZREVRANK s a",
+            "ZREVRANK s a WITHSCORE",
             "ZINCRBY s 1 a",
             "ZRANGEBYSCORE s 0 1",
+            "ZREVRANGEBYSCORE s 1 0",
+            "ZCOUNT s 0 1",
+            "ZREMRANGEBYSCORE s 0 1",
+            "ZREMRANGEBYRANK s 0 1",
+            "ZPOPMIN s",
+            "ZPOPMAX s 2",
+            "ZMSCORE s a",
+            "ZSCAN s 0",
+            "ZSCAN s 0 COUNT 1000",
         ] {
             assert_eq!(run(&e, line), Resp::error(WRONG_TYPE), "{line}");
         }
@@ -938,6 +1264,15 @@ mod tests {
         assert_eq!(run(&e, "ZRANGEBYSCORE s a 1"), Resp::error(BAD_BOUND));
         assert_eq!(run(&e, "ZRANGEBYSCORE s 0 1 BOGUS"), Resp::error(SYNTAX));
         assert_eq!(run(&e, "ZRANGEBYSCORE s 0 1 LIMIT a b"), Resp::error(NOT_INTEGER));
+        assert_eq!(run(&e, "ZCOUNT s a 1"), Resp::error(BAD_BOUND));
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE s a 1"), Resp::error(BAD_BOUND));
+        assert_eq!(run(&e, "ZREMRANGEBYRANK s a 1"), Resp::error(NOT_INTEGER));
+        assert_eq!(
+            run(&e, "ZPOPMIN s -1"),
+            Resp::error("ERR value is out of range, must be positive")
+        );
+        // ZSCAN is the other way round: the type is checked before the options.
+        assert_eq!(run(&e, "ZSCAN s 0 BOGUS"), Resp::error(WRONG_TYPE));
         assert_eq!(run(&e, "GET s"), bulk("v"));
     }
 
@@ -1215,6 +1550,413 @@ mod tests {
         assert_eq!(run(&e, "ZRANGEBYSCORE k 0 a LIMIT a b"), Resp::error(NOT_INTEGER));
         assert_eq!(run(&e, "ZRANGEBYSCORE missing 0 1 BOGUS"), Resp::error(SYNTAX));
         assert_eq!(run(&e, "ZRANGEBYSCORE missing a 1"), Resp::error(BAD_BOUND));
+    }
+
+    #[test]
+    fn zcount_counts_members_in_range() {
+        let e = engine();
+        run(&e, "ZADD k 1 a 2 b 2 c 3 d 4.5 e 10 f");
+        assert_eq!(run(&e, "ZCOUNT k 1 3"), Resp::Integer(4));
+        assert_eq!(run(&e, "ZCOUNT k (1 3"), Resp::Integer(3));
+        assert_eq!(run(&e, "ZCOUNT k 1 (3"), Resp::Integer(3));
+        assert_eq!(run(&e, "ZCOUNT k (1 (3"), Resp::Integer(2));
+        assert_eq!(run(&e, "ZCOUNT k 2 2"), Resp::Integer(2));
+        assert_eq!(run(&e, "ZCOUNT k (2 2"), Resp::Integer(0));
+        assert_eq!(run(&e, "ZCOUNT k -inf +inf"), Resp::Integer(6));
+        assert_eq!(run(&e, "ZCOUNT k (-inf (+inf"), Resp::Integer(6));
+        assert_eq!(run(&e, "ZCOUNT k 3 1"), Resp::Integer(0));
+        assert_eq!(run(&e, "ZCOUNT k 100 200"), Resp::Integer(0));
+        assert_eq!(run(&e, "ZCOUNT k -200 -100"), Resp::Integer(0));
+        assert_eq!(run(&e, "ZCOUNT k 4.5 10"), Resp::Integer(2));
+        assert_eq!(run(&e, "ZCOUNT missing 0 1"), Resp::Integer(0));
+        assert_eq!(run(&e, "ZCOUNT missing abc 1"), Resp::error(BAD_BOUND));
+        assert_eq!(run(&e, "ZCOUNT missing 1 abc"), Resp::error(BAD_BOUND));
+        assert_eq!(
+            run(&e, "ZCOUNT k 0"),
+            Resp::error("ERR wrong number of arguments for 'zcount' command")
+        );
+        assert_eq!(
+            run(&e, "ZCOUNT k 0 1 2"),
+            Resp::error("ERR wrong number of arguments for 'zcount' command")
+        );
+    }
+
+    #[test]
+    fn zrevrangebyscore_takes_max_then_min() {
+        let e = engine();
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE missing -inf +inf"), empty());
+        run(&e, "ZADD k 1 a 2 b 2 c 3 d 4.5 e 10 f");
+        let all = ["f", "e", "d", "c", "b", "a"];
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE k +inf -inf"), bulks(&all));
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE k 3 1"), bulks(&["d", "c", "b", "a"]));
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE k 2 2"), bulks(&["c", "b"]));
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE k (3 (1"), bulks(&["c", "b"]));
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE k 3 1 WITHSCORES"), bulks(&["d", "3", "c", "2", "b", "2", "a", "1"]));
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE k -inf +inf"), empty());
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE k 100 200"), empty());
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE k +inf -inf LIMIT 1 2"), bulks(&["e", "d"]));
+        assert_eq!(
+            run(&e, "ZREVRANGEBYSCORE k +inf -inf LIMIT 1 2 WITHSCORES"),
+            bulks(&["e", "4.5", "d", "3"])
+        );
+        assert_eq!(
+            run(&e, "ZREVRANGEBYSCORE k +inf -inf withscores limit 0 2"),
+            bulks(&["f", "10", "e", "4.5"])
+        );
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE k +inf -inf LIMIT 0 0"), empty());
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE k +inf -inf LIMIT -1 2"), empty());
+        assert_eq!(
+            run(&e, "ZREVRANGEBYSCORE k +inf -inf LIMIT 1 -1"),
+            bulks(&["e", "d", "c", "b", "a"])
+        );
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE k +inf -inf LIMIT 1 2 LIMIT 2 1"), bulks(&["d"]));
+        assert_eq!(run(&e, "ZREVRANGEBYSCORE k +inf -inf LIMIT 100 2"), empty());
+
+        let arity = "ERR wrong number of arguments for 'zrevrangebyscore' command";
+        for line in ["ZREVRANGEBYSCORE", "ZREVRANGEBYSCORE k", "ZREVRANGEBYSCORE k 1"] {
+            assert_eq!(run(&e, line), Resp::error(arity), "{line}");
+        }
+        // The first bound is the maximum, and both are parsed before the key
+        // is looked at.
+        for line in [
+            "ZREVRANGEBYSCORE k abc 1",
+            "ZREVRANGEBYSCORE k 1 abc",
+            "ZREVRANGEBYSCORE missing abc 1",
+            "ZREVRANGEBYSCORE k nan 1",
+            "ZREVRANGEBYSCORE k [1 2",
+        ] {
+            assert_eq!(run(&e, line), Resp::error(BAD_BOUND), "{line}");
+        }
+        for line in [
+            "ZREVRANGEBYSCORE k 1 2 BOGUS",
+            "ZREVRANGEBYSCORE k abc 1 BOGUS",
+            "ZREVRANGEBYSCORE k 1 2 LIMIT",
+            "ZREVRANGEBYSCORE k 1 2 LIMIT 0",
+            "ZREVRANGEBYSCORE missing 1 2 BOGUS",
+        ] {
+            assert_eq!(run(&e, line), Resp::error(SYNTAX), "{line}");
+        }
+        for line in [
+            "ZREVRANGEBYSCORE k 1 2 LIMIT a b",
+            "ZREVRANGEBYSCORE k 1 2 LIMIT 0 1.5",
+            "ZREVRANGEBYSCORE k abc 1 LIMIT a b",
+        ] {
+            assert_eq!(run(&e, line), Resp::error(NOT_INTEGER), "{line}");
+        }
+    }
+
+    #[test]
+    fn zremrangebyscore_removes_and_deletes_empty_keys() {
+        let e = engine();
+        assert_eq!(run(&e, "ZREMRANGEBYSCORE missing 1 2"), Resp::Integer(0));
+        run(&e, "ZADD k 1 a 2 b 3 c 4 d 5 e");
+        assert_eq!(run(&e, "ZREMRANGEBYSCORE k (1 3"), Resp::Integer(2));
+        assert_eq!(zset(&e, "k"), bulks(&["a", "1", "d", "4", "e", "5"]));
+        assert_eq!(run(&e, "ZREMRANGEBYSCORE k 100 200"), Resp::Integer(0));
+        assert_eq!(run(&e, "ZREMRANGEBYSCORE k 3 1"), Resp::Integer(0));
+        assert_eq!(run(&e, "ZREMRANGEBYSCORE k -inf +inf"), Resp::Integer(3));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(0));
+
+        let arity = "ERR wrong number of arguments for 'zremrangebyscore' command";
+        for line in ["ZREMRANGEBYSCORE", "ZREMRANGEBYSCORE k", "ZREMRANGEBYSCORE k 1"] {
+            assert_eq!(run(&e, line), Resp::error(arity), "{line}");
+        }
+        for line in ["ZREMRANGEBYSCORE k a 1", "ZREMRANGEBYSCORE missing a 1"] {
+            assert_eq!(run(&e, line), Resp::error(BAD_BOUND), "{line}");
+        }
+        assert_eq!(run(&e, "ZREMRANGEBYSCORE k 1 2 3"), Resp::error(arity));
+
+        // An expiry is kept while members remain.
+        run(&e, "ZADD x 1 a 2 b 3 c");
+        run(&e, "EXPIRE x 100");
+        assert_eq!(run(&e, "ZREMRANGEBYSCORE x 1 1"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL x"), Resp::Integer(100));
+    }
+
+    #[test]
+    fn zremrangebyrank_removes_by_rank() {
+        let e = engine();
+        assert_eq!(run(&e, "ZREMRANGEBYRANK missing 0 -1"), Resp::Integer(0));
+        run(&e, "ZADD k 1 a 2 b 3 c 4 d 5 e");
+        assert_eq!(run(&e, "ZREMRANGEBYRANK k 0 1"), Resp::Integer(2));
+        assert_eq!(run(&e, "ZRANGE k 0 -1"), bulks(&["c", "d", "e"]));
+        assert_eq!(run(&e, "ZREMRANGEBYRANK k -2 -1"), Resp::Integer(2));
+        assert_eq!(run(&e, "ZRANGE k 0 -1"), bulks(&["c"]));
+        assert_eq!(run(&e, "ZREMRANGEBYRANK k 0 -1"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(0));
+
+        run(&e, "ZADD k 1 a 2 b 3 c");
+        for line in [
+            "ZREMRANGEBYRANK k 0 -100",
+            "ZREMRANGEBYRANK k -100 -100",
+            "ZREMRANGEBYRANK k 2 1",
+            "ZREMRANGEBYRANK k 3 100",
+            "ZREMRANGEBYRANK k 9223372036854775807 9223372036854775807",
+            "ZREMRANGEBYRANK k -9223372036854775808 -9223372036854775808",
+        ] {
+            assert_eq!(run(&e, line), Resp::Integer(0), "{line}");
+        }
+        assert_eq!(run(&e, "ZCARD k"), Resp::Integer(3));
+
+        let arity = "ERR wrong number of arguments for 'zremrangebyrank' command";
+        for line in ["ZREMRANGEBYRANK", "ZREMRANGEBYRANK k", "ZREMRANGEBYRANK k 0"] {
+            assert_eq!(run(&e, line), Resp::error(arity), "{line}");
+        }
+        for line in [
+            "ZREMRANGEBYRANK k a 1",
+            "ZREMRANGEBYRANK k 0 1.5",
+            "ZREMRANGEBYRANK k 9223372036854775808 1",
+            "ZREMRANGEBYRANK missing a 1",
+        ] {
+            assert_eq!(run(&e, line), Resp::error(NOT_INTEGER), "{line}");
+        }
+    }
+
+    #[test]
+    fn zpopmin_and_zpopmax() {
+        let e = engine();
+        assert_eq!(run(&e, "ZPOPMIN missing"), empty());
+        assert_eq!(run(&e, "ZPOPMIN missing 5"), empty());
+        assert_eq!(run(&e, "ZPOPMAX missing"), empty());
+        run(&e, "ZADD k 1 a 2 b 3 c");
+        assert_eq!(run(&e, "ZPOPMIN k"), bulks(&["a", "1"]));
+        assert_eq!(run(&e, "ZCARD k"), Resp::Integer(2));
+        assert_eq!(run(&e, "ZPOPMAX k 1"), bulks(&["c", "3"]));
+        assert_eq!(run(&e, "ZPOPMIN k 10"), bulks(&["b", "2"]));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+
+        run(&e, "ZADD q 1 a 2 b 3 c 4 d");
+        assert_eq!(run(&e, "ZPOPMAX q 2"), bulks(&["d", "4", "c", "3"]));
+        // Zero pops nothing, and leaves the key alone.
+        assert_eq!(run(&e, "ZPOPMIN q 0"), empty());
+        assert_eq!(run(&e, "ZPOPMAX q 0"), empty());
+        assert_eq!(run(&e, "ZRANGE q 0 -1"), bulks(&["a", "b"]));
+        assert_eq!(run(&e, "ZPOPMIN q 5"), bulks(&["a", "1", "b", "2"]));
+        assert_eq!(run(&e, "EXISTS q"), Resp::Integer(0));
+
+        // Scores are written as in every other reply.
+        run(&e, "ZADD f 1.5 x -inf y");
+        assert_eq!(run(&e, "ZPOPMIN f"), bulks(&["y", "-inf"]));
+        assert_eq!(run(&e, "ZPOPMIN f"), bulks(&["x", "1.5"]));
+
+        let positive = "ERR value is out of range, must be positive";
+        run(&e, "ZADD p 1 a");
+        for count in ["-1", "abc", "1.5", "9223372036854775808"] {
+            let line = format!("ZPOPMIN p {count}");
+            assert_eq!(run(&e, &line), Resp::error(positive), "{line}");
+            let line = format!("ZPOPMAX missing {count}");
+            assert_eq!(run(&e, &line), Resp::error(positive), "{line}");
+        }
+        assert_eq!(exec(&e, &["ZPOPMIN", "p", ""]), Resp::error(positive));
+        assert_eq!(run(&e, "ZPOPMIN p 1 1"), Resp::error(SYNTAX));
+        assert_eq!(run(&e, "ZPOPMIN p -1"), Resp::error(positive));
+        assert_eq!(
+            run(&e, "ZPOPMIN"),
+            Resp::error("ERR wrong number of arguments for 'zpopmin' command")
+        );
+        assert_eq!(
+            run(&e, "ZPOPMAX"),
+            Resp::error("ERR wrong number of arguments for 'zpopmax' command")
+        );
+
+        // An expiry is kept while members remain.
+        run(&e, "EXPIRE p 100");
+        assert_eq!(run(&e, "ZPOPMIN p"), bulks(&["a", "1"]));
+        assert_eq!(run(&e, "EXISTS p"), Resp::Integer(0));
+        run(&e, "ZADD p2 1 a 2 b");
+        run(&e, "EXPIRE p2 100");
+        assert_eq!(run(&e, "ZPOPMAX p2"), bulks(&["b", "2"]));
+        assert_eq!(run(&e, "TTL p2"), Resp::Integer(100));
+    }
+
+    #[test]
+    fn zrevrank_counts_from_the_top() {
+        let e = engine();
+        run(&e, "ZADD k 1 a 2.5 b 2.5 c");
+        assert_eq!(run(&e, "ZREVRANK k c"), Resp::Integer(0));
+        assert_eq!(run(&e, "ZREVRANK k b"), Resp::Integer(1));
+        assert_eq!(run(&e, "ZREVRANK k a"), Resp::Integer(2));
+        assert_eq!(run(&e, "ZREVRANK k nope"), Resp::Null);
+        assert_eq!(run(&e, "ZREVRANK missing a"), Resp::Null);
+        assert_eq!(
+            run(&e, "ZREVRANK k c WITHSCORE"),
+            Resp::Array(vec![Resp::Integer(0), bulk("2.5")])
+        );
+        assert_eq!(run(&e, "ZREVRANK k nope withscore"), Resp::NullArray);
+        assert_eq!(run(&e, "ZREVRANK missing a WITHSCORE"), Resp::NullArray);
+        assert_eq!(run(&e, "ZREVRANK k a BOGUS"), Resp::error(SYNTAX));
+
+        let arity = "ERR wrong number of arguments for 'zrevrank' command";
+        for line in ["ZREVRANK", "ZREVRANK k", "ZREVRANK k a b c"] {
+            assert_eq!(run(&e, line), Resp::error(arity), "{line}");
+        }
+    }
+
+    #[test]
+    fn zmscore_one_reply_per_member() {
+        let e = engine();
+        run(&e, "ZADD k 1 a 2.5 b");
+        assert_eq!(
+            run(&e, "ZMSCORE k a b nope a"),
+            Resp::Array(vec![bulk("1"), bulk("2.5"), Resp::Null, bulk("1")])
+        );
+        assert_eq!(
+            run(&e, "ZMSCORE missing a b"),
+            Resp::Array(vec![Resp::Null, Resp::Null])
+        );
+        for line in ["ZMSCORE", "ZMSCORE k"] {
+            assert_eq!(
+                run(&e, line),
+                Resp::error("ERR wrong number of arguments for 'zmscore' command"),
+                "{line}"
+            );
+        }
+    }
+
+    /// Split a ZSCAN reply into its cursor and its member/score pairs.
+    fn zscan_reply(reply: Resp) -> (String, Vec<(String, String)>) {
+        let Resp::Array(mut parts) = reply else {
+            panic!("not an array: {reply:?}");
+        };
+        let Some(Resp::Array(items)) = parts.pop() else {
+            panic!("no items array");
+        };
+        let Some(Resp::Bulk(cursor)) = parts.pop() else {
+            panic!("no cursor");
+        };
+        let pairs = items
+            .chunks(2)
+            .map(|pair| match pair {
+                [Resp::Bulk(member), Resp::Bulk(score)] => (
+                    String::from_utf8(member.to_vec()).unwrap(),
+                    String::from_utf8(score.to_vec()).unwrap(),
+                ),
+                other => panic!("not a member/score pair: {other:?}"),
+            })
+            .collect();
+        (String::from_utf8(cursor.to_vec()).unwrap(), pairs)
+    }
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(member, score)| (member.to_string(), score.to_string()))
+            .collect()
+    }
+
+    /// Walk a whole sorted set, returning the pairs in the order they came.
+    fn zscan_all(e: &Engine, line: &str) -> Vec<(String, String)> {
+        let (key, options) = line.split_once(' ').unwrap_or((line, ""));
+        let mut cursor = "0".to_string();
+        let mut found = Vec::new();
+        loop {
+            let (next, batch) =
+                zscan_reply(run(e, &format!("ZSCAN {key} {cursor} {options}")));
+            found.extend(batch);
+            if next == "0" {
+                return found;
+            }
+            cursor = next;
+        }
+    }
+
+    #[test]
+    fn zscan_walks_every_member() {
+        let e = engine();
+        let all = pairs(&[("a", "1"), ("b", "2"), ("c", "3"), ("d", "4"), ("e", "5")]);
+        assert_eq!(zscan_reply(run(&e, "ZSCAN missing 0")), ("0".to_string(), Vec::new()));
+        // A missing key answers before the options are read, as in Redis.
+        assert_eq!(zscan_reply(run(&e, "ZSCAN missing 0 BOGUS")), ("0".to_string(), Vec::new()));
+        assert_eq!(zscan_reply(run(&e, "ZSCAN missing 0 COUNT 0")), ("0".to_string(), Vec::new()));
+
+        run(&e, "ZADD k 1 a 2 b 3 c 4 d 5 e");
+        assert_eq!(zscan_all(&e, "k COUNT 1000"), all);
+        assert_eq!(zscan_all(&e, "k"), all);
+        assert_eq!(zscan_all(&e, "k COUNT 1"), all);
+        assert_eq!(zscan_all(&e, "k COUNT 2"), all);
+        assert_eq!(zscan_all(&e, "k MATCH [bd]"), pairs(&[("b", "2"), ("d", "4")]));
+        assert_eq!(zscan_all(&e, "k MATCH * COUNT 2"), all);
+        assert_eq!(zscan_all(&e, "k MATCH nomatch"), Vec::new());
+        // The last MATCH or COUNT wins.
+        assert_eq!(zscan_all(&e, "k MATCH a* MATCH *"), all);
+        assert_eq!(
+            zscan_all(&e, "k COUNT 1 COUNT 1000"),
+            all
+        );
+
+        // A cursor resumes at that rank, and past the end the walk is over.
+        assert_eq!(
+            zscan_reply(run(&e, "ZSCAN k 2 COUNT 1000")),
+            ("0".to_string(), pairs(&[("c", "3"), ("d", "4"), ("e", "5")]))
+        );
+        assert_eq!(
+            zscan_reply(run(&e, "ZSCAN k 1 COUNT 2")),
+            ("3".to_string(), pairs(&[("b", "2"), ("c", "3")]))
+        );
+        assert_eq!(zscan_reply(run(&e, "ZSCAN k 5")), ("0".to_string(), Vec::new()));
+        assert_eq!(zscan_reply(run(&e, "ZSCAN k 100")), ("0".to_string(), Vec::new()));
+        assert_eq!(
+            zscan_reply(run(&e, "ZSCAN k 18446744073709551615")),
+            ("0".to_string(), Vec::new())
+        );
+        assert_eq!(zscan_all(&e, "k COUNT 9223372036854775807"), all);
+
+        // The empty member matches only `*` and the empty pattern, as in
+        // Redis's ZSCAN but not in the shared matcher.
+        assert_eq!(exec(&e, &["ZADD", "m", "1", "", "2", "a"]), Resp::Integer(2));
+        assert_eq!(
+            zscan_reply(exec(&e, &["ZSCAN", "m", "0", "MATCH", "*"])).1,
+            pairs(&[("", "1"), ("a", "2")])
+        );
+        assert_eq!(
+            zscan_reply(exec(&e, &["ZSCAN", "m", "0", "MATCH", ""])).1,
+            pairs(&[("", "1")])
+        );
+        assert_eq!(
+            zscan_reply(exec(&e, &["ZSCAN", "m", "0", "MATCH", "**"])).1,
+            pairs(&[("a", "2")])
+        );
+
+        for bad in ["abc", "-1", "1.5"] {
+            assert_eq!(
+                run(&e, &format!("ZSCAN k {bad}")),
+                Resp::error(INVALID_CURSOR),
+                "{bad:?}"
+            );
+        }
+        for bad in ["", " ", " 7x", "+"] {
+            assert_eq!(
+                exec(&e, &["ZSCAN", "k", bad]),
+                Resp::error(INVALID_CURSOR),
+                "{bad:?}"
+            );
+        }
+        // The cursor is read before the key, and other errors as in SCAN.
+        assert_eq!(run(&e, "ZSCAN missing abc"), Resp::error(INVALID_CURSOR));
+        // A cursor Redis's `string2ull` reads nonetheless names the start.
+        assert_eq!(
+            zscan_reply(run(&e, "ZSCAN k 00 COUNT 1000")),
+            ("0".to_string(), all.clone())
+        );
+        for bad in [
+            "ZSCAN k 0 NOSCORES",
+            "ZSCAN k 0 BOGUS",
+            "ZSCAN k 0 COUNT 0",
+            "ZSCAN k 0 COUNT -1",
+            "ZSCAN k 0 MATCH",
+            "ZSCAN k 0 COUNT 5 MATCH",
+        ] {
+            assert_eq!(run(&e, bad), Resp::error(SYNTAX), "{bad}");
+        }
+        for bad in ["ZSCAN k 0 COUNT abc", "ZSCAN k 0 COUNT 1.5"] {
+            assert_eq!(run(&e, bad), Resp::error(NOT_INTEGER), "{bad}");
+        }
+        let arity = "ERR wrong number of arguments for 'zscan' command";
+        for line in ["ZSCAN", "ZSCAN k"] {
+            assert_eq!(run(&e, line), Resp::error(arity), "{line}");
+        }
     }
 
     #[test]

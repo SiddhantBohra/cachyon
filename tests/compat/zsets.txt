@@ -1,4 +1,4 @@
-# Sorted sets: ZADD ZREM ZRANGE ZREVRANGE ZSCORE ZCARD ZRANK ZINCRBY ZRANGEBYSCORE.
+# Sorted sets: ZADD ZREM ZRANGE ZREVRANGE ZSCORE ZCARD ZRANK ZINCRBY ZRANGEBYSCORE ZCOUNT ZREVRANGEBYSCORE ZREMRANGEBYSCORE ZREMRANGEBYRANK ZPOPMIN ZPOPMAX ZREVRANK ZMSCORE ZSCAN.
 # Syntax and annotations are described at the top of tests/compat.rs.
 #
 # Sorted-set replies are ordered, so everything here is compared exactly.
@@ -395,3 +395,238 @@ ZSCORE e2 a
 ZADD e2 2 b
 ZRANGE e2 0 -1 WITHSCORES
 TTL e2
+
+# ---------------------------------------------------------------------------
+# Siblings: ZCOUNT ZREVRANGEBYSCORE ZREMRANGEBYSCORE ZREMRANGEBYRANK
+# ZPOPMIN ZPOPMAX ZREVRANK ZMSCORE ZSCAN
+# ---------------------------------------------------------------------------
+
+# --- ZCOUNT: the bounds are read as ZRANGEBYSCORE reads them
+ZADD c1 1 a 2 b 2 c 3 d 4.5 e 10 f
+ZCOUNT c1 -inf +inf
+ZCOUNT c1 1 3
+ZCOUNT c1 (1 3
+ZCOUNT c1 1 (3
+ZCOUNT c1 (1 (3
+ZCOUNT c1 2 2
+ZCOUNT c1 (2 2
+ZCOUNT c1 3 1
+ZCOUNT c1 4 5
+ZCOUNT c1 100 200
+ZCOUNT c1 -200 -100
+ZCOUNT c1 inf inf
+ZCOUNT c1 -inf -inf
+ZCOUNT c1 1.5 2.5
+ZCOUNT c1 "" 3
+zcount c1 1 3
+ZCOUNT missing 1 3
+ZCOUNT missing abc 3
+ZCOUNT c1 1 abc
+ZCOUNT c1 1
+ZCOUNT
+ZCOUNT c1 1 2 3
+
+# --- ZREVRANGEBYSCORE: the bounds are max then min
+ZADD rb1 1 a 2 b 2 c 3 d 4.5 e 10 f
+ZREVRANGEBYSCORE rb1 +inf -inf
+ZREVRANGEBYSCORE rb1 -inf +inf
+ZREVRANGEBYSCORE rb1 3 1
+ZREVRANGEBYSCORE rb1 3 1 WITHSCORES
+ZREVRANGEBYSCORE rb1 (3 (1
+ZREVRANGEBYSCORE rb1 2 2
+ZREVRANGEBYSCORE rb1 (2 2
+ZREVRANGEBYSCORE rb1 3 1 withscores
+ZREVRANGEBYSCORE rb1 +inf -inf LIMIT 0 2
+ZREVRANGEBYSCORE rb1 +inf -inf LIMIT 1 2
+ZREVRANGEBYSCORE rb1 +inf -inf LIMIT 1 2 WITHSCORES
+ZREVRANGEBYSCORE rb1 +inf -inf LIMIT 0 0
+ZREVRANGEBYSCORE rb1 +inf -inf LIMIT 3 -1
+ZREVRANGEBYSCORE rb1 +inf -inf LIMIT -1 2
+ZREVRANGEBYSCORE rb1 +inf -inf LIMIT 100 2
+ZREVRANGEBYSCORE rb1 +inf -inf LIMIT 0 1 LIMIT 1 1
+ZREVRANGEBYSCORE rb1 +inf -inf WITHSCORES LIMIT 2 2
+ZREVRANGEBYSCORE rb1 +inf -inf limit 1 1
+zrevrangebyscore rb1 3 1
+ZREVRANGEBYSCORE missing 1 0
+ZREVRANGEBYSCORE missing abc 1
+ZREVRANGEBYSCORE rb1 1 abc
+ZREVRANGEBYSCORE rb1 [1 2
+ZREVRANGEBYSCORE rb1 1 2 BOGUS
+ZREVRANGEBYSCORE rb1 abc 1 BOGUS
+ZREVRANGEBYSCORE rb1 1 2 LIMIT
+ZREVRANGEBYSCORE rb1 1 2 LIMIT 0
+ZREVRANGEBYSCORE rb1 1 2 LIMIT a b
+ZREVRANGEBYSCORE rb1 1 2 LIMIT 0 1.5
+ZREVRANGEBYSCORE rb1 1 2 WITHSCORES extra
+ZREVRANGEBYSCORE
+ZREVRANGEBYSCORE rb1
+ZREVRANGEBYSCORE rb1 1
+
+# --- ZREMRANGEBYSCORE
+ZADD rs1 1 a 2 b 3 c 4 d 5 e
+ZREMRANGEBYSCORE rs1 0 0
+ZREMRANGEBYSCORE rs1 100 200
+ZREMRANGEBYSCORE rs1 (1 3
+ZRANGE rs1 0 -1 WITHSCORES
+ZREMRANGEBYSCORE rs1 -inf 2
+ZREMRANGEBYSCORE rs1 (4 +inf
+ZRANGE rs1 0 -1 WITHSCORES
+ZREMRANGEBYSCORE rs1 -inf +inf
+EXISTS rs1
+TYPE rs1
+ZREMRANGEBYSCORE missing 1 2
+ZREMRANGEBYSCORE missing abc 1
+ZREMRANGEBYSCORE rs1 1 abc
+ZREMRANGEBYSCORE rs1 abc 1
+ZREMRANGEBYSCORE rs1 1
+ZREMRANGEBYSCORE
+ZREMRANGEBYSCORE rs1 1 2 3
+
+# --- ZREMRANGEBYRANK
+ZADD rr1 1 a 2 b 3 c 4 d 5 e
+ZREMRANGEBYRANK rr1 0 0
+ZRANGE rr1 0 -1
+ZREMRANGEBYRANK rr1 -2 -1
+ZRANGE rr1 0 -1
+ZREMRANGEBYRANK rr1 5 2
+ZREMRANGEBYRANK rr1 100 200
+ZREMRANGEBYRANK rr1 0 -100
+ZREMRANGEBYRANK rr1 -9223372036854775808 -9223372036854775808
+ZRANGE rr1 0 -1
+ZREMRANGEBYRANK rr1 0 -1
+EXISTS rr1
+ZREMRANGEBYRANK missing 0 -1
+ZREMRANGEBYRANK missing a 1
+ZREMRANGEBYRANK rr1 0 1.5
+ZREMRANGEBYRANK rr1 0 9223372036854775808
+ZREMRANGEBYRANK rr1 0
+ZREMRANGEBYRANK
+ZREMRANGEBYRANK rr1 0 1 2
+
+# --- ZPOPMIN / ZPOPMAX
+ZPOPMIN missing
+ZPOPMIN missing 5
+ZPOPMAX missing
+ZADD pp1 1 a 2 b 3 c
+ZPOPMIN pp1
+ZPOPMIN pp1
+ZPOPMAX pp1 10
+EXISTS pp1
+TYPE pp1
+ZADD pp2 1 a 2 b 3 c 4 d
+ZPOPMAX pp2 2
+ZRANGE pp2 0 -1 WITHSCORES
+ZPOPMIN pp2 0
+ZPOPMIN pp2 -1
+ZPOPMIN pp2 abc
+ZPOPMIN pp2 1.5
+ZPOPMIN pp2 ""
+ZPOPMAX pp2 9223372036854775808
+ZPOPMIN pp2 1 1
+ZPOPMIN pp2 5
+EXISTS pp2
+ZADD pp3 1.5 x -inf y
+ZPOPMIN pp3
+ZPOPMIN pp3
+zpopmin missing
+ZPOPMIN
+ZPOPMAX
+
+# --- ZREVRANK
+ZADD rk1 1 a 2.5 b 2.5 c
+ZREVRANK rk1 a
+ZREVRANK rk1 b
+ZREVRANK rk1 c
+ZREVRANK rk1 nope
+ZREVRANK rk1 c WITHSCORE
+ZREVRANK rk1 nope WITHSCORE
+ZREVRANK rk1 a withscore
+ZREVRANK rk1 a BOGUS
+zrevrank rk1 a
+ZREVRANK missing a
+ZREVRANK missing a WITHSCORE
+ZREVRANK
+ZREVRANK rk1
+ZREVRANK rk1 a b c
+
+# --- ZMSCORE
+ZADD ms1 1 a 2.5 b
+ZMSCORE ms1 a
+ZMSCORE ms1 a b nope a
+ZMSCORE ms1 nope
+ZMSCORE missing a b
+zmscore ms1 a
+ZMSCORE
+ZMSCORE ms1
+
+# --- ZSCAN. The order of a small sorted set matches Redis's listpack order
+# (score, then member), but a large one is a hash table, so the pairs are
+# compared unordered. Only one-call walks are here: COUNT covers the whole
+# set, because Redis returns a listpack-encoded set in one reply whatever
+# COUNT says, while this server pages by rank. Lines with a cursor in the
+# middle of a set would differ for the same reason and are left out.
+ZSCAN missing 0
+ZSCAN missing 0 BOGUS
+ZSCAN missing 0 COUNT 0
+ZSCAN missing abc
+ZADD sc1 1 a 2 b 3 c 4 d 5 e
+@unordered ZSCAN sc1 0 COUNT 1000
+@unordered ZSCAN sc1 0 COUNT 9223372036854775807
+@unordered ZSCAN sc1 0
+@unordered ZSCAN sc1 0 MATCH * COUNT 1000
+@unordered ZSCAN sc1 0 MATCH [bd] COUNT 1000
+@unordered ZSCAN sc1 0 MATCH nomatch COUNT 1000
+@unordered ZSCAN sc1 0 MATCH * MATCH [a-c] COUNT 1000
+@unordered ZSCAN sc1 0 COUNT 0 COUNT 1000
+@unordered ZSCAN sc1 00 COUNT 1000
+ZSCAN sc1 0 NOSCORES
+ZSCAN sc1 0 BOGUS
+ZSCAN sc1 0 COUNT 0
+ZSCAN sc1 0 COUNT -1
+ZSCAN sc1 0 COUNT abc
+ZSCAN sc1 0 MATCH
+ZSCAN sc1 0 COUNT 5 MATCH
+ZSCAN sc1 -1
+ZSCAN
+ZSCAN sc1
+
+# --- an expiry is kept by the pop and remove commands while members remain
+ZADD ex1 1 a 2 b
+EXPIRE ex1 100
+ZPOPMIN ex1
+TTL ex1
+ZADD ex2 1 a 2 b
+EXPIRE ex2 100
+ZREMRANGEBYRANK ex2 0 0
+TTL ex2
+ZADD ex3 1 a 2 b
+EXPIRE ex3 100
+ZREMRANGEBYSCORE ex3 1 1
+TTL ex3
+ZADD ex4 1 a 2 b
+EXPIRE ex4 100
+ZPOPMAX ex4 5
+TYPE ex4
+
+# --- wrong type: every new command on a string, nothing changes
+SET wtstr v
+ZCOUNT wtstr 1 3
+ZREVRANGEBYSCORE wtstr 3 1
+ZREMRANGEBYSCORE wtstr 1 3
+ZREMRANGEBYRANK wtstr 0 1
+ZPOPMIN wtstr
+ZPOPMAX wtstr 2
+ZREVRANK wtstr a
+ZREVRANK wtstr a WITHSCORE
+ZMSCORE wtstr a
+ZSCAN wtstr 0
+ZSCAN wtstr 0 COUNT 1000
+GET wtstr
+TYPE wtstr
+
+# --- which error comes first: wrong type or a bad argument
+ZCOUNT wtstr abc 3
+ZREVRANGEBYSCORE wtstr abc 3
+ZREMRANGEBYRANK wtstr a b
+ZPOPMIN wtstr -1
+ZSCAN wtstr 0 BOGUS
