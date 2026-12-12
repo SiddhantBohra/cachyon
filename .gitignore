@@ -4,3 +4,5 @@ target/
 .DS_Store
 .claude/worktrees/
 bench-out/
+.pi/
+__pycache__/
