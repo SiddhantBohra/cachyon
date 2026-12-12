@@ -280,7 +280,7 @@ pub async fn sweep_expired(engine: Arc<Engine>) {
 async fn handle(
     socket: &mut TcpStream,
     engine: &Engine,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> io::Result<Close> {
     socket.set_nodelay(true)?;
     // The parser keeps its place between reads; each finished command leaves
@@ -293,6 +293,13 @@ async fn handle(
     // The latest log record behind a reply in `output`: replies may only be
     // sent once it is durable (always `None` without persistence).
     let mut unsynced = None;
+    // Waits for shutdown while the connection waits for input. Created once
+    // and reused: waiting registers the connection with the shutdown signal,
+    // whose waiter list is shared by every connection behind one lock, so
+    // creating it for every read would take that lock twice per request.
+    let mut stop_wait = stop.clone();
+    let stopping = stop_wait.wait_for(|&stopping| stopping);
+    tokio::pin!(stopping);
     loop {
         // Run every complete command already received, then send the replies
         // together: a pipelined batch costs one write.
@@ -350,7 +357,7 @@ async fn handle(
             }
             // Shutting down while waiting for a client: nothing is running
             // and every reply has been sent.
-            _ = stop.wait_for(|&stopping| stopping) => return Ok(Close::Now),
+            _ = &mut stopping => return Ok(Close::Now),
         }
     }
 }
