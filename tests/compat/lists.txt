@@ -1,4 +1,5 @@
-# Lists: LPUSH RPUSH LPOP RPOP LRANGE LLEN LINDEX LSET LTRIM.
+# Lists: LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LRANGE LLEN LINDEX LSET LTRIM
+# LINSERT LREM LPOS LMOVE RPOPLPUSH.
 # Syntax and annotations are described at the top of tests/compat.rs.
 
 # --- missing key
@@ -306,3 +307,202 @@ LLEN e2
 RPUSH e2 b
 LRANGE e2 0 -1
 TTL e2
+
+# --- LPUSHX / RPUSHX
+LPUSHX nx a b
+EXISTS nx
+RPUSHX nx a
+EXISTS nx
+RPUSH nx a b
+LPUSHX nx x y
+RPUSHX nx z
+LRANGE nx 0 -1
+lpushx nx w
+rpushx nx v
+LRANGE nx 0 -1
+TTL nx
+SET nxstr v
+LPUSHX nxstr a
+RPUSHX nxstr a
+GET nxstr
+LPUSHX
+LPUSHX nx2
+RPUSHX
+RPUSHX nx2
+EXISTS nx2
+
+# --- LINSERT
+LINSERT ins missing a b
+EXISTS ins
+LINSERT ins middle a b
+RPUSH ins a b c b
+LINSERT ins BEFORE b x
+LRANGE ins 0 -1
+LINSERT ins AFTER b y
+LRANGE ins 0 -1
+linsert ins before a q
+LRANGE ins 0 -1
+LINSERT ins before zz q
+LRANGE ins 0 -1
+LINSERT ins AFTER c ""
+LRANGE ins 0 -1
+LINSERT ins after "" last
+LRANGE ins 0 -1
+LINSERT ins before
+LINSERT ins before a
+LINSERT ins before a b c
+LINSERT
+LINSERT ins2 before a b
+LINSERT ins2 BEFORE x y
+TYPE ins2
+LINSERT ins2 after y z
+LRANGE ins2 0 -1
+SET insstr v
+LINSERT insstr middle a b
+LINSERT insstr before a b
+GET insstr
+
+# --- LREM
+LREM rem 0 a
+EXISTS rem
+RPUSH rem a b a c a d a
+LREM rem 2 a
+LRANGE rem 0 -1
+LREM rem -2 a
+LRANGE rem 0 -1
+RPUSH rem a a a
+LREM rem 0 a
+LRANGE rem 0 -1
+LREM rem 1 zz
+LREM rem 9223372036854775807 a
+LREM rem -9223372036854775807 a
+LREM rem -1 a
+LRANGE rem 0 -1
+LREM rem abc a
+LREM rem 9223372036854775808 a
+LREM rem -9223372036854775808 a
+LREM rem 1.5 a
+LREM rem "" a
+LREM rem -0 a
+LREM
+LREM rem
+LREM rem 0
+LREM rem 0 a b
+LREM remempty abc x
+RPUSH remempty x x
+LREM remempty -1 x
+LRANGE remempty 0 -1
+LREM remempty 1 x
+EXISTS remempty
+TYPE remempty
+SET remstr v
+LREM remstr 0 a
+LREM remstr abc a
+GET remstr
+
+# --- LPOS
+RPUSH pos a b c 1 2 3 c c
+LPOS pos a
+LPOS pos c
+LPOS pos zz
+LPOS missingpos c
+LPOS missingpos c COUNT 0
+lpos pos c rank 2
+LPOS pos c RANK 3
+LPOS pos c RANK 4
+LPOS pos c RANK -1
+LPOS pos c RANK -2
+LPOS pos c RANK -4
+LPOS pos c RANK 0
+LPOS pos c COUNT 0
+LPOS pos c COUNT 2
+LPOS pos c COUNT 10
+LPOS pos c COUNT 1
+LPOS pos c RANK -1 COUNT 0
+LPOS pos c RANK -2 COUNT 2
+LPOS pos c RANK -3 COUNT 0
+LPOS pos zz COUNT 0
+LPOS pos c MAXLEN 0
+LPOS pos c MAXLEN 3
+LPOS pos c MAXLEN 2
+LPOS pos c RANK -1 MAXLEN 1
+LPOS pos c RANK -3 MAXLEN 5
+LPOS pos c RANK -3 MAXLEN 6
+LPOS pos c COUNT 0 MAXLEN 3
+LPOS pos c RANK 1 RANK 3
+LPOS pos c COUNT 1 COUNT 0
+LPOS pos c COUNT -1
+LPOS pos c COUNT abc
+LPOS pos c COUNT 9223372036854775808
+LPOS pos c MAXLEN -1
+LPOS pos c MAXLEN abc
+LPOS pos c RANK abc
+LPOS pos c RANK -9223372036854775808
+LPOS pos c RANK 9223372036854775808
+LPOS pos c RANK
+LPOS pos c FOO 1
+LPOS pos c FOO
+LPOS
+LPOS pos
+LPOS pos c COUNT 0 extra
+SET posstr v
+LPOS posstr c
+LPOS posstr c RANK 0
+LPOS posstr c RANK abc
+LPOS posstr c COUNT 0
+GET posstr
+
+# --- LMOVE / RPOPLPUSH
+LMOVE mvmissing mvmissdst LEFT RIGHT
+EXISTS mvmissdst
+RPUSH mvsrc a b c
+LMOVE mvsrc mvdst LEFT RIGHT
+LMOVE mvsrc mvdst RIGHT LEFT
+LRANGE mvsrc 0 -1
+LRANGE mvdst 0 -1
+lmove mvsrc mvdst left left
+LRANGE mvdst 0 -1
+LMOVE mvsrc mvdst RIGHT RIGHT
+LRANGE mvdst 0 -1
+EXISTS mvsrc
+TYPE mvdst
+LMOVE mvsrc mvdst LEFT RIGHT
+RPUSH mvsame a b c
+LMOVE mvsame mvsame LEFT RIGHT
+LRANGE mvsame 0 -1
+RPOPLPUSH mvsame mvsame
+LRANGE mvsame 0 -1
+RPUSH mvone only
+LMOVE mvone mvone RIGHT LEFT
+LRANGE mvone 0 -1
+TTL mvone
+RPUSH mvttl a b
+EXPIRE mvttl 100
+RPUSH mvdst2 x
+EXPIRE mvdst2 200
+LMOVE mvttl mvdst2 LEFT RIGHT
+TTL mvttl
+TTL mvdst2
+LRANGE mvdst2 0 -1
+RPOPLPUSH mvsinglerp mvrp
+EXISTS mvrp
+RPUSH mvrp a b c
+RPOPLPUSH mvrp mvrp2
+LRANGE mvrp 0 -1
+LRANGE mvrp2 0 -1
+LMOVE mvsrc mvdst UP RIGHT
+LMOVE mvsrc mvdst LEFT DOWN
+LMOVE mvsrc mvdst
+LMOVE mvsrc
+LMOVE
+LMOVE mvsrc mvdst left right extra
+RPOPLPUSH mvrp2
+RPOPLPUSH
+RPOPLPUSH mvrp2 mvrp3 extra
+SET mvstr v
+LMOVE mvstr mvdst LEFT RIGHT
+LMOVE mvdst2 mvstr LEFT RIGHT
+LMOVE mvstr mvstr LEFT RIGHT
+LMOVE mvmissing mvstr LEFT RIGHT
+GET mvstr
+TTL mvdst2
