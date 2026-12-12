@@ -542,6 +542,26 @@ impl Engine {
     ///
     /// Hexadecimal float literals, which Redis's `strtold` also accepts, are
     /// not read here.
+    /// `INCRBYFLOAT key increment`: the sum, written back as canonical
+    /// decimal text (no exponent, no trailing zeros, no `-0`), keeping any
+    /// expiry. Parsing and arithmetic are decimal, so `0.1` then `0.2` gives
+    /// `0.3`, not the nearest double's `0.30000000000000004`.
+    ///
+    /// Two deliberate differences from Redis, both in the parser rather than
+    /// the arithmetic:
+    ///
+    /// * **Hexadecimal float literals are refused.** Redis parses with
+    ///   `strtold`, so `0x10` means 16 and `0x1p3` means 8. Cachyon answers
+    ///   `ERR value is not a valid float` instead.
+    /// * **Extreme magnitudes can print different digits.** Redis computes in
+    ///   C `long double`, whose precision is the platform's: 80-bit extended
+    ///   on x86, IEEE binary128 on aarch64. For a value like `1e300` Redis
+    ///   prints the exact decimal expansion of *its* long double, and those
+    ///   digits differ between architectures. Matching it byte for byte is
+    ///   therefore not a stable target: any fixed answer would be wrong on
+    ///   one of the two. Cachyon prints its own exact expansion instead.
+    ///   Values a client can reasonably compute with (up to 17 significant
+    ///   digits) match Redis exactly.
     fn incrbyfloat(&self, args: &[Bytes], now: u64) -> Reply {
         let [key, increment] = args else {
             return Err(wrong_arity("incrbyfloat"));
@@ -2065,6 +2085,7 @@ mod tests {
         assert_eq!(run(&e, "TTL t"), Resp::Integer(100));
 
         let not_float = Resp::error("ERR value is not a valid float");
+        // "0x10" is a deliberate divergence: Redis's strtold reads it as 16.
         for bad in ["nan", "NaN", "abc", "1e", "1.5x", " 1", "", "0x10"] {
             assert_eq!(
                 raw(&e, &[b"INCRBYFLOAT", b"bad", bad.as_bytes()]),
