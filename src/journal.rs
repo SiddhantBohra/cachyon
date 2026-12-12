@@ -608,6 +608,15 @@ fn effect_of(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
         rewrite_expire(rest, 1000, now)
     } else if is(b"PEXPIRE") {
         rewrite_expire(rest, 1, now)
+    } else if is(b"PSETEX") {
+        match rest {
+            [key, millis, value] => crate::engine::parse_i64(millis)
+                .and_then(|millis| crate::engine::deadline(millis, 1, now))
+                .map(|at| set_at(key, value, at, now)),
+            _ => None,
+        }
+    } else if is(b"GETEX") {
+        rewrite_getex(rest, now)
     } else {
         None
     }
@@ -683,13 +692,57 @@ fn rewrite_expire(args: &[Bytes], scale: i64, now: u64) -> Option<Vec<Bytes>> {
         .checked_mul(scale)
         .and_then(|millis| i64::try_from(now).ok()?.checked_add(millis))?;
     Some(match u64::try_from(target) {
-        Ok(at) if at > now => vec![
+        Ok(at) => expire_at(key, at, now),
+        Err(_) => vec![Bytes::from_static(b"DEL"), key.clone()],
+    })
+}
+
+/// `PEXPIREAT key at`, or `DEL key` if `at` had already passed.
+fn expire_at(key: &Bytes, at: u64, now: u64) -> Vec<Bytes> {
+    if at <= now {
+        vec![Bytes::from_static(b"DEL"), key.clone()]
+    } else {
+        vec![
             Bytes::from_static(b"PEXPIREAT"),
             key.clone(),
             bytes(&at.to_string()),
-        ],
-        _ => vec![Bytes::from_static(b"DEL"), key.clone()],
-    })
+        ]
+    }
+}
+
+/// `GETEX key [EX s|PX ms|EXAT s|PXAT ms|PERSIST]` that changed the expiry, as
+/// an absolute deadline. Relative expiries must not be logged as they are: a
+/// replay would apply them again, at a later time, and drift.
+fn rewrite_getex(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
+    let [key, options @ ..] = args else {
+        return None;
+    };
+    // As in the engine, a repeated option is accepted and the last one wins,
+    // and every option name is read as a C string.
+    let mut effect = None;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let name = crate::engine::c_str(option).to_ascii_uppercase();
+        let (scale, relative) = match name.as_slice() {
+            b"PERSIST" => {
+                effect = Some(vec![Bytes::from_static(b"PERSIST"), key.clone()]);
+                continue;
+            }
+            b"EX" => (1000, true),
+            b"PX" => (1, true),
+            b"EXAT" => (1000, false),
+            b"PXAT" => (1, false),
+            _ => return None,
+        };
+        let amount = crate::engine::parse_i64(options.next()?)?;
+        let at = if relative {
+            crate::engine::deadline(amount, scale, now)?
+        } else {
+            u64::try_from(amount.checked_mul(scale)?).ok()?
+        };
+        effect = Some(expire_at(key, at, now));
+    }
+    effect
 }
 
 // ---------------------------------------------------------------------------
@@ -917,6 +970,20 @@ mod tests {
         assert_eq!(effect("PEXPIRE k 2", 1_000), "PEXPIREAT k 1002");
         assert_eq!(effect("EXPIRE k 0", 1_000), "DEL k");
         assert_eq!(effect("PEXPIRE k -9223372036854775807", 1_000), "DEL k");
+        // GETEX and PSETEX take relative expiries too, so they must not be
+        // logged as they are: a replay would apply them again and drift.
+        assert_eq!(effect("PSETEX k 3 v", 1_000), "SET k v PXAT 1003");
+        assert_eq!(effect("PSETEX k 0 v", 1_000), "DEL k");
+        assert_eq!(effect("GETEX k EX 2", 1_000), "PEXPIREAT k 3000");
+        assert_eq!(effect("GETEX k PX 2", 1_000), "PEXPIREAT k 1002");
+        assert_eq!(effect("getex k ex 2", 1_000), "PEXPIREAT k 3000");
+        assert_eq!(effect("GETEX k EXAT 5", 1_000), "PEXPIREAT k 5000");
+        assert_eq!(effect("GETEX k PXAT 5", 1_000), "DEL k");
+        assert_eq!(effect("GETEX k PERSIST", 1_000), "PERSIST k");
+        // No option, or a repeated one where the last wins.
+        assert_eq!(effect("GETEX k", 1_000), "GETEX k");
+        assert_eq!(effect("GETEX k EX 2 PERSIST", 1_000), "PERSIST k");
+        assert_eq!(effect("GETEX k PERSIST EX 2", 1_000), "PEXPIREAT k 3000");
     }
 
     #[test]
