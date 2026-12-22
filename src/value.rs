@@ -403,6 +403,63 @@ impl ZSet {
         count
     }
 
+    /// The lowest and the highest score, or `None` if the set is empty.
+    /// O(log n), and nothing is allocated.
+    pub fn score_bounds(&self) -> Option<(f64, f64)> {
+        if self.root == NIL {
+            return None;
+        }
+        let (mut low, mut high) = (self.root, self.root);
+        while self.nodes[low as usize].left != NIL {
+            low = self.nodes[low as usize].left;
+        }
+        while self.nodes[high as usize].right != NIL {
+            high = self.nodes[high as usize].right;
+        }
+        Some((self.nodes[low as usize].score, self.nodes[high as usize].score))
+    }
+
+    /// How many members sort below `member` byte for byte, or at or below it
+    /// if `inclusive`, found by member alone in O(log n). This is only
+    /// meaningful when every member has the same score (see
+    /// [`ZSet::score_bounds`]), because only then is the set in member
+    /// order.
+    pub fn count_members_below(&self, member: &[u8], inclusive: bool) -> usize {
+        let mut count = 0;
+        let mut at = self.root;
+        while at != NIL {
+            let node = &self.nodes[at as usize];
+            let order = node.member.as_ref().cmp(member);
+            if order == Ordering::Less || (inclusive && order == Ordering::Equal) {
+                count += self.size(node.left) + 1;
+                at = node.right;
+            } else {
+                at = node.left;
+            }
+        }
+        count
+    }
+
+    /// The member kept in storage slot `slot`, with its score. The slots
+    /// `0..len()` hold one member each, in no particular order, and stay put
+    /// until the set is changed: a uniformly chosen slot is a uniformly
+    /// chosen member, in O(1).
+    pub fn slot(&self, slot: usize) -> Option<(&Bytes, f64)> {
+        self.nodes.get(slot).map(|node| (&node.member, node.score))
+    }
+
+    /// Remove `member` and return the name it was stored under, with its
+    /// score: what [`ZSet::remove`] does, for a caller that keeps the member
+    /// somewhere else and so can reuse its allocation.
+    pub fn take(&mut self, member: &[u8]) -> Option<(Bytes, f64)> {
+        let score = self.scores.remove(member)?;
+        let node = self.tree_remove(score, member);
+        if should_shrink(self.scores.len(), self.scores.capacity()) {
+            self.scores.shrink_to(self.scores.len() * 2);
+        }
+        Some((node.member, score))
+    }
+
     /// Members with their scores in ascending (score, member) order.
     pub fn iter(&self) -> ZSetIter<'_> {
         self.range(0, self.len())
@@ -907,6 +964,50 @@ mod tests {
         assert_eq!(big.len(), 10);
         assert!(big.members.capacity() < 1_000);
         assert!(big.iter().all(|member| big.contains(member)));
+    }
+
+    #[test]
+    fn zset_score_bounds_member_seek_slots_and_take() {
+        let mut z = ZSet::new();
+        assert_eq!(z.score_bounds(), None);
+        assert_eq!(z.count_members_below(b"a", true), 0);
+        assert!(z.slot(0).is_none());
+        assert_eq!(z.take(b"a"), None);
+        for i in 0..500u32 {
+            z.insert(Bytes::from(format!("m{i:03}")), 0.0);
+        }
+        assert_eq!(z.score_bounds(), Some((0.0, 0.0)));
+        // With one score the set is in member order, and a member is found
+        // by its bytes alone.
+        assert_eq!(z.count_members_below(b"m", true), 0);
+        assert_eq!(z.count_members_below(b"m000", false), 0);
+        assert_eq!(z.count_members_below(b"m000", true), 1);
+        assert_eq!(z.count_members_below(b"m123", false), 123);
+        assert_eq!(z.count_members_below(b"m123", true), 124);
+        assert_eq!(z.count_members_below(b"m1230", false), 124);
+        assert_eq!(z.count_members_below(b"n", false), 500);
+        // Every slot holds a different member.
+        let mut slots: Vec<&Bytes> = (0..z.len()).filter_map(|slot| z.slot(slot)).map(|(m, _)| m).collect();
+        slots.sort();
+        slots.dedup();
+        assert_eq!(slots.len(), 500);
+        assert!(z.slot(500).is_none());
+        // `take` is `remove` that hands the member back.
+        z.insert(Bytes::from_static(b"low"), -3.0);
+        z.insert(Bytes::from_static(b"high"), 7.5);
+        assert_eq!(z.score_bounds(), Some((-3.0, 7.5)));
+        assert_eq!(z.take(b"high"), Some((Bytes::from_static(b"high"), 7.5)));
+        assert_eq!(z.take(b"high"), None);
+        assert_eq!(z.score(b"high"), None);
+        assert_eq!(z.score_bounds(), Some((-3.0, 0.0)));
+        for i in 0..500u32 {
+            let name = format!("m{i:03}");
+            assert_eq!(z.take(name.as_bytes()), Some((Bytes::from(name), 0.0)));
+            assert_eq!(z.len(), 500 - i as usize);
+            assert_eq!(z.iter().count(), z.len());
+        }
+        assert_eq!(z.score_bounds(), Some((-3.0, -3.0)));
+        assert_eq!(members(&z), vec![(&b"low"[..], -3.0)]);
     }
 
     #[test]
