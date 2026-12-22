@@ -432,11 +432,14 @@ const OBJECT_HELP: [&str; 15] = [
 /// Redis's limits on its compact encodings, at their default settings (the
 /// `CONFIG GET` names are given; nothing here can change them).
 mod limits {
-    /// A string is `embstr` while it is no longer than this...
-    pub(super) const EMBSTR_VALUE: usize = 44;
-    /// ...and fits, together with its key, in the one allocation Redis 8
-    /// makes for both.
-    pub(super) const EMBSTR_KEY_AND_VALUE: usize = 105;
+    /// A string is `embstr` while it and its key together are no longer than
+    /// this: Redis 8 keeps the key and a short value in one allocation, and
+    /// embeds the value only while that allocation stays in a small size
+    /// class. The number is the reference build's (`redis:8.12.2`, Debian,
+    /// jemalloc), where an expiry does not change it. It is a property of
+    /// the allocator: a build on the system allocator of macOS embeds values
+    /// of up to 44 bytes while key and value stay within 105.
+    pub(super) const EMBSTR_KEY_AND_VALUE: usize = 41;
     /// `list-max-listpack-size -2`: a listpack of up to 8 kilobytes.
     pub(super) const LIST_LISTPACK_BYTES: usize = 8192;
     /// `hash-max-listpack-entries`
@@ -490,8 +493,7 @@ fn encoding(key: &[u8], value: ValueRef<'_>) -> &'static str {
         ValueRef::String(text) => {
             if parse_i64(text).is_some() {
                 "int"
-            } else if text.len() <= EMBSTR_VALUE && key.len() + text.len() <= EMBSTR_KEY_AND_VALUE
-            {
+            } else if key.len() + text.len() <= EMBSTR_KEY_AND_VALUE {
                 "embstr"
             } else {
                 "raw"
@@ -2280,22 +2282,25 @@ mod tests {
         assert_eq!(encoding_of(&e, "k"), bulk("embstr"));
         assert_eq!(raw(&e, &[b"SET", b"k", b"\x00\x01\xff"]), Resp::ok());
         assert_eq!(encoding_of(&e, "k"), bulk("embstr"));
-        // Up to 44 bytes a string is embedded, with or without an expiry...
-        run(&e, &format!("SET k {}", "a".repeat(44)));
+        // A string is embedded, with or without an expiry, while it and its
+        // key together are at most 41 bytes.
+        run(&e, &format!("SET k {}", "a".repeat(40)));
         assert_eq!(encoding_of(&e, "k"), bulk("embstr"));
-        run(&e, &format!("SET k {} EX 100", "a".repeat(44)));
+        run(&e, &format!("SET k {} EX 100", "a".repeat(40)));
         assert_eq!(encoding_of(&e, "k"), bulk("embstr"));
-        run(&e, &format!("SET k {}", "a".repeat(45)));
+        run(&e, &format!("SET k {}", "a".repeat(41)));
         assert_eq!(encoding_of(&e, "k"), bulk("raw"));
-        // ...as long as key and value together stay within 105 bytes.
+        run(&e, &format!("SET k {} EX 100", "a".repeat(41)));
+        assert_eq!(encoding_of(&e, "k"), bulk("raw"));
         for (key_len, value_len, expected) in [
-            (61, 44, "embstr"),
-            (62, 43, "embstr"),
-            (62, 44, "raw"),
-            (100, 5, "embstr"),
-            (100, 6, "raw"),
-            (105, 0, "embstr"),
-            (106, 0, "raw"),
+            (2, 39, "embstr"),
+            (2, 40, "raw"),
+            (20, 21, "embstr"),
+            (20, 22, "raw"),
+            (40, 1, "embstr"),
+            (40, 2, "raw"),
+            (41, 0, "embstr"),
+            (42, 0, "raw"),
             (200, 1, "raw"),
         ] {
             let key = "k".repeat(key_len);
