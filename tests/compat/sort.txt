@@ -1,0 +1,453 @@
+# SORT and SORT_RO.
+# Syntax and annotations are described at the top of tests/compat.rs.
+#
+# Left out, because the reply is not determined by the data:
+#
+# * ALPHA ties in a set or a sorted set, or under LIMIT: elements whose weights
+#   are equal or missing, or which are equal up to a NUL byte (strcoll stops
+#   there). Redis leaves their order to qsort over the order of its hash
+#   table, or to its own partial sort. Ties in a whole list are scripted: the
+#   reference image's qsort keeps them in list order, as Cachyon does.
+#
+# ALPHA is compared with strcoll in the locale Redis was started in. The
+# reference image (redis:8.12.2) runs in the C locale, where that is byte
+# order, which is what Cachyon does; the "mixed" lines below differ against a
+# Redis started under another locale (a Homebrew build under en_US.UTF-8 puts
+# "a" before "A" and "_" before "1").
+# * A set with BY <no star> and no STORE: Redis replies in the order of its
+#   hash table. Scripted only where every member is replied (@unordered) or
+#   none is; a LIMIT would pick members by that order. With STORE Redis sorts
+#   the set, and that is scripted.
+# * Numbers at the edge of a double (4.9e-324 and the like), where the C
+#   libraries disagree on what is out of range.
+
+# --- missing key
+SORT missing
+SORT_RO missing
+SORT missing ALPHA DESC LIMIT 0 5 BY w_* GET # GET o_*
+SORT missing STORE d
+EXISTS d
+
+# --- arity and syntax, on a missing key
+SORT
+SORT_RO
+SORT missing bogus
+SORT missing LIMIT 0
+SORT missing LIMIT a b
+SORT missing LIMIT 0 a
+SORT missing LIMIT 1.5 2
+SORT missing LIMIT " 1" 2
+SORT missing LIMIT 99999999999999999999 1
+SORT missing LIMIT 1 99999999999999999999
+SORT missing BY
+SORT missing GET
+SORT missing STORE
+SORT missing GET # GET
+SORT missing LIMIT 0 1 BY
+SORT_RO missing STORE d
+SORT_RO missing BY nosort STORE d
+SORT_RO missing bogus
+
+# --- the options are checked before the type of the key
+SET str v
+HSET hash a 1
+SORT str
+SORT_RO str
+SORT str ALPHA
+SORT str BY nosort
+SORT str STORE d
+SORT hash
+SORT_RO hash
+SORT hash BY nosort
+SORT str bogus
+SORT str LIMIT a b
+SORT hash STORE
+SORT_RO str STORE d
+SORT_RO hash STORE d
+EXISTS d
+
+# --- numeric order
+RPUSH l 3 1 2 10 2
+SORT l
+SORT l ASC
+SORT l DESC
+SORT l asc desc
+SORT l DESC ASC
+SORT_RO l
+SORT_RO l DESC
+SORT l ALPHA
+SORT l alpha DESC
+SORT l "ALPHA\x00x"
+SORT l "DESC\x00x"
+
+# equal numbers are ordered by their bytes
+RPUSH ties 2 1 2.0 02 1 2
+SORT ties
+SORT ties DESC
+RPUSH zeros -0 0 +0 0.0
+SORT zeros
+SORT zeros DESC
+
+# --- what counts as a number
+RPUSH n1 1.5 1 -2 1e2 0x10 inf -inf
+SORT n1
+RPUSH n2 infinity 1 -Infinity +inf +5 .5 5. 0x1p3 1E2
+SORT n2
+SORT n2 DESC
+RPUSH n3 9223372036854775807 9223372036854775806 9223372036854775808 1
+SORT n3
+RPUSH bad1 3 1 x 2
+SORT bad1
+SORT bad1 DESC
+SORT bad1 LIMIT 0 0
+SORT bad1 STORE d
+EXISTS d
+SORT bad1 ALPHA
+SORT bad1 BY nosort
+SORT_RO bad1
+RPUSH bad2 " 3" 1
+SORT bad2
+RPUSH bad3 "3 " 1
+SORT bad3
+RPUSH bad4 "1\x00x" 1
+SORT bad4
+RPUSH bad5 1e400 1
+SORT bad5
+RPUSH bad6 "" 1
+SORT bad6
+RPUSH bad7 nan 1
+SORT bad7
+RPUSH bad8 "\t3" 1
+SORT bad8
+RPUSH bad9 1e 1
+SORT bad9
+RPUSH bad10 0x 1
+SORT bad10
+RPUSH bad11 - 1
+SORT bad11
+RPUSH bad12 . 1
+SORT bad12
+
+# --- ALPHA
+RPUSH words pear apple fig banana apple a "" 10 9
+SORT words ALPHA
+SORT words ALPHA DESC
+SORT words ALPHA LIMIT 2 3
+SORT words
+SORT words ALPHA STORE d
+LRANGE d 0 -1
+SORT words ALPHA DESC LIMIT 1 3 STORE d
+LRANGE d 0 -1
+
+# in the C locale, which the reference image runs in, ALPHA is byte order
+RPUSH mixed b a B A aa "" a "\xc3\xa9" e f Z z _ 1 10 2
+SORT mixed ALPHA
+SORT mixed ALPHA DESC
+SORT mixed ALPHA STORE d
+LRANGE d 0 -1
+# without STORE the comparison stops at a NUL; a list's ties keep their order
+RPUSH nul "a\x00b" "a\x00a" a "a\x00c" 0
+SORT nul ALPHA
+SORT nul ALPHA DESC
+SORT nul ALPHA STORE d
+LRANGE d 0 -1
+RPUSH tied 3 1 2 4
+SORT tied BY nokey_* ALPHA
+SORT tied BY nokey_* ALPHA DESC
+MSET t_1 x t_2 x t_3 x t_4 a
+SORT tied BY t_* ALPHA
+SORT tied BY t_* ALPHA DESC
+
+# --- LIMIT
+SORT l LIMIT 0 2
+SORT l LIMIT 1 2
+SORT l LIMIT 1 -1
+SORT l LIMIT -1 2
+SORT l LIMIT -3 -1
+SORT l LIMIT 10 2
+SORT l LIMIT 5 1
+SORT l LIMIT 4 1
+SORT l LIMIT 2 0
+SORT l LIMIT 0 2 LIMIT 1 1
+SORT l "LIMIT\x00x" 0 1
+SORT l DESC LIMIT 1 2
+SORT_RO l DESC LIMIT 1 2
+SORT l LIMIT 1 9223372036854775807
+SORT l LIMIT 0 9223372036854775807
+SORT l LIMIT 9223372036854775807 1
+SORT l LIMIT 9223372036854775807 9223372036854775807
+SORT l LIMIT -9223372036854775808 -9223372036854775808
+SORT l LIMIT 2 9223372036854775806
+
+# --- BY <no star>: a list keeps its order
+RPUSH order 3 1 x 2 4
+SORT order BY nosort
+SORT order BY nosort DESC
+SORT order BY nosort LIMIT 1 2
+SORT order BY nosort DESC LIMIT 1 2
+SORT order BY nosort DESC LIMIT 4 5
+SORT order BY nosort LIMIT 5 1
+SORT order BY nosort LIMIT 1 9223372036854775807
+SORT order BY nosort ALPHA
+SORT order BY w_* BY nostar
+SORT order BY nostar BY w_*
+SORT order BY ->f
+SORT order BY "p\x00*"
+SORT order "BY\x00x" nosort
+SORT_RO order BY nosort DESC
+SORT order BY nosort STORE d
+LRANGE d 0 -1
+SORT order BY nosort DESC LIMIT 1 3 STORE d
+LRANGE d 0 -1
+
+# --- sets
+SADD nums 3 1 2 10
+SORT nums
+SORT nums DESC
+SORT nums ALPHA
+SORT nums LIMIT 1 2
+SORT_RO nums DESC LIMIT 0 1
+SADD letters c a b d
+SORT letters
+SORT letters ALPHA
+SORT letters ALPHA DESC LIMIT 0 2
+@unordered SORT letters BY nosort
+@unordered SORT letters BY nosort DESC
+@unordered SORT_RO letters BY nosort
+SORT letters BY nosort LIMIT 0 0
+SORT letters BY nosort LIMIT 9 9
+# stored, a set is sorted as text whatever BY says
+SORT letters BY nosort STORE d
+LRANGE d 0 -1
+SORT letters BY nosort DESC STORE d
+LRANGE d 0 -1
+SORT letters BY nosort DESC LIMIT 1 2 STORE d
+LRANGE d 0 -1
+SORT letters BY nosort GET # STORE d
+LRANGE d 0 -1
+SORT nums BY nosort STORE d
+LRANGE d 0 -1
+SORT letters STORE d
+SORT letters ALPHA STORE letters
+TYPE letters
+LRANGE letters 0 -1
+
+# --- sorted sets
+ZADD z 3 a 2 b 1 c
+SORT z
+SORT z ALPHA
+SORT z ALPHA DESC
+SORT z BY nosort
+SORT z BY nosort DESC
+SORT z BY nosort ALPHA
+SORT z BY nosort LIMIT 1 1
+SORT z BY nosort DESC LIMIT 0 2
+SORT z BY nosort DESC LIMIT 1 5
+SORT z BY nosort LIMIT -1 2
+SORT z BY nosort LIMIT -5 2
+SORT z BY nosort LIMIT 5 2
+SORT z BY nosort LIMIT 1 0
+SORT z BY nosort LIMIT 1 -5
+SORT z BY nosort LIMIT 1 9223372036854775807
+SORT z BY nosort DESC LIMIT 1 9223372036854775807
+SORT z BY nosort LIMIT 9223372036854775807 1
+SORT_RO z BY nosort DESC LIMIT 1 1
+SORT z BY nosort DESC LIMIT 1 1 STORE d
+LRANGE d 0 -1
+ZADD zn 3 10 2 20 1 30
+SORT zn
+SORT zn DESC
+SORT zn BY nosort
+SORT zn LIMIT 1 1
+SORT zn ALPHA STORE zn
+TYPE zn
+LRANGE zn 0 -1
+
+# --- BY weights
+RPUSH e 3 1 2 4
+MSET w_1 30 w_2 10 w_3 20
+MSET o_1 one o_2 two o_3 three o_4 four
+HSET h_1 f 9 name n1
+HSET h_2 f 8 name n2
+HSET h_3 f 7 name n3
+# the missing weight of 4 counts as 0
+SORT e BY w_*
+SORT e BY w_* DESC
+SORT_RO e BY w_*
+SORT e BY w_* LIMIT 1 2
+SORT e BY w_* DESC LIMIT 0 1
+SORT e by W_*
+# as text a missing weight comes first
+SORT e BY w_* ALPHA
+SORT e BY w_* ALPHA DESC
+SORT e BY o_* ALPHA
+SORT e BY o_* ALPHA DESC
+SORT e BY o_* ALPHA LIMIT 1 2
+SORT e BY o_*
+SORT e BY o_* STORE d
+EXISTS d
+# hash fields
+SORT e BY h_*->f
+SORT e BY h_*->f DESC
+SORT e BY h_*->name ALPHA
+# a key of another type is a missing weight
+SORT e BY h_*
+SORT e BY h_*->
+SORT e BY h_*->f->g
+SORT e BY w_*->f
+SORT e BY missing_*
+SORT e BY missing_*->f
+SORT e BY *
+SORT e BY *->f
+RPUSH w_4 a
+SORT e BY w_*
+DEL w_4
+# only the first star is replaced
+SORT e BY w_*_*
+MSET w_1_* 5 w_2_* 4 w_3_* 3 w_4_* 2
+SORT e BY w_*_*
+MSET w_1* 1 w_2* 0 w_3* 5 w_4* 2
+SORT e BY w_**
+# bytes after a NUL still belong to the key
+MSET "p1\x00zz" 5 "p2\x00zz" 3 "p3\x00zz" 4 "p4\x00zz" 1
+SORT e BY "p*\x00zz"
+# equal weights are ordered by the element
+MSET x_1 1.5 x_2 1.5 x_3 1.5
+SORT e BY x_*
+SORT e BY x_* DESC
+RPUSH many 3 1 2 4 5 6 7 8 9 10
+SORT many BY w_* LIMIT 0 5
+SORT many BY w_* DESC LIMIT 0 5
+SORT many BY w_* LIMIT 6 9
+# weights are numbers, read like the elements are
+SET x_4 notnum
+SORT e BY x_*
+SORT e BY x_* LIMIT 0 0
+SORT e BY x_* ALPHA LIMIT 3 1
+SET x_4 ""
+SORT e BY x_*
+SET x_4 " 5"
+SORT e BY x_*
+SET x_4 0x10
+SORT e BY x_*
+SET x_4 -inf
+SORT e BY x_*
+SET x_4 12
+SETRANGE x_4 0 13
+SORT e BY x_*
+# sets and sorted sets
+SADD es 3 1 2
+SORT es BY w_*
+SORT es BY w_* DESC
+SORT es BY o_* ALPHA
+ZADD ez 1 3 2 1 3 2
+SORT ez BY w_*
+SORT ez BY o_* ALPHA DESC
+
+# --- GET
+SORT e GET #
+SORT e GET # GET #
+SORT e GET o_*
+SORT e BY w_* GET o_*
+SORT e BY w_* GET # GET o_*
+SORT e GET o_* GET h_*->name GET # GET nostar
+SORT e BY h_*->f GET h_*->name
+SORT e BY h_*->f DESC LIMIT 1 2 GET h_*->name GET #
+SORT e BY nostar GET o_*
+SORT e BY nostar DESC LIMIT 1 2 GET o_* GET #
+SORT e LIMIT 1 2 GET o_*
+SORT e DESC LIMIT 0 1 GET h_*->f
+SORT_RO e BY w_* GET o_*
+SORT_RO e BY w_* GET o_* LIMIT 0 2 DESC ALPHA
+SORT e get o_* by W_* limit 0 2
+# what finds nothing
+SORT e GET h_*
+SORT e GET h_*->
+SORT e GET h_*->f->g
+SORT e GET h_*->missing
+SORT e GET o_*->f
+SORT e GET missing_*
+SORT e GET nostar
+SORT e GET #x
+SORT e GET ##
+SORT e GET "# "
+SORT e GET "#\x00x"
+SORT e GET "p\x00*"
+SORT e GET "p*\x00zz"
+SORT e GET *
+SORT e GET *->*
+MSET 1 x1 2 x2
+SORT e GET *
+HSET 3 * star3
+HSET h_1 * star
+SORT e GET *->*
+SORT e GET h_*->*
+HSET hh1 "f\x00g" v1
+HSET hh2 "f\x00g" v2
+SORT e GET "hh*->f\x00g"
+SORT e GET "hh*->\x00g"
+RPUSH w_4 a
+SORT e GET w_*
+DEL w_4
+# sets and sorted sets
+SORT es BY w_* GET # GET o_*
+SORT es GET o_*
+SORT es BY nosort GET o_* LIMIT 0 0
+@unordered SORT es BY nosort GET o_*
+SORT ez BY nosort GET o_*
+SORT ez BY nosort DESC GET o_* GET #
+SORT ez BY nosort DESC LIMIT 1 1 GET o_* GET #
+SORT ez BY w_* GET h_*->name
+
+# --- STORE
+SORT l STORE d
+TYPE d
+LRANGE d 0 -1
+SORT l DESC LIMIT 1 3 STORE d
+LRANGE d 0 -1
+# an empty result deletes the destination
+SORT l LIMIT 10 2 STORE d
+EXISTS d
+SORT missing STORE d
+# any old value and its expiry are replaced
+SET d old EX 100
+SORT l STORE d
+TYPE d
+TTL d
+EXPIRE d 100
+SORT missing STORE d
+EXISTS d
+HSET d f v
+SORT l LIMIT 0 1 STORE d
+LRANGE d 0 -1
+# the last STORE wins
+DEL d d2
+SORT l STORE d STORE d2
+EXISTS d
+LRANGE d2 0 -1
+# onto the key itself
+EXPIRE l 100
+SORT l DESC STORE l
+LRANGE l 0 -1
+TTL l
+RPUSH single 1
+SORT single LIMIT 0 0 STORE single
+EXISTS single
+# a GET that finds nothing stores an empty string
+SORT e STORE d GET # GET o_* GET missing_*
+LRANGE d 0 -1
+SORT e BY nostar GET # GET nostar STORE d
+LRANGE d 0 -1
+SORT e BY w_* GET # GET missing_* STORE d LIMIT 1 2 DESC
+LRANGE d 0 -1
+SORT e by W_* get # limit 0 2 store d
+LRANGE d 0 -1
+SORT e BY h_*->f GET h_*->name STORE d
+LRANGE d 0 -1
+SORT e limit 0 1 alpha desc asc by x get # store d
+LRANGE d 0 -1
+SORT e BY o_* STORE d
+LRANGE d 0 -1
+SORT e GET # STORE
+SORT e BY w_* GET
+SORT e BY w_* STORE
