@@ -26,6 +26,12 @@ use bytes::Bytes;
 pub(crate) static IMPLEMENTED: &[&str] = &[
     "APPEND",
     "AUTH",
+    "BITCOUNT",
+    "BITFIELD",
+    "BITFIELD_RO",
+    "BITOP",
+    "BITPOS",
+    "BITRANGEINTARRAY",
     "CLIENT",
     "CLIENT|GETNAME",
     "CLIENT|ID",
@@ -42,6 +48,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "CONFIG",
     "CONFIG|GET",
     "CONFIG|SET",
+    "COPY",
     "DBSIZE",
     "DECR",
     "DECRBY",
@@ -57,7 +64,18 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "EXPIRETIME",
     "FLUSHALL",
     "FLUSHDB",
+    "GEOADD",
+    "GEODIST",
+    "GEOHASH",
+    "GEOPOS",
+    "GEORADIUS",
+    "GEORADIUSBYMEMBER",
+    "GEORADIUSBYMEMBER_RO",
+    "GEORADIUS_RO",
+    "GEOSEARCH",
+    "GEOSEARCHSTORE",
     "GET",
+    "GETBIT",
     "GETDEL",
     "GETEX",
     "GETRANGE",
@@ -83,12 +101,16 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "INCR",
     "INCRBY",
     "INCRBYFLOAT",
+    "INCREX",
     "INFO",
     "KEYS",
+    "LCS",
     "LINDEX",
     "LINSERT",
     "LLEN",
     "LMOVE",
+    "LMOVEM",
+    "LMPOP",
     "LPOP",
     "LPOS",
     "LPUSH",
@@ -99,17 +121,31 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "LTRIM",
     "MGET",
     "MSET",
+    "MSETEX",
     "MSETNX",
     "MULTI",
+    "OBJECT",
+    "OBJECT|ENCODING",
+    "OBJECT|FREQ",
+    "OBJECT|HELP",
+    "OBJECT|IDLETIME",
+    "OBJECT|REFCOUNT",
     "PERSIST",
     "PEXPIRE",
     "PEXPIREAT",
     "PEXPIRETIME",
+    "PFADD",
+    "PFCOUNT",
+    "PFDEBUG",
+    "PFMERGE",
+    "PFSELFTEST",
     "PING",
     "PSETEX",
     "PTTL",
     "QUIT",
+    "RANDOMKEY",
     "RENAME",
+    "RENAMENX",
     "RESET",
     "RPOP",
     "RPOPLPUSH",
@@ -119,9 +155,11 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "SCAN",
     "SCARD",
     "SDIFF",
+    "SDIFFCARD",
     "SDIFFSTORE",
     "SELECT",
     "SET",
+    "SETBIT",
     "SETEX",
     "SETNX",
     "SETRANGE",
@@ -139,6 +177,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "STRLEN",
     "SUBSTR",
     "SUNION",
+    "SUNIONCARD",
     "SUNIONSTORE",
     "TIME",
     "TOUCH",
@@ -150,21 +189,37 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "ZADD",
     "ZCARD",
     "ZCOUNT",
+    "ZDIFF",
+    "ZDIFFSTORE",
     "ZINCRBY",
+    "ZINTER",
+    "ZINTERCARD",
+    "ZINTERSTORE",
+    "ZLEXCOUNT",
+    "ZMOVE",
+    "ZMOVEMEMBER",
+    "ZMPOP",
     "ZMSCORE",
     "ZPOPMAX",
     "ZPOPMIN",
+    "ZRANDMEMBER",
     "ZRANGE",
+    "ZRANGEBYLEX",
     "ZRANGEBYSCORE",
+    "ZRANGESTORE",
     "ZRANK",
     "ZREM",
+    "ZREMRANGEBYLEX",
     "ZREMRANGEBYRANK",
     "ZREMRANGEBYSCORE",
     "ZREVRANGE",
+    "ZREVRANGEBYLEX",
     "ZREVRANGEBYSCORE",
     "ZREVRANK",
     "ZSCAN",
     "ZSCORE",
+    "ZUNION",
+    "ZUNIONSTORE",
 ];
 
 /// Longest `CONTAINER|SUBCOMMAND` a lookup can match; longer names name no
@@ -336,7 +391,10 @@ fn key_positions(
                     .filter(|number| *number >= 0)
                     .ok_or(NoKeys)?;
                 first += i64::from(firstkey);
-                (first.checked_add(number).ok_or(NoKeys)? - 1, keystep)
+                // `number` keys, `keystep` apart (MSETEX's are two apart,
+                // each followed by its value).
+                let span = number.checked_sub(1).and_then(|n| n.checked_mul(i64::from(keystep.max(1))));
+                (span.and_then(|span| first.checked_add(span)).ok_or(NoKeys)?, keystep)
             }
             FindKeys::Unknown => return Err(NoKeys),
         };
@@ -375,8 +433,10 @@ pub(crate) enum Shards<'a> {
 /// Commands with no key that are known not to touch the key space, besides
 /// those Redis itself files under `@connection` or `@transaction` (PING,
 /// ECHO, SELECT, HELLO, AUTH, RESET, QUIT, CLIENT, COMMAND; UNWATCH):
-/// TIME reads the clock, and CONFIG reads or refuses constant settings.
-const KEYLESS_AND_STORELESS: &[&str] = &["CONFIG|GET", "CONFIG|SET", "TIME"];
+/// TIME reads the clock, CONFIG reads or refuses constant settings, OBJECT
+/// HELP prints a fixed text and PFSELFTEST works on values of its own.
+const KEYLESS_AND_STORELESS: &[&str] =
+    &["CONFIG|GET", "CONFIG|SET", "OBJECT|HELP", "PFSELFTEST", "TIME"];
 
 /// Which shards `args` (a whole command, already accepted by [`check`])
 /// must find locked when it runs inside `EXEC`.

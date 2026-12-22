@@ -1890,16 +1890,71 @@ mod tests {
         ("ZREVRANK", &["ZADD A 1 m 2 n"], "ZREVRANK A m"),
         ("ZSCAN", &["ZADD A 1 m 2 n"], "ZSCAN A 0"),
         ("ZSCORE", &["ZADD A 1 m 2 n"], "ZSCORE A m"),
+        ("BITCOUNT", &["SET A hello"], "BITCOUNT A"),
+        ("BITFIELD", &[], "BITFIELD A SET u8 0 255 GET u4 0"),
+        ("BITFIELD_RO", &["SET A hello"], "BITFIELD_RO A GET u8 0"),
+        ("BITOP", &["SET A hello", "SET B world"], "BITOP XOR C A B"),
+        ("BITPOS", &["SET A hello"], "BITPOS A 1"),
+        ("BITRANGEINTARRAY", &["SET A hello"], "BITRANGEINTARRAY A 0 -1"),
+        ("COPY", &["SET A 1"], "COPY A B"),
+        ("GEOADD", &[], "GEOADD A 13.361389 38.115556 Palermo"),
+        ("GEODIST", &["GEOADD A 13 38 x 15 37 y"], "GEODIST A x y"),
+        ("GEOHASH", &["GEOADD A 13 38 x 15 37 y"], "GEOHASH A x y"),
+        ("GEOPOS", &["GEOADD A 13 38 x 15 37 y"], "GEOPOS A x z"),
+        ("GEORADIUS", &["GEOADD A 13 38 x 15 37 y"], "GEORADIUS A 15 37 300 km STORE B"),
+        ("GEORADIUSBYMEMBER", &["GEOADD A 13 38 x 15 37 y"], "GEORADIUSBYMEMBER A x 300 km STOREDIST C"),
+        ("GEORADIUSBYMEMBER_RO", &["GEOADD A 13 38 x 15 37 y"], "GEORADIUSBYMEMBER_RO A x 300 km"),
+        ("GEORADIUS_RO", &["GEOADD A 13 38 x 15 37 y"], "GEORADIUS_RO A 15 37 300 km"),
+        ("GEOSEARCH", &["GEOADD A 13 38 x 15 37 y"], "GEOSEARCH A FROMLONLAT 15 37 BYRADIUS 300 km"),
+        ("GEOSEARCHSTORE", &["GEOADD A 13 38 x 15 37 y"], "GEOSEARCHSTORE B A FROMLONLAT 15 37 BYRADIUS 300 km"),
+        ("GETBIT", &["SET A hello"], "GETBIT A 1"),
+        ("INCREX", &["SET A 5"], "INCREX A BYINT 2"),
+        ("LCS", &["SET A ohmytext", "SET B mynewtext"], "LCS A B"),
+        ("LMOVEM", &["RPUSH A x y z"], "LMOVEM A B LEFT RIGHT COUNT 2 BULK"),
+        ("LMPOP", &["RPUSH B x y"], "LMPOP 3 A B C LEFT"),
+        ("MSETEX", &[], "MSETEX 3 A 1 B 2 C 3 EX 100"),
+        ("OBJECT|ENCODING", &["SET A 1"], "OBJECT ENCODING A"),
+        ("OBJECT|FREQ", &["SET A 1"], "OBJECT FREQ A"),
+        ("OBJECT|HELP", &[], "OBJECT HELP"),
+        ("OBJECT|IDLETIME", &["SET A 1"], "OBJECT IDLETIME A"),
+        ("OBJECT|REFCOUNT", &["SET A 1"], "OBJECT REFCOUNT A"),
+        ("PFADD", &[], "PFADD A x y"),
+        ("PFCOUNT", &["PFADD A x y", "PFADD B y z"], "PFCOUNT A B C"),
+        ("PFDEBUG", &["PFADD A x y"], "PFDEBUG ENCODING A"),
+        ("PFMERGE", &["PFADD A x y", "PFADD B y z"], "PFMERGE C A B"),
+        ("PFSELFTEST", &[], "PFSELFTEST"),
+        ("RANDOMKEY", &["SET A 1"], "RANDOMKEY"),
+        ("RENAMENX", &["SET A 1"], "RENAMENX A B"),
+        ("SDIFFCARD", &["SADD A x y", "SADD B y"], "SDIFFCARD 3 A B C"),
+        ("SETBIT", &[], "SETBIT A 7 1"),
+        ("SUNIONCARD", &["SADD A x y", "SADD B y"], "SUNIONCARD 3 A B C"),
+        ("ZDIFF", &["ZADD A 1 m 2 n", "ZADD B 1 m"], "ZDIFF 3 A B C"),
+        ("ZDIFFSTORE", &["ZADD A 1 m 2 n", "ZADD B 1 m"], "ZDIFFSTORE C 2 A B"),
+        ("ZINTER", &["ZADD A 1 m 2 n", "ZADD B 1 m"], "ZINTER 2 A B"),
+        ("ZINTERCARD", &["ZADD A 1 m 2 n", "ZADD B 1 m"], "ZINTERCARD 3 A B C"),
+        ("ZINTERSTORE", &["ZADD A 1 m 2 n", "ZADD B 1 m"], "ZINTERSTORE C 2 A B"),
+        ("ZLEXCOUNT", &["ZADD A 0 m 0 n"], "ZLEXCOUNT A - +"),
+        ("ZMOVE", &["ZADD A 1 m 2 n"], "ZMOVE A B MIN"),
+        ("ZMOVEMEMBER", &["ZADD A 1 m 2 n"], "ZMOVEMEMBER A B MEMBERS 1 m"),
+        ("ZMPOP", &["ZADD B 1 m 2 n"], "ZMPOP 3 A B C MIN"),
+        ("ZRANDMEMBER", &["ZADD A 1 m"], "ZRANDMEMBER A"),
+        ("ZRANGEBYLEX", &["ZADD A 0 m 0 n"], "ZRANGEBYLEX A - +"),
+        ("ZRANGESTORE", &["ZADD A 1 m 2 n"], "ZRANGESTORE B A 0 -1"),
+        ("ZREMRANGEBYLEX", &["ZADD A 0 m 0 n"], "ZREMRANGEBYLEX A [m [m"),
+        ("ZREVRANGEBYLEX", &["ZADD A 0 m 0 n"], "ZREVRANGEBYLEX A + -"),
+        ("ZUNION", &["ZADD A 1 m 2 n", "ZADD B 1 m"], "ZUNION 3 A B C"),
+        ("ZUNIONSTORE", &["ZADD A 1 m 2 n", "ZADD B 1 m"], "ZUNIONSTORE C 2 A B"),
     ];
 
     /// Implemented commands with no sample: a container is run through its
     /// subcommands, and these a transaction never queues.
     const NEVER_QUEUED: &[&str] =
-        &["CLIENT", "CONFIG", "DISCARD", "EXEC", "MULTI", "QUIT", "RESET", "WATCH"];
+        &["CLIENT", "CONFIG", "DISCARD", "EXEC", "MULTI", "OBJECT", "QUIT", "RESET", "WATCH"];
 
     /// Samples allowed to reply with an error (CONFIG SET refuses every
-    /// setting).
-    const SAMPLES_THAT_FAIL: &[&str] = &["CONFIG|SET"];
+    /// setting, and OBJECT FREQ needs an LFU policy, as it does in Redis at
+    /// its defaults).
+    const SAMPLES_THAT_FAIL: &[&str] = &["CONFIG|SET", "OBJECT|FREQ"];
 
     /// `EXEC` locks the shards the command table says a queued command
     /// needs. A command that then asks for another shard would have to be
