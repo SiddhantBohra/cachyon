@@ -77,6 +77,36 @@
 //! ([`fail_stop`]), so no client is told that a write it cannot keep
 //! succeeded.
 //!
+//! # Transactions
+//!
+//! `EXEC` is all or nothing after a crash, so a transaction is logged as
+//! **one** record, [`TRANSACTION`]: the name, then for each effect its number
+//! of elements followed by the elements, in the order they happened. An
+//! effect is what any command logs: the `DEL` of keys a queued command found
+//! expired, then that command's own effect (itself, its rewrite at the
+//! transaction's one `now`, or what it reported with [`set_effect`]). Queued
+//! commands that changed nothing add nothing, and a transaction that
+//! changed nothing is not logged at all. A record is one contiguous unit of
+//! the log, and a torn final record is dropped at startup, so replay sees
+//! the whole transaction or none of it; replay applies the effects in order.
+//!
+//! The record is built by [`Journal::step`], which `EXEC` calls for each
+//! queued command while it holds the transaction's shards
+//! ([`Store::hold`]): the commands' own locks are borrowed from that hold
+//! and call no hook, so the step collects from the held shards what
+//! [`Hooks::unlocking`] would have. [`Journal::commit`] submits the record
+//! before the hold is released, which orders it against every other change
+//! to those shards and keeps a snapshot's cut exact: the cut locks every
+//! shard, so it falls before the transaction's first change or after its
+//! record, never between.
+//!
+//! The record is held to the limits of any record ([`crate::persist`]): at
+//! most 2^31 - 1 elements of at most 512 MB each. `EXEC` refuses beforehand
+//! a transaction whose queued commands alone would not fit
+//! ([`transaction_fits`]); one that outgrows the limit only through its
+//! effects (billions of expired keys) fails as every persistence error
+//! does, by stopping the server before anyone is told it succeeded.
+//!
 //! # Snapshots
 //!
 //! When the current log file passes the threshold, a background thread
@@ -97,7 +127,7 @@ use crate::commands::owned;
 use crate::engine::Engine;
 use crate::persist::{DataDir, FsyncPolicy, Recovery, Snapshot, Source, Ticket};
 use crate::resp::Resp;
-use crate::store::{Hooks, Shard, Store};
+use crate::store::{Hold, Hooks, Shard, Store};
 use crate::value::{Set, Value, ValueRef, ZSet};
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -322,6 +352,89 @@ impl Journal {
         let ticket = CURRENT.with(|current| current.borrow().as_ref().and_then(|c| c.ticket));
         drop(clear);
         (reply, ticket)
+    }
+
+    /// [`record`](Journal::record) for one command of a transaction: run
+    /// `execute` (the command `args`, at the transaction's time `now`) under
+    /// `hold`, and add what it changed to `log`. Nothing is submitted until
+    /// [`commit`](Journal::commit).
+    ///
+    /// The command's locks are borrowed from `hold`, so no unlock hook runs
+    /// for them; what the hook would have taken from the shards (the changed
+    /// flag and the keys found expired) is taken here instead, once
+    /// `execute` has returned and its guards are gone.
+    ///
+    /// If `execute` panics, what it had changed by then is added to `log`
+    /// all the same (as the unlock hook logs a command that panics), and
+    /// the panic goes on; whoever owns `log` should still commit it, since
+    /// the commands before this one have changed the store.
+    pub fn step(
+        &self,
+        log: &mut TransactionLog,
+        hold: &mut Hold<'_>,
+        args: &[Bytes],
+        now: u64,
+        execute: impl FnOnce() -> Resp,
+    ) -> Resp {
+        CURRENT.with(|current| {
+            let mut current = current.borrow_mut();
+            debug_assert!(current.is_none(), "Journal::step is not re-entrant");
+            // As in `record`: `args` outlives this call, and `ClearCurrent`
+            // clears the pointer on every way out.
+            *current = Some(Current {
+                args: args as *const [Bytes],
+                now,
+                effect: None,
+                logged: false,
+                ticket: None,
+            })
+        });
+        let clear = ClearCurrent;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute));
+        let effect = CURRENT.with(|current| current.borrow_mut().as_mut().and_then(|c| c.effect.take()));
+        drop(clear);
+
+        let mut changed = false;
+        let mut expired = Vec::new();
+        hold.each(|_, shard| {
+            changed |= shard.take_changed();
+            expired.append(&mut shard.take_expired());
+        });
+        // Keys a command found expired were gone before it ran.
+        for keys in expired.chunks(CHUNK) {
+            log.push(std::iter::once(&Bytes::from_static(b"DEL")).chain(keys));
+        }
+        if changed {
+            match effect {
+                Some(records) => {
+                    for record in &records {
+                        log.push(record);
+                    }
+                }
+                None => match effect_of(args, now) {
+                    Some(rewritten) => log.push(&rewritten),
+                    None => log.push(args),
+                },
+            }
+        }
+        match outcome {
+            Ok(reply) => reply,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// Log the transaction `log` as one record, while `hold` still holds
+    /// the shards it changed. Returns the ticket to wait for before
+    /// replying, or `None` if the transaction changed nothing.
+    pub fn commit(&self, log: TransactionLog, hold: &Hold<'_>) -> Option<Ticket> {
+        if log.record.is_empty() {
+            return None;
+        }
+        let lane = match hold.indexes().as_slice() {
+            [index] => Some(*index),
+            _ => None,
+        };
+        self.submit(lane, &log.record)
     }
 
     /// Block until the record behind `ticket` is as durable as the fsync
@@ -585,6 +698,72 @@ impl Hooks for Journal {
             current.ticket = ticket.or(current.ticket);
         });
     }
+}
+
+// ---------------------------------------------------------------------------
+// Transactions
+// ---------------------------------------------------------------------------
+
+/// The first element of the record a transaction is logged as; see the
+/// module docs. Only the replayer understands it: as a command, `EXEC`
+/// takes no argument.
+pub const TRANSACTION: &[u8] = b"EXEC";
+
+/// The effects of a transaction so far, as the one record they will be
+/// logged as. Filled by [`Journal::step`].
+#[derive(Debug, Default)]
+pub struct TransactionLog {
+    /// Empty until the first effect; then [`TRANSACTION`] followed by the
+    /// effects, each behind its length.
+    record: Vec<Bytes>,
+}
+
+impl TransactionLog {
+    pub fn new() -> TransactionLog {
+        TransactionLog::default()
+    }
+
+    fn push<'a>(&mut self, effect: impl IntoIterator<Item = &'a Bytes>) {
+        if self.record.is_empty() {
+            self.record.push(Bytes::from_static(TRANSACTION));
+        }
+        let length_at = self.record.len();
+        self.record.push(Bytes::new());
+        self.record.extend(effect.into_iter().cloned());
+        self.record[length_at] = bytes(&(self.record.len() - length_at - 1).to_string());
+    }
+}
+
+/// Whether a transaction of these queued commands can be logged as one
+/// record if every one of them is logged as itself: the record has one
+/// element per argument, one more per command, and its name, and may hold
+/// at most [`crate::resp::MAX_COMMAND_ARGS`] of them.
+pub fn transaction_fits(queue: &[Vec<Bytes>]) -> bool {
+    fits(queue.iter().map(Vec::len), crate::resp::MAX_COMMAND_ARGS)
+}
+
+fn fits(commands: impl Iterator<Item = usize>, limit: u64) -> bool {
+    let mut elements = 1u64;
+    for arguments in commands {
+        elements = elements.saturating_add(arguments as u64).saturating_add(1);
+    }
+    elements <= limit
+}
+
+/// Apply a [`TRANSACTION`] record: each effect in turn.
+fn replay_transaction(engine: &Engine, mut effects: &[Bytes]) -> Resp {
+    while let Some((length, rest)) = effects.split_first() {
+        let length = std::str::from_utf8(length).ok().and_then(|n| n.parse::<usize>().ok());
+        let Some(length) = length.filter(|n| (1..=rest.len()).contains(n)) else {
+            return Resp::error("ERR bad transaction record (bad effect length)");
+        };
+        let (effect, rest) = rest.split_at(length);
+        if let Resp::Error(message) = replay(engine, effect) {
+            return Resp::Error(message);
+        }
+        effects = rest;
+    }
+    Resp::ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -867,6 +1046,11 @@ fn corrupt_record(what: &str) -> io::Error {
 
 /// Apply one logged record.
 fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
+    if let [name, effects @ ..] = record {
+        if name.as_ref() == TRANSACTION {
+            return replay_transaction(engine, effects);
+        }
+    }
     if let [name, key, at] = record {
         if name.as_ref() == b"PEXPIREAT" {
             let at = std::str::from_utf8(at).ok().and_then(|at| at.parse::<u64>().ok());
@@ -1055,6 +1239,46 @@ mod tests {
 
     fn args(line: &str) -> Vec<Bytes> {
         line.split_whitespace().map(bytes).collect()
+    }
+
+    #[test]
+    fn a_transaction_record_is_its_effects_behind_their_lengths() {
+        let mut log = TransactionLog::new();
+        assert!(log.record.is_empty());
+        log.push(&args("SET k v"));
+        log.push(&args("DEL a b c"));
+        log.push(&args("PEXPIREAT k 5"));
+        assert_eq!(log.record, args("EXEC 3 SET k v 4 DEL a b c 3 PEXPIREAT k 5"));
+
+        let engine = Engine::new(crate::store::Store::new(4));
+        engine.execute_at(&args("MSET a 1 b 2 x 3"), 0);
+        assert_eq!(replay(&engine, &log.record), Resp::ok());
+        assert_eq!(engine.execute_at(&args("MGET k a b x"), 0), Resp::Array(vec![
+            Resp::bulk("v"),
+            Resp::Null,
+            Resp::Null,
+            Resp::bulk("3"),
+        ]));
+        // The synthetic PEXPIREAT set the time without expiring the key.
+        assert_eq!(engine.execute_at(&args("PEXPIRETIME k"), 0), Resp::Integer(5));
+        // A record that does not add up is refused, not half applied
+        // silently; recovery stops on it.
+        for bad in ["EXEC 0", "EXEC x SET k v", "EXEC 4 SET k v", "EXEC 3 SET k v 2 DEL", "EXEC -1 SET"] {
+            assert!(matches!(replay(&engine, &args(bad)), Resp::Error(_)), "{bad}");
+        }
+        assert_eq!(replay(&engine, &args("EXEC")), Resp::ok());
+    }
+
+    #[test]
+    fn a_transaction_too_long_for_one_record_does_not_fit() {
+        // One element for the name, and one more than its arguments for
+        // each command.
+        assert!(fits([3, 2].into_iter(), 8));
+        assert!(!fits([3, 2].into_iter(), 7));
+        assert!(fits(std::iter::empty(), 1));
+        assert!(!fits([usize::MAX, usize::MAX].into_iter(), u64::MAX - 1));
+        let queue = vec![args("SET k v"); 1_000];
+        assert!(transaction_fits(&queue));
     }
 
     fn effect(line: &str, now: u64) -> String {

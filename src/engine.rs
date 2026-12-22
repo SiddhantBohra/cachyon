@@ -163,6 +163,7 @@ impl Engine {
             b"DBSIZE" => self.dbsize(rest),
             b"TIME" => self.time_(rest),
             other => commands::dispatch(&self.store, other, rest, now)
+                .or_else(|| crate::transaction::without_connection(other, rest))
                 .unwrap_or_else(|| Err(unknown_command(name, rest))),
         };
         reply.unwrap_or_else(|error| error)

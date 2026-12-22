@@ -90,6 +90,9 @@ fn append(store: &Store, args: &[Bytes], now: u64) -> Reply {
                 buffer.extend_from_slice(suffix);
                 *current = buffer.freeze();
                 shard.mark_changed();
+            } else {
+                // Nothing to log, but to a WATCH this was a write, as in Redis.
+                shard.mark_touched();
             }
             length
         }

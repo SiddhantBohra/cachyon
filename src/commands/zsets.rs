@@ -213,8 +213,13 @@ fn zincrby(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if let Value::ZSet(zset) = shard.get_or_insert_with(key, now, || Value::ZSet(ZSet::new())) {
         // An existing member keeps its stored name; only a new one is copied.
         let member = if old.is_some() { member.clone() } else { owned(member) };
-        zset.insert(member, new + 0.0);
-        shard.mark_changed();
+        // An increment that leaves the score as it was (by 0, or too small
+        // to show) changes nothing, as in Redis: nothing to log, and a
+        // WATCH on the key is not disturbed.
+        if old != Some(new) {
+            zset.insert(member, new + 0.0);
+            shard.mark_changed();
+        }
     }
     Ok(score_bulk(new))
 }

@@ -17,10 +17,13 @@ mod table;
 use crate::value::{Value, ValueRef};
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::BuildHasher;
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -249,6 +252,27 @@ pub struct Shard {
     /// Keys removed because they had expired since the lock was taken (only
     /// when `journaled`), for the [`Hooks`] to log.
     expired: Vec<Bytes>,
+    /// The keys some connection is watching (see [`Shard::watch`]), each
+    /// with a version that every change to the key moves on. Empty unless a
+    /// `WATCH` is pending on this shard, so every change pays for one
+    /// `is_empty` here and nothing else.
+    watched: HashMap<Box<[u8]>, Watched>,
+    /// Where the version of the next key to be watched starts: never one an
+    /// earlier watch of the same key was given.
+    watch_epoch: u64,
+    /// The watched keys whose values [`Shard::get_mut`] or
+    /// [`Shard::get_or_insert_with`] lent since the lock was taken or
+    /// [`Shard::mark_changed`] last ran: the keys that call is about.
+    lent: Vec<Box<[u8]>>,
+}
+
+/// What a shard keeps for one watched key.
+struct Watched {
+    /// Moved on by every change to the key. A watcher remembers the version
+    /// it saw; a different one at `EXEC` means the key was touched.
+    version: u64,
+    /// Connections watching the key; the entry goes with the last one.
+    watchers: usize,
 }
 
 /// Longest key [`Memo`] holds. Longer keys are simply hashed again.
@@ -327,6 +351,7 @@ impl Shard {
 
     /// Note that `key` was removed because it had expired.
     fn note_expired(&mut self, key: &[u8]) {
+        self.touch(key);
         if self.journaled {
             self.expired.push(Bytes::copy_from_slice(key));
         }
@@ -375,6 +400,7 @@ impl Shard {
     /// it.
     pub fn get_mut(&mut self, key: &[u8], now: u64) -> Option<&mut Value> {
         let at = self.find_live(key, now)?;
+        self.lend(key);
         Some(self.boxed_value(at))
     }
 
@@ -412,6 +438,7 @@ impl Shard {
 
     fn store(&mut self, key: &[u8], payload: Payload<'_>, expires_at: Option<u64>) {
         self.changed = true;
+        self.touch(key);
         let expires_at = representable(expires_at);
         match self.locate(key) {
             (_, Some(at)) => {
@@ -458,9 +485,11 @@ impl Shard {
                 }
                 let block = Block::new(key, Payload::Boxed(Box::new(make())), None);
                 self.changed = true;
+                self.touch(key);
                 self.table.insert(hash, block)
             }
         };
+        self.lend(key);
         self.boxed_value(at)
     }
 
@@ -470,6 +499,20 @@ impl Shard {
     /// unchanged key is not logged, and a failed command must not be.
     pub fn mark_changed(&mut self) {
         self.changed = true;
+        if !self.lent.is_empty() {
+            self.touch_lent();
+        }
+    }
+
+    /// Note that a value lent by [`Shard::get_mut`] or
+    /// [`Shard::get_or_insert_with`] was written without being changed:
+    /// `APPEND key ""`, or an `LTRIM` that keeps the whole list. There is
+    /// nothing for persistence to log, but Redis counts such a command as a
+    /// write to the key, so a connection watching the key must hear of it.
+    pub fn mark_touched(&mut self) {
+        if !self.lent.is_empty() {
+            self.touch_lent();
+        }
     }
 
     /// Delete `key` if it holds a collection with no elements left. Call this
@@ -481,6 +524,7 @@ impl Shard {
             Some(at) if self.table.block(at).value().is_empty_collection() => {
                 self.remove_at(at);
                 self.changed = true;
+                self.touch(key);
                 true
             }
             _ => false,
@@ -496,6 +540,7 @@ impl Shard {
             return None;
         }
         self.changed = true;
+        self.touch(key);
         Some(block.into_value())
     }
 
@@ -510,6 +555,7 @@ impl Shard {
             return false;
         }
         self.changed = true;
+        self.touch(key);
         true
     }
 
@@ -529,6 +575,7 @@ impl Shard {
             return false;
         };
         self.changed = true;
+        self.touch(key);
         let block = self.table.block_mut(at);
         let old = expiry_entry(block);
         if block.set_expiry_in_place(expires_at) {
@@ -551,6 +598,9 @@ impl Shard {
 
     pub fn clear(&mut self) {
         self.changed = true;
+        if !self.watched.is_empty() {
+            self.touch_all_present();
+        }
         self.table.clear();
         self.expiries.clear();
     }
@@ -613,6 +663,129 @@ impl Shard {
     /// Whether the [`Hooks`] have anything to hear about.
     fn needs_unlock_hook(&self) -> bool {
         self.changed || !self.expired.is_empty()
+    }
+
+    // ---- watched keys ------------------------------------------------------
+    //
+    // `WATCH` needs to know whether one key was touched, which `changed`
+    // (one flag for the shard) cannot say. So a watched key has a version
+    // here, and everything that changes a key moves the version on:
+    //
+    // * the setters and removers themselves (`store`, `remove`, `delete`,
+    //   `remove_if_empty`, `set_expiry`, `clear`, and every removal of an
+    //   expired key, through `note_expired`);
+    // * for a value lent by `get_mut`/`get_or_insert_with`, the caller's
+    //   `mark_changed`, exactly as for the journal: the lend notes the key
+    //   in `lent`, and `mark_changed` touches what was lent. A lend that is
+    //   not followed by `mark_changed` under the same lock changed nothing.
+    //
+    // With no key watched on the shard, each of these costs one `is_empty`.
+
+    /// Note that `key` changed, if anyone watches it.
+    #[inline]
+    fn touch(&mut self, key: &[u8]) {
+        if !self.watched.is_empty() {
+            self.touch_watched(key);
+        }
+    }
+
+    #[cold]
+    fn touch_watched(&mut self, key: &[u8]) {
+        if let Some(watched) = self.watched.get_mut(key) {
+            watched.version = watched.version.wrapping_add(1);
+        }
+    }
+
+    /// Note that the value of `key` is being lent for changing in place.
+    #[inline]
+    fn lend(&mut self, key: &[u8]) {
+        if !self.watched.is_empty() {
+            self.note_lent(key);
+        }
+    }
+
+    #[cold]
+    fn note_lent(&mut self, key: &[u8]) {
+        if self.watched.contains_key(key) && !self.lent.iter().any(|lent| &**lent == key) {
+            self.lent.push(key.into());
+        }
+    }
+
+    /// [`Shard::mark_changed`] for the watchers: every value lent since the
+    /// last call may be the one that changed.
+    #[cold]
+    fn touch_lent(&mut self) {
+        for key in std::mem::take(&mut self.lent) {
+            self.touch_watched(&key);
+        }
+    }
+
+    /// [`Shard::clear`] for the watchers: every watched key that exists is
+    /// about to go. (One that does not exist stays as it was: emptying an
+    /// empty place changes nothing.)
+    #[cold]
+    fn touch_all_present(&mut self) {
+        let Shard { watched, table, hasher, .. } = self;
+        for (key, watched) in watched.iter_mut() {
+            if table.find(table_hash(hasher.hash_one(&**key)), key).is_some() {
+                watched.version = watched.version.wrapping_add(1);
+            }
+        }
+    }
+
+    /// The lock on this shard is being released: lends not followed by
+    /// [`Shard::mark_changed`] changed nothing.
+    #[inline]
+    fn end_hold(&mut self) {
+        if !self.lent.is_empty() {
+            self.lent.clear();
+        }
+    }
+
+    /// Start watching `key` for one more watcher and return its version, to
+    /// be handed back to [`Shard::watch_touched`] and, once,
+    /// [`Shard::unwatch`]. A key that has already expired is removed first,
+    /// so that its removal later does not count as a change: to the watcher
+    /// it never existed.
+    fn watch(&mut self, key: &[u8], now: u64) -> u64 {
+        self.find_live(key, now);
+        if let Some(watched) = self.watched.get_mut(key) {
+            watched.watchers += 1;
+            return watched.version;
+        }
+        // Not a version any earlier watch of this key was given, so a
+        // watcher that outlived its entry (there is none) could not match.
+        self.watch_epoch = self.watch_epoch.wrapping_add(1 << 32);
+        let version = self.watch_epoch;
+        self.watched.insert(key.into(), Watched { version, watchers: 1 });
+        version
+    }
+
+    /// Whether `key` was touched since [`Shard::watch`] returned `version`:
+    /// set, changed in place, given another expiry, deleted, or expired
+    /// (whether or not it has been removed yet).
+    pub fn watch_touched(&self, key: &[u8], version: u64, now: u64) -> bool {
+        if self.watched.get(key).is_none_or(|watched| watched.version != version) {
+            return true;
+        }
+        let (_, at) = self.locate(key);
+        at.is_some_and(|at| self.table.block(at).expired(now))
+    }
+
+    /// Stop watching `key` for one watcher.
+    fn unwatch(&mut self, key: &[u8]) {
+        if let Some(watched) = self.watched.get_mut(key) {
+            watched.watchers -= 1;
+            if watched.watchers == 0 {
+                self.watched.remove(key);
+                self.lent.retain(|lent| &**lent != key);
+            }
+        }
+    }
+
+    /// Number of keys watched on this shard.
+    pub fn watched_len(&self) -> usize {
+        self.watched.len()
     }
 
     /// Like [`Shard::iter_live`], with each key's table hash.
@@ -682,6 +855,11 @@ pub struct Store {
     /// ran out of time, so every shard gets its turn.
     sweep_start: AtomicUsize,
     hooks: Option<Arc<dyn Hooks>>,
+    /// How many [`Watch`]es are out. Raised before a shard is told of a
+    /// watch and lowered only after it has been told the watch is over, so
+    /// a shard with any watched key implies this is not zero; a lock of
+    /// many shards reads this once instead of asking each shard.
+    watches: AtomicUsize,
 }
 
 impl Store {
@@ -696,6 +874,7 @@ impl Store {
             hasher,
             sweep_start: AtomicUsize::new(0),
             hooks: None,
+            watches: AtomicUsize::new(0),
         }
     }
 
@@ -743,16 +922,29 @@ impl Store {
 
     /// Lock shard number `index` (below [`Store::shard_count`]).
     pub fn lock_shard(&self, index: usize) -> ShardGuard<'_> {
+        if HOLDING.get() {
+            if let Some(shard) = self.borrow_held(index) {
+                return ShardGuard::borrowed(shard, index);
+            }
+        }
         let mut shard = self.shards[index].lock();
         let hooks = self.hooks();
         if let Some(hooks) = hooks {
             hooks.locked(index, &mut shard);
         }
-        ShardGuard {
-            shard,
-            index,
-            hooks,
+        ShardGuard::owned(shard, &self.shards[index], index, hooks)
+    }
+
+    /// Lock shard number `index` to read it, without the [`Hooks`]
+    /// callbacks (a read needs nothing done to a shard first, and leaves
+    /// nothing to log). The caller must not change anything.
+    fn read_shard(&self, index: usize) -> ShardGuard<'_> {
+        if HOLDING.get() {
+            if let Some(shard) = self.borrow_held(index) {
+                return ShardGuard::borrowed(shard, index);
+            }
         }
+        ShardGuard::owned(self.shards[index].lock(), &self.shards[index], index, None)
     }
 
     /// Lock every shard that owns one of `keys`, for an atomic multi-key
@@ -774,35 +966,206 @@ impl Store {
     /// callback (a read needs nothing done to a shard first). The caller
     /// must not change anything.
     fn lock_all_to_read(&self) -> Locked<'_> {
-        Locked {
-            store: self,
-            guards: (0..self.shards.len()).map(|i| (i, self.shards[i].lock())).collect(),
+        if HOLDING.get() {
+            if let Some(locked) = self.borrow_held_many(0..self.shards.len()) {
+                return locked;
+            }
         }
+        let mut locked = Locked::empty(self, true);
+        for index in 0..self.shards.len() {
+            locked.push_locked(index, self.shards[index].lock());
+        }
+        locked
     }
 
     /// `indexes` must be ascending and free of duplicates.
     fn lock_indexes(&self, indexes: Vec<usize>) -> Locked<'_> {
-        let hooks = self.hooks();
-        let guards = indexes
-            .into_iter()
-            .map(|i| {
-                let mut shard = self.shards[i].lock();
-                if let Some(hooks) = hooks {
-                    hooks.locked(i, &mut shard);
-                }
-                (i, shard)
-            })
-            .collect();
-        Locked {
-            store: self,
-            guards,
+        if HOLDING.get() {
+            if let Some(locked) = self.borrow_held_many(indexes.iter().copied()) {
+                return locked;
+            }
         }
+        let hooks = self.hooks();
+        let mut locked = Locked::empty(self, true);
+        locked.shards.reserve_exact(indexes.len());
+        for index in indexes {
+            let shard = locked.push_locked(index, self.shards[index].lock());
+            if let Some(hooks) = hooks {
+                hooks.locked(index, shard);
+            }
+        }
+        locked
+    }
+
+    // ---- watching -----------------------------------------------------------
+
+    /// Start watching `keys` for a connection whose watches so far are
+    /// `watches` (a key it already watches keeps the version it has: asking
+    /// again does not forgive a change made since). `now` decides which
+    /// keys have already expired; see [`Shard::watch`].
+    pub fn watch<K: AsRef<[u8]>>(&self, keys: &[K], now: u64, watches: &mut Vec<Watch>) {
+        let mut locked = self.lock_many(keys);
+        for key in keys {
+            let key = key.as_ref();
+            if watches.iter().any(|watch| watch.key == key) {
+                continue;
+            }
+            // Before the shard knows: see `Store::watches`.
+            self.watches.fetch_add(1, Ordering::Relaxed);
+            let version = locked.shard(key).watch(key, now);
+            watches.push(Watch {
+                key: Bytes::copy_from_slice(key),
+                version,
+            });
+        }
+    }
+
+    /// Stop watching everything in `watches`, and empty it.
+    pub fn unwatch(&self, watches: &mut Vec<Watch>) {
+        if watches.is_empty() {
+            return;
+        }
+        let keys: Vec<&Bytes> = watches.iter().map(|watch| &watch.key).collect();
+        let mut locked = self.lock_many(&keys);
+        for key in keys {
+            locked.shard(key).unwatch(key);
+        }
+        drop(locked);
+        // After the shards have forgotten them: see `Store::watches`.
+        self.watches.fetch_sub(watches.len(), Ordering::Relaxed);
+        watches.clear();
+    }
+
+    // ---- transactions --------------------------------------------------------
+
+    /// Lock the shards `indexes` (any order, duplicates allowed) and keep
+    /// them for a transaction: until the returned [`Hold`] is dropped, every
+    /// lock this thread asks this store for ([`Store::lock`],
+    /// [`Store::lock_many`], [`Store::lock_all`], [`Store::lock_shard`], and
+    /// the walks `len`, `keys`, `key_counts` and `scan`) is answered with
+    /// the shard already held instead of taking its mutex, and releasing
+    /// such a lock releases nothing and calls no [`Hooks`]. So a sequence of
+    /// commands, each locking for itself as it always does, runs with no
+    /// other thread's command in between on any of these shards.
+    ///
+    /// [`Hooks::locked`] is called for each shard here, as for any lock;
+    /// [`Hooks::unlocking`] only when the hold is dropped, and only if the
+    /// holder left a change or an expired key unreported (see
+    /// [`Hold::each`]).
+    ///
+    /// A command that asks for a shard the hold does not have is a bug in
+    /// whoever chose `indexes`. It is reported ([`Hold::unheld_requests`])
+    /// and never deadlocks: the shard joins the hold if that keeps the
+    /// locking order (it is above every shard held) or its mutex happens to
+    /// be free; otherwise the request panics with an [`UnheldShard`]
+    /// payload, which the holder can catch.
+    ///
+    /// # Panics
+    /// If this thread already has a hold.
+    pub fn hold(&self, mut indexes: Vec<usize>) -> Hold<'_> {
+        assert!(!HOLDING.get(), "a thread holds shards for one transaction at a time");
+        indexes.sort_unstable();
+        indexes.dedup();
+        // Locked exactly as `lock_many` locks (ascending, with the
+        // `locked` hook), then handed over to the thread-local.
+        let mut locked = self.lock_indexes(indexes);
+        let shards = std::mem::take(&mut locked.shards)
+            .into_iter()
+            .map(|(index, shard)| HeldShard { index, shard, borrowed: false })
+            .collect();
+        HELD.with(|held| {
+            *held.borrow_mut() = Holding {
+                store: self as *const Store,
+                shards,
+                borrows: 0,
+                unheld: 0,
+            };
+        });
+        HOLDING.set(true);
+        Hold {
+            store: self,
+            _this_thread: PhantomData,
+        }
+    }
+
+    /// The shard `index` of this thread's [`Hold`], marked as borrowed, for
+    /// a guard to point at. `None` if the hold is on another store. A shard
+    /// the hold lacks is added to it if that cannot deadlock (see
+    /// [`Store::hold`]).
+    ///
+    /// # Panics
+    /// With an [`UnheldShard`] payload if the shard is not held and cannot
+    /// be locked safely; and if the shard is already borrowed, which means a
+    /// command asked for a lock while holding one.
+    #[cold]
+    fn borrow_held(&self, index: usize) -> Option<NonNull<Shard>> {
+        HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            if !std::ptr::eq(held.store, self) {
+                return None;
+            }
+            held.borrows += 1;
+            let at = match held.shards.binary_search_by_key(&index, |shard| shard.index) {
+                Ok(at) => at,
+                Err(at) => {
+                    held.unheld += 1;
+                    let mutex = &self.shards[index];
+                    // Above every shard held, waiting keeps the order all
+                    // lockers follow. Below one, only a lock that is free
+                    // right now can be taken.
+                    let guard = if at == held.shards.len() {
+                        mutex.lock()
+                    } else {
+                        match mutex.try_lock() {
+                            Some(guard) => guard,
+                            None => {
+                                drop(held);
+                                std::panic::panic_any(UnheldShard { index });
+                            }
+                        }
+                    };
+                    tracing::error!(
+                        shard = index,
+                        "a command in a transaction locked a shard the transaction did not hold"
+                    );
+                    let shard = MutexGuard::leak(guard);
+                    if let Some(hooks) = self.hooks() {
+                        hooks.locked(index, shard);
+                    }
+                    held.shards.insert(
+                        at,
+                        HeldShard {
+                            index,
+                            shard: NonNull::from(shard),
+                            borrowed: false,
+                        },
+                    );
+                    at
+                }
+            };
+            let shard = &mut held.shards[at];
+            assert!(!shard.borrowed, "a command locked a shard it had already locked");
+            shard.borrowed = true;
+            Some(shard.shard)
+        })
+    }
+
+    /// [`Store::borrow_held`] for several shards (ascending).
+    #[cold]
+    fn borrow_held_many(&self, indexes: impl Iterator<Item = usize>) -> Option<Locked<'_>> {
+        // Filled as it goes, so that a panic half way gives back what was
+        // borrowed.
+        let mut locked = Locked::empty(self, false);
+        for index in indexes {
+            locked.shards.push((index, self.borrow_held(index)?));
+        }
+        Some(locked)
     }
 
     /// Total keys held, including expired keys not yet reclaimed. Each shard
     /// is read in turn, so the total is not a single point-in-time snapshot.
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().len()).sum()
+        (0..self.shards.len()).map(|index| self.read_shard(index).len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -972,7 +1335,7 @@ impl Store {
         let mut budget = budget.max(1);
         let mut found = Vec::new();
         while index < self.shards.len() as u64 {
-            let shard = self.shards[index as usize].lock();
+            let shard = self.read_shard(index as usize);
             let mut candidates: Vec<(u64, &Block)> = shard
                 .table
                 .iter()
@@ -1018,34 +1381,110 @@ impl Store {
     }
 }
 
+/// One key a connection watches: what [`Store::watch`] hands out. Whoever
+/// holds one owes the store an [`Store::unwatch`] (or a [`Shard::unwatch`]
+/// under a lock it already has), or the key stays watched for ever.
+#[derive(Debug)]
+pub struct Watch {
+    key: Bytes,
+    version: u64,
+}
+
+impl Watch {
+    pub fn key(&self) -> &Bytes {
+        &self.key
+    }
+
+    /// Whether the key was touched since it was watched; `shard` is the
+    /// one that owns it. See [`Shard::watch_touched`].
+    pub fn touched(&self, shard: &Shard, now: u64) -> bool {
+        shard.watch_touched(&self.key, self.version, now)
+    }
+}
+
 /// One shard, locked by [`Store::lock`] or [`Store::lock_shard`].
 pub struct ShardGuard<'a> {
-    shard: MutexGuard<'a, Shard>,
+    /// The locked shard. A pointer rather than a `&mut`, because the guard
+    /// outlives its right to the shard by a moment: it is still being
+    /// dropped when the mutex is released.
+    shard: NonNull<Shard>,
+    /// The mutex to release at the end. `None` when the shard is borrowed
+    /// from this thread's [`Hold`], which goes on holding it.
+    mutex: Option<&'a Mutex<Shard>>,
     index: usize,
     hooks: Option<&'a dyn Hooks>,
+    _shard: PhantomData<&'a mut Shard>,
+}
+
+impl<'a> ShardGuard<'a> {
+    fn owned(
+        guard: MutexGuard<'a, Shard>,
+        mutex: &'a Mutex<Shard>,
+        index: usize,
+        hooks: Option<&'a dyn Hooks>,
+    ) -> ShardGuard<'a> {
+        ShardGuard {
+            // The mutex stays locked until `drop` releases it.
+            shard: NonNull::from(MutexGuard::leak(guard)),
+            mutex: Some(mutex),
+            index,
+            hooks,
+            _shard: PhantomData,
+        }
+    }
+
+    /// A guard for a shard of this thread's [`Hold`], from
+    /// [`Store::borrow_held`].
+    fn borrowed(shard: NonNull<Shard>, index: usize) -> ShardGuard<'a> {
+        ShardGuard {
+            shard,
+            mutex: None,
+            index,
+            hooks: None,
+            _shard: PhantomData,
+        }
+    }
 }
 
 impl Deref for ShardGuard<'_> {
     type Target = Shard;
     fn deref(&self) -> &Shard {
-        &self.shard
+        // SAFETY: `shard` is the contents of a mutex this thread has locked
+        // and keeps locked while the guard lives: the guard's own lock
+        // (`ShardGuard::owned`, released only in `drop`), or the lock of
+        // this thread's `Hold`, which marks the shard as borrowed so that no
+        // second guard and no `Hold` method reaches it meanwhile, and which
+        // cannot end while a shard is borrowed (`Hold::drop`). The guard is
+        // neither `Send` nor `Sync`, so nothing else has this pointer.
+        unsafe { self.shard.as_ref() }
     }
 }
 
 impl DerefMut for ShardGuard<'_> {
     fn deref_mut(&mut self) -> &mut Shard {
-        &mut self.shard
+        // SAFETY: as in `deref`; `&mut self` makes the borrow exclusive.
+        unsafe { self.shard.as_mut() }
     }
 }
 
 impl Drop for ShardGuard<'_> {
     fn drop(&mut self) {
-        // Runs before the field's own drop, so the lock is still held.
+        // SAFETY: as in `deref`: the lock is still held here.
+        let shard = unsafe { self.shard.as_mut() };
+        shard.end_hold();
+        let Some(mutex) = self.mutex else {
+            return_held(self.index);
+            return;
+        };
         if let Some(hooks) = self.hooks {
-            if self.shard.needs_unlock_hook() {
-                hooks.unlocking(&[self.index], &mut [&mut self.shard]);
+            if shard.needs_unlock_hook() {
+                hooks.unlocking(&[self.index], &mut [shard]);
             }
         }
+        // SAFETY: this guard locked `mutex` (`ShardGuard::owned` leaked the
+        // lock's own guard) and nothing has released it since; the shard is
+        // not used after this.
+        unsafe { mutex.force_unlock() };
     }
 }
 
@@ -1053,10 +1492,36 @@ impl Drop for ShardGuard<'_> {
 /// [`Store::lock_all`].
 pub struct Locked<'a> {
     store: &'a Store,
-    guards: Vec<(usize, MutexGuard<'a, Shard>)>,
+    /// The locked shards with their indexes, ascending. Pointers for the
+    /// reason given at [`ShardGuard`].
+    shards: Vec<(usize, NonNull<Shard>)>,
+    /// Whether dropping this releases the mutexes. False when the shards
+    /// are borrowed from this thread's [`Hold`].
+    owned: bool,
+    _shards: PhantomData<&'a mut Shard>,
 }
 
 impl<'a> Locked<'a> {
+    fn empty(store: &'a Store, owned: bool) -> Locked<'a> {
+        Locked {
+            store,
+            shards: Vec::new(),
+            owned,
+            _shards: PhantomData,
+        }
+    }
+
+    /// Take over the lock `guard` on shard `index` (above every index so
+    /// far), to be released when this is dropped.
+    fn push_locked(&mut self, index: usize, guard: MutexGuard<'a, Shard>) -> &mut Shard {
+        debug_assert!(self.owned);
+        let mut shard = NonNull::from(MutexGuard::leak(guard));
+        self.shards.push((index, shard));
+        // SAFETY: as in `shard` below. (Made from the pointer that was kept,
+        // so that using it does not end that pointer's right to the shard.)
+        unsafe { shard.as_mut() }
+    }
+
     /// The shard that owns `key`.
     ///
     /// # Panics
@@ -1065,30 +1530,236 @@ impl<'a> Locked<'a> {
         let hash = self.store.hasher.hash_one(key);
         let index = self.store.index_of(hash);
         let slot = self
-            .guards
+            .shards
             .binary_search_by_key(&index, |(i, _)| *i)
             .expect("key's shard was not locked");
-        let shard = &mut *self.guards[slot].1;
+        // SAFETY: every shard listed is locked by this thread for as long
+        // as `self` lives (by `self`, or by this thread's `Hold`, which has
+        // it marked as borrowed: see `ShardGuard::deref`), and `&mut self`
+        // makes this the only reference to it.
+        let shard = unsafe { self.shards[slot].1.as_mut() };
         shard.remember(key, hash);
         shard
     }
 
     /// Every locked shard.
     pub fn shards_mut<'s>(&'s mut self) -> impl Iterator<Item = &'s mut Shard> + use<'s, 'a> {
-        self.guards.iter_mut().map(|(_, guard)| &mut **guard)
+        // SAFETY: as in `shard`; the indexes are distinct, so no shard is
+        // handed out twice.
+        self.shards.iter_mut().map(|(_, shard)| unsafe { shard.as_mut() })
     }
 }
 
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
-        // Runs before the guards are dropped, so every lock is still held.
+        // Only a shard with a watched key notes what it lends, and then
+        // the store has a watch out (`Store::watches`; the watch was
+        // counted before this thread could lock the shard and see it).
+        if self.store.watches.load(Ordering::Relaxed) != 0 {
+            for shard in self.shards_mut() {
+                shard.end_hold();
+            }
+        }
+        if !self.owned {
+            for (index, _) in &self.shards {
+                return_held(*index);
+            }
+            return;
+        }
+        // Before the locks are released, so every one is still held.
         if let Some(hooks) = self.store.hooks() {
-            if self.guards.iter().any(|(_, shard)| shard.needs_unlock_hook()) {
-                let indexes: Vec<usize> = self.guards.iter().map(|(index, _)| *index).collect();
+            if self.shards_mut().any(|shard| shard.needs_unlock_hook()) {
+                let indexes: Vec<usize> = self.shards.iter().map(|(index, _)| *index).collect();
                 let mut shards: Vec<&mut Shard> = self.shards_mut().collect();
                 hooks.unlocking(&indexes, &mut shards);
             }
         }
+        for (index, _) in &self.shards {
+            // SAFETY: this thread locked the mutex (`push_locked` leaked
+            // the lock's own guard) and nothing has released it since; the
+            // shard is not used after this.
+            unsafe { self.store.shards[*index].force_unlock() };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shards held for a transaction
+// ---------------------------------------------------------------------------
+
+/// One shard of this thread's [`Hold`].
+struct HeldShard {
+    index: usize,
+    /// The contents of the shard's mutex, which this thread has locked.
+    shard: NonNull<Shard>,
+    /// A guard ([`ShardGuard`] or [`Locked`]) is pointing at it.
+    borrowed: bool,
+}
+
+/// What this thread holds for its [`Hold`], where the store's lock methods
+/// find it.
+struct Holding {
+    /// The store the hold is on; null when there is none.
+    store: *const Store,
+    /// Ascending by index.
+    shards: Vec<HeldShard>,
+    /// Locks answered from the hold since it began.
+    borrows: usize,
+    /// Of those, the ones for a shard that had to be added to the hold.
+    unheld: usize,
+}
+
+thread_local! {
+    /// Whether this thread has a [`Hold`]. This is the one thing the store's
+    /// lock methods read on every call; everything else is behind it.
+    static HOLDING: Cell<bool> = const { Cell::new(false) };
+    static HELD: RefCell<Holding> = const {
+        RefCell::new(Holding {
+            store: std::ptr::null(),
+            shards: Vec::new(),
+            borrows: 0,
+            unheld: 0,
+        })
+    };
+}
+
+/// A guard that pointed at shard `index` of this thread's [`Hold`] is gone.
+#[cold]
+fn return_held(index: usize) {
+    HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        if let Ok(at) = held.shards.binary_search_by_key(&index, |shard| shard.index) {
+            held.shards[at].borrowed = false;
+        }
+    });
+}
+
+/// The panic payload of a lock request that a [`Hold`] could not answer:
+/// the shard was not held, and locking it then could have deadlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnheldShard {
+    pub index: usize,
+}
+
+/// `(locks answered, shards that had to be added)` by this thread's current
+/// [`Hold`], or by its last one if it has none now. A test that runs a
+/// command inside a hold checks with this that the command locked
+/// something, and nothing the hold lacked.
+pub fn hold_stats() -> (usize, usize) {
+    HELD.with(|held| {
+        let held = held.borrow();
+        (held.borrows, held.unheld)
+    })
+}
+
+/// Shards locked for a transaction by [`Store::hold`]; dropping it releases
+/// them. It belongs to the thread that made it.
+pub struct Hold<'a> {
+    store: &'a Store,
+    /// Neither `Send` nor `Sync`: the shards are in a thread-local.
+    _this_thread: PhantomData<*mut ()>,
+}
+
+impl Hold<'_> {
+    /// The shards held, ascending.
+    pub fn indexes(&self) -> Vec<usize> {
+        HELD.with(|held| held.borrow().shards.iter().map(|shard| shard.index).collect())
+    }
+
+    /// How many lock requests were for a shard that was not held and had to
+    /// be added (see [`Store::hold`]). Anything but 0 is a bug in the choice
+    /// of shards.
+    pub fn unheld_requests(&self) -> usize {
+        hold_stats().1
+    }
+
+    /// The held shards that no guard points at, which is all of them
+    /// unless this is called from inside a command.
+    fn free_shards(&self) -> Vec<(usize, NonNull<Shard>)> {
+        HELD.with(|held| {
+            let held = held.borrow();
+            assert!(
+                held.shards.iter().all(|shard| !shard.borrowed),
+                "a held shard is still locked by a command"
+            );
+            held.shards.iter().map(|shard| (shard.index, shard.shard)).collect()
+        })
+    }
+
+    /// Call `f` with every held shard and its index, ascending. `f` must not
+    /// lock anything.
+    ///
+    /// # Panics
+    /// If a guard for one of the shards is alive.
+    pub fn each(&mut self, mut f: impl FnMut(usize, &mut Shard)) {
+        for (index, mut shard) in self.free_shards() {
+            // SAFETY: this thread has the shard's mutex locked until the
+            // hold is dropped; no guard points at the shard (checked by
+            // `free_shards`) and none can appear while `f` runs, since it
+            // locks nothing; `&mut self` keeps other `Hold` methods out.
+            f(index, unsafe { shard.as_mut() });
+        }
+    }
+
+    /// End every watch in `watches`, whose keys' shards must all be held,
+    /// and say whether any of the keys was touched since it was watched
+    /// (as of `now`): what `EXEC` asks before it runs anything.
+    ///
+    /// # Panics
+    /// If a watched key's shard is not held, or a guard for a held shard is
+    /// alive.
+    pub fn end_watches(&mut self, watches: &mut Vec<Watch>, now: u64) -> bool {
+        let mut touched = false;
+        for watch in watches.iter() {
+            let shard = self.shard(&watch.key).expect("the shards of the watched keys are held");
+            touched |= watch.touched(shard, now);
+            shard.unwatch(&watch.key);
+        }
+        // After the shards have forgotten them: see `Store::watches`.
+        self.store.watches.fetch_sub(watches.len(), Ordering::Relaxed);
+        watches.clear();
+        touched
+    }
+
+    /// The held shard that owns `key`, or `None` if it is not held.
+    ///
+    /// # Panics
+    /// If a guard for one of the shards is alive.
+    pub fn shard(&mut self, key: &[u8]) -> Option<&mut Shard> {
+        let hash = self.store.hasher.hash_one(key);
+        let index = self.store.index_of(hash);
+        let shards = self.free_shards();
+        let at = shards.binary_search_by_key(&index, |(i, _)| *i).ok()?;
+        let mut shard = shards[at].1;
+        // SAFETY: as in `each`; the reference lives no longer than the
+        // `&mut self` it was made from.
+        let shard = unsafe { shard.as_mut() };
+        shard.remember(key, hash);
+        Some(shard)
+    }
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        // From here on this thread locks as usual again.
+        HOLDING.set(false);
+        let shards = HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            held.store = std::ptr::null();
+            std::mem::take(&mut held.shards)
+        });
+        if shards.iter().any(|shard| shard.borrowed) {
+            // A guard that outlives the hold would point at a shard this
+            // thread no longer has locked. Commands drop their guards
+            // before they return, so this cannot happen; if it ever did,
+            // nothing could be trusted.
+            eprintln!("cachyon: a shard guard outlived its transaction");
+            std::process::abort();
+        }
+        // The shards go back to an ordinary lock, which reports whatever
+        // was left unreported and releases them.
+        let mut locked = Locked::empty(self.store, true);
+        locked.shards = shards.into_iter().map(|shard| (shard.index, shard.shard)).collect();
     }
 }
 
@@ -1577,6 +2248,283 @@ mod tests {
 
     /// Walk the whole key space and return every key seen, duplicates
     /// included.
+    // ---- holds --------------------------------------------------------------
+
+    #[test]
+    fn a_hold_answers_the_locks_of_its_thread() {
+        let store = Store::new(8);
+        let mut hold = store.hold(vec![5, 1, 5, 3]);
+        assert_eq!(hold.indexes(), [1, 3, 5]);
+        // Each of these would deadlock on the mutex the hold has locked.
+        store.lock_shard(3).set(b"a", s("1"), None);
+        assert_eq!(store.lock_shard(3).len(), 1);
+        {
+            let mut all = store.lock_indexes(vec![1, 3, 5]);
+            assert_eq!(all.shards_mut().count(), 3);
+        }
+        // Again, now that the guards are gone.
+        assert_eq!(store.lock_shard(1).len(), 0);
+        assert_eq!(hold.unheld_requests(), 0);
+        let mut seen = Vec::new();
+        hold.each(|index, shard| seen.push((index, shard.len())));
+        assert_eq!(seen, [(1, 0), (3, 1), (5, 0)]);
+        drop(hold);
+        assert_eq!(hold_stats(), (6, 0));
+        // Released: another thread can lock every shard.
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(store.lock_all().shards_mut().count(), 8));
+        });
+        // And this thread locks as usual again.
+        assert_eq!(store.lock_shard(3).len(), 1);
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn a_hold_keeps_other_threads_out_until_it_is_dropped() {
+        let store = Store::new(4);
+        let hold = store.hold(vec![2]);
+        std::thread::scope(|scope| {
+            let (locked, done) = std::sync::mpsc::channel();
+            let store = &store;
+            scope.spawn(move || {
+                store.lock_shard(2).set(b"theirs", s("1"), None);
+                locked.send(()).unwrap();
+            });
+            // The other thread is stuck behind the hold while this one
+            // works on the shard.
+            for _ in 0..50 {
+                assert_eq!(store.lock_shard(2).len(), 0);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(done.try_recv().is_err());
+            drop(hold);
+            done.recv().unwrap();
+        });
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn a_shard_the_hold_lacks_joins_it_when_that_cannot_deadlock() {
+        let store = Store::new(8);
+        let hold = store.hold(vec![2, 4]);
+        // Above every held shard: locked in order.
+        store.lock_shard(6).set(b"a", s("1"), None);
+        assert_eq!(hold.unheld_requests(), 1);
+        // Below one, but free.
+        store.lock_shard(3).set(b"b", s("1"), None);
+        assert_eq!(hold.unheld_requests(), 2);
+        assert_eq!(hold.indexes(), [2, 3, 4, 6]);
+        // Held from then on.
+        assert_eq!(store.lock_shard(3).len(), 1);
+        assert_eq!(hold.unheld_requests(), 2);
+        drop(hold);
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(store.lock_all().shards_mut().count(), 8));
+        });
+    }
+
+    #[test]
+    fn a_shard_the_hold_cannot_lock_safely_fails_the_request() {
+        let store = Store::new(8);
+        std::thread::scope(|scope| {
+            let (busy, is_busy) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let store = &store;
+            scope.spawn(move || {
+                let _theirs = store.lock_shard(1);
+                busy.send(()).unwrap();
+                released.recv().unwrap();
+            });
+            is_busy.recv().unwrap();
+            let hold = store.hold(vec![4, 5]);
+            // Shard 1 is below a held shard and busy: waiting for it could
+            // deadlock, so the request fails instead, with nothing locked.
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = store.lock_shard(1);
+            }))
+            .unwrap_err();
+            assert_eq!(failed.downcast_ref::<UnheldShard>(), Some(&UnheldShard { index: 1 }));
+            // The same for a request for several shards: the ones it had
+            // borrowed are given back.
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guards = store.lock_indexes(vec![1, 4, 5]);
+            }))
+            .unwrap_err();
+            assert!(failed.is::<UnheldShard>());
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guards = store.lock_all();
+            }))
+            .unwrap_err();
+            assert!(failed.is::<UnheldShard>());
+            // The hold is intact and still usable.
+            assert_eq!(hold.indexes(), [0, 4, 5]);
+            store.lock_shard(4).set(b"a", s("1"), None);
+            assert_eq!(store.lock_indexes(vec![4, 5]).shards_mut().count(), 2);
+            drop(hold);
+            release.send(()).unwrap();
+        });
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn a_hold_on_one_store_leaves_another_alone() {
+        let held = Store::new(4);
+        let other = Store::new(4);
+        let hold = held.hold(vec![0]);
+        other.lock_shard(0).set(b"a", s("1"), None);
+        assert_eq!(other.lock_all().shards_mut().count(), 4);
+        assert_eq!(hold.unheld_requests(), 0);
+        drop(hold);
+        assert_eq!(other.len(), 1);
+    }
+
+    // ---- watching -----------------------------------------------------------
+
+    /// Whether `key` was touched since `watch`, as EXEC asks.
+    fn touched(store: &Store, watches: &[Watch], now: u64) -> bool {
+        watches.iter().any(|watch| watch.touched(&store.lock(watch.key()), now))
+    }
+
+    #[test]
+    fn a_watched_key_notices_every_change_and_nothing_else() {
+        let store = Store::new(4);
+        type Change = fn(&mut Shard);
+        let cases: &[(&str, Change, bool)] = &[
+            ("created", |shard| shard.set(b"k", s("1"), None), true),
+            ("read", |shard| {
+                shard.get(b"k", 0);
+            }, false),
+            ("set to the same value", |shard| shard.set(b"k", s("1"), None), true),
+            ("lent and not changed", |shard| {
+                shard.get_mut(b"k", 0);
+            }, false),
+            ("lent and changed", |shard| {
+                shard.get_mut(b"k", 0);
+                shard.mark_changed();
+            }, true),
+            ("lent and written unchanged", |shard| {
+                shard.get_mut(b"k", 0);
+                shard.mark_touched();
+            }, true),
+            ("another key changed", |shard| {
+                shard.get_mut(b"k", 0);
+                shard.get(b"other", 0);
+                shard.set(b"other", s("1"), None);
+            }, false),
+            ("expiry set", |shard| {
+                shard.set_expiry(b"k", Some(1_000), 0);
+            }, true),
+            ("expiry removed", |shard| {
+                shard.set_expiry(b"k", None, 0);
+            }, true),
+            ("found by get_or_insert_with", |shard| {
+                shard.get_or_insert_with(b"k", 0, || s("2"));
+            }, false),
+            ("deleted", |shard| {
+                shard.delete(b"k", 0);
+            }, true),
+            ("deleted when missing", |shard| {
+                shard.delete(b"k", 0);
+            }, false),
+            ("removed when missing", |shard| drop(shard.remove(b"k", 0)), false),
+            ("cleared when missing", |shard| shard.clear(), false),
+            ("made by get_or_insert_with", |shard| {
+                shard.get_or_insert_with(b"k", 0, || s("2"));
+            }, true),
+            ("removed", |shard| drop(shard.remove(b"k", 0)), true),
+            ("set again", |shard| shard.set_string(b"k", b"3", None), true),
+            ("cleared", |shard| shard.clear(), true),
+        ];
+        for (what, change, expected) in cases {
+            let mut watches = Vec::new();
+            store.watch(&[k("k")], 0, &mut watches);
+            change(&mut store.lock(b"k"));
+            // A second WATCH does not forgive the change.
+            store.watch(&[k("k"), k("k")], 0, &mut watches);
+            assert_eq!(watches.len(), 1);
+            assert_eq!(touched(&store, &watches, 0), *expected, "{what}");
+            store.unwatch(&mut watches);
+            assert!(watches.is_empty());
+            assert_eq!(store.lock(b"k").watched_len(), 0, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_change_under_a_lock_of_many_shards_is_noticed() {
+        let store = Store::new(8);
+        let mut watches = Vec::new();
+        store.watch(&[k("a"), k("b")], 0, &mut watches);
+        {
+            let mut locked = store.lock_many(&[k("a"), k("b"), k("c")]);
+            locked.shard(b"c").set(b"c", s("1"), None);
+        }
+        assert!(!touched(&store, &watches, 0));
+        {
+            let mut locked = store.lock_many(&[k("a"), k("b"), k("c")]);
+            locked.shard(b"b").get_or_insert_with(b"b", 0, || s("1"));
+        }
+        assert!(touched(&store, &watches, 0));
+        store.unwatch(&mut watches);
+        // A lent key is forgotten when its guard goes: a later change to
+        // the shard does not count as a change to it.
+        store.watch(&[k("b")], 0, &mut watches);
+        store.lock(b"b").get_mut(b"b", 0);
+        store.lock(b"b").mark_changed();
+        assert!(!touched(&store, &watches, 0));
+        store.unwatch(&mut watches);
+    }
+
+    #[test]
+    fn watches_are_counted_per_key() {
+        let store = Store::new(1);
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        store.watch(&[k("a"), k("b")], 0, &mut first);
+        store.watch(&[k("a")], 0, &mut second);
+        assert_eq!(store.lock_shard(0).watched_len(), 2);
+        store.lock(b"a").set(b"a", s("1"), None);
+        store.unwatch(&mut first);
+        assert_eq!(store.lock_shard(0).watched_len(), 1);
+        // The remaining watcher still sees the change made while both watched.
+        assert!(touched(&store, &second, 0));
+        store.unwatch(&mut second);
+        assert_eq!(store.lock_shard(0).watched_len(), 0);
+        // A watch begun after a change starts clean, even though an earlier
+        // watch of the same key saw other versions.
+        store.watch(&[k("a")], 0, &mut first);
+        assert!(!touched(&store, &first, 0));
+        store.unwatch(&mut first);
+        // With nothing watched, changes leave nothing behind.
+        store.lock(b"a").set(b"a", s("2"), None);
+        assert_eq!(store.lock_shard(0).watched_len(), 0);
+    }
+
+    #[test]
+    fn a_watched_key_that_expires_counts_as_touched() {
+        let store = Store::new(1);
+        store.lock(b"k").set(b"k", s("1"), Some(100));
+        let mut watches = Vec::new();
+        store.watch(&[k("k")], 50, &mut watches);
+        assert!(!touched(&store, &watches, 99));
+        // Expired, whether or not anything has reclaimed it yet.
+        assert!(touched(&store, &watches, 100));
+        assert!(store.lock(b"k").get(b"k", 100).is_none());
+        assert!(touched(&store, &watches, 100));
+        store.unwatch(&mut watches);
+        // A key that had already expired when it was watched is a missing
+        // key: watching it reclaims it, and nothing has happened to it since.
+        store.lock(b"k").set(b"k", s("1"), Some(100));
+        store.watch(&[k("k")], 200, &mut watches);
+        assert_eq!(store.len(), 0);
+        assert!(!touched(&store, &watches, 300));
+        store.unwatch(&mut watches);
+        // The sweep reclaiming a watched key touches it.
+        store.lock(b"k").set(b"k", s("1"), Some(100));
+        store.watch(&[k("k")], 50, &mut watches);
+        assert_eq!(store.lock(b"k").sweep(100, 10), 1);
+        assert!(touched(&store, &watches, 60));
+        store.unwatch(&mut watches);
+    }
+
     fn scan_all(store: &Store, budget: usize, now: u64) -> Vec<Bytes> {
         let mut seen = Vec::new();
         let mut cursor = 0;

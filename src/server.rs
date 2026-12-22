@@ -7,8 +7,10 @@ use crate::commands::keyspace::{
 use crate::commands::owned;
 use crate::engine::{c_str, error_from_bytes, parse_i64, wrong_arity, Reply, SYNTAX};
 use crate::engine::Engine;
+use crate::persist::Ticket;
 use crate::resp::{CommandParser, ParseError, Resp};
-use crate::store::now_ms;
+use crate::store::{now_ms, Watch};
+use crate::transaction::{exec_abort, EXEC_ABORT};
 use bytes::{Bytes, BytesMut};
 use std::future::Future;
 use std::io;
@@ -299,8 +301,14 @@ async fn handle(
     // The latest log record behind a reply in `output`: replies may only be
     // sent once it is durable (always `None` without persistence).
     let mut unsynced = None;
-    // What the connection commands (HELLO, AUTH, RESET, CLIENT) answer from.
-    let mut client = Client::new();
+    // What the connection commands (HELLO, AUTH, RESET, CLIENT) answer from,
+    // and the connection's transaction. Dropped however this function ends
+    // (an error, or the task being aborted at shutdown), which is when the
+    // keys the connection still watches are let go.
+    let mut session = Session {
+        engine,
+        client: Client::new(),
+    };
     // Waits for shutdown while the connection waits for input. Created once
     // and reused: waiting registers the connection with the shutdown signal,
     // whose waiter list is shared by every connection behind one lock, so
@@ -329,14 +337,9 @@ async fn handle(
                         socket.write_all(&output).await?;
                         return Ok(Close::Linger);
                     }
-                    match connection_command(&mut client, args) {
-                        Some(reply) => reply.encode(&mut output),
-                        None => {
-                            let (reply, ticket) = engine.execute_deferred(args);
-                            reply.encode(&mut output);
-                            unsynced = unsynced.max(ticket);
-                        }
-                    }
+                    let (reply, ticket) = run_command(engine, &mut session.client, args);
+                    reply.encode(&mut output);
+                    unsynced = unsynced.max(ticket);
                     if output.len() >= FLUSH_AT {
                         engine.durable(unsynced.take()).await;
                         socket.write_all(&output).await?;
@@ -375,6 +378,182 @@ async fn handle(
     }
 }
 
+/// Run one command of a connection: the transaction commands and a
+/// transaction's queueing first, then the connection commands, and the
+/// engine for everything else. The reply may be sent once the ticket, if
+/// any, is durable.
+fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, Option<Ticket>) {
+    if let Some(done) = transaction_command(engine, client, args) {
+        return done;
+    }
+    match connection_command(client, args) {
+        Some(reply) => (reply, None),
+        None => engine.execute_deferred(args),
+    }
+}
+
+/// A connection's [`Client`] with the engine it runs on, so that what the
+/// engine keeps for the connection is given back when the connection ends,
+/// however it ends: dropping this lets go of the watched keys. State added
+/// to `Client` that the engine (or anything shared) must hear the end of
+/// belongs in this `Drop`.
+struct Session<'a> {
+    engine: &'a Engine,
+    client: Client,
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.engine.unwatch(&mut self.client.watches);
+    }
+}
+
+// --------------------------------------------------------- transactions
+
+/// A transaction being queued: the state between `MULTI` and `EXEC`.
+#[derive(Default)]
+struct Multi {
+    /// The queued commands, copied out of the read buffer.
+    queue: Vec<Vec<Bytes>>,
+    /// A command was refused while queueing, so `EXEC` will refuse to run.
+    failed: bool,
+}
+
+/// The commands that are about the transaction itself, which a transaction
+/// runs at once instead of queueing (and RESET, which ends one).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransactionCommand {
+    Multi,
+    Exec,
+    Discard,
+    Watch,
+    Unwatch,
+    Reset,
+}
+
+impl TransactionCommand {
+    fn of(name: &[u8]) -> Option<TransactionCommand> {
+        // Nearly every command is none of these, and most are told apart
+        // by their length alone.
+        let is = |command: &[u8]| name.eq_ignore_ascii_case(command);
+        match name.len() {
+            4 if is(b"EXEC") => Some(TransactionCommand::Exec),
+            5 if is(b"MULTI") => Some(TransactionCommand::Multi),
+            5 if is(b"WATCH") => Some(TransactionCommand::Watch),
+            5 if is(b"RESET") => Some(TransactionCommand::Reset),
+            7 if is(b"DISCARD") => Some(TransactionCommand::Discard),
+            7 if is(b"UNWATCH") => Some(TransactionCommand::Unwatch),
+            _ => None,
+        }
+    }
+}
+
+/// `MULTI`, `EXEC`, `DISCARD`, `WATCH` and `UNWATCH`, and every command sent
+/// between `MULTI` and `EXEC`. `None` means the command is not the
+/// transaction's business and runs as usual.
+///
+/// Inside a transaction a command is checked the way Redis checks it before
+/// queueing ([`crate::commands::command::check`]): one that does not exist,
+/// has the wrong number of arguments or is not allowed in a transaction is
+/// refused at once, and marks the transaction so that `EXEC` refuses too.
+/// (Outside a transaction the same mistakes are found by the command
+/// itself.) What passes is queued, except the commands about the
+/// transaction: `EXEC` and `DISCARD` end it; `MULTI` and `WATCH` are refused
+/// without spoiling it; `RESET` ends it and then resets the connection; and
+/// `QUIT`, which [`handle`] answers before this is reached, closes the
+/// connection and the transaction with it.
+fn transaction_command(
+    engine: &Engine,
+    client: &mut Client,
+    args: &[Bytes],
+) -> Option<(Resp, Option<Ticket>)> {
+    let name = args.first()?;
+    let kind = TransactionCommand::of(name);
+    if client.multi.is_none() && kind.is_none() {
+        return None;
+    }
+    let reply = |reply: Resp| Some((reply, None));
+    let arguments = args.len() - 1;
+    let Some(multi) = client.multi.as_mut() else {
+        return match kind? {
+            TransactionCommand::Multi if arguments != 0 => reply(wrong_arity("multi")),
+            TransactionCommand::Multi => {
+                client.multi = Some(Multi::default());
+                reply(Resp::ok())
+            }
+            TransactionCommand::Exec if arguments != 0 => {
+                engine.unwatch(&mut client.watches);
+                reply(exec_abort(&wrong_arity("exec")))
+            }
+            TransactionCommand::Exec => reply(Resp::error("ERR EXEC without MULTI")),
+            TransactionCommand::Discard if arguments != 0 => reply(wrong_arity("discard")),
+            TransactionCommand::Discard => reply(Resp::error("ERR DISCARD without MULTI")),
+            TransactionCommand::Watch if arguments == 0 => reply(wrong_arity("watch")),
+            TransactionCommand::Watch => {
+                engine.watch(&args[1..], &mut client.watches);
+                reply(Resp::ok())
+            }
+            TransactionCommand::Unwatch if arguments != 0 => reply(wrong_arity("unwatch")),
+            TransactionCommand::Unwatch => {
+                engine.unwatch(&mut client.watches);
+                reply(Resp::ok())
+            }
+            TransactionCommand::Reset => {
+                // RESET drops the watches; the reply and the rest of the
+                // reset are `connection_command`'s.
+                if arguments == 0 {
+                    engine.unwatch(&mut client.watches);
+                }
+                None
+            }
+        };
+    };
+    if let Err(refusal) = crate::commands::command::check(args) {
+        if kind == Some(TransactionCommand::Exec) {
+            // A refused EXEC still ends the transaction.
+            client.multi = None;
+            engine.unwatch(&mut client.watches);
+            return reply(exec_abort(&refusal));
+        }
+        multi.failed = true;
+        return reply(refusal);
+    }
+    match kind {
+        Some(TransactionCommand::Exec) => {
+            let multi = client.multi.take()?;
+            let mut watches = std::mem::take(&mut client.watches);
+            if multi.failed {
+                engine.unwatch(&mut watches);
+                return reply(Resp::error(EXEC_ABORT));
+            }
+            Some(engine.exec(&multi.queue, &mut watches, |args| {
+                connection_command(client, args)
+            }))
+        }
+        Some(TransactionCommand::Discard) => {
+            client.multi = None;
+            engine.unwatch(&mut client.watches);
+            reply(Resp::ok())
+        }
+        Some(TransactionCommand::Multi) => reply(Resp::error("ERR MULTI calls can not be nested")),
+        Some(TransactionCommand::Watch) => {
+            reply(Resp::error("ERR WATCH inside MULTI is not allowed"))
+        }
+        Some(TransactionCommand::Reset) => {
+            client.multi = None;
+            engine.unwatch(&mut client.watches);
+            None
+        }
+        // UNWATCH is queued like any other command, and by the time it
+        // runs EXEC has already let the watches go.
+        Some(TransactionCommand::Unwatch) | None => {
+            // The arguments are slices of the read buffer: see `owned`.
+            multi.queue.push(args.iter().map(|arg| owned(arg)).collect());
+            reply(Resp::simple("QUEUED"))
+        }
+    }
+}
+
 // ------------------------------------------------- connection commands
 
 /// What the server remembers about one connection: the state the connection
@@ -393,6 +572,12 @@ struct Client {
     lib_name: Option<Bytes>,
     #[cfg_attr(not(test), allow(dead_code))]
     lib_ver: Option<Bytes>,
+    /// The transaction being queued, between MULTI and EXEC.
+    multi: Option<Multi>,
+    /// The keys WATCH registered with the engine, which must hear of their
+    /// end: EXEC, DISCARD, UNWATCH and RESET tell it, and [`Session`] does
+    /// when the connection goes away.
+    watches: Vec<Watch>,
 }
 
 /// Where the next connection id comes from. Redis hands them out in order from
@@ -406,6 +591,8 @@ impl Client {
             name: None,
             lib_name: None,
             lib_ver: None,
+            multi: None,
+            watches: Vec::new(),
         }
     }
 
@@ -558,9 +745,11 @@ fn check_password(user: &[u8], _password: &[u8]) -> Reply {
     }
 }
 
-/// `RESET`: forget the connection name, keeping the library info. Redis also
-/// drops the connection's subscriptions, MULTI state and selected database
-/// here; Cachyon has none of those, and its only database is 0.
+/// `RESET`: forget the connection name, keeping the library info. The
+/// connection's transaction and watched keys go too, which
+/// [`transaction_command`] sees to before this runs. Redis also drops the
+/// connection's subscriptions and selected database here; Cachyon has
+/// neither, and its only database is 0.
 fn reset(client: &mut Client, args: &[Bytes]) -> Reply {
     if !args.is_empty() {
         return Err(wrong_arity("reset"));
@@ -1263,6 +1452,567 @@ mod tests {
         // Nothing was changed by any of them.
         let mut client = Client::new();
         assert_eq!(connection(&mut client, "CONFIG GET maxmemory"), pairs(&["maxmemory", "0"]));
+    }
+
+    // --------------------------------------------------------- transactions
+
+    /// Run a command as [`handle`] does, transactions included.
+    fn send(engine: &Engine, client: &mut Client, line: &str) -> Resp {
+        let args: Vec<Bytes> =
+            line.split_whitespace().map(|part| Bytes::copy_from_slice(part.as_bytes())).collect();
+        run_command(engine, client, &args).0
+    }
+
+    fn queued() -> Resp {
+        Resp::simple("QUEUED")
+    }
+
+    /// Keys watched in the whole store.
+    fn watched(engine: &Engine) -> usize {
+        let store = engine.store();
+        (0..store.shard_count()).map(|index| store.lock_shard(index).watched_len()).sum()
+    }
+
+    /// The list `COMMAND` reports from must be exactly what the server
+    /// answers: every command and subcommand of the reference, sent with no
+    /// arguments, is answered with "unknown command" (or "unknown
+    /// subcommand") if and only if it is not in `IMPLEMENTED`. A command
+    /// added to the engine fails this until it is listed.
+    #[test]
+    fn implemented_list_is_exact() {
+        use crate::commands::command::IMPLEMENTED;
+        use crate::commands::table::COMMANDS;
+        let engine = Engine::new(Store::new(4));
+        let mut wrong = Vec::new();
+        for row in COMMANDS {
+            let args: Vec<Bytes> = row.name.split('|').map(|part| Bytes::from_static(part.as_bytes())).collect();
+            let mut client = Client::new();
+            let (reply, _) = run_command(&engine, &mut client, &args);
+            let unknown = matches!(&reply, Resp::Error(message)
+                if message.starts_with(b"ERR unknown command")
+                    || message.starts_with(b"ERR unknown subcommand"));
+            let listed = IMPLEMENTED.contains(&row.name);
+            if listed == unknown {
+                wrong.push(format!(
+                    "{} is {} but answers {reply:?}",
+                    row.name,
+                    if listed { "listed" } else { "not listed" }
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "commands::command::IMPLEMENTED is out of step with the server:\n  {}",
+            wrong.join("\n  ")
+        );
+    }
+
+    #[test]
+    fn multi_queues_and_exec_runs_the_queue() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        assert_eq!(send(&engine, &mut client, "EXEC"), Resp::error("ERR EXEC without MULTI"));
+        assert_eq!(send(&engine, &mut client, "DISCARD"), Resp::error("ERR DISCARD without MULTI"));
+        assert_eq!(send(&engine, &mut client, "MULTI"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "SET a 1"), queued());
+        assert_eq!(send(&engine, &mut client, "incr a"), queued());
+        assert_eq!(send(&engine, &mut client, "GET a"), queued());
+        // Nothing has run yet.
+        assert_eq!(engine.execute(&[Bytes::from("GET"), Bytes::from("a")]), Resp::Null);
+        assert_eq!(
+            send(&engine, &mut client, "EXEC"),
+            Resp::Array(vec![Resp::ok(), Resp::Integer(2), Resp::bulk("2")])
+        );
+        assert_eq!(send(&engine, &mut client, "EXEC"), Resp::error("ERR EXEC without MULTI"));
+        // An empty transaction, and one that is discarded.
+        assert_eq!(send(&engine, &mut client, "MULTI"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "EXEC"), Resp::Array(Vec::new()));
+        assert_eq!(send(&engine, &mut client, "MULTI"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "SET a 9"), queued());
+        assert_eq!(send(&engine, &mut client, "DISCARD"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "GET a"), Resp::bulk("2"));
+        assert_eq!(send(&engine, &mut client, "DISCARD"), Resp::error("ERR DISCARD without MULTI"));
+    }
+
+    #[test]
+    fn a_command_refused_at_queue_time_spoils_the_transaction() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        let abort = Resp::error("EXECABORT Transaction discarded because of previous errors.");
+        for (refused, error) in [
+            ("GET", "ERR wrong number of arguments for 'get' command"),
+            ("NOSUCH a b", "ERR unknown command 'NOSUCH', with args beginning with: 'a' 'b' "),
+            ("XADD s * a b", "ERR unknown command 'XADD', with args beginning with: 's' '*' 'a' 'b' "),
+            ("CLIENT SETNAME", "ERR wrong number of arguments for 'client|setname' command"),
+            ("CLIENT BOGUS", "ERR unknown subcommand 'BOGUS'. Try CLIENT HELP."),
+            ("CONFIG", "ERR wrong number of arguments for 'config' command"),
+            ("MULTI x", "ERR wrong number of arguments for 'multi' command"),
+            ("WATCH", "ERR wrong number of arguments for 'watch' command"),
+            ("DISCARD x", "ERR wrong number of arguments for 'discard' command"),
+            ("RESET x", "ERR wrong number of arguments for 'reset' command"),
+        ] {
+            assert_eq!(send(&engine, &mut client, "MULTI"), Resp::ok());
+            assert_eq!(send(&engine, &mut client, "SET a 1"), queued());
+            assert_eq!(send(&engine, &mut client, refused), Resp::error(error), "{refused}");
+            assert_eq!(send(&engine, &mut client, "SET a 2"), queued());
+            assert_eq!(send(&engine, &mut client, "EXEC"), abort, "{refused}");
+            assert_eq!(send(&engine, &mut client, "GET a"), Resp::Null, "{refused}");
+        }
+        // MULTI and WATCH inside a transaction are refused without spoiling it.
+        assert_eq!(send(&engine, &mut client, "MULTI"), Resp::ok());
+        assert_eq!(
+            send(&engine, &mut client, "MULTI"),
+            Resp::error("ERR MULTI calls can not be nested")
+        );
+        assert_eq!(
+            send(&engine, &mut client, "WATCH a"),
+            Resp::error("ERR WATCH inside MULTI is not allowed")
+        );
+        assert_eq!(send(&engine, &mut client, "SET a 1"), queued());
+        assert_eq!(send(&engine, &mut client, "EXEC"), Resp::Array(vec![Resp::ok()]));
+        assert_eq!(watched(&engine), 0);
+        // An EXEC that is itself refused ends the transaction, in or out of
+        // one, and says why.
+        let refused = Resp::error(
+            "EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command",
+        );
+        assert_eq!(send(&engine, &mut client, "EXEC x"), refused);
+        assert_eq!(send(&engine, &mut client, "MULTI"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "SET a 5"), queued());
+        assert_eq!(send(&engine, &mut client, "EXEC x"), refused);
+        assert_eq!(send(&engine, &mut client, "EXEC"), Resp::error("ERR EXEC without MULTI"));
+        assert_eq!(send(&engine, &mut client, "GET a"), Resp::bulk("1"));
+        for (line, name) in [("MULTI x", "multi"), ("WATCH", "watch"), ("UNWATCH x", "unwatch"),
+            ("DISCARD x", "discard")]
+        {
+            let expected = Resp::error(format!("ERR wrong number of arguments for '{name}' command"));
+            assert_eq!(send(&engine, &mut client, line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn an_error_inside_exec_is_that_commands_reply() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        send(&engine, &mut client, "SET s text");
+        send(&engine, &mut client, "MULTI");
+        for line in ["SET a 1", "LPUSH s x", "INCR s", "SET b 2", "DBSIZE", "FLUSHALL", "DBSIZE",
+            "SET c 3", "KEYS *"]
+        {
+            assert_eq!(send(&engine, &mut client, line), queued(), "{line}");
+        }
+        assert_eq!(
+            send(&engine, &mut client, "EXEC"),
+            Resp::Array(vec![
+                Resp::ok(),
+                Resp::error("WRONGTYPE Operation against a key holding the wrong kind of value"),
+                Resp::error("ERR value is not an integer or out of range"),
+                Resp::ok(),
+                Resp::Integer(3),
+                Resp::ok(),
+                Resp::Integer(0),
+                Resp::ok(),
+                Resp::Array(vec![Resp::bulk("c")]),
+            ])
+        );
+    }
+
+    #[test]
+    fn connection_commands_are_queued_and_run_by_exec() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        send(&engine, &mut client, "MULTI");
+        for line in ["CLIENT SETNAME conn", "CLIENT GETNAME", "CLIENT ID", "HELLO 3",
+            "AUTH default pw", "CONFIG GET maxmemory", "COMMAND COUNT", "PING", "UNWATCH",
+            "SELECT 0"]
+        {
+            assert_eq!(send(&engine, &mut client, line), queued(), "{line}");
+        }
+        // Queued, not run.
+        assert_eq!(client.name, None);
+        let Resp::Array(replies) = send(&engine, &mut client, "EXEC") else {
+            panic!("EXEC did not return an array")
+        };
+        assert_eq!(replies[0], Resp::ok());
+        assert_eq!(replies[1], Resp::bulk("conn"));
+        assert_eq!(replies[2], Resp::Integer(client.id()));
+        assert_eq!(replies[3], Resp::error("NOPROTO unsupported protocol version"));
+        assert_eq!(replies[4], Resp::ok());
+        assert_eq!(replies[5], pairs(&["maxmemory", "0"]).unwrap());
+        assert!(matches!(replies[6], Resp::Integer(count) if count > 100));
+        assert_eq!(replies[7..], [Resp::simple("PONG"), Resp::ok(), Resp::ok()]);
+        assert_eq!(send(&engine, &mut client, "CLIENT GETNAME"), Resp::bulk("conn"));
+    }
+
+    #[test]
+    fn reset_ends_the_transaction_and_the_watches() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        send(&engine, &mut client, "CLIENT SETNAME conn");
+        assert_eq!(send(&engine, &mut client, "WATCH a b"), Resp::ok());
+        assert_eq!(watched(&engine), 2);
+        assert_eq!(send(&engine, &mut client, "MULTI"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "SET a 1"), queued());
+        assert_eq!(send(&engine, &mut client, "RESET"), Resp::simple("RESET"));
+        assert_eq!(watched(&engine), 0);
+        assert_eq!(send(&engine, &mut client, "CLIENT GETNAME"), Resp::Null);
+        assert_eq!(send(&engine, &mut client, "EXEC"), Resp::error("ERR EXEC without MULTI"));
+        assert_eq!(send(&engine, &mut client, "GET a"), Resp::Null);
+        // Outside a transaction RESET drops the watches too.
+        assert_eq!(send(&engine, &mut client, "WATCH a"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "RESET"), Resp::simple("RESET"));
+        assert_eq!(watched(&engine), 0);
+    }
+
+    #[test]
+    fn exec_fails_when_a_watched_key_was_touched() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        let mut other = Client::new();
+        // (what the other connection does, whether it touches `k`)
+        for (line, touches) in [
+            ("SET k 1", true),
+            ("SET k 1", true),
+            ("GET k", false),
+            ("APPEND k x", true),
+            ("APPEND k2 x", false),
+            ("EXPIRE k 100", true),
+            ("PERSIST k", true),
+            ("PERSIST k", false),
+            ("DEL k", true),
+            ("DEL k", false),
+            ("SET k 1", true),
+            ("FLUSHALL", true),
+            ("FLUSHALL", false),
+            ("RPUSH k a", true),
+            ("LPOP k", true),
+            ("SADD k a", true),
+            ("SADD k a", false),
+            ("SREM k nosuch", false),
+            ("SREM k a", true),
+            ("LPUSH missing x", false),
+        ] {
+            assert_eq!(send(&engine, &mut client, "WATCH k"), Resp::ok());
+            send(&engine, &mut other, line);
+            // Watching again does not forgive the change.
+            assert_eq!(send(&engine, &mut client, "WATCH k"), Resp::ok());
+            assert_eq!(send(&engine, &mut client, "MULTI"), Resp::ok());
+            assert_eq!(send(&engine, &mut client, "PING"), queued());
+            let expected = if touches {
+                Resp::NullArray
+            } else {
+                Resp::Array(vec![Resp::simple("PONG")])
+            };
+            assert_eq!(send(&engine, &mut client, "EXEC"), expected, "{line}");
+            assert_eq!(watched(&engine), 0, "{line}");
+        }
+        // The watching connection's own change counts too; its changes
+        // inside the transaction do not, and EXEC ends the watch.
+        send(&engine, &mut client, "WATCH k");
+        send(&engine, &mut client, "SET k mine");
+        send(&engine, &mut client, "MULTI");
+        assert_eq!(send(&engine, &mut client, "EXEC"), Resp::NullArray);
+        send(&engine, &mut client, "WATCH k");
+        send(&engine, &mut client, "MULTI");
+        send(&engine, &mut client, "SET k 2");
+        assert_eq!(send(&engine, &mut client, "EXEC"), Resp::Array(vec![Resp::ok()]));
+        send(&engine, &mut other, "SET k 3");
+        send(&engine, &mut client, "MULTI");
+        assert_eq!(send(&engine, &mut client, "EXEC"), Resp::Array(Vec::new()));
+        // UNWATCH and DISCARD forget the watches; a spoiled EXEC does too.
+        for forget in ["UNWATCH", "MULTI DISCARD", "MULTI GET EXEC"] {
+            send(&engine, &mut client, "WATCH k j");
+            send(&engine, &mut other, "SET k 4");
+            for line in forget.split(' ') {
+                send(&engine, &mut client, line);
+            }
+            assert_eq!(watched(&engine), 0, "{forget}");
+            send(&engine, &mut client, "MULTI");
+            assert_eq!(send(&engine, &mut client, "EXEC"), Resp::Array(Vec::new()), "{forget}");
+        }
+    }
+
+    #[test]
+    fn a_connection_that_goes_away_lets_its_watches_go() {
+        let engine = Engine::new(Store::new(4));
+        let mut session = Session { engine: &engine, client: Client::new() };
+        assert_eq!(send(&engine, &mut session.client, "WATCH a b c"), Resp::ok());
+        assert_eq!(send(&engine, &mut session.client, "MULTI"), Resp::ok());
+        assert_eq!(send(&engine, &mut session.client, "SET a 1"), queued());
+        // Two connections watching one key: it stays watched until both go.
+        let mut second = Session { engine: &engine, client: Client::new() };
+        assert_eq!(send(&engine, &mut second.client, "WATCH a"), Resp::ok());
+        assert_eq!(watched(&engine), 3);
+        drop(session);
+        assert_eq!(watched(&engine), 1);
+        drop(second);
+        assert_eq!(watched(&engine), 0);
+        assert_eq!(engine.execute(&[Bytes::from("GET"), Bytes::from("a")]), Resp::Null);
+    }
+
+    /// One command to run inside a transaction: its name in `IMPLEMENTED`,
+    /// the commands that prepare its keys, and the command itself. `A`,
+    /// `B` and `C` stand for three keys in three different shards.
+    type Sample = (&'static str, &'static [&'static str], &'static str);
+
+    #[rustfmt::skip]
+    const SAMPLES: &[Sample] = &[
+        ("APPEND", &[], "APPEND A x"),
+        ("AUTH", &[], "AUTH default pw"),
+        ("CLIENT|GETNAME", &[], "CLIENT GETNAME"),
+        ("CLIENT|ID", &[], "CLIENT ID"),
+        ("CLIENT|SETINFO", &[], "CLIENT SETINFO lib-name x"),
+        ("CLIENT|SETNAME", &[], "CLIENT SETNAME conn"),
+        ("COMMAND", &[], "COMMAND"),
+        ("COMMAND|COUNT", &[], "COMMAND COUNT"),
+        ("COMMAND|DOCS", &[], "COMMAND DOCS"),
+        ("COMMAND|GETKEYS", &[], "COMMAND GETKEYS get A"),
+        ("COMMAND|GETKEYSANDFLAGS", &[], "COMMAND GETKEYSANDFLAGS get A"),
+        ("COMMAND|HELP", &[], "COMMAND HELP"),
+        ("COMMAND|INFO", &[], "COMMAND INFO get"),
+        ("COMMAND|LIST", &[], "COMMAND LIST"),
+        ("CONFIG|GET", &[], "CONFIG GET maxmemory"),
+        ("CONFIG|SET", &[], "CONFIG SET maxmemory 1"),
+        ("DBSIZE", &["SET A 1", "SET B 1"], "DBSIZE"),
+        ("DECR", &["SET A 5"], "DECR A"),
+        ("DECRBY", &["SET A 5"], "DECRBY A 2"),
+        ("DEL", &["SET A 1", "SET B 1"], "DEL A B C"),
+        ("DELEX", &["SET A 1"], "DELEX A"),
+        ("DIGEST", &["SET A 1"], "DIGEST A"),
+        ("ECHO", &[], "ECHO x"),
+        ("EXISTS", &["SET A 1"], "EXISTS A B C"),
+        ("EXPIRE", &["SET A 1"], "EXPIRE A 100"),
+        ("EXPIREAT", &["SET A 1"], "EXPIREAT A 99999999999"),
+        ("EXPIRETIME", &["SET A 1"], "EXPIRETIME A"),
+        ("FLUSHALL", &["SET A 1", "SET B 1"], "FLUSHALL"),
+        ("FLUSHDB", &["SET A 1", "SET B 1"], "FLUSHDB"),
+        ("GET", &["SET A 1"], "GET A"),
+        ("GETDEL", &["SET A 1"], "GETDEL A"),
+        ("GETEX", &["SET A 1"], "GETEX A EX 100"),
+        ("GETRANGE", &["SET A hello"], "GETRANGE A 0 1"),
+        ("GETSET", &["SET A 1"], "GETSET A 2"),
+        ("HDEL", &["HSET A f v"], "HDEL A f"),
+        ("HELLO", &[], "HELLO 2"),
+        ("HEXISTS", &["HSET A f v"], "HEXISTS A f"),
+        ("HGET", &["HSET A f v"], "HGET A f"),
+        ("HGETALL", &["HSET A f v"], "HGETALL A"),
+        ("HGETDEL", &["HSET A f v"], "HGETDEL A FIELDS 1 f"),
+        ("HINCRBY", &["HSET A f 1"], "HINCRBY A f 2"),
+        ("HINCRBYFLOAT", &["HSET A f 1"], "HINCRBYFLOAT A f 1.5"),
+        ("HKEYS", &["HSET A f v"], "HKEYS A"),
+        ("HLEN", &["HSET A f v"], "HLEN A"),
+        ("HMGET", &["HSET A f v"], "HMGET A f g"),
+        ("HMSET", &[], "HMSET A f v"),
+        ("HRANDFIELD", &["HSET A f v"], "HRANDFIELD A"),
+        ("HSCAN", &["HSET A f v"], "HSCAN A 0"),
+        ("HSET", &[], "HSET A f v"),
+        ("HSETNX", &[], "HSETNX A f v"),
+        ("HSTRLEN", &["HSET A f v"], "HSTRLEN A f"),
+        ("HVALS", &["HSET A f v"], "HVALS A"),
+        ("INCR", &["SET A 5"], "INCR A"),
+        ("INCRBY", &["SET A 5"], "INCRBY A 2"),
+        ("INCRBYFLOAT", &["SET A 5"], "INCRBYFLOAT A 1.5"),
+        ("INFO", &["SET A 1", "SET B 1"], "INFO"),
+        ("KEYS", &["SET A 1", "SET B 1"], "KEYS *"),
+        ("LINDEX", &["RPUSH A x y"], "LINDEX A 0"),
+        ("LINSERT", &["RPUSH A x y"], "LINSERT A BEFORE y z"),
+        ("LLEN", &["RPUSH A x y"], "LLEN A"),
+        ("LMOVE", &["RPUSH A x y"], "LMOVE A B LEFT RIGHT"),
+        ("LPOP", &["RPUSH A x y"], "LPOP A"),
+        ("LPOS", &["RPUSH A x y"], "LPOS A y"),
+        ("LPUSH", &[], "LPUSH A x"),
+        ("LPUSHX", &["RPUSH A x y"], "LPUSHX A z"),
+        ("LRANGE", &["RPUSH A x y"], "LRANGE A 0 -1"),
+        ("LREM", &["RPUSH A x y"], "LREM A 0 x"),
+        ("LSET", &["RPUSH A x y"], "LSET A 0 z"),
+        ("LTRIM", &["RPUSH A x y"], "LTRIM A 0 0"),
+        ("MGET", &["SET A 1", "SET B 1"], "MGET A B C"),
+        ("MSET", &[], "MSET A 1 B 2 C 3"),
+        ("MSETNX", &[], "MSETNX A 1 B 2 C 3"),
+        ("PERSIST", &["SET A 1 EX 100"], "PERSIST A"),
+        ("PEXPIRE", &["SET A 1"], "PEXPIRE A 100000"),
+        ("PEXPIREAT", &["SET A 1"], "PEXPIREAT A 99999999999999"),
+        ("PEXPIRETIME", &["SET A 1 EX 100"], "PEXPIRETIME A"),
+        ("PING", &[], "PING"),
+        ("PSETEX", &[], "PSETEX A 100000 v"),
+        ("PTTL", &["SET A 1 EX 100"], "PTTL A"),
+        ("RENAME", &["SET A 1", "SET B 2"], "RENAME A B"),
+        ("RPOP", &["RPUSH A x y"], "RPOP A"),
+        ("RPOPLPUSH", &["RPUSH A x y"], "RPOPLPUSH A B"),
+        ("RPUSH", &[], "RPUSH A x"),
+        ("RPUSHX", &["RPUSH A x y"], "RPUSHX A z"),
+        ("SADD", &[], "SADD A x"),
+        ("SCAN", &["SET A 1", "SET B 1", "SET C 1"], "SCAN 0 COUNT 1000"),
+        ("SCARD", &["SADD A x y"], "SCARD A"),
+        ("SDIFF", &["SADD A x y", "SADD B y"], "SDIFF A B C"),
+        ("SDIFFSTORE", &["SADD A x y", "SADD B y"], "SDIFFSTORE C A B"),
+        ("SELECT", &[], "SELECT 0"),
+        ("SET", &[], "SET A v"),
+        ("SETEX", &[], "SETEX A 100 v"),
+        ("SETNX", &[], "SETNX A v"),
+        ("SETRANGE", &["SET A hello"], "SETRANGE A 1 x"),
+        ("SINTER", &["SADD A x y", "SADD B y"], "SINTER A B C"),
+        ("SINTERCARD", &["SADD A x y", "SADD B y"], "SINTERCARD 3 A B C"),
+        ("SINTERSTORE", &["SADD A x y", "SADD B y"], "SINTERSTORE C A B"),
+        ("SISMEMBER", &["SADD A x y"], "SISMEMBER A x"),
+        ("SMEMBERS", &["SADD A x y"], "SMEMBERS A"),
+        ("SMISMEMBER", &["SADD A x y"], "SMISMEMBER A x z"),
+        ("SMOVE", &["SADD A x y"], "SMOVE A B x"),
+        ("SPOP", &["SADD A x y"], "SPOP A"),
+        ("SRANDMEMBER", &["SADD A x y"], "SRANDMEMBER A"),
+        ("SREM", &["SADD A x y"], "SREM A x"),
+        ("SSCAN", &["SADD A x y"], "SSCAN A 0"),
+        ("STRLEN", &["SET A hello"], "STRLEN A"),
+        ("SUBSTR", &["SET A hello"], "SUBSTR A 0 1"),
+        ("SUNION", &["SADD A x y", "SADD B y"], "SUNION A B C"),
+        ("SUNIONSTORE", &["SADD A x y", "SADD B y"], "SUNIONSTORE C A B"),
+        ("TIME", &[], "TIME"),
+        ("TOUCH", &["SET A 1"], "TOUCH A B C"),
+        ("TTL", &["SET A 1 EX 100"], "TTL A"),
+        ("TYPE", &["SET A 1"], "TYPE A"),
+        ("UNLINK", &["SET A 1", "SET B 1"], "UNLINK A B C"),
+        ("UNWATCH", &[], "UNWATCH"),
+        ("ZADD", &[], "ZADD A 1 m"),
+        ("ZCARD", &["ZADD A 1 m 2 n"], "ZCARD A"),
+        ("ZCOUNT", &["ZADD A 1 m 2 n"], "ZCOUNT A 0 10"),
+        ("ZINCRBY", &["ZADD A 1 m 2 n"], "ZINCRBY A 1 m"),
+        ("ZMSCORE", &["ZADD A 1 m 2 n"], "ZMSCORE A m x"),
+        ("ZPOPMAX", &["ZADD A 1 m 2 n"], "ZPOPMAX A"),
+        ("ZPOPMIN", &["ZADD A 1 m 2 n"], "ZPOPMIN A"),
+        ("ZRANGE", &["ZADD A 1 m 2 n"], "ZRANGE A 0 -1"),
+        ("ZRANGEBYSCORE", &["ZADD A 1 m 2 n"], "ZRANGEBYSCORE A 0 10"),
+        ("ZRANK", &["ZADD A 1 m 2 n"], "ZRANK A m"),
+        ("ZREM", &["ZADD A 1 m 2 n"], "ZREM A m"),
+        ("ZREMRANGEBYRANK", &["ZADD A 1 m 2 n"], "ZREMRANGEBYRANK A 0 0"),
+        ("ZREMRANGEBYSCORE", &["ZADD A 1 m 2 n"], "ZREMRANGEBYSCORE A 0 1"),
+        ("ZREVRANGE", &["ZADD A 1 m 2 n"], "ZREVRANGE A 0 -1"),
+        ("ZREVRANGEBYSCORE", &["ZADD A 1 m 2 n"], "ZREVRANGEBYSCORE A 10 0"),
+        ("ZREVRANK", &["ZADD A 1 m 2 n"], "ZREVRANK A m"),
+        ("ZSCAN", &["ZADD A 1 m 2 n"], "ZSCAN A 0"),
+        ("ZSCORE", &["ZADD A 1 m 2 n"], "ZSCORE A m"),
+    ];
+
+    /// Implemented commands with no sample: a container is run through its
+    /// subcommands, and these a transaction never queues.
+    const NEVER_QUEUED: &[&str] =
+        &["CLIENT", "CONFIG", "DISCARD", "EXEC", "MULTI", "QUIT", "RESET", "WATCH"];
+
+    /// Samples allowed to reply with an error (CONFIG SET refuses every
+    /// setting).
+    const SAMPLES_THAT_FAIL: &[&str] = &["CONFIG|SET"];
+
+    /// `EXEC` locks the shards the command table says a queued command
+    /// needs. A command that then asks for another shard would have to be
+    /// given it on the spot, which is a bug waiting to deadlock; so every
+    /// implemented command is run here inside a transaction of its own, with
+    /// keys in three different shards, and must (1) be queued, (2) succeed,
+    /// (3) lock nothing it was not given, (4) lock something, unless the
+    /// table says it does not touch the key space, and (5) leave the store
+    /// as the same command leaves it outside a transaction. A command added
+    /// to `IMPLEMENTED` fails this until it has a sample.
+    #[test]
+    fn every_command_runs_inside_exec() {
+        use crate::commands::command::{shards, Shards, IMPLEMENTED};
+        use crate::store::hold_stats;
+        for name in IMPLEMENTED {
+            let sampled = SAMPLES.iter().any(|(sample, _, _)| sample == name);
+            assert_eq!(
+                sampled,
+                !NEVER_QUEUED.contains(name),
+                "{name} needs exactly one of: a sample, or a place in NEVER_QUEUED"
+            );
+        }
+        for (name, setup, line) in SAMPLES {
+            assert!(IMPLEMENTED.contains(name), "{name} is sampled but not implemented");
+            // Two stores prepared alike: one runs the command in a
+            // transaction, the other on its own.
+            let transacted = Engine::new(Store::new(64));
+            let plain = Engine::new(Store::new(64));
+            // Three keys that are in three different shards of both.
+            let mut keys: Vec<String> = Vec::new();
+            for candidate in (0..).map(|i| format!("key{i}")) {
+                let distinct = |engine: &Engine| {
+                    let index = engine.store().shard_index(candidate.as_bytes());
+                    keys.iter().all(|key| engine.store().shard_index(key.as_bytes()) != index)
+                };
+                if distinct(&transacted) && distinct(&plain) {
+                    keys.push(candidate);
+                    if keys.len() == 3 {
+                        break;
+                    }
+                }
+            }
+            let named = |line: &str| {
+                line.split(' ')
+                    .map(|word| match word {
+                        "A" => keys[0].as_str(),
+                        "B" => keys[1].as_str(),
+                        "C" => keys[2].as_str(),
+                        word => word,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let line = named(line);
+            let mut client = Client::new();
+            let mut other = Client::new();
+            for prepare in *setup {
+                let prepare = named(prepare);
+                assert!(!matches!(send(&transacted, &mut client, &prepare), Resp::Error(_)), "{prepare}");
+                send(&plain, &mut other, &prepare);
+            }
+            assert_eq!(send(&transacted, &mut client, "MULTI"), Resp::ok());
+            assert_eq!(send(&transacted, &mut client, &line), queued(), "{line}");
+            let Resp::Array(replies) = send(&transacted, &mut client, "EXEC") else {
+                panic!("{line}: EXEC did not return an array");
+            };
+            let (borrows, unheld) = hold_stats();
+            assert_eq!(replies.len(), 1, "{line}");
+            assert_eq!(
+                matches!(replies[0], Resp::Error(_)),
+                SAMPLES_THAT_FAIL.contains(name),
+                "{line}: {:?}",
+                replies[0]
+            );
+            assert_eq!(unheld, 0, "{line} locked a shard the transaction did not hold");
+            let args: Vec<Bytes> =
+                line.split(' ').map(|part| Bytes::copy_from_slice(part.as_bytes())).collect();
+            let storeless = shards(&args) == Shards::None;
+            assert_eq!(borrows == 0, storeless, "{line} took {borrows} locks");
+            // The same command on its own gives the same reply (unless it
+            // draws at random or reads the clock) and the same store.
+            let alone = send(&plain, &mut other, &line);
+            let varies = ["SPOP", "SRANDMEMBER", "HRANDFIELD", "TIME", "CLIENT|ID", "HELLO",
+                "INFO", "SCAN", "KEYS", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL"];
+            // Sets and hashes list their members in an order of their own,
+            // which differs from store to store.
+            fn sorted(reply: &Resp) -> Resp {
+                match reply {
+                    Resp::Array(items) => {
+                        let mut items: Vec<Resp> = items.iter().map(sorted).collect();
+                        items.sort_by_key(|item| format!("{item:?}"));
+                        Resp::Array(items)
+                    }
+                    other => other.clone(),
+                }
+            }
+            if !varies.contains(name) {
+                assert_eq!(sorted(&replies[0]), sorted(&alone), "{line}");
+            }
+            let contents = |engine: &Engine| {
+                let mut keys = engine.store().keys(u64::MAX / 2, |_, _| true);
+                keys.sort();
+                keys.iter()
+                    .map(|key| {
+                        let args = [Bytes::from("TYPE"), key.clone()];
+                        (key.clone(), engine.execute_at(&args, 0))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if *name != "SPOP" {
+                assert_eq!(contents(&transacted), contents(&plain), "{line}");
+            }
+        }
     }
 
     #[test]

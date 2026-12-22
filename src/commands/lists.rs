@@ -270,6 +270,9 @@ fn ltrim(store: &Store, args: &[Bytes], now: u64) -> Reply {
     }
     if list.len() != before {
         shard.mark_changed();
+    } else {
+        // Nothing to log, but to a WATCH this was a write, as in Redis.
+        shard.mark_touched();
     }
     shard.remove_if_empty(key);
     Ok(Resp::ok())
