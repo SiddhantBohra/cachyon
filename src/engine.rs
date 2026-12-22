@@ -1,7 +1,7 @@
 //! Command dispatch and execution.
 
 use crate::commands;
-use crate::journal::Journal;
+use crate::journal::{self, Journal};
 use crate::persist::Ticket;
 use crate::resp::Resp;
 use crate::store::{now_ms, Store};
@@ -27,6 +27,9 @@ const NOT_FLOAT: &str = "ERR value is not a valid float";
 /// What Redis says when a condition is given to DELEX for a key that does
 /// not hold a string.
 const CONDITION_NOT_STRING: &str = "ERR Key should be of string type if conditions are specified";
+
+/// What Redis says when INCREX is given a lower bound above its upper bound.
+const BOUNDS_CROSSED: &str = "ERR LBOUND can't be greater than UBOUND";
 
 /// Redis refuses to build a string longer than this (`proto-max-bulk-len`).
 const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
@@ -144,6 +147,9 @@ impl Engine {
             b"DELEX" => self.delex(rest, now),
             b"EXISTS" => self.exists(rest, now),
             b"MSETNX" => self.msetnx(rest, now),
+            b"MSETEX" => self.msetex(rest, now),
+            b"INCREX" => self.increx(rest, now),
+            b"LCS" => self.lcs(rest, now),
             b"INCR" => self.incr_cmd("incr", rest, 1, false, now),
             b"DECR" => self.incr_cmd("decr", rest, -1, false, now),
             b"INCRBY" => self.incr_cmd("incrby", rest, 1, true, now),
@@ -636,6 +642,471 @@ impl Engine {
         Ok(Resp::Integer(1))
     }
 
+    /// `MSETEX numkeys key value [key value ...] [NX|XX]
+    /// [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]` (Redis 8.4): sets every pair, all
+    /// with the same expiry, or none of them when the condition fails: NX
+    /// wants no key to exist yet, XX wants them all to. 1 if it set them, 0
+    /// if not.
+    ///
+    /// Whatever follows the `numkeys` pairs is an option, read as SET reads
+    /// its own: one may be repeated (the last expiry wins), conflicting ones
+    /// are a syntax error, and all are checked before the expiry value, which
+    /// in turn is checked before the condition. An absolute time already
+    /// reached sets the keys and expires them at once, so it deletes them.
+    fn msetex(&self, args: &[Bytes], now: u64) -> Reply {
+        let [numkeys, rest @ ..] = args else {
+            return Err(wrong_arity("msetex"));
+        };
+        if rest.len() < 2 {
+            return Err(wrong_arity("msetex"));
+        }
+        // Redis reads the count as a C int.
+        let numkeys = parse_i64(numkeys)
+            .filter(|count| (1..=i64::from(i32::MAX)).contains(count))
+            .ok_or_else(|| Resp::error("ERR invalid numkeys value"))? as usize;
+        if rest.len() / 2 < numkeys {
+            return Err(Resp::error("ERR wrong number of key-value pairs"));
+        }
+        let (pairs, options) = rest.split_at(numkeys * 2);
+        let (mut nx, mut xx, mut keep_ttl) = (false, false, false);
+        let mut expire: Option<(Expire, &Bytes)> = None;
+        let mut options = options.iter();
+        while let Some(option) = options.next() {
+            let kind = match c_str(option).to_ascii_uppercase().as_slice() {
+                b"NX" if !xx => {
+                    nx = true;
+                    continue;
+                }
+                b"XX" if !nx => {
+                    xx = true;
+                    continue;
+                }
+                b"KEEPTTL" if expire.is_none() => {
+                    keep_ttl = true;
+                    continue;
+                }
+                b"EX" => Expire::Ex,
+                b"PX" => Expire::Px,
+                b"EXAT" => Expire::ExAt,
+                b"PXAT" => Expire::PxAt,
+                _ => return Err(Resp::error(SYNTAX)),
+            };
+            let same_kind = expire.is_none_or(|(old, _)| old == kind);
+            match options.next() {
+                Some(amount) if same_kind && !keep_ttl => expire = Some((kind, amount)),
+                _ => return Err(Resp::error(SYNTAX)),
+            }
+        }
+        let expires_at = match expire {
+            Some((kind, amount)) => Some(kind.time(amount, now, "msetex")?),
+            None => None,
+        };
+
+        let keys: Vec<&Bytes> = pairs.iter().step_by(2).collect();
+        let mut locked = self.store.lock_many(&keys);
+        if nx || xx {
+            for key in &keys {
+                // NX is stopped by a key that exists, XX by one that does not.
+                if locked.shard(key).contains(key, now) == nx {
+                    return Ok(Resp::Integer(0));
+                }
+            }
+        }
+        for pair in pairs.chunks_exact(2) {
+            let (key, value) = (&pair[0], &pair[1]);
+            let shard = locked.shard(key);
+            match expires_at {
+                Some(at) if at <= now => {
+                    shard.remove(key, now);
+                }
+                _ => {
+                    let expires_at = if keep_ttl {
+                        shard.expiry(key, now).flatten()
+                    } else {
+                        expires_at
+                    };
+                    shard.set_string(key, value, expires_at);
+                }
+            }
+        }
+        Ok(Resp::Integer(1))
+    }
+
+    /// `INCREX key [BYINT n|BYFLOAT x] [SATURATE] [LBOUND min] [UBOUND max]
+    /// [EX s|PX ms|EXAT s|PXAT ms|PERSIST] [ENX]` (Redis 8.8): adds to a
+    /// number, optionally within bounds, and sets its expiry in the same
+    /// step. Without an increment it adds the integer 1. The reply is the
+    /// pair `[value, increment applied]`: integers with BYINT, decimal text
+    /// with BYFLOAT.
+    ///
+    /// * A result outside `LBOUND..=UBOUND` (which default to the limits of
+    ///   the type, so an integer overflow counts) is *rejected*: nothing is
+    ///   written, no expiry is applied, a missing key stays missing, and the
+    ///   reply is `[current value, 0]`. With SATURATE the result is clamped
+    ///   to the bound it crossed instead, and the command goes through.
+    /// * A command that goes through, even by zero, applies the expiry:
+    ///   PERSIST removes it, the others set it, or with ENX set it only if
+    ///   the key has none. Without an expiry option the key keeps its own. A
+    ///   time already reached deletes the key (the reply is still the sum).
+    /// * No option may be repeated. The increment is checked as it is read,
+    ///   the bounds once every option has been, and then the expiry, all
+    ///   before the key is looked at.
+    ///
+    /// BYFLOAT computes as [`incrbyfloat`](Engine::incrbyfloat) does, in
+    /// exact decimals where Redis uses a C `long double`, with the same two
+    /// differences (no hexadecimal literals; digits beyond a long double's
+    /// precision are kept, not rounded away). "The limits of the type" are
+    /// those of the x86 80-bit long double.
+    fn increx(&self, args: &[Bytes], now: u64) -> Reply {
+        let [key, options @ ..] = args else {
+            return Err(wrong_arity("increx"));
+        };
+        let mut by: Option<Increment> = None;
+        let (mut saturate, mut enx, mut persist) = (false, false, false);
+        let (mut lbound, mut ubound): (Option<&Bytes>, Option<&Bytes>) = (None, None);
+        let mut expire: Option<(Expire, &Bytes)> = None;
+        let mut options = options.iter();
+        while let Some(option) = options.next() {
+            let name = c_str(option).to_ascii_uppercase();
+            let kind = match name.as_slice() {
+                b"SATURATE" if !saturate => {
+                    saturate = true;
+                    continue;
+                }
+                b"PERSIST" if !persist && !enx && expire.is_none() => {
+                    persist = true;
+                    continue;
+                }
+                b"ENX" if !enx && !persist => {
+                    enx = true;
+                    continue;
+                }
+                b"BYINT" if by.is_none() => {
+                    let amount = options.next().ok_or_else(|| Resp::error(SYNTAX))?;
+                    let amount = parse_i64(amount).ok_or_else(|| {
+                        Resp::error("ERR Increment is not an integer or out of range")
+                    })?;
+                    by = Some(Increment::Int(amount));
+                    continue;
+                }
+                b"BYFLOAT" if by.is_none() => {
+                    let amount = options.next().ok_or_else(|| Resp::error(SYNTAX))?;
+                    by = Some(match parse_long_double(amount) {
+                        Some(LongDouble::Finite(amount)) => Increment::Float(amount),
+                        Some(LongDouble::Infinite) => {
+                            return Err(Resp::error("ERR BYFLOAT increment cannot be Infinity"));
+                        }
+                        None => return Err(Resp::error("ERR Increment is not a valid float")),
+                    });
+                    continue;
+                }
+                b"LBOUND" if lbound.is_none() => {
+                    lbound = Some(options.next().ok_or_else(|| Resp::error(SYNTAX))?);
+                    continue;
+                }
+                b"UBOUND" if ubound.is_none() => {
+                    ubound = Some(options.next().ok_or_else(|| Resp::error(SYNTAX))?);
+                    continue;
+                }
+                b"EX" if expire.is_none() && !persist => Expire::Ex,
+                b"PX" if expire.is_none() && !persist => Expire::Px,
+                b"EXAT" if expire.is_none() && !persist => Expire::ExAt,
+                b"PXAT" if expire.is_none() && !persist => Expire::PxAt,
+                _ => return Err(Resp::error(SYNTAX)),
+            };
+            expire = Some((kind, options.next().ok_or_else(|| Resp::error(SYNTAX))?));
+        }
+        // The bounds are numbers of the increment's kind, so they can only
+        // be read now that every option has been seen.
+        let mode = match by.unwrap_or(Increment::Int(1)) {
+            Increment::Int(by) => {
+                let bound = |text: Option<&Bytes>, name: &str, default: i64| match text {
+                    None => Ok(default),
+                    Some(text) => parse_i64(text).ok_or_else(|| {
+                        Resp::error(format!("ERR {name} is not an integer or out of range"))
+                    }),
+                };
+                let lower = bound(lbound, "LBOUND", i64::MIN)?;
+                let upper = bound(ubound, "UBOUND", i64::MAX)?;
+                if lower > upper {
+                    return Err(Resp::error(BOUNDS_CROSSED));
+                }
+                IncrexMode::Int { by, lower, upper }
+            }
+            Increment::Float(by) => {
+                let bound = |text: Option<&Bytes>, name: &str| match text {
+                    None => Ok(None),
+                    Some(text) => match Bound::parse(text) {
+                        Some(bound) => Ok(Some(bound)),
+                        None => Err(Resp::error(format!("ERR {name} is not a valid float"))),
+                    },
+                };
+                let lower = bound(lbound, "LBOUND")?;
+                let upper = bound(ubound, "UBOUND")?;
+                if Bound::crossed(lower.as_ref(), upper.as_ref()) {
+                    return Err(Resp::error(BOUNDS_CROSSED));
+                }
+                IncrexMode::Float { by, lower, upper }
+            }
+        };
+        let deadline = match expire {
+            Some((kind, amount)) => Some(kind.time(amount, now, "increx")?),
+            None if enx => return Err(Resp::error("ERR ENX flag requires an expiration")),
+            None => None,
+        };
+
+        let mut shard = self.store.lock(key);
+        let current = match shard.get(key, now) {
+            None => None,
+            Some(ValueRef::String(text)) => Some(text),
+            Some(_) => return Err(Resp::error(WRONG_TYPE)),
+        };
+        let pair = |value: Resp, applied: Resp| Resp::Array(vec![value, applied]);
+        let (text, reply) = match mode {
+            IncrexMode::Int { by, lower, upper } => {
+                let old = match current {
+                    None => 0,
+                    Some(text) => parse_i64(text).ok_or_else(|| Resp::error(NOT_INTEGER))?,
+                };
+                // Wide enough that neither the sum nor the difference of two
+                // i64 can overflow.
+                let sum = i128::from(old) + i128::from(by);
+                let (lower, upper) = (i128::from(lower), i128::from(upper));
+                let new = if (lower..=upper).contains(&sum) {
+                    sum
+                } else if saturate {
+                    sum.clamp(lower, upper)
+                } else {
+                    return Ok(pair(Resp::Integer(old), Resp::Integer(0)));
+                };
+                let applied = i64::try_from(new - i128::from(old))
+                    .map_err(|_| Resp::error("ERR applied increment would overflow"))?;
+                // Within the bounds, so within i64.
+                let new = new as i64;
+                (new.to_string(), pair(Resp::Integer(new), Resp::Integer(applied)))
+            }
+            IncrexMode::Float { by, lower, upper } => {
+                let old = match current {
+                    None => Decimal::zero(),
+                    Some(text) => match parse_long_double(text) {
+                        Some(LongDouble::Finite(old)) => old,
+                        Some(LongDouble::Infinite) => {
+                            return Err(Resp::error("ERR value cannot be Infinity"));
+                        }
+                        None => return Err(Resp::error(NOT_FLOAT)),
+                    },
+                };
+                let float = |number: Decimal| Resp::Bulk(Bytes::from(number.human_string()));
+                let sum = old.add(&by);
+                // A sum too large for a long double is an infinity to Redis:
+                // past every bound, even an infinite one.
+                let overflows = sum.beyond_long_double();
+                let above = match &upper {
+                    _ if overflows => !sum.negative,
+                    None | Some(Bound::PlusInfinity) => false,
+                    Some(Bound::MinusInfinity) => true,
+                    Some(Bound::Finite(upper)) => sum.compare(upper).is_gt(),
+                };
+                let below = match &lower {
+                    _ if overflows => sum.negative,
+                    None | Some(Bound::MinusInfinity) => false,
+                    Some(Bound::PlusInfinity) => true,
+                    Some(Bound::Finite(lower)) => sum.compare(lower).is_lt(),
+                };
+                let new = if !above && !below {
+                    sum
+                } else if saturate {
+                    let infinite = || Resp::error("ERR applied increment would be Infinity");
+                    match if above { upper } else { lower } {
+                        Some(Bound::Finite(bound)) => bound,
+                        Some(_) => return Err(infinite()),
+                        None if above => long_double_max().clone(),
+                        None => long_double_max().clone().negated(),
+                    }
+                } else {
+                    return Ok(pair(float(old), float(Decimal::zero())));
+                };
+                let applied = new.add(&old.negated());
+                if applied.beyond_long_double() {
+                    return Err(Resp::error("ERR applied increment would be Infinity"));
+                }
+                let text = new.human_string();
+                let reply = pair(Resp::Bulk(Bytes::from(text.clone())), float(applied));
+                (text, reply)
+            }
+        };
+        // Redis rewrites the value even when the sum is the old number, so a
+        // value written another way ("1e2") becomes canonical; one that is
+        // already the same text is left alone, and so not logged.
+        let unchanged = current.is_some_and(|current| current == text.as_bytes());
+
+        let existing = shard.expiry(key, now).flatten();
+        // The deadline this command sets: ENX leaves a key that has one alone.
+        let applied = deadline.filter(|_| !(enx && existing.is_some()));
+        // Whether ENX held decides what a deadline already reached did, and
+        // the log record cannot tell from the arguments (see `journal`).
+        let log_outcome = enx && deadline.is_some_and(|at| at <= now) && journal::recording();
+        if applied.is_some_and(|at| at <= now) {
+            if log_outcome {
+                journal::set_effect(vec![vec![Bytes::from_static(b"DEL"), key.clone()]]);
+            }
+            shard.remove(key, now);
+            return Ok(reply);
+        }
+        if log_outcome {
+            journal::set_effect(vec![vec![
+                Bytes::from_static(b"SET"),
+                key.clone(),
+                Bytes::copy_from_slice(text.as_bytes()),
+                Bytes::from_static(b"KEEPTTL"),
+            ]]);
+        }
+        let expires_at = if persist { None } else { applied.or(existing) };
+        if !unchanged {
+            shard.set_string(key, text.as_bytes(), expires_at);
+        } else if expires_at != existing {
+            shard.set_expiry(key, expires_at, now);
+        }
+        Ok(reply)
+    }
+
+    /// `LCS key1 key2 [LEN] [IDX] [MINMATCHLEN n] [WITHMATCHLEN]`: the longest
+    /// common subsequence of two strings (a missing key is an empty one):
+    /// the subsequence itself, with LEN its length, or with IDX the ranges of
+    /// both strings that make it up, last match first, as
+    /// `[matches, [[[a-start, a-end], [b-start, b-end], (length)], ...], len,
+    /// n]`. MINMATCHLEN leaves out the shorter ranges and WITHMATCHLEN adds
+    /// each range's length.
+    ///
+    /// Two strings usually have several longest subsequences; which one is
+    /// reported is decided by the order the table is walked back in, which is
+    /// Redis's: when neither byte matches, step back in the first string only
+    /// if that keeps a strictly longer subsequence. Like Redis, the keys are
+    /// checked before the options, and a table that would need more than
+    /// `proto-max-bulk-len` bytes (four per cell) is refused.
+    ///
+    /// The strings are copied and the table filled with no lock held: the
+    /// work is the product of the two lengths.
+    fn lcs(&self, args: &[Bytes], now: u64) -> Reply {
+        let [key_a, key_b, options @ ..] = args else {
+            return Err(wrong_arity("lcs"));
+        };
+        let (a, b) = {
+            let mut locked = self.store.lock_many(&[key_a, key_b]);
+            let mut read = |key: &Bytes| match locked.shard(key).get(key, now) {
+                None => Ok(Bytes::new()),
+                Some(ValueRef::String(text)) => Ok(Bytes::copy_from_slice(text)),
+                Some(_) => Err(Resp::error(
+                    "ERR The specified keys must contain string values",
+                )),
+            };
+            (read(key_a)?, read(key_b)?)
+        };
+        let (mut len, mut idx, mut with_match_len) = (false, false, false);
+        let mut min_match_len = 0;
+        let mut options = options.iter();
+        while let Some(option) = options.next() {
+            match c_str(option).to_ascii_uppercase().as_slice() {
+                b"LEN" => len = true,
+                b"IDX" => idx = true,
+                b"WITHMATCHLEN" => with_match_len = true,
+                b"MINMATCHLEN" => {
+                    let least = options.next().ok_or_else(|| Resp::error(SYNTAX))?;
+                    let least = parse_i64(least).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+                    min_match_len = least.max(0);
+                }
+                _ => return Err(Resp::error(SYNTAX)),
+            }
+        }
+        if len && idx {
+            return Err(Resp::error(
+                "ERR If you want both the length and indexes, please just use IDX.",
+            ));
+        }
+        let width = b.len() + 1;
+        let fits = (a.len() + 1)
+            .checked_mul(width)
+            .and_then(|cells| cells.checked_mul(std::mem::size_of::<u32>()))
+            .is_some_and(|bytes| bytes <= MAX_STRING_LEN);
+        if !fits {
+            return Err(Resp::error(
+                "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len",
+            ));
+        }
+        if len {
+            return Ok(Resp::Integer(i64::from(lcs_length(&a, &b))));
+        }
+
+        // table[i * width + j]: the length of the LCS of a[..i] and b[..j].
+        let mut table = vec![0u32; (a.len() + 1) * width];
+        for (i, &byte_a) in a.iter().enumerate() {
+            let (above, row) = table[i * width..(i + 2) * width].split_at_mut(width);
+            for (j, &byte_b) in b.iter().enumerate() {
+                row[j + 1] = if byte_a == byte_b {
+                    above[j] + 1
+                } else {
+                    above[j + 1].max(row[j])
+                };
+            }
+        }
+        let length = table[table.len() - 1];
+        // Walk back from the end, collecting the subsequence backwards and
+        // the runs of consecutive matches (`start..=end` in each string).
+        let mut text = vec![0u8; if idx { 0 } else { length as usize }];
+        let mut left = text.len();
+        let mut matches = Vec::new();
+        let mut run: Option<[usize; 4]> = None;
+        let (mut i, mut j) = (a.len(), b.len());
+        while i > 0 && j > 0 {
+            let run_ends = if a[i - 1] == b[j - 1] {
+                if !idx {
+                    left -= 1;
+                    text[left] = a[i - 1];
+                }
+                run = Some(match run {
+                    None => [i - 1, i - 1, j - 1, j - 1],
+                    Some([_, a_end, _, b_end]) => [i - 1, a_end, j - 1, b_end],
+                });
+                i -= 1;
+                j -= 1;
+                // A run that reaches the start of either string ends there.
+                i == 0 || j == 0
+            } else {
+                if table[(i - 1) * width + j] > table[i * width + j - 1] {
+                    i -= 1;
+                } else {
+                    j -= 1;
+                }
+                true
+            };
+            if !run_ends {
+                continue;
+            }
+            if let Some([a_start, a_end, b_start, b_end]) = run.take() {
+                let match_len = (a_end - a_start + 1) as i64;
+                if idx && match_len >= min_match_len {
+                    let range = |start: usize, end: usize| {
+                        Resp::Array(vec![Resp::Integer(start as i64), Resp::Integer(end as i64)])
+                    };
+                    let mut entry = vec![range(a_start, a_end), range(b_start, b_end)];
+                    if with_match_len {
+                        entry.push(Resp::Integer(match_len));
+                    }
+                    matches.push(Resp::Array(entry));
+                }
+            }
+        }
+        if !idx {
+            return Ok(Resp::Bulk(Bytes::from(text)));
+        }
+        Ok(Resp::Array(vec![
+            Resp::Bulk(Bytes::from_static(b"matches")),
+            Resp::Array(matches),
+            Resp::Bulk(Bytes::from_static(b"len")),
+            Resp::Integer(i64::from(length)),
+        ]))
+    }
+
     /// `DELEX key [IFEQ value|IFNE value|IFDEQ digest|IFDNE digest]`: deletes
     /// the key, returning 1 if there was one, when the condition (if any) is
     /// met. Redis only accepts the command with no condition or with exactly
@@ -876,6 +1347,98 @@ enum Expire {
     PxAt,
 }
 
+impl Expire {
+    /// The absolute time, in milliseconds, that `amount` of this kind means
+    /// at `now`, or the error reply command `name` sends for an amount that
+    /// is not a number, not positive or too large.
+    fn time(self, amount: &[u8], now: u64, name: &str) -> Result<u64, Resp> {
+        let amount = parse_i64(amount).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+        let at = match self {
+            Expire::Ex => deadline(amount, 1000, now),
+            Expire::Px => deadline(amount, 1, now),
+            Expire::ExAt => amount.checked_mul(1000).and_then(|ms| u64::try_from(ms).ok()),
+            Expire::PxAt => u64::try_from(amount).ok(),
+        };
+        at.filter(|_| amount > 0).ok_or_else(|| invalid_expire(name))
+    }
+}
+
+/// INCREX's increment, as given.
+enum Increment {
+    /// `BYINT n`, or no increment at all (which is `BYINT 1`)
+    Int(i64),
+    /// `BYFLOAT x`
+    Float(Decimal),
+}
+
+/// INCREX's increment with the bounds read as numbers of its kind.
+enum IncrexMode {
+    Int {
+        by: i64,
+        lower: i64,
+        upper: i64,
+    },
+    /// A bound that was not given is the long double limit of its side.
+    Float {
+        by: Decimal,
+        lower: Option<Bound>,
+        upper: Option<Bound>,
+    },
+}
+
+/// A bound of `INCREX ... BYFLOAT`. Unlike the increment, it may be infinite.
+enum Bound {
+    MinusInfinity,
+    Finite(Decimal),
+    PlusInfinity,
+}
+
+impl Bound {
+    fn parse(text: &[u8]) -> Option<Bound> {
+        Some(match parse_long_double(text)? {
+            LongDouble::Finite(number) => Bound::Finite(number),
+            LongDouble::Infinite if text.starts_with(b"-") => Bound::MinusInfinity,
+            LongDouble::Infinite => Bound::PlusInfinity,
+        })
+    }
+
+    /// Whether `lower` is above `upper`, where a missing bound is the long
+    /// double limit of its side: finite, so below `+inf` and above `-inf`.
+    fn crossed(lower: Option<&Bound>, upper: Option<&Bound>) -> bool {
+        match (lower, upper) {
+            (Some(Bound::PlusInfinity), Some(Bound::PlusInfinity)) => false,
+            (Some(Bound::MinusInfinity), Some(Bound::MinusInfinity)) => false,
+            (Some(Bound::PlusInfinity), _) | (_, Some(Bound::MinusInfinity)) => true,
+            (Some(Bound::Finite(lower)), Some(Bound::Finite(upper))) => {
+                lower.compare(upper).is_gt()
+            }
+            (Some(Bound::Finite(lower)), None) => {
+                !lower.negative && lower.beyond_long_double()
+            }
+            (None, Some(Bound::Finite(upper))) => upper.negative && upper.beyond_long_double(),
+            _ => false,
+        }
+    }
+}
+
+/// The length of the longest common subsequence of `a` and `b`, keeping only
+/// two rows of the table LCS fills.
+fn lcs_length(a: &[u8], b: &[u8]) -> u32 {
+    let mut above = vec![0u32; b.len() + 1];
+    let mut row = vec![0u32; b.len() + 1];
+    for &byte_a in a {
+        for (j, &byte_b) in b.iter().enumerate() {
+            row[j + 1] = if byte_a == byte_b {
+                above[j] + 1
+            } else {
+                above[j + 1].max(row[j])
+            };
+        }
+        std::mem::swap(&mut above, &mut row);
+    }
+    above[b.len()]
+}
+
 /// An index into a string of `length` bytes, counted from the end when it is
 /// negative and clamped to the start when it is still negative afterwards.
 fn from_end(index: i64, length: i64) -> i64 {
@@ -1002,6 +1565,57 @@ impl Decimal {
             && self.exp + self.digits.len() as i32 - 1 > LONG_DOUBLE_MAX_EXPONENT
     }
 
+    /// The decimal exponent of the first digit. Meaningless for zero.
+    fn leading_exponent(&self) -> i32 {
+        self.exp + self.digits.len() as i32 - 1
+    }
+
+    /// The same number with the other sign.
+    fn negated(mut self) -> Decimal {
+        self.negative = !self.negative && !self.digits.is_empty();
+        self
+    }
+
+    /// Order two numbers. Both must be in the canonical form (see
+    /// [`Decimal::normalized`]), as parsed numbers and sums are.
+    fn compare(&self, other: &Decimal) -> std::cmp::Ordering {
+        match (self.negative, other.negative) {
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, false) => std::cmp::Ordering::Less,
+            (false, false) => self.compare_magnitude(other),
+            (true, true) => other.compare_magnitude(self),
+        }
+    }
+
+    /// Order two numbers in canonical form by absolute value: by the place
+    /// of the first digit, then digit by digit (a canonical number has no
+    /// trailing zeros, so one that merely continues the other is larger).
+    fn compare_magnitude(&self, other: &Decimal) -> std::cmp::Ordering {
+        match (self.digits.is_empty(), other.digits.is_empty()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => self
+                .leading_exponent()
+                .cmp(&other.leading_exponent())
+                .then_with(|| self.digits.cmp(&other.digits)),
+        }
+    }
+
+    /// True if the magnitude is above the largest finite long double
+    /// ([`long_double_max`]), so that in Redis the number would be an
+    /// infinity. Exact, unlike [`Decimal::exceeds_long_double`].
+    fn beyond_long_double(&self) -> bool {
+        if self.digits.is_empty() {
+            return false;
+        }
+        match self.leading_exponent().cmp(&LONG_DOUBLE_MAX_EXPONENT) {
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => self.compare_magnitude(long_double_max()).is_gt(),
+        }
+    }
+
     /// The value as Redis prints it: rounded to 17 decimal places, without an
     /// exponent, without trailing zeros, and with no minus sign on zero.
     fn human_string(mut self) -> String {
@@ -1089,6 +1703,43 @@ impl Decimal {
             self.negative = false;
         }
     }
+}
+
+/// The largest finite x86 `long double`, (2^64 - 1) × 2^16320 (about
+/// 1.19e4932): what `INCREX ... BYFLOAT SATURATE` clamps to when no bound was
+/// given. Worked out once, on first use.
+fn long_double_max() -> &'static Decimal {
+    static MAX: std::sync::OnceLock<Decimal> = std::sync::OnceLock::new();
+    MAX.get_or_init(|| {
+        // Little-endian limbs in base 10^9, multiplied by 2^30 at a time
+        // (16320 = 30 × 544); a limb shifted by 30 bits still fits a u64.
+        const BASE: u64 = 1_000_000_000;
+        let mut limbs = vec![u64::MAX % BASE, u64::MAX / BASE % BASE, u64::MAX / BASE / BASE];
+        for _ in 0..16320 / 30 {
+            let mut carry = 0;
+            for limb in &mut limbs {
+                let product = (*limb << 30) + carry;
+                *limb = product % BASE;
+                carry = product / BASE;
+            }
+            while carry > 0 {
+                limbs.push(carry % BASE);
+                carry /= BASE;
+            }
+        }
+        let mut digits = Vec::with_capacity(limbs.len() * 9);
+        for limb in limbs.iter().rev() {
+            for place in (0..9).rev() {
+                digits.push((limb / 10u64.pow(place) % 10) as u8);
+            }
+        }
+        Decimal {
+            negative: false,
+            digits,
+            exp: 0,
+        }
+        .normalized()
+    })
 }
 
 /// Read what C's `strtold` reads as a decimal number: digits with an optional
@@ -2242,5 +2893,559 @@ mod tests {
         raw(&e, &[b"SET", b"k", b""]);
         assert_eq!(raw(&e, &[b"DELEX", b"k", b"IFEQ", b""]), Resp::Integer(1));
         assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+    }
+
+    /// MSETEX, checked against Redis 8.12.2.
+    #[test]
+    fn msetex_sets_pairs_with_one_expiry() {
+        let e = engine();
+        assert_eq!(run(&e, "MSETEX 2 a 1 b 2"), Resp::Integer(1));
+        assert_eq!(run(&e, "GET a"), bulk("1"));
+        assert_eq!(run(&e, "TTL b"), Resp::Integer(-1));
+        assert_eq!(run(&e, "MSETEX 2 a 3 b 4 EX 100"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL a"), Resp::Integer(100));
+        assert_eq!(run(&e, "TTL b"), Resp::Integer(100));
+        assert_eq!(run(&e, "MSETEX 1 a 5 KEEPTTL"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL a"), Resp::Integer(100));
+        assert_eq!(run(&e, "MSETEX 1 a 6 px 1500"), Resp::Integer(1));
+        assert_eq!(run(&e, "PTTL a"), Resp::Integer(1_500));
+        assert_eq!(run(&e, "MSETEX 1 a 7"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL a"), Resp::Integer(-1));
+        // `run` executes at time 1_000_000 ms, that is 1000 s.
+        assert_eq!(run(&e, "MSETEX 1 a 8 EXAT 1100"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL a"), Resp::Integer(100));
+        assert_eq!(run(&e, "MSETEX 1 a 8 PXAT 1000500"), Resp::Integer(1));
+        assert_eq!(run(&e, "PTTL a"), Resp::Integer(500));
+        // A repeated expiry: the last wins. The pairs may look like options.
+        assert_eq!(run(&e, "MSETEX 1 a 9 EX 10 EX 20"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL a"), Resp::Integer(20));
+        assert_eq!(run(&e, "MSETEX 2 EX 10 NX 5"), Resp::Integer(1));
+        assert_eq!(run(&e, "GET EX"), bulk("10"));
+        assert_eq!(run(&e, "GET NX"), bulk("5"));
+        assert_eq!(raw(&e, &[b"MSETEX", b"1", b"a", b"9", b"ex\0junk", b"30"]), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL a"), Resp::Integer(30));
+        // Any type is replaced, and KEEPTTL keeps the old key's expiry.
+        run(&e, "RPUSH l x");
+        run(&e, "EXPIRE l 50");
+        assert_eq!(run(&e, "MSETEX 1 l v KEEPTTL"), Resp::Integer(1));
+        assert_eq!(run(&e, "TYPE l"), Resp::simple("string"));
+        assert_eq!(run(&e, "TTL l"), Resp::Integer(50));
+    }
+
+    #[test]
+    fn msetex_conditions_cover_every_key() {
+        let e = engine();
+        run(&e, "SET a 1");
+        assert_eq!(run(&e, "MSETEX 1 a 2 NX"), Resp::Integer(0));
+        assert_eq!(run(&e, "MSETEX 2 new 2 a 2 NX"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXISTS new"), Resp::Integer(0));
+        assert_eq!(run(&e, "MSETEX 1 new 2 XX"), Resp::Integer(0));
+        assert_eq!(run(&e, "MSETEX 2 a 2 new 2 XX"), Resp::Integer(0));
+        assert_eq!(run(&e, "GET a"), bulk("1"));
+        assert_eq!(run(&e, "MSETEX 2 a 2 a 3 XX"), Resp::Integer(1));
+        assert_eq!(run(&e, "GET a"), bulk("3"));
+        assert_eq!(run(&e, "MSETEX 2 n 1 n 2 NX NX"), Resp::Integer(1));
+        assert_eq!(run(&e, "GET n"), bulk("2"));
+        // A time already reached sets the keys and deletes them at once, but
+        // only if the condition holds.
+        assert_eq!(run(&e, "MSETEX 2 a x gone y XX PXAT 1"), Resp::Integer(0));
+        assert_eq!(run(&e, "MSETEX 1 a x NX EXAT 1"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXISTS a"), Resp::Integer(1));
+        assert_eq!(run(&e, "MSETEX 2 a x gone y PXAT 1"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS a gone"), Resp::Integer(0));
+    }
+
+    #[test]
+    fn msetex_errors() {
+        let e = engine();
+        run(&e, "SET a old");
+        let arity = Resp::error("ERR wrong number of arguments for 'msetex' command");
+        for line in ["MSETEX", "MSETEX 1", "MSETEX 1 a", "MSETEX 0 a", "MSETEX abc a"] {
+            assert_eq!(run(&e, line), arity, "{line}");
+        }
+        let numkeys = Resp::error("ERR invalid numkeys value");
+        for count in ["0", "-1", "abc", "1.5", "01", "+1", "2147483648", "9223372036854775807"] {
+            assert_eq!(run(&e, &format!("MSETEX {count} a 1")), numkeys, "{count}");
+        }
+        let pairs = Resp::error("ERR wrong number of key-value pairs");
+        for line in [
+            "MSETEX 2 a 1", "MSETEX 2 a 1 b", "MSETEX 3 a 1 b 2", "MSETEX 2147483647 a 1",
+        ] {
+            assert_eq!(run(&e, line), pairs, "{line}");
+        }
+        for options in [
+            "b", "b 2", "NX b", "BOGUS", "GET", "EX", "NX XX", "XX NX", "EX 10 PX 20",
+            "EX 10 KEEPTTL", "KEEPTTL EX 10", "EX abc BOGUS",
+        ] {
+            assert_eq!(
+                run(&e, &format!("MSETEX 1 a 1 {options}")),
+                Resp::error(SYNTAX),
+                "{options}"
+            );
+        }
+        assert_eq!(run(&e, "MSETEX 1 a 1 EX abc"), Resp::error(NOT_INTEGER));
+        // The expiry is checked before the condition.
+        for options in [
+            "EX 0", "EX -1", "PX 0", "EXAT 0", "PXAT -5", "EX 9223372036854775807",
+            "EXAT 9223372036854776", "NX EX 0",
+        ] {
+            assert_eq!(
+                run(&e, &format!("MSETEX 1 a 1 {options}")),
+                invalid_expire("msetex"),
+                "{options}"
+            );
+        }
+        assert_eq!(run(&e, "MSETEX 1 missing 1 XX EX 0"), invalid_expire("msetex"));
+        assert_eq!(run(&e, "GET a"), bulk("old"));
+    }
+
+    fn pair(value: Resp, applied: Resp) -> Resp {
+        Resp::Array(vec![value, applied])
+    }
+
+    fn ints(value: i64, applied: i64) -> Resp {
+        pair(Resp::Integer(value), Resp::Integer(applied))
+    }
+
+    fn floats(value: &'static str, applied: &'static str) -> Resp {
+        pair(bulk(value), bulk(applied))
+    }
+
+    /// INCREX, checked against Redis 8.12.2.
+    #[test]
+    fn increx_adds_integers_within_bounds() {
+        let e = engine();
+        assert_eq!(run(&e, "INCREX k"), ints(1, 1));
+        assert_eq!(run(&e, "INCREX k BYINT 5"), ints(6, 5));
+        assert_eq!(run(&e, "increx k byint -10"), ints(-4, -10));
+        assert_eq!(run(&e, "GET k"), bulk("-4"));
+        assert_eq!(raw(&e, &[b"INCREX", b"k", b"byint\0x", b"14", b"saturate\0y"]), ints(10, 14));
+        // Out of bounds is a rejection: the current value and no increment.
+        assert_eq!(run(&e, "INCREX k BYINT 5 UBOUND 12"), ints(10, 0));
+        assert_eq!(run(&e, "INCREX k BYINT 5 UBOUND 12 SATURATE"), ints(12, 2));
+        assert_eq!(run(&e, "INCREX k BYINT 5 UBOUND 12 SATURATE"), ints(12, 0));
+        assert_eq!(run(&e, "INCREX k BYINT -5 LBOUND 10"), ints(12, 0));
+        assert_eq!(run(&e, "INCREX k BYINT -5 LBOUND 10 SATURATE"), ints(10, -2));
+        assert_eq!(run(&e, "INCREX k UBOUND 10"), ints(10, 0));
+        assert_eq!(run(&e, "INCREX k LBOUND 10"), ints(11, 1));
+        // Only the result is checked, wherever the value started from.
+        assert_eq!(run(&e, "INCREX k LBOUND 20"), ints(11, 0));
+        assert_eq!(run(&e, "INCREX k LBOUND 20 SATURATE"), ints(20, 9));
+        assert_eq!(run(&e, "INCREX k UBOUND 5 SATURATE"), ints(5, -15));
+        assert_eq!(run(&e, "INCREX k LBOUND 5 UBOUND 5"), ints(5, 0));
+        assert_eq!(run(&e, "INCREX k saturate ubound 7 lbound 0 byint 100"), ints(7, 2));
+        assert_eq!(run(&e, "GET k"), bulk("7"));
+        // A missing key is 0, and is only created if the command goes through.
+        assert_eq!(run(&e, "INCREX m LBOUND 10"), ints(0, 0));
+        assert_eq!(run(&e, "INCREX m LBOUND 10 EX 10"), ints(0, 0));
+        assert_eq!(run(&e, "EXISTS m"), Resp::Integer(0));
+        assert_eq!(run(&e, "INCREX m BYINT 0"), ints(0, 0));
+        assert_eq!(run(&e, "GET m"), bulk("0"));
+        assert_eq!(run(&e, "INCREX m2 LBOUND 10 SATURATE"), ints(10, 10));
+        assert_eq!(run(&e, "INCREX m3 BYINT 5 UBOUND 0 SATURATE"), ints(0, 0));
+        assert_eq!(run(&e, "GET m3"), bulk("0"));
+    }
+
+    #[test]
+    fn increx_integer_overflow() {
+        let e = engine();
+        let (max, min) = (i64::MAX, i64::MIN);
+        run(&e, "SET k 3");
+        assert_eq!(run(&e, &format!("INCREX k BYINT {max}")), ints(3, 0));
+        assert_eq!(run(&e, &format!("INCREX k BYINT {}", max - 3)), ints(max, max - 3));
+        assert_eq!(run(&e, "INCREX k"), ints(max, 0));
+        assert_eq!(run(&e, "INCREX k SATURATE"), ints(max, 0));
+        assert_eq!(run(&e, "INCREX k BYINT -1 LBOUND -5 UBOUND 5"), ints(max, 0));
+        // The increment applied must itself fit an integer.
+        let overflow = Resp::error("ERR applied increment would overflow");
+        assert_eq!(run(&e, "INCREX k BYINT -1 UBOUND -5 SATURATE"), overflow);
+        assert_eq!(run(&e, "GET k"), bulk("9223372036854775807"));
+        assert_eq!(run(&e, "INCREX k BYINT -1 LBOUND -5 UBOUND 5 SATURATE"), ints(5, 5 - max));
+        assert_eq!(run(&e, &format!("INCREX k BYINT {min} SATURATE")), ints(min + 5, min));
+        assert_eq!(run(&e, &format!("INCREX k BYINT {min} SATURATE")), ints(min, -5));
+        assert_eq!(run(&e, "INCREX k BYINT -1"), ints(min, 0));
+        assert_eq!(run(&e, "INCREX k BYINT 1 LBOUND 5 SATURATE"), overflow);
+        assert_eq!(run(&e, &format!("INCREX k BYINT {min} SATURATE LBOUND -3")), ints(-3, max - 2));
+    }
+
+    /// Sums such as 0.6 are exact here, as for INCRBYFLOAT; a Redis whose
+    /// long double is a double prints them with seventeen digits.
+    #[test]
+    fn increx_adds_floats_within_bounds() {
+        let e = engine();
+        assert_eq!(run(&e, "INCREX f BYFLOAT 0.5"), floats("0.5", "0.5"));
+        assert_eq!(run(&e, "INCREX f BYFLOAT 0.1"), floats("0.6", "0.1"));
+        assert_eq!(run(&e, "INCREX f BYFLOAT 1e2"), floats("100.6", "100"));
+        assert_eq!(run(&e, "INCREX f BYFLOAT -100.6"), floats("0", "-100.6"));
+        assert_eq!(run(&e, "INCREX f BYFLOAT -0"), floats("0", "0"));
+        assert_eq!(run(&e, "INCREX f BYFLOAT +5"), floats("5", "5"));
+        // An integer increment needs an integer value, a float one does not.
+        assert_eq!(run(&e, "INCREX f BYFLOAT 1.5"), floats("6.5", "1.5"));
+        assert_eq!(run(&e, "INCREX f"), Resp::error(NOT_INTEGER));
+        assert_eq!(run(&e, "INCREX f BYINT 1"), Resp::error(NOT_INTEGER));
+        assert_eq!(run(&e, "INCREX f BYFLOAT -0.5"), floats("6", "-0.5"));
+        assert_eq!(run(&e, "INCREX f"), ints(7, 1));
+        run(&e, "SET f 5");
+        assert_eq!(run(&e, "INCREX f BYFLOAT 1 LBOUND 1.5"), floats("6", "1"));
+        assert_eq!(run(&e, "INCREX f BYFLOAT 1 UBOUND 6.5"), floats("6", "0"));
+        assert_eq!(run(&e, "INCREX f BYFLOAT 1 UBOUND 6.5 SATURATE"), floats("6.5", "0.5"));
+        assert_eq!(run(&e, "INCREX f BYFLOAT 1 UBOUND 6.5 SATURATE"), floats("6.5", "0"));
+        // The bounds are floats here, read after the options, and may be
+        // infinite; a bound not given is the limit of a long double.
+        assert_eq!(run(&e, "INCREX f UBOUND 100.5 BYFLOAT 1"), floats("7.5", "1"));
+        assert_eq!(run(&e, "INCREX f BYFLOAT 1 UBOUND inf LBOUND -inf"), floats("8.5", "1"));
+        assert_eq!(run(&e, "INCREX f BYFLOAT 1 LBOUND inf UBOUND inf"), floats("8.5", "0"));
+        let infinite = Resp::error("ERR applied increment would be Infinity");
+        assert_eq!(run(&e, "INCREX f BYFLOAT 1 LBOUND inf UBOUND inf SATURATE"), infinite);
+        assert_eq!(run(&e, "INCREX f BYFLOAT 1 LBOUND -inf UBOUND -inf SATURATE"), infinite);
+        assert_eq!(
+            run(&e, "INCREX f BYFLOAT 0.25 SATURATE LBOUND 20 UBOUND 30"),
+            floats("20", "11.5")
+        );
+        assert_eq!(run(&e, "GET f"), bulk("20"));
+        assert_eq!(run(&e, "INCREX m BYFLOAT 5 UBOUND 0"), floats("0", "0"));
+        assert_eq!(run(&e, "EXISTS m"), Resp::Integer(0));
+        assert_eq!(run(&e, "INCREX m BYFLOAT 5 UBOUND 0 SATURATE"), floats("0", "0"));
+        assert_eq!(run(&e, "GET m"), bulk("0"));
+        // Going through rewrites the value in canonical form; a rejection
+        // reports it that way but leaves it as it was.
+        run(&e, "SET c 1.50");
+        assert_eq!(run(&e, "INCREX c BYFLOAT 0 UBOUND 1"), floats("1.5", "0"));
+        assert_eq!(run(&e, "GET c"), bulk("1.50"));
+        assert_eq!(run(&e, "INCREX c BYFLOAT 0"), floats("1.5", "0"));
+        assert_eq!(run(&e, "GET c"), bulk("1.5"));
+        run(&e, "SET c inf");
+        assert_eq!(run(&e, "INCREX c BYFLOAT 1"), Resp::error("ERR value cannot be Infinity"));
+        run(&e, "SET c abc");
+        assert_eq!(run(&e, "INCREX c BYFLOAT 1"), Resp::error(NOT_FLOAT));
+    }
+
+    /// Past the largest long double a sum is an infinity to Redis: out of
+    /// every bound. (The reference used for the other tests is a build whose
+    /// long double is a double, so these limits are the x86 ones by design.)
+    #[test]
+    fn increx_float_limits_are_the_long_double_ones() {
+        let max = long_double_max();
+        assert_eq!(max.leading_exponent(), LONG_DOUBLE_MAX_EXPONENT);
+        // 2^64 - 1 is a multiple of 5, so the last of the 4933 digits is a 0.
+        assert_eq!((max.digits.len(), max.exp), (4932, 1));
+        // LDBL_MAX is 1.18973149535723176502e+4932.
+        assert_eq!(
+            max.digits[..21],
+            [1, 1, 8, 9, 7, 3, 1, 4, 9, 5, 3, 5, 7, 2, 3, 1, 7, 6, 5, 0, 2]
+        );
+        assert!(!max.beyond_long_double());
+        assert!(max.add(&parse_decimal("1")).beyond_long_double());
+        assert!(!parse_decimal("1e4932").beyond_long_double());
+        assert!(parse_decimal("-1.2e4932").beyond_long_double());
+
+        let e = engine();
+        run(&e, "SET f 1.1e4932");
+        let Resp::Array(rejected) = run(&e, "INCREX f BYFLOAT 1.1e4932") else {
+            panic!("not an array");
+        };
+        assert_eq!(rejected[1], bulk("0"));
+        assert_eq!(run(&e, "GET f"), bulk("1.1e4932"));
+        let infinite = Resp::error("ERR applied increment would be Infinity");
+        assert_eq!(run(&e, "INCREX f BYFLOAT 1.1e4932 UBOUND inf SATURATE"), infinite);
+        let Resp::Array(saturated) = run(&e, "INCREX f BYFLOAT 1.1e4932 SATURATE") else {
+            panic!("not an array");
+        };
+        let Resp::Bulk(stored) = run(&e, "GET f") else {
+            panic!("not a string");
+        };
+        assert_eq!(saturated[0], Resp::Bulk(stored.clone()));
+        assert_eq!(stored.len(), 4933);
+        assert!(stored.starts_with(b"118973149535723176502"));
+        // From one end to the other is more than a long double can hold.
+        run(&e, "SET f -1.1e4932");
+        assert_eq!(run(&e, "INCREX f BYFLOAT 1 LBOUND 1e4932 SATURATE"), infinite);
+    }
+
+    fn parse_decimal(text: &str) -> Decimal {
+        match parse_long_double(text.as_bytes()) {
+            Some(LongDouble::Finite(number)) => number,
+            _ => panic!("{text} is not a finite number"),
+        }
+    }
+
+    #[test]
+    fn decimals_compare() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        for (a, b, order) in [
+            ("1", "2", Less), ("2", "1", Greater), ("1.5", "1.50", Equal), ("1.2", "1.23", Less),
+            ("10", "9", Greater), ("-10", "9", Less), ("-10", "-9", Less), ("-1", "-1.5", Greater),
+            ("0", "-0", Equal), ("0", "0.001", Less), ("-0.001", "0", Less),
+            ("1e3", "999", Greater),
+            ("1e3", "1000", Equal), ("0.5", "5e-1", Equal), ("123.456", "123.4559", Greater),
+        ] {
+            assert_eq!(parse_decimal(a).compare(&parse_decimal(b)), order, "{a} {b}");
+        }
+        assert_eq!(parse_decimal("1.5").negated().human_string(), "-1.5");
+        assert_eq!(parse_decimal("0").negated().human_string(), "0");
+    }
+
+    #[test]
+    fn increx_expiry() {
+        let e = engine();
+        assert_eq!(run(&e, "INCREX k EX 100"), ints(1, 1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(100));
+        // Without an option the expiry is kept.
+        assert_eq!(run(&e, "INCREX k"), ints(2, 1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(100));
+        assert_eq!(run(&e, "INCREX k PX 5000"), ints(3, 1));
+        assert_eq!(run(&e, "PTTL k"), Resp::Integer(5_000));
+        assert_eq!(run(&e, "INCREX k PERSIST"), ints(4, 1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(-1));
+        // ENX sets an expiry only where there is none.
+        assert_eq!(run(&e, "INCREX k EX 10 ENX"), ints(5, 1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(10));
+        assert_eq!(run(&e, "INCREX k ENX EX 500"), ints(6, 1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(10));
+        assert_eq!(run(&e, "INCREX fresh EX 10 ENX"), ints(1, 1));
+        assert_eq!(run(&e, "TTL fresh"), Resp::Integer(10));
+        // `run` executes at time 1_000_000 ms, that is 1000 s.
+        assert_eq!(run(&e, "INCREX k EXAT 1100"), ints(7, 1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(100));
+        assert_eq!(run(&e, "INCREX k PXAT 1000500"), ints(8, 1));
+        assert_eq!(run(&e, "PTTL k"), Resp::Integer(500));
+        assert_eq!(raw(&e, &[b"INCREX", b"k", b"ex\0junk", b"30"]), ints(9, 1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(30));
+        // A time already reached deletes the key, unless ENX finds an expiry.
+        assert_eq!(run(&e, "INCREX k PXAT 1 ENX"), ints(10, 1));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(30));
+        assert_eq!(run(&e, "INCREX k EXAT 1"), ints(11, 1));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+        assert_eq!(run(&e, "INCREX k PXAT 1 ENX"), ints(1, 1));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+        run(&e, "SET k 5");
+        assert_eq!(run(&e, "INCREX k BYFLOAT 1.5 PXAT 1 ENX"), floats("6.5", "1.5"));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+    }
+
+    #[test]
+    fn increx_applies_the_expiry_only_if_it_goes_through() {
+        let e = engine();
+        run(&e, "SET k 10");
+        assert_eq!(run(&e, "INCREX k BYINT 5 UBOUND 12 EX 100"), ints(10, 0));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(-1));
+        assert_eq!(run(&e, "INCREX k BYINT 5 UBOUND 12 PXAT 1"), ints(10, 0));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(1));
+        run(&e, "EXPIRE k 100");
+        assert_eq!(run(&e, "INCREX k BYINT 5 UBOUND 12 PERSIST"), ints(10, 0));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(100));
+        // Saturated to no increment at all, it still goes through.
+        assert_eq!(run(&e, "INCREX k BYINT 5 UBOUND 10 SATURATE PERSIST"), ints(10, 0));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(-1));
+        assert_eq!(run(&e, "INCREX k BYINT 0 EX 50"), ints(10, 0));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(50));
+        assert_eq!(run(&e, "INCREX k BYINT 0 PERSIST"), ints(10, 0));
+        assert_eq!(run(&e, "TTL k"), Resp::Integer(-1));
+        assert_eq!(run(&e, "INCREX k BYINT 5 UBOUND 10 SATURATE PXAT 1"), ints(10, 0));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+        assert_eq!(run(&e, "INCREX k BYINT 5 UBOUND 2 EXAT 1"), ints(0, 0));
+        assert_eq!(run(&e, "INCREX k BYINT 5 EXAT 1"), ints(5, 5));
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+    }
+
+    #[test]
+    fn increx_errors_in_redis_order() {
+        let e = engine();
+        run(&e, "RPUSH l a");
+        run(&e, "SET s abc");
+        assert_eq!(run(&e, "INCREX"), wrong_arity("increx"));
+        // Nothing may be repeated, and conflicting options are syntax errors.
+        for options in [
+            "BOGUS", "BYINT", "BYFLOAT", "LBOUND", "UBOUND", "EX", "BYINT 1 extra",
+            "BYINT 1 BYINT 2", "BYINT 1 BYFLOAT 2", "BYFLOAT 1 BYFLOAT 2", "BYFLOAT 1 BYINT 2",
+            "BYINT 1 BYINT abc", "BOGUS BYINT abc", "SATURATE SATURATE", "LBOUND 1 LBOUND 2",
+            "UBOUND 1 UBOUND 2", "EX 10 EX 20", "EX 10 PX 10", "PERSIST PERSIST",
+            "PERSIST EX 10", "EX 10 PERSIST", "PERSIST ENX", "ENX PERSIST", "ENX ENX EX 30",
+            "EX abc BOGUS", "PERSIST ENX BYINT abc",
+        ] {
+            assert_eq!(run(&e, &format!("INCREX l {options}")), Resp::error(SYNTAX), "{options}");
+        }
+        // The increment is checked where it stands.
+        let increment = Resp::error("ERR Increment is not an integer or out of range");
+        for options in [
+            "BYINT abc", "BYINT 1.5", "BYINT +3", "BYINT 03", "BYINT 9223372036854775808",
+            "BYINT abc BOGUS", "BYINT abc BYINT 1", "EX 0 BYINT abc", "LBOUND abc BYINT abc",
+            "ENX BYINT abc",
+        ] {
+            assert_eq!(run(&e, &format!("INCREX l {options}")), increment, "{options}");
+        }
+        let float = Resp::error("ERR Increment is not a valid float");
+        assert_eq!(run(&e, "INCREX l BYFLOAT abc"), float);
+        assert_eq!(run(&e, "INCREX l BYFLOAT nan"), float);
+        let infinity = Resp::error("ERR BYFLOAT increment cannot be Infinity");
+        assert_eq!(run(&e, "INCREX l BYFLOAT inf LBOUND abc"), infinity);
+        assert_eq!(run(&e, "INCREX l BYFLOAT -inf"), infinity);
+        // Then the bounds, the lower one first.
+        let lower = Resp::error("ERR LBOUND is not an integer or out of range");
+        for options in [
+            "LBOUND abc", "LBOUND 1.5", "UBOUND abc LBOUND abc", "LBOUND abc EX 0",
+            "EX abc LBOUND abc", "ENX LBOUND abc", "BYINT 1 LBOUND 9223372036854775808",
+        ] {
+            assert_eq!(run(&e, &format!("INCREX l {options}")), lower, "{options}");
+        }
+        let upper = Resp::error("ERR UBOUND is not an integer or out of range");
+        assert_eq!(run(&e, "INCREX l UBOUND abc"), upper);
+        assert_eq!(run(&e, "INCREX l UBOUND 100.5"), upper);
+        assert_eq!(
+            run(&e, "INCREX l BYFLOAT 1 LBOUND nan"),
+            Resp::error("ERR LBOUND is not a valid float")
+        );
+        assert_eq!(
+            run(&e, "INCREX l BYFLOAT 1 UBOUND abc"),
+            Resp::error("ERR UBOUND is not a valid float")
+        );
+        for options in [
+            "LBOUND 10 UBOUND 5", "LBOUND 10 UBOUND 5 SATURATE", "LBOUND 5 UBOUND 1 EX 0",
+            "ENX LBOUND 5 UBOUND 1", "BYFLOAT 1 LBOUND 2 UBOUND 1", "BYFLOAT 1 LBOUND inf",
+            "BYFLOAT 1 UBOUND -inf SATURATE",
+        ] {
+            assert_eq!(
+                run(&e, &format!("INCREX l {options}")),
+                Resp::error(BOUNDS_CROSSED),
+                "{options}"
+            );
+        }
+        // Then ENX and the expiry.
+        assert_eq!(run(&e, "INCREX l ENX"), Resp::error("ERR ENX flag requires an expiration"));
+        assert_eq!(run(&e, "INCREX l EX abc ENX"), Resp::error(NOT_INTEGER));
+        for options in [
+            "EX 0", "EX -1", "PX 0", "EXAT 0", "ENX EX 0", "EX 9223372036854775807",
+            "EXAT 9223372036854775807",
+        ] {
+            assert_eq!(
+                run(&e, &format!("INCREX l {options}")),
+                invalid_expire("increx"),
+                "{options}"
+            );
+        }
+        // Only then the key: its type, then its value.
+        for options in ["", "BYFLOAT 1", "EX 10 ENX", "LBOUND 1 UBOUND 2 SATURATE"] {
+            assert!(is_error(&run(&e, &format!("INCREX l {options}")), WRONG_TYPE), "{options}");
+        }
+        assert_eq!(run(&e, "TYPE l"), Resp::simple("list"));
+        assert_eq!(run(&e, "INCREX s"), Resp::error(NOT_INTEGER));
+        assert_eq!(run(&e, "INCREX s BYINT 1 SATURATE"), Resp::error(NOT_INTEGER));
+        assert_eq!(run(&e, "INCREX s BYFLOAT 1"), Resp::error(NOT_FLOAT));
+        assert_eq!(run(&e, "INCREX s LBOUND 10 UBOUND 5"), Resp::error(BOUNDS_CROSSED));
+        assert_eq!(run(&e, "GET s"), bulk("abc"));
+    }
+
+    fn range(start: i64, end: i64) -> Resp {
+        Resp::Array(vec![Resp::Integer(start), Resp::Integer(end)])
+    }
+
+    /// An `LCS ... IDX` reply from `(a-start, a-end, b-start, b-end)` runs,
+    /// with each run's length if `lengths`.
+    fn lcs_idx(matches: &[(i64, i64, i64, i64)], lengths: bool, len: i64) -> Resp {
+        let matches = matches
+            .iter()
+            .map(|&(a_start, a_end, b_start, b_end)| {
+                let mut entry = vec![range(a_start, a_end), range(b_start, b_end)];
+                if lengths {
+                    entry.push(Resp::Integer(a_end - a_start + 1));
+                }
+                Resp::Array(entry)
+            })
+            .collect();
+        Resp::Array(vec![bulk("matches"), Resp::Array(matches), bulk("len"), Resp::Integer(len)])
+    }
+
+    /// LCS, checked against Redis 8.12.2.
+    #[test]
+    fn lcs_finds_the_subsequence_redis_does() {
+        let e = engine();
+        run(&e, "SET a ohmytext");
+        run(&e, "SET b mynewtext");
+        assert_eq!(run(&e, "LCS a b"), bulk("mytext"));
+        assert_eq!(run(&e, "LCS a b LEN"), Resp::Integer(6));
+        let both = [(4, 7, 5, 8), (2, 3, 0, 1)];
+        assert_eq!(run(&e, "LCS a b IDX"), lcs_idx(&both, false, 6));
+        assert_eq!(run(&e, "LCS a b IDX IDX MINMATCHLEN -1"), lcs_idx(&both, false, 6));
+        assert_eq!(run(&e, "LCS a b idx withmatchlen"), lcs_idx(&both, true, 6));
+        assert_eq!(run(&e, "LCS a b IDX MINMATCHLEN 4"), lcs_idx(&both[..1], false, 6));
+        assert_eq!(run(&e, "LCS a b IDX WITHMATCHLEN MINMATCHLEN 4"), lcs_idx(&both[..1], true, 6));
+        assert_eq!(run(&e, "LCS a b IDX MINMATCHLEN 1 MINMATCHLEN 5"), lcs_idx(&[], false, 6));
+        // Without IDX the match options change nothing.
+        assert_eq!(run(&e, "LCS a b MINMATCHLEN 4 WITHMATCHLEN"), bulk("mytext"));
+        assert_eq!(run(&e, "LCS a b LEN LEN MINMATCHLEN 4"), Resp::Integer(6));
+        assert_eq!(run(&e, "LCS a a"), bulk("ohmytext"));
+        assert_eq!(run(&e, "LCS a a IDX"), lcs_idx(&[(0, 7, 0, 7)], false, 8));
+        // Several subsequences are as long; the order of the keys decides.
+        run(&e, "SET c ABCBDAB");
+        run(&e, "SET d BDCABA");
+        assert_eq!(run(&e, "LCS c d"), bulk("BDAB"));
+        assert_eq!(run(&e, "LCS d c"), bulk("BCBA"));
+        assert_eq!(run(&e, "LCS c d IDX"), lcs_idx(&[(5, 6, 3, 4), (3, 4, 0, 1)], false, 4));
+        assert_eq!(
+            run(&e, "LCS d c IDX WITHMATCHLEN"),
+            lcs_idx(&[(5, 5, 5, 5), (4, 4, 3, 3), (2, 2, 2, 2), (0, 0, 1, 1)], true, 4)
+        );
+        run(&e, "SET x abcxyz");
+        run(&e, "SET y xyzabc");
+        assert_eq!(run(&e, "LCS x y"), bulk("xyz"));
+        assert_eq!(run(&e, "LCS y x"), bulk("abc"));
+        assert_eq!(run(&e, "LCS x y IDX"), lcs_idx(&[(3, 5, 0, 2)], false, 3));
+        // Bytes, not text.
+        raw(&e, &[b"SET", b"p", b"a\x00b\xffc"]);
+        raw(&e, &[b"SET", b"q", b"\x00b\xff"]);
+        assert_eq!(run(&e, "LCS p q"), Resp::Bulk(Bytes::from_static(b"\x00b\xff")));
+        assert_eq!(run(&e, "LCS p q IDX"), lcs_idx(&[(1, 3, 0, 2)], false, 3));
+        // A missing key is an empty string.
+        assert_eq!(run(&e, "LCS a missing"), bulk(""));
+        assert_eq!(run(&e, "LCS missing a LEN"), Resp::Integer(0));
+        assert_eq!(run(&e, "LCS missing missing2 IDX WITHMATCHLEN"), lcs_idx(&[], false, 0));
+    }
+
+    #[test]
+    fn lcs_length_matches_the_table() {
+        for (a, b, length) in [
+            ("", "", 0), ("a", "", 0), ("", "a", 0), ("abc", "abc", 3), ("abc", "def", 0),
+            ("ABCBDAB", "BDCABA", 4), ("AGGTAB", "GXTXAYB", 4), ("ohmytext", "mynewtext", 6),
+        ] {
+            assert_eq!(lcs_length(a.as_bytes(), b.as_bytes()), length, "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn lcs_errors() {
+        let e = engine();
+        run(&e, "SET a ohmytext");
+        run(&e, "SET b mynewtext");
+        run(&e, "RPUSH l x");
+        assert_eq!(run(&e, "LCS"), wrong_arity("lcs"));
+        assert_eq!(run(&e, "LCS a"), wrong_arity("lcs"));
+        // The keys are checked before the options.
+        let not_strings = Resp::error("ERR The specified keys must contain string values");
+        for line in ["LCS a l", "LCS l a", "LCS l missing", "LCS a l BOGUS", "LCS a l LEN IDX"] {
+            assert_eq!(run(&e, line), not_strings, "{line}");
+        }
+        for options in ["BOGUS", "IDX MINMATCHLEN", "LEN IDX BOGUS", "LEN BOGUS IDX"] {
+            assert_eq!(run(&e, &format!("LCS a b {options}")), Resp::error(SYNTAX), "{options}");
+        }
+        for options in ["IDX MINMATCHLEN abc", "MINMATCHLEN abc BOGUS", "LEN IDX MINMATCHLEN 1.5"] {
+            assert_eq!(
+                run(&e, &format!("LCS a b {options}")),
+                Resp::error(NOT_INTEGER),
+                "{options}"
+            );
+        }
+        let both = Resp::error("ERR If you want both the length and indexes, please just use IDX.");
+        assert_eq!(run(&e, "LCS a b LEN IDX"), both);
+        assert_eq!(run(&e, "LCS a b IDX LEN"), both);
+        // The table would be 16384 x 8193 cells of four bytes: over 512 MB.
+        run(&e, "SETRANGE big1 16382 x");
+        run(&e, "SETRANGE big2 8191 y");
+        let too_large = Resp::error(
+            "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len",
+        );
+        for options in ["", "LEN", "IDX"] {
+            assert_eq!(run(&e, &format!("LCS big1 big2 {options}")), too_large, "{options}");
+        }
+        assert_eq!(run(&e, "LCS big1 a LEN"), Resp::Integer(1));
     }
 }

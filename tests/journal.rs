@@ -248,6 +248,187 @@ fn spop_is_logged_as_what_it_popped() {
     assert_eq!(run(&recovered, T, "EXISTS small one"), Resp::Integer(0));
 }
 
+/// MSETEX and INCREX take relative expiries, and INCREX with ENX applies
+/// one only to a key that has none: each is logged as what it did.
+#[test]
+fn msetex_and_increx_are_logged_with_absolute_times() {
+    let dir = TempDir::new("msetex-increx");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "MSETEX 2 a 1 b 2 EX 10");
+    run(&engine, T, "MSETEX 1 c 3 PX 4000 NX");
+    run(&engine, T + 1_000, "MSETEX 2 a 5 c 6 XX KEEPTTL");
+    run(&engine, T, "MSETEX 2 d 1 e 2");
+    run(&engine, T, "MSETEX 2 d x e y PXAT 1");
+    // A condition that fails writes nothing, whatever its expiry.
+    run(&engine, T, "MSETEX 2 a 9 nokey 9 NX EX 99");
+    run(&engine, T, "MSETEX 2 a 9 nokey 9 XX PXAT 1");
+    run(&engine, T, "INCREX n BYINT 5 EX 10");
+    run(&engine, T + 2_000, "INCREX n PX 500 ENX");
+    run(&engine, T, "INCREX m BYFLOAT 1.5 LBOUND 0 UBOUND 1 SATURATE PX 6000 ENX");
+    // A rejected increment applies no expiry.
+    run(&engine, T, "INCREX m BYFLOAT 1 UBOUND 1 EX 99");
+    run(&engine, T, "SET gone 1");
+    run(&engine, T, "INCREX gone EXAT 1");
+    // An expiry already passed, with ENX: the key that has an expiry keeps
+    // it and its new value, the one that has none is deleted.
+    run(&engine, T, "SET kept 1 EX 20");
+    run(&engine, T, "INCREX kept BYINT 4 PXAT 1 ENX");
+    run(&engine, T, "SET dropped 1");
+    run(&engine, T, "INCREX dropped BYINT 4 PXAT 1 ENX");
+    run(&engine, T, "SET free 1 EX 20");
+    run(&engine, T, "INCREX free BYFLOAT 0.5 PERSIST");
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    let later = T + 3_000;
+    assert_eq!(run(&recovered, later, "PTTL a"), Resp::Integer(7_000));
+    assert_eq!(run(&recovered, later, "PTTL b"), Resp::Integer(7_000));
+    assert_eq!(run(&recovered, later, "PTTL c"), Resp::Integer(1_000));
+    assert_eq!(run(&recovered, later, "MGET a b c"), {
+        let bulk = |text: &'static str| Resp::Bulk(Bytes::from_static(text.as_bytes()));
+        Resp::Array(vec![bulk("5"), bulk("2"), bulk("6")])
+    });
+    assert_eq!(run(&recovered, later, "EXISTS d e nokey gone dropped"), Resp::Integer(0));
+    assert_eq!(run(&recovered, later, "GET n"), Resp::Bulk(Bytes::from_static(b"6")));
+    assert_eq!(run(&recovered, later, "PTTL n"), Resp::Integer(7_000));
+    assert_eq!(run(&recovered, later, "GET m"), Resp::Bulk(Bytes::from_static(b"1")));
+    assert_eq!(run(&recovered, later, "PTTL m"), Resp::Integer(3_000));
+    assert_eq!(run(&recovered, later, "GET kept"), Resp::Bulk(Bytes::from_static(b"5")));
+    assert_eq!(run(&recovered, later, "PTTL kept"), Resp::Integer(17_000));
+    assert_eq!(run(&recovered, later, "GET free"), Resp::Bulk(Bytes::from_static(b"1.5")));
+    assert_eq!(run(&recovered, later, "PTTL free"), Resp::Integer(-1));
+}
+
+/// Random string and bitmap commands over a few keys, some of them of the
+/// wrong type, with the clock moving so that keys expire under them.
+#[test]
+fn random_string_and_bitmap_commands_replay_exactly() {
+    use rand::{Rng, SeedableRng};
+    let templates = [
+        "MSETEX 2 {s} {v} {s} {v}", "MSETEX 1 {s} {v} PX {t}", "MSETEX 2 {s} {v} {s} {v} EX 1 NX",
+        "MSETEX 2 {s} {v} {k} {v} XX KEEPTTL", "MSETEX 1 {s} {v} PXAT 1",
+        "MSETEX 1 {k} {v} XX EXAT 1",
+        "MSETEX 2 {s} {v} {s} {v} XX PX {t}", "INCREX {s}", "INCREX {s} BYINT {n}",
+        "INCREX {s} BYINT {n} PX {t}", "INCREX {s} BYINT {n} PX {t} ENX", "INCREX {s} PXAT 1 ENX",
+        "INCREX {s} BYINT {n} PXAT 1", "INCREX {s} PERSIST",
+        "INCREX {s} BYINT {n} LBOUND 0 UBOUND 50",
+        "INCREX {s} BYINT {v} LBOUND 0 UBOUND 500 SATURATE EX 1",
+        "INCREX {s} BYFLOAT {n}.5 PX {t} ENX", "INCREX {s} BYFLOAT 0.25 UBOUND 9 SATURATE PX {t}",
+        "INCREX {k} EX 1", "INCREX {s} BYFLOAT 0", "INCREX {s} BYINT 0 PXAT 1 ENX",
+        "INCREX {s} BYINT 0 PX {t}", "SET {s} {v}", "SET {s} {v} PX {t}",
+        "DEL {k}", "PEXPIRE {s} {t}", "PERSIST {s}", "RPUSH {l} {v}", "SETBIT {s} {t} 1",
+        "SETBIT {s} {t} 0", "SETBIT {b} {t}{t} 1", "SETBIT {b} {t} 0", "SETBIT {k} {t} 1",
+        "GETBIT {s} {t}", "BITCOUNT {b}", "BITPOS {b} 1", "BITOP AND {b} {b} {s}",
+        "BITOP OR {b} {b} {s}", "BITOP XOR {s} {b} {b}", "BITOP NOT {b} {b}",
+        "BITOP DIFF {b} {s} {b}", "BITOP ONE {b} {b} {s} {s}",
+        "BITOP AND {s} nokey", "BITOP OR {k} {k}", "BITFIELD {b} SET u8 {t} {v}",
+        "BITFIELD {b} INCRBY i5 {t} {n}", "BITFIELD {s} OVERFLOW FAIL INCRBY u2 {t} {n}",
+        "BITFIELD {b} OVERFLOW SAT INCRBY i16 #{t} {v} GET u8 0", "BITFIELD {b} GET u8 {t}",
+        "BITFIELD {k} SET i64 #1 -{v}", "BITFIELD_RO {b} GET u8 {t}", "PEXPIRE {b} {t}",
+        "BITRANGEINTARRAY {b} 0 -1 LIMIT 3", "LCS {s} {s}",
+    ];
+    for seed in 0..4 {
+        let dir = TempDir::new("random-bits");
+        let (engine, journal) = open(dir.path(), 0);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut now = T;
+        for step in 0..15_000 {
+            let template = templates[rng.gen_range(0..templates.len())];
+            let mut line = String::new();
+            let mut rest = template;
+            while let Some(at) = rest.find('{') {
+                line.push_str(&rest[..at]);
+                let end = rest[at..].find('}').unwrap() + at;
+                let part = match &rest[at + 1..end] {
+                    kind @ ("s" | "b" | "l") => format!("{kind}{}", rng.gen_range(0..4)),
+                    "k" => {
+                        let kind = ["s", "b", "l"][rng.gen_range(0..3)];
+                        format!("{kind}{}", rng.gen_range(0..4))
+                    }
+                    "v" => format!("{}", rng.gen_range(0..1_000)),
+                    "n" => format!("{}", rng.gen_range(-3..6)),
+                    _ => format!("{}", rng.gen_range(1..400)),
+                };
+                line.push_str(&part);
+                rest = &rest[end + 1..];
+            }
+            line.push_str(rest);
+            run(&engine, now, &line);
+            now += rng.gen_range(0..20);
+            if step % 500 == 0 {
+                engine.store().sweep(now, 5);
+            }
+            if step % 6_000 == 5_999 {
+                journal.snapshot(engine.store()).unwrap();
+            }
+        }
+        reopen_matches(dir.path(), engine, journal);
+    }
+}
+
+/// Bitmap writes that leave every byte as it was, and increments that are
+/// rejected, are not logged.
+#[test]
+fn string_and_bitmap_commands_that_change_nothing_are_not_logged() {
+    let dir = TempDir::new("noop-bits");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "SET n 10");
+    run(&engine, T, "SETBIT bits 9 1");
+    run(&engine, T, "SETBIT long 9000 1");
+    run(&engine, T, "RPUSH l a");
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    for line in [
+        "INCREX n BYINT 5 UBOUND 12",
+        "INCREX n BYINT 5 UBOUND 12 EX 10",
+        "INCREX n BYINT 5 UBOUND 12 PXAT 1",
+        "INCREX nokey LBOUND 5 EX 10",
+        "INCREX nokey PXAT 1",
+        "INCREX n BYINT 0",
+        "INCREX n BYINT 5 UBOUND 10 SATURATE",
+        "INCREX n PERSIST BYINT 0",
+        "INCREX l EX 10",
+        "MSETEX 1 n 5 NX",
+        "MSETEX 2 n 5 nokey 5 XX EX 10",
+        "MSETEX 1 nokey 5 XX PXAT 1",
+        "MSETEX 1 nokey 5 PXAT 1",
+        "LCS n bits",
+        "SETBIT bits 9 1",
+        "SETBIT bits 10 0",
+        "SETBIT long 9000 1",
+        "SETBIT long 77 0",
+        "SETBIT l 1 1",
+        "GETBIT bits 9",
+        "BITCOUNT bits",
+        "BITPOS bits 1",
+        "BITRANGEINTARRAY bits 0 -1",
+        "BITFIELD bits GET u8 0",
+        "BITFIELD_RO bits GET u8 0",
+        "BITFIELD bits SET u2 9 2 INCRBY u2 9 0",
+        "BITFIELD long SET u1 9000 1",
+        "BITFIELD bits OVERFLOW FAIL INCRBY u2 9 3",
+        "BITFIELD l SET u8 0 1",
+        "BITOP AND nokey nokey2",
+        "BITOP AND nokey bits l",
+    ] {
+        run(&engine, T, line);
+    }
+    assert_eq!(records(), before);
+    for (count, line) in [
+        "SETBIT bits 10 1",
+        "BITFIELD bits INCRBY u2 9 1",
+        "BITFIELD bits OVERFLOW FAIL INCRBY u2 900 5",
+        "BITOP NOT bits bits",
+        "BITOP AND bits nokey",
+        "INCREX n BYINT 0 EX 10",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(&engine, T, line);
+        assert_eq!(records(), before + count as u64 + 1, "{line}");
+    }
+    reopen_matches(dir.path(), engine, journal);
+}
+
 #[test]
 fn commands_that_change_nothing_are_not_logged() {
     let dir = TempDir::new("noop");

@@ -17,7 +17,12 @@
 //!   understands). A time that had already passed deleted the key, so it is
 //!   logged as `DEL key`. `SET`'s conditions (`NX`, `XX`, `IFEQ`, ...) and
 //!   `GET` are dropped: the command is logged only if it changed something,
-//!   so the condition held.
+//!   so the condition held. `MSETEX` is treated the same way (`MSETEX n
+//!   pairs PXAT t`, or `DEL` of its keys), and so is `INCREX`, which keeps
+//!   its increment, bounds and `ENX` and gets `PXAT t` (or `DEL key`). An
+//!   `INCREX ... ENX` whose time had already passed deleted the key only if
+//!   the key had no expiry, which the arguments do not say, so the engine
+//!   reports that outcome itself (`DEL key`, or `SET key sum KEEPTTL`).
 //! * **Randomness is logged as its outcome.** `SPOP` is logged as `SREM` of
 //!   the members it popped (an `SPOP` whose count takes the whole set is
 //!   deterministic and logged as itself); `SRANDMEMBER` writes nothing.
@@ -617,6 +622,10 @@ fn effect_of(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
         }
     } else if is(b"GETEX") {
         rewrite_getex(rest, now)
+    } else if is(b"MSETEX") {
+        rewrite_msetex(rest, now)
+    } else if is(b"INCREX") {
+        rewrite_increx(rest, now)
     } else {
         None
     }
@@ -743,6 +752,109 @@ fn rewrite_getex(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
         effect = Some(expire_at(key, at, now));
     }
     effect
+}
+
+/// The absolute time an expiry option (`name`, upper-cased, and its
+/// `amount`) meant at `now`; `None` if `name` is not an expiry option.
+fn absolute_expiry(name: &[u8], amount: &[u8], now: u64) -> Option<u64> {
+    let (scale, relative) = match name {
+        b"EX" => (1000, true),
+        b"PX" => (1, true),
+        b"EXAT" => (1000, false),
+        b"PXAT" => (1, false),
+        _ => return None,
+    };
+    let amount = crate::engine::parse_i64(amount)?;
+    if relative {
+        crate::engine::deadline(amount, scale, now)
+    } else {
+        u64::try_from(amount.checked_mul(scale)?).ok()
+    }
+}
+
+/// `MSETEX numkeys key value ... [NX|XX] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]`
+/// that took effect: the same pairs with an absolute expiry, `KEEPTTL`, or
+/// nothing, and no condition (it held); or `DEL` of the keys if the expiry
+/// had already passed.
+fn rewrite_msetex(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
+    let [numkeys, rest @ ..] = args else {
+        return None;
+    };
+    let count = usize::try_from(crate::engine::parse_i64(numkeys)?).ok()?;
+    let pairs = rest.get(..count.checked_mul(2)?)?;
+    let mut options = rest[pairs.len()..].iter();
+    if options.len() == 0 {
+        return None;
+    }
+    let mut keep_ttl = false;
+    let mut at = None;
+    // The same walk as the engine's: the last expiry given wins.
+    while let Some(option) = options.next() {
+        let name = crate::engine::c_str(option).to_ascii_uppercase();
+        match name.as_slice() {
+            b"KEEPTTL" => keep_ttl = true,
+            b"EX" | b"PX" | b"EXAT" | b"PXAT" => {
+                at = Some(absolute_expiry(&name, options.next()?, now)?);
+            }
+            _ => {}
+        }
+    }
+    if at.is_some_and(|at| at <= now) {
+        let mut record = vec![Bytes::from_static(b"DEL")];
+        record.extend(pairs.iter().step_by(2).cloned());
+        return Some(record);
+    }
+    let mut record = Vec::with_capacity(pairs.len() + 4);
+    record.push(Bytes::from_static(b"MSETEX"));
+    record.push(numkeys.clone());
+    record.extend_from_slice(pairs);
+    if let Some(at) = at {
+        record.push(Bytes::from_static(b"PXAT"));
+        record.push(bytes(&at.to_string()));
+    } else if keep_ttl {
+        record.push(Bytes::from_static(b"KEEPTTL"));
+    }
+    Some(record)
+}
+
+/// `INCREX key [options]` that took effect with `EX`, `PX`, `EXAT` or
+/// `PXAT`: the same command with the expiry as `PXAT`, every other option
+/// kept (the bounds, and `ENX`, decide the same way against the replayed
+/// state); or `DEL key` if the expiry had already passed. Without an expiry
+/// option the command is deterministic and logged as it is.
+///
+/// One case cannot be told from the arguments: an expiry already passed
+/// with `ENX` deleted the key only if it had no expiry of its own. The
+/// engine reports what happened there itself, with [`set_effect`], so this
+/// function is not asked.
+fn rewrite_increx(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
+    let [key, options @ ..] = args else {
+        return None;
+    };
+    let mut record = vec![Bytes::from_static(b"INCREX"), key.clone()];
+    let mut at = None;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let name = crate::engine::c_str(option).to_ascii_uppercase();
+        match name.as_slice() {
+            b"EX" | b"PX" | b"EXAT" | b"PXAT" => {
+                at = Some(absolute_expiry(&name, options.next()?, now)?);
+            }
+            // Options with an operand, which might look like an option.
+            b"BYINT" | b"BYFLOAT" | b"LBOUND" | b"UBOUND" => {
+                record.push(option.clone());
+                record.push(options.next()?.clone());
+            }
+            _ => record.push(option.clone()),
+        }
+    }
+    let at = at?;
+    if at <= now {
+        return Some(vec![Bytes::from_static(b"DEL"), key.clone()]);
+    }
+    record.push(Bytes::from_static(b"PXAT"));
+    record.push(bytes(&at.to_string()));
+    Some(record)
 }
 
 // ---------------------------------------------------------------------------
@@ -984,6 +1096,34 @@ mod tests {
         assert_eq!(effect("GETEX k", 1_000), "GETEX k");
         assert_eq!(effect("GETEX k EX 2 PERSIST", 1_000), "PERSIST k");
         assert_eq!(effect("GETEX k PERSIST EX 2", 1_000), "PEXPIREAT k 3000");
+        // MSETEX is logged only if its condition held, so the condition goes.
+        assert_eq!(effect("MSETEX 2 a 1 b 2 EX 10", 1_000), "MSETEX 2 a 1 b 2 PXAT 11000");
+        assert_eq!(effect("msetex 2 a 1 b 2 nx px 10", 1_000), "MSETEX 2 a 1 b 2 PXAT 1010");
+        assert_eq!(effect("MSETEX 1 a 1 EXAT 5 XX", 1_000), "MSETEX 1 a 1 PXAT 5000");
+        assert_eq!(effect("MSETEX 1 a 1 EX 5 EX 7", 1_000), "MSETEX 1 a 1 PXAT 8000");
+        assert_eq!(effect("MSETEX 2 a 1 b 2 PXAT 999", 1_000), "DEL a b");
+        assert_eq!(effect("MSETEX 2 a 1 b 2 XX PXAT 1000", 1_000), "DEL a b");
+        assert_eq!(effect("MSETEX 1 a 1 NX KEEPTTL", 1_000), "MSETEX 1 a 1 KEEPTTL");
+        assert_eq!(effect("MSETEX 1 a 1 XX", 1_000), "MSETEX 1 a 1");
+        assert_eq!(effect("MSETEX 2 a 1 b 2", 1_000), "MSETEX 2 a 1 b 2");
+        // Keys and values that look like options are still keys and values.
+        assert_eq!(effect("MSETEX 2 EX 10 NX 5 PX 5", 1_000), "MSETEX 2 EX 10 NX 5 PXAT 1005");
+        // INCREX keeps every other option: they decide the same way again.
+        assert_eq!(effect("INCREX k EX 10", 1_000), "INCREX k PXAT 11000");
+        assert_eq!(
+            effect("INCREX k BYINT 5 UBOUND 9 SATURATE EX 10 ENX", 1_000),
+            "INCREX k BYINT 5 UBOUND 9 SATURATE ENX PXAT 11000"
+        );
+        assert_eq!(
+            effect("increx k px 10 byfloat 1.5 lbound -inf", 1_000),
+            "INCREX k byfloat 1.5 lbound -inf PXAT 1010"
+        );
+        assert_eq!(effect("INCREX k EXAT 5 BYINT 2", 1_000), "INCREX k BYINT 2 PXAT 5000");
+        assert_eq!(effect("INCREX k PXAT 999", 1_000), "DEL k");
+        assert_eq!(effect("INCREX k BYINT 3 PXAT 1000", 1_000), "DEL k");
+        assert_eq!(effect("INCREX k", 1_000), "INCREX k");
+        assert_eq!(effect("INCREX k PERSIST", 1_000), "INCREX k PERSIST");
+        assert_eq!(effect("INCREX k BYINT 2 LBOUND 0", 1_000), "INCREX k BYINT 2 LBOUND 0");
     }
 
     #[test]

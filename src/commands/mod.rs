@@ -6,6 +6,7 @@ use crate::engine::Reply;
 use crate::store::Store;
 use bytes::Bytes;
 
+pub mod bitmaps;
 pub mod hashes;
 pub mod keyspace;
 pub mod lists;
@@ -34,6 +35,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         .or_else(|| lists::dispatch(store, name, args, now))
         .or_else(|| sets::dispatch(store, name, args, now))
         .or_else(|| zsets::dispatch(store, name, args, now))
+        .or_else(|| bitmaps::dispatch(store, name, args, now))
 }
 
 /// Helpers shared by the command modules' tests.
