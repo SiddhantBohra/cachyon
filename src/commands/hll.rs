@@ -594,7 +594,8 @@ fn estimate(histogram: &[u32; 64]) -> u64 {
         z += f64::from(*count);
         z *= 0.5;
     }
-    z = contracted(m, sigma(f64::from(histogram[0]) / m), z);
+    // Redis's compiler does not fuse this product with the sum.
+    z += m * sigma(f64::from(histogram[0]) / m);
     (ALPHA_INF * m * m / z).round() as u64
 }
 
