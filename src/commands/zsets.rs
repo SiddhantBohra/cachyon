@@ -1618,7 +1618,7 @@ fn parse_scan_cursor(text: &[u8]) -> Option<u64> {
 /// be a number C's `strtod` accepts, with no leading whitespace. NaN and
 /// values too large for a double are rejected, and so is a non-zero number
 /// too small to be told from zero.
-fn parse_score(text: &[u8]) -> Option<f64> {
+pub(crate) fn parse_score(text: &[u8]) -> Option<f64> {
     match strtod(text)? {
         (value, false) => Some(value),
         (_, true) => None,
@@ -1785,7 +1785,7 @@ fn scale_binary(mantissa: u64, sticky: bool, exponent: i64) -> (f64, bool) {
 /// routine Redis uses (`fpconv_dtoa`), which usually but not always gives
 /// the shortest text that reads back as the same double, so a plain
 /// shortest-form formatter would not match (1e23 is `99999999999999990000000`).
-fn format_score(score: f64) -> String {
+pub(crate) fn format_score(score: f64) -> String {
     const INTEGER_LIMIT: f64 = 4_611_686_018_427_387_904.0; // 2^62
     if score.is_nan() {
         return "nan".to_string();
