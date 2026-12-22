@@ -1944,6 +1944,10 @@ mod tests {
         ("ZREVRANGEBYLEX", &["ZADD A 0 m 0 n"], "ZREVRANGEBYLEX A + -"),
         ("ZUNION", &["ZADD A 1 m 2 n", "ZADD B 1 m"], "ZUNION 3 A B C"),
         ("ZUNIONSTORE", &["ZADD A 1 m 2 n", "ZADD B 1 m"], "ZUNIONSTORE C 2 A B"),
+        ("DUMP", &["SET A 1"], "DUMP A"),
+        ("RESTORE", &["SET A 1"], "RESTORE A 0 nonsense"),
+        ("SORT", &["RPUSH A 3 1 2", "SET B 9"], "SORT A BY nosort GET B STORE C"),
+        ("SORT_RO", &["RPUSH A 3 1 2"], "SORT_RO A DESC"),
     ];
 
     /// Implemented commands with no sample: a container is run through its
@@ -1954,7 +1958,7 @@ mod tests {
     /// Samples allowed to reply with an error (CONFIG SET refuses every
     /// setting, and OBJECT FREQ needs an LFU policy, as it does in Redis at
     /// its defaults).
-    const SAMPLES_THAT_FAIL: &[&str] = &["CONFIG|SET", "OBJECT|FREQ"];
+    const SAMPLES_THAT_FAIL: &[&str] = &["CONFIG|SET", "OBJECT|FREQ", "RESTORE"];
 
     /// `EXEC` locks the shards the command table says a queued command
     /// needs. A command that then asks for another shard would have to be
