@@ -8,6 +8,7 @@ use bytes::Bytes;
 
 pub mod bitmaps;
 pub mod command;
+pub mod dump;
 pub mod geo;
 pub mod hashes;
 pub mod hll;
@@ -44,6 +45,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         .or_else(|| hll::dispatch(store, name, args, now))
         .or_else(|| geo::dispatch(store, name, args, now))
         .or_else(|| sort::dispatch(store, name, args, now))
+        .or_else(|| dump::dispatch(store, name, args, now))
 }
 
 /// Helpers shared by the command modules' tests.
