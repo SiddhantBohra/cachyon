@@ -546,19 +546,16 @@ impl Engine {
     /// They can differ past 17 decimal places and above about 1e4932, where
     /// Redis's own answer depends on the width of its `long double`.
     ///
-    /// Hexadecimal float literals, which Redis's `strtold` also accepts, are
-    /// not read here.
     /// `INCRBYFLOAT key increment`: the sum, written back as canonical
     /// decimal text (no exponent, no trailing zeros, no `-0`), keeping any
     /// expiry. Parsing and arithmetic are decimal, so `0.1` then `0.2` gives
     /// `0.3`, not the nearest double's `0.30000000000000004`.
     ///
-    /// Two deliberate differences from Redis, both in the parser rather than
-    /// the arithmetic:
+    /// Redis parses with `strtold`, so a hexadecimal float literal is a
+    /// number too: `0x10` means 16 and `0x1p3` means 8 (see [`HexFloat`]).
     ///
-    /// * **Hexadecimal float literals are refused.** Redis parses with
-    ///   `strtold`, so `0x10` means 16 and `0x1p3` means 8. Cachyon answers
-    ///   `ERR value is not a valid float` instead.
+    /// One deliberate difference from Redis:
+    ///
     /// * **Extreme magnitudes can print different digits.** Redis computes in
     ///   C `long double`, whose precision is the platform's: 80-bit extended
     ///   on x86, IEEE binary128 on aarch64. For a value like `1e300` Redis
@@ -753,9 +750,9 @@ impl Engine {
     ///   before the key is looked at.
     ///
     /// BYFLOAT computes as [`incrbyfloat`](Engine::incrbyfloat) does, in
-    /// exact decimals where Redis uses a C `long double`, with the same two
-    /// differences (no hexadecimal literals; digits beyond a long double's
-    /// precision are kept, not rounded away). "The limits of the type" are
+    /// exact decimals where Redis uses a C `long double`, with the same
+    /// difference (digits beyond a long double's precision are kept, not
+    /// rounded away). "The limits of the type" are
     /// those of the x86 80-bit long double.
     fn increx(&self, args: &[Bytes], now: u64) -> Reply {
         let [key, options @ ..] = args else {
@@ -1713,29 +1710,14 @@ fn long_double_max() -> &'static Decimal {
     MAX.get_or_init(|| {
         // Little-endian limbs in base 10^9, multiplied by 2^30 at a time
         // (16320 = 30 × 544); a limb shifted by 30 bits still fits a u64.
-        const BASE: u64 = 1_000_000_000;
+        const BASE: u64 = LIMB_BASE;
         let mut limbs = vec![u64::MAX % BASE, u64::MAX / BASE % BASE, u64::MAX / BASE / BASE];
         for _ in 0..16320 / 30 {
-            let mut carry = 0;
-            for limb in &mut limbs {
-                let product = (*limb << 30) + carry;
-                *limb = product % BASE;
-                carry = product / BASE;
-            }
-            while carry > 0 {
-                limbs.push(carry % BASE);
-                carry /= BASE;
-            }
-        }
-        let mut digits = Vec::with_capacity(limbs.len() * 9);
-        for limb in limbs.iter().rev() {
-            for place in (0..9).rev() {
-                digits.push((limb / 10u64.pow(place) % 10) as u8);
-            }
+            multiply_limbs(&mut limbs, 1 << 30, 0);
         }
         Decimal {
             negative: false,
-            digits,
+            digits: limbs_to_digits(&limbs),
             exp: 0,
         }
         .normalized()
@@ -1791,6 +1773,159 @@ fn read_decimal(body: &[u8]) -> Option<(Vec<u8>, i32)> {
     Some((digits, exp))
 }
 
+/// A hexadecimal floating-point literal as C's `strtold` reads one, with the
+/// sign already taken off: `0x` or `0X`, hexadecimal digits with an optional
+/// point among them, and an optional `p` or `P` with a decimal power of two
+/// (`0x10` is 16, `0x.8` a half, `0x1.8p1` three). Its value is
+/// `digits × 2^exponent`, the digits read as one hexadecimal integer.
+pub(crate) struct HexFloat {
+    /// The value of each hexadecimal digit, most significant first, with no
+    /// zero at either end; none at all means zero.
+    pub(crate) digits: Vec<u8>,
+    /// The power of two the digits are multiplied by.
+    pub(crate) exponent: i64,
+}
+
+impl HexFloat {
+    /// Read `body`, all of it. [`None`] if it does not begin `0x` (so that
+    /// the caller reads it as a decimal) or is not a literal to its end:
+    /// like `strtold`, which then stops short, and Redis refuses a number
+    /// with anything after it.
+    pub(crate) fn parse(body: &[u8]) -> Option<HexFloat> {
+        let [b'0', b'x' | b'X', rest @ ..] = body else {
+            return None;
+        };
+        let (mut digits, mut exponent) = (Vec::new(), 0i64);
+        let (mut point, mut any) = (false, false);
+        let mut at = 0;
+        while let Some(&byte) = rest.get(at) {
+            match byte {
+                b'.' if !point => point = true,
+                _ => {
+                    let digit = char::from(byte).to_digit(16)? as u8;
+                    any = true;
+                    // A leading zero adds nothing but still moves the point.
+                    if digit != 0 || !digits.is_empty() {
+                        digits.push(digit);
+                    }
+                    if point {
+                        exponent -= 4;
+                    }
+                }
+            }
+            at += 1;
+            if matches!(rest.get(at), Some(b'p' | b'P')) {
+                break;
+            }
+        }
+        if !any {
+            return None;
+        }
+        if let Some(power) = rest.get(at + 1..) {
+            let (negative, power) = match power {
+                [b'-', power @ ..] => (true, power),
+                [b'+', power @ ..] => (false, power),
+                power => (false, power),
+            };
+            if power.is_empty() || !power.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            // Saturating is enough: a power this large is out of any range.
+            let power = power.iter().fold(0i64, |acc, digit| {
+                acc.saturating_mul(10).saturating_add(i64::from(digit - b'0'))
+            });
+            exponent = if negative {
+                exponent.saturating_sub(power)
+            } else {
+                exponent.saturating_add(power)
+            };
+        }
+        while digits.last() == Some(&0) {
+            digits.pop();
+            exponent = exponent.saturating_add(4);
+        }
+        Some(HexFloat { digits, exponent })
+    }
+
+    /// The power of two of the value's leading bit. Meaningless for zero.
+    pub(crate) fn leading_exponent(&self) -> i64 {
+        let top = self.digits.first().map_or(0, |digit| i64::from(digit.ilog2()));
+        (4 * (self.digits.len() as i64 - 1) + top).saturating_add(self.exponent)
+    }
+
+    /// The exact value in decimal, or [`None`] if a long double cannot hold
+    /// its magnitude: 2^16384 and above, where `strtold` gives an infinity,
+    /// and below the smallest subnormal, where it gives zero. Redis refuses
+    /// both.
+    fn to_decimal(&self) -> Option<Decimal> {
+        /// The powers of two of the largest long double's leading bit and of
+        /// the smallest subnormal (of the 128-bit format, the deeper one).
+        const MAX_LEADING: i64 = 16383;
+        const MIN_LEADING: i64 = -16494;
+        if self.digits.is_empty() {
+            return Some(Decimal::zero());
+        }
+        if !(MIN_LEADING..=MAX_LEADING).contains(&self.leading_exponent()) {
+            return None;
+        }
+        let mut limbs = Vec::new();
+        for &digit in &self.digits {
+            multiply_limbs(&mut limbs, 16, u64::from(digit));
+        }
+        // A power of two is that power of ten over the same power of five:
+        // m × 2^-n = m × 5^n × 10^-n.
+        let (factor, step, mut left) = if self.exponent >= 0 {
+            (2u64, 30, self.exponent as u32)
+        } else {
+            (5u64, 13, self.exponent.unsigned_abs() as u32)
+        };
+        while left > 0 {
+            let power = left.min(step);
+            multiply_limbs(&mut limbs, factor.pow(power), 0);
+            left -= power;
+        }
+        Some(
+            Decimal {
+                negative: false,
+                digits: limbs_to_digits(&limbs),
+                exp: self.exponent.min(0) as i32,
+            }
+            .normalized(),
+        )
+    }
+}
+
+/// The base of the limbs the next two functions work on: a number is held as
+/// its base-10^9 digits, least significant first.
+const LIMB_BASE: u64 = 1_000_000_000;
+
+/// Multiply a number in limbs by `factor` and add `addend`. `factor` may be
+/// up to 2^30 or so: a limb times it, and a carry, must fit a `u64`.
+fn multiply_limbs(limbs: &mut Vec<u64>, factor: u64, addend: u64) {
+    let mut carry = addend;
+    for limb in limbs.iter_mut() {
+        let product = *limb * factor + carry;
+        *limb = product % LIMB_BASE;
+        carry = product / LIMB_BASE;
+    }
+    while carry > 0 {
+        limbs.push(carry % LIMB_BASE);
+        carry /= LIMB_BASE;
+    }
+}
+
+/// The decimal digits of a number in limbs, most significant first. There
+/// may be zeros in front.
+fn limbs_to_digits(limbs: &[u64]) -> Vec<u8> {
+    let mut digits = Vec::with_capacity(limbs.len() * 9);
+    for limb in limbs.iter().rev() {
+        for place in (0..9).rev() {
+            digits.push((limb / 10u64.pow(place) % 10) as u8);
+        }
+    }
+    digits
+}
+
 /// Read a number the way Redis's `string2ld` does, keeping the digits exact.
 fn parse_long_double(text: &[u8]) -> Option<LongDouble> {
     /// Redis copies the text into a fixed buffer; anything longer is no number.
@@ -1805,6 +1940,11 @@ fn parse_long_double(text: &[u8]) -> Option<LongDouble> {
     };
     if body.eq_ignore_ascii_case(b"inf") || body.eq_ignore_ascii_case(b"infinity") {
         return Some(LongDouble::Infinite);
+    }
+    if let [b'0', b'x' | b'X', ..] = body {
+        let mut decimal = HexFloat::parse(body)?.to_decimal()?;
+        decimal.negative = negative && !decimal.digits.is_empty();
+        return Some(LongDouble::Finite(decimal));
     }
     let (digits, exp) = read_decimal(body)?;
     let decimal = Decimal {
@@ -2727,6 +2867,29 @@ mod tests {
         // Below the 17 decimal places Redis prints: rounds to zero.
         assert_eq!(run(&e, "INCRBYFLOAT tiny 1e-18"), bulk("0"));
         assert_eq!(run(&e, "GET tiny"), bulk("0"));
+        // Hexadecimal literals, as C's strtold reads them. The replies are
+        // the reference's.
+        for (increment, sum) in [
+            ("0x.8", "0.5"),
+            ("0X1P3", "8.5"),
+            ("0x1p+2", "12.5"),
+            ("0x1.8p1", "15.5"),
+            ("-0x10", "-0.5"),
+            ("0x1p-2", "-0.25"),
+            ("0x10e2", "4321.75"),
+            ("+0x1", "4322.75"),
+            ("0x1.", "4323.75"),
+            ("0x0p99999", "4323.75"),
+            ("0x1p-20", "4323.75000095367431641"),
+        ] {
+            assert_eq!(run(&e, &format!("INCRBYFLOAT hex {increment}")), bulk(sum), "{increment}");
+        }
+        run(&e, "SET hex 0x10");
+        assert_eq!(run(&e, "INCRBYFLOAT hex 1"), bulk("17"));
+        let top = run(&e, "INCRBYFLOAT top 0x1p16383");
+        let Resp::Bulk(top) = top else { panic!("{top:?}") };
+        assert!(top.starts_with(b"5948657476786158825428796633140035653817"), "{top:?}");
+        assert_eq!(top.len(), 4932);
         // An existing value may be written in any form the parse accepts.
         raw(&e, &[b"SET", b"p", b"+1.5"]);
         assert_eq!(run(&e, "INCRBYFLOAT p 1"), bulk("2.5"));
@@ -2736,8 +2899,10 @@ mod tests {
         assert_eq!(run(&e, "TTL t"), Resp::Integer(100));
 
         let not_float = Resp::error("ERR value is not a valid float");
-        // "0x10" is a deliberate divergence: Redis's strtold reads it as 16.
-        for bad in ["nan", "NaN", "abc", "1e", "1.5x", " 1", "", "0x10"] {
+        for bad in [
+            "nan", "NaN", "abc", "1e", "1.5x", " 1", "", "0x", "0x.", "0x1p", "0x1P+", "0x1p1.5",
+            "0xg", "0x1..", "0x1p16384", "0x1p-20000", "x10",
+        ] {
             assert_eq!(
                 raw(&e, &[b"INCRBYFLOAT", b"bad", bad.as_bytes()]),
                 not_float,
