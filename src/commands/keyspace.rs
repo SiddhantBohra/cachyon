@@ -1,7 +1,8 @@
 //! Remaining string, key-space and server commands.
 //!
 //! Strings: APPEND, GETSET, SETNX, SETEX, MGET, MSET, DIGEST.
-//! Key space: TYPE, RENAME, KEYS, SCAN, FLUSHDB, FLUSHALL, UNLINK, TOUCH.
+//! Key space: TYPE, RENAME, RENAMENX, COPY, RANDOMKEY, OBJECT, KEYS, SCAN,
+//! FLUSHDB, FLUSHALL, UNLINK, TOUCH.
 //! Expiry: EXPIREAT, PEXPIREAT, EXPIRETIME, PEXPIRETIME.
 //! Server: SELECT, INFO, CLIENT.
 
@@ -13,6 +14,7 @@ use crate::resp::Resp;
 use crate::store::Store;
 use crate::value::{Value, ValueRef};
 use bytes::{Bytes, BytesMut};
+use rand::Rng;
 
 /// Redis refuses to build a string longer than this (`proto-max-bulk-len`).
 const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
@@ -34,6 +36,10 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"DIGEST" => digest_cmd(store, args, now),
         b"TYPE" => type_cmd(store, args, now),
         b"RENAME" => rename(store, args, now),
+        b"RENAMENX" => renamenx(store, args, now),
+        b"COPY" => copy(store, args, now),
+        b"RANDOMKEY" => randomkey(store, args, now),
+        b"OBJECT" => object(store, args, now),
         b"KEYS" => keys(store, args, now),
         b"SCAN" => scan(store, args, now),
         b"FLUSHDB" | b"FLUSHALL" => flush(store, args),
@@ -228,6 +234,347 @@ fn rename(store: &Store, args: &[Bytes], now: u64) -> Reply {
         locked.shard(to).set(to, value, expires_at);
     }
     Ok(Resp::ok())
+}
+
+/// `RENAMENX key newkey`: `RENAME`, but only if `newkey` does not exist; 1 if
+/// the key was renamed and 0 if it was not. A missing `key` is an error
+/// whatever `newkey` is, and renaming a key to itself changes nothing: the
+/// new name is taken.
+fn renamenx(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [from, to] = args else {
+        return Err(wrong_arity("renamenx"));
+    };
+    let mut locked = store.lock_many(&[from, to]);
+    let Some(expires_at) = locked.shard(from).expiry(from, now) else {
+        return Err(Resp::error("ERR no such key"));
+    };
+    if from == to || locked.shard(to).contains(to, now) {
+        return Ok(Resp::Integer(0));
+    }
+    if let Some(value) = locked.shard(from).remove(from, now) {
+        locked.shard(to).set(to, value, expires_at);
+    }
+    Ok(Resp::Integer(1))
+}
+
+/// `COPY source destination [DB index] [REPLACE]`: store a copy of the value
+/// of `source`, with its expiry, under `destination`; 1 if it was copied and
+/// 0 if it was not, because `source` is missing or because `destination`
+/// exists and `REPLACE` was not given. `REPLACE` replaces the destination's
+/// value and expiry both.
+///
+/// The options are read in order and may be repeated, and all of them before
+/// the keys are compared or looked at. `DB` names the database to copy into;
+/// there is only database 0 (see [`only_database`]), so `DB 0` is accepted
+/// and means nothing, and any other index is refused the way Redis refuses an
+/// index it does not have. A Redis with more databases would copy into them.
+///
+/// The copy shares nothing a client can see with the original. (The elements
+/// of a collection share their allocations until one side replaces them,
+/// which is safe because a stored element is never changed in place.)
+fn copy(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [source, destination, options @ ..] = args else {
+        return Err(wrong_arity("copy"));
+    };
+    let mut replace = false;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let option = c_str(option);
+        if option.eq_ignore_ascii_case(b"REPLACE") {
+            replace = true;
+        } else if option.eq_ignore_ascii_case(b"DB") {
+            only_database(options.next().ok_or_else(|| Resp::error(SYNTAX))?)?;
+        } else {
+            return Err(Resp::error(SYNTAX));
+        }
+    }
+    if source == destination {
+        return Err(Resp::error(
+            "ERR source and destination objects are the same",
+        ));
+    }
+    let mut locked = store.lock_many(&[source, destination]);
+    let Some(expires_at) = locked.shard(source).expiry(source, now) else {
+        return Ok(Resp::Integer(0));
+    };
+    // Looking the destination up also reclaims it if it has expired, which
+    // is logged, so a replay finds it as free as this command did.
+    if !replace && locked.shard(destination).contains(destination, now) {
+        return Ok(Resp::Integer(0));
+    }
+    let Some(value) = locked.shard(source).get(source, now).map(|value| value.to_value()) else {
+        return Ok(Resp::Integer(0));
+    };
+    locked.shard(destination).set(destination, value, expires_at);
+    Ok(Resp::Integer(1))
+}
+
+/// `RANDOMKEY`: a live key picked at random, or null if there is none.
+///
+/// Every live key is equally likely, as far as the store holds still: a shard
+/// is drawn with the weight of its live keys, then a key within it uniformly.
+/// The shards are locked one at a time, never together, first to count and
+/// then to pick, so writers are not held up; if the key space changed in
+/// between enough to leave the pick past the end, it is drawn again.
+///
+/// Counting a shard's live keys costs O(1), but reaching the picked one is a
+/// walk over that shard's keys (the store has no way to jump to the n-th), so
+/// this is O(shards + keys in one shard) where Redis is O(1).
+fn randomkey(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    if !args.is_empty() {
+        return Err(wrong_arity("randomkey"));
+    }
+    let shards = store.shard_count();
+    let mut rng = rand::thread_rng();
+    for _ in 0..RANDOMKEY_ATTEMPTS {
+        let total: usize = (0..shards)
+            .map(|index| store.lock_shard(index).live_len(now))
+            .sum();
+        if total == 0 {
+            return Ok(Resp::Null);
+        }
+        let mut pick = rng.gen_range(0..total);
+        for index in 0..shards {
+            let shard = store.lock_shard(index);
+            let live = shard.live_len(now);
+            if pick < live {
+                if let Some((key, _)) = shard.iter_live(now).nth(pick) {
+                    return Ok(Resp::Bulk(Bytes::copy_from_slice(key)));
+                }
+                break;
+            }
+            pick -= live;
+        }
+    }
+    // Keys came and went faster than they could be picked: any live key is
+    // as good as another.
+    for index in 0..shards {
+        if let Some((key, _)) = store.lock_shard(index).iter_live(now).next() {
+            return Ok(Resp::Bulk(Bytes::copy_from_slice(key)));
+        }
+    }
+    Ok(Resp::Null)
+}
+
+/// How often `RANDOMKEY` draws again when the key space shrank under it.
+const RANDOMKEY_ATTEMPTS: usize = 4;
+
+/// `OBJECT ENCODING|REFCOUNT|IDLETIME|FREQ key` and `OBJECT HELP`: what Redis
+/// tells about how it holds a key's value; null for a missing key.
+///
+/// * `ENCODING` is the name of the representation **Redis would use** for the
+///   value, not a description of how it is stored here: see [`encoding`].
+/// * `REFCOUNT` is 1: every value has exactly one owner.
+/// * `IDLETIME` is 0: when a key was last read is not recorded (it would cost
+///   a write on every read), so every key counts as just used.
+/// * `FREQ` is the error Redis gives unless it runs with an LFU `maxmemory`
+///   policy, which nothing here can select.
+fn object(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [subcommand, rest @ ..] = args else {
+        return Err(wrong_arity("object"));
+    };
+    let is = |name: &[u8]| subcommand.eq_ignore_ascii_case(name);
+    if is(b"HELP") {
+        if !rest.is_empty() {
+            return Err(wrong_arity("object|help"));
+        }
+        return Ok(Resp::Array(OBJECT_HELP.iter().copied().map(Resp::simple).collect()));
+    }
+    let name = if is(b"ENCODING") {
+        "object|encoding"
+    } else if is(b"REFCOUNT") {
+        "object|refcount"
+    } else if is(b"IDLETIME") {
+        "object|idletime"
+    } else if is(b"FREQ") {
+        "object|freq"
+    } else {
+        return Err(unknown_subcommand(b"OBJECT", subcommand));
+    };
+    let [key] = rest else {
+        return Err(wrong_arity(name));
+    };
+    let mut shard = store.lock(key);
+    let Some(value) = shard.get(key, now) else {
+        return Ok(Resp::Null);
+    };
+    match name {
+        "object|encoding" => Ok(Resp::bulk(encoding(key, value))),
+        "object|refcount" => Ok(Resp::Integer(1)),
+        "object|idletime" => Ok(Resp::Integer(0)),
+        _ => Err(Resp::error(
+            "ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please \
+             note that when switching between policies at runtime LRU and LFU data will take \
+             some time to adjust.",
+        )),
+    }
+}
+
+/// What `OBJECT HELP` replies, line by line.
+const OBJECT_HELP: [&str; 15] = [
+    "OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "ENCODING <key>",
+    "    Return the kind of internal representation used in order to store the value",
+    "    associated with a <key>.",
+    "FREQ <key>",
+    "    Return the access frequency index of the <key>. The returned integer is",
+    "    proportional to the logarithm of the recent access frequency of the key.",
+    "IDLETIME <key>",
+    "    Return the idle time of the <key>, that is the approximated number of",
+    "    seconds elapsed since the last access to the key.",
+    "REFCOUNT <key>",
+    "    Return the number of references of the value associated with the specified",
+    "    <key>.",
+    "HELP",
+    "    Print this help.",
+];
+
+/// Redis's limits on its compact encodings, at their default settings (the
+/// `CONFIG GET` names are given; nothing here can change them).
+mod limits {
+    /// A string is `embstr` while it is no longer than this...
+    pub(super) const EMBSTR_VALUE: usize = 44;
+    /// ...and fits, together with its key, in the one allocation Redis 8
+    /// makes for both.
+    pub(super) const EMBSTR_KEY_AND_VALUE: usize = 105;
+    /// `list-max-listpack-size -2`: a listpack of up to 8 kilobytes.
+    pub(super) const LIST_LISTPACK_BYTES: usize = 8192;
+    /// `hash-max-listpack-entries`
+    pub(super) const HASH_LISTPACK_ENTRIES: usize = 512;
+    /// `set-max-intset-entries`
+    pub(super) const SET_INTSET_ENTRIES: usize = 512;
+    /// `set-max-listpack-entries`
+    pub(super) const SET_LISTPACK_ENTRIES: usize = 128;
+    /// `zset-max-listpack-entries`
+    pub(super) const ZSET_LISTPACK_ENTRIES: usize = 128;
+    /// `hash-max-listpack-value`, `set-max-listpack-value` and
+    /// `zset-max-listpack-value`: the longest element a listpack takes.
+    pub(super) const LISTPACK_VALUE: usize = 64;
+}
+
+/// The encoding `OBJECT ENCODING` reports for `value` under `key`.
+///
+/// **The name says what Redis 8.12 would use for this value, not how it is
+/// stored here.** Nothing here is a listpack, an intset or a quicklist; but
+/// clients, tests and tools read this name and expect Redis's answer, so it
+/// is worked out by putting the value to Redis's own rules, at Redis's
+/// default limits (see [`limits`]):
+///
+/// * a string is `int` if it is a canonical 64-bit integer, `embstr` if it is
+///   short enough to sit in one allocation with its key, and `raw` otherwise;
+/// * a list is a `listpack` until a push would take the listpack holding it
+///   past 8 kilobytes, and a `quicklist` from then on;
+/// * a hash, a set or a sorted set is a `listpack` while it has few elements
+///   and all of them are short; a set of nothing but integers is an `intset`
+///   up to a larger size; beyond that they are a `hashtable`, a `hashtable`
+///   and a `btree`.
+///
+/// Redis's answer also depends on the value's history, which is not kept, so
+/// in these cases the name here is the one a value built up afresh would have
+/// and Redis's may differ:
+///
+/// * Redis never goes back to a compact encoding when a collection shrinks or
+///   loses its long elements (a list does, but only below half the limit);
+/// * a string that `APPEND` or `SETRANGE` wrote is `raw` however short, and
+///   an integer that `INCRBYFLOAT` wrote is `embstr`;
+/// * a list is measured as if every element had been pushed on its own at the
+///   tail, which is exact for a list built that way (or at the head) and off
+///   by a few elements near the 8 kilobyte limit for one built by pushes of
+///   many elements, which Redis measures a push at a time; and a set created
+///   by a `SADD` of very many arguments is sized by their number, duplicates
+///   included.
+fn encoding(key: &[u8], value: ValueRef<'_>) -> &'static str {
+    use limits::*;
+    let short = |element: &[u8]| element.len() <= LISTPACK_VALUE;
+    match value {
+        ValueRef::String(text) => {
+            if parse_i64(text).is_some() {
+                "int"
+            } else if text.len() <= EMBSTR_VALUE && key.len() + text.len() <= EMBSTR_KEY_AND_VALUE
+            {
+                "embstr"
+            } else {
+                "raw"
+            }
+        }
+        ValueRef::List(list) => {
+            // Redis asks, before each push, whether the listpack as it is
+            // (header and end marker, then the elements so far) and the new
+            // element's own bytes would pass the limit together. The list is
+            // put to that as if pushed one element at a time, stopping as
+            // soon as the limit is passed: at most a few thousand are
+            // measured.
+            let mut bytes = 7;
+            let fits = list.iter().all(|element| {
+                let fits = bytes + element.len() <= LIST_LISTPACK_BYTES;
+                bytes += listpack_entry_len(element);
+                fits
+            });
+            if fits {
+                "listpack"
+            } else {
+                "quicklist"
+            }
+        }
+        ValueRef::Hash(hash) => {
+            if hash.len() <= HASH_LISTPACK_ENTRIES
+                && hash.iter().all(|(field, value)| short(field) && short(value))
+            {
+                "listpack"
+            } else {
+                "hashtable"
+            }
+        }
+        ValueRef::Set(set) => {
+            if set.len() <= SET_INTSET_ENTRIES
+                && set.iter().all(|member| parse_i64(member).is_some())
+            {
+                "intset"
+            } else if set.len() <= SET_LISTPACK_ENTRIES && set.iter().all(|member| short(member)) {
+                "listpack"
+            } else {
+                "hashtable"
+            }
+        }
+        ValueRef::ZSet(zset) => {
+            if zset.len() <= ZSET_LISTPACK_ENTRIES && zset.iter().all(|(member, _)| short(member))
+            {
+                "listpack"
+            } else {
+                "btree"
+            }
+        }
+    }
+}
+
+/// The bytes `element` takes in a Redis listpack: its encoding (an integer
+/// in as few bytes as hold it, anything else as its length and its bytes),
+/// followed by the length of that encoding again, for walking backwards.
+fn listpack_entry_len(element: &[u8]) -> usize {
+    let encoded = match parse_i64(element) {
+        Some(0..=127) => 1,
+        Some(-4096..=4095) => 2,
+        Some(-32_768..=32_767) => 3,
+        Some(-8_388_608..=8_388_607) => 4,
+        Some(-2_147_483_648..=2_147_483_647) => 5,
+        Some(_) => 9,
+        None => {
+            let header = match element.len() {
+                0..=63 => 1,
+                64..=4095 => 2,
+                _ => 5,
+            };
+            header + element.len()
+        }
+    };
+    let back = match encoded {
+        0..=127 => 1,
+        128..=16_382 => 2,
+        16_383..=2_097_150 => 3,
+        2_097_151..=268_435_454 => 4,
+        _ => 5,
+    };
+    encoded + back
 }
 
 /// True if `key` matches `pattern` for KEYS and SCAN. Redis special-cases the
@@ -475,8 +822,16 @@ fn select(args: &[Bytes]) -> Reply {
     let [index] = args else {
         return Err(wrong_arity("select"));
     };
+    only_database(index)?;
+    Ok(Resp::ok())
+}
+
+/// Check that `index` names database 0, the only one there is. Any other
+/// number is refused as Redis refuses an index past its last database, and
+/// text that is not a number as Redis refuses it.
+fn only_database(index: &[u8]) -> Result<(), Resp> {
     match parse_i64(index) {
-        Some(0) => Ok(Resp::ok()),
+        Some(0) => Ok(()),
         Some(index) if i32::try_from(index).is_err() => Err(Resp::error(
             "ERR value is out of range, value must between -2147483648 and 2147483647",
         )),
@@ -595,9 +950,16 @@ pub(crate) fn attribute_error(attribute: &[u8]) -> Resp {
 
 /// The error for a CLIENT subcommand this server does not have.
 pub(crate) fn unknown_client_subcommand(subcommand: &[u8]) -> Resp {
+    unknown_subcommand(b"CLIENT", subcommand)
+}
+
+/// The error for a subcommand that `command` (in capitals) does not have.
+/// Redis prints at most 128 bytes of the name, as a C string.
+fn unknown_subcommand(command: &[u8], subcommand: &[u8]) -> Resp {
     let name = c_str(subcommand);
     let name = &name[..name.len().min(128)];
-    let message = [b"ERR unknown subcommand '", name, b"'. Try CLIENT HELP."].concat();
+    let message =
+        [b"ERR unknown subcommand '", name, b"'. Try ", command, b" HELP."].concat();
     error_from_bytes(&message)
 }
 
@@ -1536,6 +1898,699 @@ mod tests {
             assert_eq!(run(&e, "EXISTS r0 r1 r2 r3"), Resp::Integer(1));
         }
         mover.join().unwrap();
+    }
+
+    fn arity(e: &Engine, line: &str, name: &str) {
+        let expected = format!("ERR wrong number of arguments for '{name}' command");
+        assert_eq!(run(e, line), Resp::error(expected), "{line}");
+    }
+
+    #[test]
+    fn renamenx() {
+        let e = engine();
+        run(&e, "SET a 1");
+        run(&e, "SET b 2");
+        // A name that is taken is left alone, the key's own included.
+        assert_eq!(run(&e, "RENAMENX a b"), Resp::Integer(0));
+        assert_eq!(run(&e, "RENAMENX a a"), Resp::Integer(0));
+        assert_eq!(run(&e, "MGET a b"), bulks(&["1", "2"]));
+        assert_eq!(run(&e, "renamenx a c"), Resp::Integer(1));
+        assert_eq!(run(&e, "GET c"), bulk("1"));
+        assert_eq!(run(&e, "EXISTS a"), Resp::Integer(0));
+        // A missing source is an error whatever the new name is.
+        for line in ["RENAMENX missing x", "RENAMENX missing missing", "RENAMENX missing b"] {
+            assert_eq!(run(&e, line), Resp::error("ERR no such key"), "{line}");
+        }
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(2));
+        arity(&e, "RENAMENX", "renamenx");
+        arity(&e, "RENAMENX a", "renamenx");
+        arity(&e, "RENAMENX a b c", "renamenx");
+        // Other types move too.
+        run(&e, "RPUSH l x y");
+        assert_eq!(run(&e, "RENAMENX l c"), Resp::Integer(0));
+        assert_eq!(run(&e, "RENAMENX l l2"), Resp::Integer(1));
+        assert_eq!(run(&e, "LRANGE l2 0 -1"), bulks(&["x", "y"]));
+    }
+
+    #[test]
+    fn renamenx_moves_the_expiry_and_sees_expired_keys_as_missing() {
+        let e = engine();
+        run(&e, "SET src v EX 100");
+        assert_eq!(run(&e, "RENAMENX src dst"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL dst"), Resp::Integer(100));
+        assert_eq!(run(&e, "RENAMENX dst dst"), Resp::Integer(0));
+        assert_eq!(run(&e, "TTL dst"), Resp::Integer(100));
+        // An expired destination is free to take, and an expired source is
+        // not there to rename.
+        run(&e, "SET fresh w");
+        let later = NOW + 100_000;
+        assert_eq!(run_at(&e, later, "RENAMENX fresh dst"), Resp::Integer(1));
+        assert_eq!(run_at(&e, later, "GET dst"), bulk("w"));
+        assert_eq!(run_at(&e, later, "TTL dst"), Resp::Integer(-1));
+        run(&e, "SET gone v EX 100");
+        assert_eq!(run_at(&e, later, "RENAMENX gone x"), Resp::error("ERR no such key"));
+    }
+
+    #[test]
+    fn copy() {
+        let e = engine();
+        run(&e, "SET s str");
+        assert_eq!(run(&e, "COPY s d"), Resp::Integer(1));
+        assert_eq!(run(&e, "MGET s d"), bulks(&["str", "str"]));
+        // An existing destination is kept unless REPLACE says otherwise.
+        run(&e, "SET s new");
+        assert_eq!(run(&e, "COPY s d"), Resp::Integer(0));
+        assert_eq!(run(&e, "GET d"), bulk("str"));
+        assert_eq!(run(&e, "COPY s d REPLACE"), Resp::Integer(1));
+        assert_eq!(run(&e, "GET d"), bulk("new"));
+        assert_eq!(run(&e, "copy s d replace REPLACE"), Resp::Integer(1));
+        // A missing source copies nothing, and creates nothing.
+        assert_eq!(run(&e, "COPY missing m2"), Resp::Integer(0));
+        assert_eq!(run(&e, "COPY missing d REPLACE"), Resp::Integer(0));
+        assert_eq!(run(&e, "GET d"), bulk("new"));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(2));
+        // A long string, which is not stored inline.
+        let long = "x".repeat(500);
+        run(&e, &format!("SET big {long}"));
+        assert_eq!(run(&e, "COPY big big2"), Resp::Integer(1));
+        run(&e, "APPEND big !");
+        assert_eq!(run(&e, "GET big2"), bulk(&long));
+        assert_eq!(run(&e, "STRLEN big"), Resp::Integer(501));
+    }
+
+    #[test]
+    fn copy_of_each_type_is_independent_of_the_original() {
+        let e = engine();
+        run(&e, "RPUSH l a b");
+        run(&e, "SADD st a b");
+        run(&e, "HSET h f v");
+        run(&e, "ZADD z 1 a 2 b");
+        for (from, to) in [("l", "l2"), ("st", "st2"), ("h", "h2"), ("z", "z2")] {
+            assert_eq!(run(&e, &format!("COPY {from} {to}")), Resp::Integer(1), "{from}");
+            assert_eq!(run(&e, &format!("TYPE {to}")), run(&e, &format!("TYPE {from}")));
+        }
+        // Changing the original leaves the copy as it was, and the reverse.
+        run(&e, "RPUSH l c");
+        run(&e, "LSET l 0 A");
+        run(&e, "SADD st c");
+        run(&e, "HSET h f changed g new");
+        run(&e, "ZADD z 5 a");
+        run(&e, "LPOP l2");
+        assert_eq!(run(&e, "LRANGE l 0 -1"), bulks(&["A", "b", "c"]));
+        assert_eq!(run(&e, "LRANGE l2 0 -1"), bulks(&["b"]));
+        assert_eq!(sorted(run(&e, "SMEMBERS st2")), strings(&["a", "b"]));
+        assert_eq!(run(&e, "HGETALL h2"), bulks(&["f", "v"]));
+        assert_eq!(run(&e, "ZRANGE z2 0 -1 WITHSCORES"), bulks(&["a", "1", "b", "2"]));
+        // REPLACE replaces a value of another type.
+        assert_eq!(run(&e, "COPY l h2"), Resp::Integer(0));
+        assert_eq!(run(&e, "COPY l h2 REPLACE"), Resp::Integer(1));
+        assert_eq!(run(&e, "TYPE h2"), Resp::simple("list"));
+    }
+
+    #[test]
+    fn copy_takes_the_expiry_along() {
+        let e = engine();
+        run(&e, "SET s v EX 100");
+        assert_eq!(run(&e, "COPY s d"), Resp::Integer(1));
+        assert_eq!(run(&e, "PTTL d"), Resp::Integer(100_000));
+        assert_eq!(run(&e, "PTTL s"), Resp::Integer(100_000));
+        // REPLACE replaces the destination's expiry too, with none if the
+        // source has none.
+        run(&e, "SET plain v");
+        assert_eq!(run(&e, "COPY plain d REPLACE"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL d"), Resp::Integer(-1));
+        run(&e, "SET kept w EX 500");
+        assert_eq!(run(&e, "COPY s kept REPLACE"), Resp::Integer(1));
+        assert_eq!(run(&e, "TTL kept"), Resp::Integer(100));
+        // An expired source is missing; an expired destination is free.
+        let later = NOW + 100_000;
+        assert_eq!(run_at(&e, later, "COPY s other"), Resp::Integer(0));
+        assert_eq!(run_at(&e, later, "EXISTS other"), Resp::Integer(0));
+        assert_eq!(run_at(&e, later, "COPY plain kept"), Resp::Integer(1));
+        assert_eq!(run_at(&e, later, "GET kept"), bulk("v"));
+        assert_eq!(run_at(&e, later, "TTL kept"), Resp::Integer(-1));
+    }
+
+    #[test]
+    fn copy_options_and_errors() {
+        let e = engine();
+        run(&e, "SET s v");
+        arity(&e, "COPY", "copy");
+        arity(&e, "COPY s", "copy");
+        let same = "ERR source and destination objects are the same";
+        let range = "ERR DB index is out of range";
+        let not_integer = "ERR value is not an integer or out of range";
+        let not_int = "ERR value is out of range, value must between -2147483648 and 2147483647";
+        let syntax = "ERR syntax error";
+        for (line, expected) in [
+            ("COPY s d FOO", syntax),
+            ("COPY s d REPLACE FOO", syntax),
+            ("COPY s d DB", syntax),
+            ("COPY s d REPLACE DB", syntax),
+            ("COPY missing d FOO", syntax),
+            ("COPY s d DB 16", range),
+            ("COPY s d DB -1", range),
+            ("COPY s d DB abc", not_integer),
+            ("COPY s d DB REPLACE", not_integer),
+            ("COPY s d DB +0", not_integer),
+            ("COPY s d DB 00", not_integer),
+            ("COPY s d DB 99999999999999999999", not_integer),
+            ("COPY s d DB 2147483648", not_int),
+            ("COPY s d DB 9223372036854775807", not_int),
+            // Each option is checked as it is read.
+            ("COPY s d DB 16 FOO", range),
+            ("COPY s d FOO DB 16", syntax),
+            ("COPY s d DB 0 DB 16", range),
+            ("COPY s d DB 16 DB 0", range),
+            ("COPY missing d DB 16", range),
+            // The options are read before the names are compared, and the
+            // names compared before either is looked up.
+            ("COPY s s", same),
+            ("COPY s s REPLACE", same),
+            ("COPY s s DB 0", same),
+            ("COPY missing missing", same),
+            ("COPY s s FOO", syntax),
+            ("COPY s s DB 16", range),
+        ] {
+            assert_eq!(run(&e, line), Resp::error(expected), "{line}");
+        }
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(1));
+        // Database 0 is the one there is.
+        assert_eq!(run(&e, "COPY s d DB 0"), Resp::Integer(1));
+        assert_eq!(run(&e, "COPY s d db 0"), Resp::Integer(0));
+        assert_eq!(run(&e, "COPY s d DB 0 REPLACE"), Resp::Integer(1));
+        assert_eq!(run(&e, "COPY s d REPLACE DB 0 DB 0"), Resp::Integer(1));
+        // Option names are read as C strings.
+        assert_eq!(raw(&e, &[b"COPY", b"s", b"d", b"REPLACE\0x"]), Resp::Integer(1));
+        assert_eq!(raw(&e, &[b"COPY", b"s", b"d2", b"DB\0x", b"0"]), Resp::Integer(1));
+        // Only database 0 exists, so no other index names one (Redis, with
+        // its sixteen, copies into them).
+        assert_eq!(run(&e, "COPY s d DB 1"), Resp::error(range));
+        assert_eq!(run(&e, "COPY s s DB 15"), Resp::error(range));
+    }
+
+    #[test]
+    fn copy_is_atomic_across_shards() {
+        // A value is copied to another name and the original deleted, over
+        // and over, while a reader checks under the same locks that it never
+        // sees neither.
+        let e = std::sync::Arc::new(engine());
+        run(&e, "SET c0 token");
+        let mover = {
+            let e = std::sync::Arc::clone(&e);
+            std::thread::spawn(move || {
+                for i in 0..5_000 {
+                    let (from, to) = (i % 4, (i + 1) % 4);
+                    assert_eq!(run(&e, &format!("COPY c{from} c{to}")), Resp::Integer(1));
+                    assert_eq!(run(&e, &format!("DEL c{from}")), Resp::Integer(1));
+                }
+            })
+        };
+        for _ in 0..5_000 {
+            let Resp::Integer(found) = run(&e, "EXISTS c0 c1 c2 c3") else {
+                panic!("EXISTS did not count");
+            };
+            assert!((1..=2).contains(&found), "{found}");
+        }
+        mover.join().unwrap();
+    }
+
+    #[test]
+    fn randomkey() {
+        let e = engine();
+        assert_eq!(run(&e, "RANDOMKEY"), Resp::Null);
+        arity(&e, "RANDOMKEY x", "randomkey");
+        run(&e, "SET only v");
+        assert_eq!(run(&e, "randomkey"), bulk("only"));
+        // Keys of every type count; expired ones do not.
+        run(&e, "RPUSH l a");
+        run(&e, "SADD s a");
+        run(&e, "SET dying v PX 10");
+        let later = NOW + 1_000;
+        let mut seen = std::collections::BTreeMap::new();
+        for _ in 0..3_000 {
+            let Resp::Bulk(key) = run_at(&e, later, "RANDOMKEY") else {
+                panic!("RANDOMKEY found nothing");
+            };
+            *seen.entry(key).or_insert(0) += 1;
+        }
+        let keys: Vec<&[u8]> = seen.keys().map(|key| key.as_ref()).collect();
+        assert_eq!(keys, [&b"l"[..], b"only", b"s"]);
+        // Each is as likely as the others: about 1000 draws each, and 700 is
+        // more than nine standard deviations below that.
+        for (key, draws) in &seen {
+            assert!(*draws > 700, "{key:?} was drawn {draws} times of 3000");
+        }
+        // Nothing but expired keys is nothing.
+        let e = engine();
+        run(&e, "SET dying v PX 10");
+        assert_eq!(run_at(&e, later, "RANDOMKEY"), Resp::Null);
+        assert_eq!(run(&e, "RANDOMKEY"), bulk("dying"));
+    }
+
+    #[test]
+    fn randomkey_reaches_every_key_of_a_large_store() {
+        let e = engine();
+        for i in 0..200 {
+            run(&e, &format!("SET k{i} v"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..20_000 {
+            let Resp::Bulk(key) = run(&e, "RANDOMKEY") else {
+                panic!("RANDOMKEY found nothing");
+            };
+            seen.insert(key);
+        }
+        assert_eq!(seen.len(), 200);
+    }
+
+    #[test]
+    fn object_subcommands() {
+        let e = engine();
+        run(&e, "SET s str");
+        run(&e, "RPUSH l a");
+        assert_eq!(run(&e, "OBJECT ENCODING s"), bulk("embstr"));
+        assert_eq!(run(&e, "object encoding l"), bulk("listpack"));
+        assert_eq!(run(&e, "OBJECT REFCOUNT s"), Resp::Integer(1));
+        assert_eq!(run(&e, "OBJECT refcount l"), Resp::Integer(1));
+        assert_eq!(run(&e, "OBJECT IDLETIME s"), Resp::Integer(0));
+        assert_eq!(run(&e, "OBJECT idletime l"), Resp::Integer(0));
+        let no_lfu = "ERR An LFU maxmemory policy is not selected, access frequency not tracked. \
+                      Please note that when switching between policies at runtime LRU and LFU \
+                      data will take some time to adjust.";
+        assert_eq!(run(&e, "OBJECT FREQ s"), Resp::error(no_lfu));
+        assert_eq!(run(&e, "OBJECT freq l"), Resp::error(no_lfu));
+        // A missing key is null to all of them, an expired one included.
+        run(&e, "SET dying v PX 10");
+        for subcommand in ["ENCODING", "REFCOUNT", "IDLETIME", "FREQ"] {
+            assert_eq!(run(&e, &format!("OBJECT {subcommand} missing")), Resp::Null);
+            let line = format!("OBJECT {subcommand} dying");
+            assert_eq!(run_at(&e, NOW + 1_000, &line), Resp::Null, "{line}");
+        }
+        let Resp::Array(help) = run(&e, "OBJECT HELP") else {
+            panic!("OBJECT HELP is not an array");
+        };
+        assert_eq!(help.len(), 15);
+        assert_eq!(
+            help[0],
+            Resp::simple("OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:")
+        );
+        assert_eq!(help[14], Resp::simple("    Print this help."));
+        assert_eq!(run(&e, "object help"), Resp::Array(help));
+    }
+
+    #[test]
+    fn object_errors() {
+        let e = engine();
+        run(&e, "SET s v");
+        arity(&e, "OBJECT", "object");
+        arity(&e, "OBJECT HELP x", "object|help");
+        for name in ["encoding", "refcount", "idletime", "freq"] {
+            let full = format!("object|{name}");
+            arity(&e, &format!("OBJECT {name}"), &full);
+            arity(&e, &format!("OBJECT {} s extra", name.to_uppercase()), &full);
+        }
+        // An unknown subcommand is unknown however many arguments it has.
+        for line in ["OBJECT FOO", "OBJECT FOO s", "OBJECT FOO s t"] {
+            assert_eq!(
+                run(&e, line),
+                Resp::error("ERR unknown subcommand 'FOO'. Try OBJECT HELP."),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            run(&e, "OBJECT ENCODINGX s"),
+            Resp::error("ERR unknown subcommand 'ENCODINGX'. Try OBJECT HELP.")
+        );
+        // The name is matched whole, but printed as a C string, at most 128
+        // bytes of it, on one line.
+        assert_eq!(
+            raw(&e, &[b"OBJECT", b"ENCODING\0x", b"s"]),
+            Resp::error("ERR unknown subcommand 'ENCODING'. Try OBJECT HELP.")
+        );
+        assert_eq!(
+            raw(&e, &[b"OBJECT", b"HELP\0"]),
+            Resp::error("ERR unknown subcommand 'HELP'. Try OBJECT HELP.")
+        );
+        assert_eq!(
+            raw(&e, &[b"OBJECT", b"a\r\nb", b"s"]),
+            Resp::error("ERR unknown subcommand 'a  b'. Try OBJECT HELP.")
+        );
+        assert_eq!(
+            raw(&e, &[b"OBJECT", b""]),
+            Resp::error("ERR unknown subcommand ''. Try OBJECT HELP.")
+        );
+        let long = "a".repeat(200);
+        assert_eq!(
+            run(&e, &format!("OBJECT {long} s")),
+            Resp::error(format!("ERR unknown subcommand '{}'. Try OBJECT HELP.", &long[..128]))
+        );
+    }
+
+    fn encoding_of(e: &Engine, key: &str) -> Resp {
+        run(e, &format!("OBJECT ENCODING {key}"))
+    }
+
+    #[test]
+    fn object_encoding_of_strings() {
+        let e = engine();
+        for (value, expected) in [
+            ("0", "int"),
+            ("100", "int"),
+            ("-1", "int"),
+            ("9223372036854775807", "int"),
+            ("-9223372036854775808", "int"),
+            // Not what Redis would print for the number: not an integer.
+            ("9223372036854775808", "embstr"),
+            ("-9223372036854775809", "embstr"),
+            ("007", "embstr"),
+            ("+1", "embstr"),
+            ("-0", "embstr"),
+            ("1.0", "embstr"),
+            ("1e3", "embstr"),
+            ("-", "embstr"),
+            ("abc", "embstr"),
+        ] {
+            run(&e, &format!("SET k {value}"));
+            assert_eq!(encoding_of(&e, "k"), bulk(expected), "{value}");
+        }
+        assert_eq!(raw(&e, &[b"SET", b"k", b""]), Resp::ok());
+        assert_eq!(encoding_of(&e, "k"), bulk("embstr"));
+        assert_eq!(raw(&e, &[b"SET", b"k", b" 1"]), Resp::ok());
+        assert_eq!(encoding_of(&e, "k"), bulk("embstr"));
+        assert_eq!(raw(&e, &[b"SET", b"k", b"\x00\x01\xff"]), Resp::ok());
+        assert_eq!(encoding_of(&e, "k"), bulk("embstr"));
+        // Up to 44 bytes a string is embedded, with or without an expiry...
+        run(&e, &format!("SET k {}", "a".repeat(44)));
+        assert_eq!(encoding_of(&e, "k"), bulk("embstr"));
+        run(&e, &format!("SET k {} EX 100", "a".repeat(44)));
+        assert_eq!(encoding_of(&e, "k"), bulk("embstr"));
+        run(&e, &format!("SET k {}", "a".repeat(45)));
+        assert_eq!(encoding_of(&e, "k"), bulk("raw"));
+        // ...as long as key and value together stay within 105 bytes.
+        for (key_len, value_len, expected) in [
+            (61, 44, "embstr"),
+            (62, 43, "embstr"),
+            (62, 44, "raw"),
+            (100, 5, "embstr"),
+            (100, 6, "raw"),
+            (105, 0, "embstr"),
+            (106, 0, "raw"),
+            (200, 1, "raw"),
+        ] {
+            let key = "k".repeat(key_len);
+            let value = "v".repeat(value_len);
+            assert_eq!(raw(&e, &[b"SET", key.as_bytes(), value.as_bytes()]), Resp::ok());
+            assert_eq!(encoding_of(&e, &key), bulk(expected), "{key_len} + {value_len}");
+        }
+        // An integer is an integer under any key.
+        let key = "k".repeat(200);
+        run(&e, &format!("SET {key} 9223372036854775807"));
+        assert_eq!(encoding_of(&e, &key), bulk("int"));
+        // Arithmetic leaves an integer.
+        run(&e, "INCR counter");
+        assert_eq!(encoding_of(&e, "counter"), bulk("int"));
+    }
+
+    /// `command key` followed by `items`, a few hundred at a time.
+    fn fill(e: &Engine, command: &str, key: &str, items: &[String]) {
+        for chunk in items.chunks(250) {
+            run(e, &format!("{command} {key} {}", chunk.join(" ")));
+        }
+    }
+
+    #[test]
+    fn object_encoding_of_lists() {
+        let e = engine();
+        run(&e, "RPUSH l a b c");
+        assert_eq!(encoding_of(&e, "l"), bulk("listpack"));
+        // Every answer below is Redis 8.12.2's for the same elements pushed
+        // one command each, which is how the list is measured here however
+        // it was built.
+        //
+        // Ten-byte strings take 12 bytes each in a listpack, after 7 bytes of
+        // overhead: with 682 there are 8191, and no room for ten more.
+        let items: Vec<String> = (0..682).map(|i| format!("e{i:09}")).collect();
+        fill(&e, "RPUSH", "strings", &items);
+        assert_eq!(encoding_of(&e, "strings"), bulk("listpack"));
+        run(&e, "RPUSH strings e000000682");
+        assert_eq!(encoding_of(&e, "strings"), bulk("quicklist"));
+        // Small integers take 3 bytes each, but are asked room for the 4 of
+        // their text.
+        let items: Vec<String> = (0..2728).map(|i| (i % 900 + 1000).to_string()).collect();
+        fill(&e, "RPUSH", "numbers", &items);
+        assert_eq!(run(&e, "LLEN numbers"), Resp::Integer(2728));
+        assert_eq!(encoding_of(&e, "numbers"), bulk("listpack"));
+        run(&e, "RPUSH numbers 1000");
+        assert_eq!(encoding_of(&e, "numbers"), bulk("quicklist"));
+        // One element can be too much on its own: its bytes and the 7 of
+        // the empty listpack.
+        let single = |len: usize| {
+            run(&e, "DEL one");
+            run(&e, &format!("RPUSH one {}", "z".repeat(len)));
+            encoding_of(&e, "one")
+        };
+        assert_eq!(single(8185), bulk("listpack"));
+        assert_eq!(single(8186), bulk("quicklist"));
+        // The elements already there count with their overhead: 4 bytes for
+        // one of 4090, 5 for one of 4091.
+        let listed = |elements: &[String]| {
+            run(&e, "DEL some");
+            for element in elements {
+                run(&e, &format!("RPUSH some {element}"));
+            }
+            encoding_of(&e, "some")
+        };
+        let z = |len: usize| "z".repeat(len);
+        assert_eq!(listed(&[z(4090), z(4090)]), bulk("listpack"));
+        assert_eq!(listed(&[z(4091), z(4091)]), bulk("quicklist"));
+        assert_eq!(listed(&[z(1), z(8182)]), bulk("listpack"));
+        assert_eq!(listed(&[z(1), z(8183)]), bulk("quicklist"));
+        // A listpack that has grown past the limit with its one element
+        // takes no other.
+        assert_eq!(listed(&[z(8180)]), bulk("listpack"));
+        assert_eq!(listed(&[z(8180), z(1)]), bulk("quicklist"));
+        assert_eq!(listed(&vec![z(100); 79]), bulk("listpack"));
+        assert_eq!(listed(&vec![z(100); 80]), bulk("quicklist"));
+    }
+
+    #[test]
+    fn listpack_entry_lengths_are_redis_s() {
+        for (element, expected) in [
+            ("", 2),
+            ("a", 3),
+            ("0", 2),
+            ("127", 2),
+            ("128", 3),
+            ("-1", 3),
+            ("4095", 3),
+            ("-4096", 3),
+            ("4096", 4),
+            ("32767", 4),
+            ("-32768", 4),
+            ("32768", 5),
+            ("8388607", 5),
+            ("8388608", 6),
+            ("2147483647", 6),
+            ("-2147483648", 6),
+            ("2147483648", 10),
+            ("9223372036854775807", 10),
+            // Not canonical integers: stored as their text.
+            ("007", 5),
+            ("-0", 4),
+            ("9223372036854775808", 21),
+        ] {
+            assert_eq!(listpack_entry_len(element.as_bytes()), expected, "{element:?}");
+        }
+        // A string's header grows with its length, and so does the trailing
+        // length of the whole entry.
+        for (len, expected) in [
+            (63, 63 + 1 + 1),
+            (64, 64 + 2 + 1),
+            (125, 125 + 2 + 1),
+            (126, 126 + 2 + 2),
+            (4095, 4095 + 2 + 2),
+            (4096, 4096 + 5 + 2),
+            (16_377, 16_377 + 5 + 2),
+            (16_378, 16_378 + 5 + 3),
+        ] {
+            assert_eq!(listpack_entry_len(&vec![b'x'; len]), expected, "{len}");
+        }
+    }
+
+    #[test]
+    fn object_encoding_of_sets() {
+        let e = engine();
+        let numbers = |count: usize| (0..count).map(|i| i.to_string()).collect::<Vec<_>>();
+        let names = |count: usize| (0..count).map(|i| format!("m{i}")).collect::<Vec<_>>();
+        // Integers alone are an intset, up to 512 of them.
+        fill(&e, "SADD", "i512", &numbers(512));
+        assert_eq!(encoding_of(&e, "i512"), bulk("intset"));
+        fill(&e, "SADD", "i513", &numbers(513));
+        assert_eq!(encoding_of(&e, "i513"), bulk("hashtable"));
+        run(&e, "SADD edge 9223372036854775807 -9223372036854775808");
+        assert_eq!(encoding_of(&e, "edge"), bulk("intset"));
+        // Anything else is a listpack, up to 128 members of up to 64 bytes.
+        for member in ["a", "007", "-0", "+1", "1.0", "9223372036854775808"] {
+            run(&e, "DEL s");
+            run(&e, &format!("SADD s 1 {member}"));
+            assert_eq!(encoding_of(&e, "s"), bulk("listpack"), "{member}");
+        }
+        fill(&e, "SADD", "n128", &names(128));
+        assert_eq!(encoding_of(&e, "n128"), bulk("listpack"));
+        fill(&e, "SADD", "n129", &names(129));
+        assert_eq!(encoding_of(&e, "n129"), bulk("hashtable"));
+        // 129 members of which one is not an integer.
+        fill(&e, "SADD", "mixed", &numbers(128));
+        assert_eq!(encoding_of(&e, "mixed"), bulk("intset"));
+        run(&e, "SADD mixed a");
+        assert_eq!(encoding_of(&e, "mixed"), bulk("hashtable"));
+        run(&e, &format!("SADD l64 {}", "a".repeat(64)));
+        assert_eq!(encoding_of(&e, "l64"), bulk("listpack"));
+        run(&e, &format!("SADD l65 {}", "a".repeat(65)));
+        assert_eq!(encoding_of(&e, "l65"), bulk("hashtable"));
+    }
+
+    #[test]
+    fn object_encoding_of_hashes_and_sorted_sets() {
+        let e = engine();
+        let pairs = |count: usize| (0..count).map(|i| format!("f{i} v")).collect::<Vec<_>>();
+        fill(&e, "HSET", "h512", &pairs(512));
+        assert_eq!(encoding_of(&e, "h512"), bulk("listpack"));
+        fill(&e, "HSET", "h513", &pairs(513));
+        assert_eq!(encoding_of(&e, "h513"), bulk("hashtable"));
+        let (at_limit, over) = ("x".repeat(64), "x".repeat(65));
+        for (field, value, expected) in [
+            (at_limit.as_str(), "v", "listpack"),
+            (over.as_str(), "v", "hashtable"),
+            ("f", at_limit.as_str(), "listpack"),
+            ("f", over.as_str(), "hashtable"),
+        ] {
+            run(&e, "DEL h");
+            run(&e, &format!("HSET h small v {field} {value}"));
+            assert_eq!(encoding_of(&e, "h"), bulk(expected), "{} {}", field.len(), value.len());
+        }
+
+        let scored = |count: usize| (0..count).map(|i| format!("{i} m{i}")).collect::<Vec<_>>();
+        fill(&e, "ZADD", "z128", &scored(128));
+        assert_eq!(encoding_of(&e, "z128"), bulk("listpack"));
+        fill(&e, "ZADD", "z129", &scored(129));
+        assert_eq!(encoding_of(&e, "z129"), bulk("btree"));
+        run(&e, &format!("ZADD z64 1.5 {at_limit}"));
+        assert_eq!(encoding_of(&e, "z64"), bulk("listpack"));
+        run(&e, &format!("ZADD z65 1.5 {over} 2 b"));
+        assert_eq!(encoding_of(&e, "z65"), bulk("btree"));
+    }
+
+    /// A journaled engine on a fresh directory, which is removed on drop.
+    struct Journaled {
+        dir: std::path::PathBuf,
+    }
+
+    impl Journaled {
+        fn new(tag: &str) -> Journaled {
+            let name = format!("cachyon-keyspace-{tag}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            Journaled { dir }
+        }
+
+        fn open(&self) -> (Engine, std::sync::Arc<crate::journal::Journal>) {
+            let mut engine = Engine::new(Store::new(4));
+            let policy = crate::persist::FsyncPolicy::EverySec;
+            let (journal, _) = crate::journal::Journal::open(&engine, &self.dir, policy, 0).unwrap();
+            engine.set_journal(std::sync::Arc::clone(&journal));
+            (engine, journal)
+        }
+    }
+
+    impl Drop for Journaled {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Every key with its type, value and expiry, as commands show them.
+    fn everything(e: &Engine, now: u64) -> Vec<String> {
+        sorted(run_at(e, now, "KEYS *"))
+            .iter()
+            .map(|key| {
+                let read = match run_at(e, now, &format!("TYPE {key}")) {
+                    Resp::Simple(kind) if kind.as_ref() == b"string" => format!("GET {key}"),
+                    Resp::Simple(kind) if kind.as_ref() == b"list" => format!("LRANGE {key} 0 -1"),
+                    other => panic!("unexpected type {other:?}"),
+                };
+                let value = run_at(e, now, &read);
+                let expiry = run_at(e, now, &format!("PEXPIRETIME {key}"));
+                format!("{key} = {value:?} until {expiry:?}")
+            })
+            .collect()
+    }
+
+    /// COPY, RENAMENX, LMPOP and LMOVEM are logged as themselves; replayed,
+    /// with the clock at zero, they must leave exactly what they left the
+    /// first time, expiries included, and when they change nothing they must
+    /// not be logged at all.
+    #[test]
+    fn copy_and_its_kin_replay_from_the_journal() {
+        let dir = Journaled::new("replay");
+        let (e, journal) = dir.open();
+        let records = || journal.dir().wal().stats().records;
+        for line in [
+            "SET s v PX 5000",
+            "SET plain w",
+            "RPUSH l a b c d e",
+            "PEXPIRE l 9000",
+            "RPUSH other x y",
+            // The copy has the source's expiry: an absolute time, so it does
+            // not move when the log is replayed later.
+            "COPY s s2",
+            "COPY l l2",
+            "COPY plain s2 REPLACE",
+            "COPY s plain REPLACE DB 0",
+            "RENAMENX s renamed",
+            "LMPOP 2 missing l LEFT COUNT 2",
+            "LMOVEM l other RIGHT LEFT COUNT 2 OBO",
+            "LMOVEM other other LEFT LEFT COUNT 3 OBO",
+            "LMOVEM l2 fresh LEFT RIGHT EXACTLY 5 BULK",
+            // A destination that has expired is free, and is logged as gone.
+            "SET dying v PX 10",
+        ] {
+            assert!(!matches!(run_at(&e, NOW, line), Resp::Error(_)), "{line}");
+        }
+        let later = NOW + 1_000;
+        assert_eq!(run_at(&e, later, "COPY plain dying"), Resp::Integer(1));
+        assert_eq!(run_at(&e, later, "SET dying2 v PX 10"), Resp::ok());
+        assert_eq!(run_at(&e, later + 1_000, "RENAMENX renamed dying2"), Resp::Integer(1));
+        let logged = records();
+        for line in [
+            "COPY missing x",
+            "COPY plain s2",
+            "COPY plain plain",
+            "COPY plain x DB 3",
+            "RENAMENX plain s2",
+            "RENAMENX plain plain",
+            "RENAMENX missing x",
+            "RANDOMKEY",
+            "OBJECT ENCODING l",
+            "OBJECT IDLETIME plain",
+            "LMPOP 1 missing LEFT",
+            "LMPOP 1 plain LEFT",
+            "LMOVEM missing x LEFT RIGHT",
+            "LMOVEM other x LEFT RIGHT EXACTLY 9 OBO",
+            "LMOVEM other plain LEFT RIGHT",
+        ] {
+            run_at(&e, later, line);
+            assert_eq!(records(), logged, "{line}");
+        }
+        let now = later + 2_000;
+        let before = everything(&e, now);
+        assert!(before.iter().any(|line| line.starts_with("dying2 = ")), "{before:?}");
+        journal.close().unwrap();
+        drop((e, journal));
+        let (recovered, journal) = dir.open();
+        journal.close().unwrap();
+        assert_eq!(everything(&recovered, now), before);
     }
 
     #[test]
