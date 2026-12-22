@@ -81,8 +81,40 @@
 //! or does not answer within a few seconds never matches one that replies,
 //! whatever the annotation.
 //!
-//! One directive is not a command: `@sleep MS` waits that many milliseconds,
-//! for scripts that let keys expire.
+//! Two more annotations say where the command goes and how much comes back.
+//! They may be combined with each other and with one of the annotations
+//! above, in any order (`@conn=2 @unordered KEYS *`); none may be given twice.
+//!
+//! | annotation   | meaning                                                      |
+//! |--------------|--------------------------------------------------------------|
+//! | `@conn=N`    | the command is sent on connection N of each server instead   |
+//! |              | of the first (WATCH on one connection, a write on another).  |
+//! |              | Connection 1 is the one every other line uses; any other     |
+//! |              | number (up to 99) is opened when first used and lives until  |
+//! |              | the end of the script                                        |
+//! | `@replies=N` | the command is answered by N replies (N >= 1) instead of     |
+//! |              | one: `SUBSCRIBE a b` gets two. Each is compared as the line  |
+//! |              | says, and the two servers must send the same number          |
+//!
+//! Lines run strictly one after the other, whatever their connections: a line
+//! is sent only after the line before it has been answered on both servers.
+//!
+//! Every reply must be accounted for. Bytes that follow the replies a command
+//! was to get, or that are waiting unread when a command is sent, are a
+//! difference (reported as `<not RESP>` with the bytes), and that connection is
+//! closed and reopened by its next command, losing whatever state it had.
+//!
+//! Two directives are not commands:
+//!
+//! * `@sleep MS` waits that many milliseconds, for scripts that let keys
+//!   expire.
+//! * `@read N` sends nothing and reads N replies (N >= 1) that the servers
+//!   send unasked, such as the messages of a subscription. It takes the
+//!   annotations a command takes, except `@replies`: `@conn=2 @read 1`.
+//!   Replies that have arrived beyond the N stay for the next `@read` of that
+//!   connection. A server that sends fewer than N within a few seconds has
+//!   timed out, which differs from one that sends them; if neither server
+//!   sends them the line matches, but both connections are closed.
 //!
 //! To send a command whose name starts with `@`, quote it.
 
@@ -121,9 +153,22 @@ enum Mode {
     Skip,
 }
 
+/// The connection a line uses unless it says `@conn=N`.
+const MAIN_CONN: u32 = 1;
+/// The highest `N` of `@conn=N`: a typo should not open a thousand sockets.
+const MAX_CONN: u32 = 99;
+
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
-    Command { mode: Mode, args: Vec<Vec<u8>> },
+    /// Send `args` on connection `conn` and read `replies` replies.
+    Command {
+        mode: Mode,
+        conn: u32,
+        replies: usize,
+        args: Vec<Vec<u8>>,
+    },
+    /// Send nothing; read `replies` replies from connection `conn`.
+    Read { mode: Mode, conn: u32, replies: usize },
     Sleep(u64),
 }
 
@@ -219,37 +264,83 @@ fn parse_script(source: &str) -> Result<Vec<Line>, String> {
 }
 
 fn parse_step(text: &str) -> Result<Step, String> {
-    let (mode, rest) = match text.strip_prefix('@') {
-        None => (Mode::Exact, text),
-        Some(after) => {
-            let (word, rest) = after
-                .split_once([' ', '\t'])
-                .map_or((after, ""), |(word, rest)| (word, rest));
-            if word == "sleep" {
-                let millis = rest
-                    .trim()
-                    .parse()
-                    .map_err(|_| "@sleep needs milliseconds")?;
+    let mut mode = None;
+    let mut conn = None;
+    let mut replies = None;
+    let mut rest = text;
+    // Annotations, then a directive or the command.
+    while let Some(after) = rest.strip_prefix('@') {
+        let (word, tail) = after
+            .split_once([' ', '\t'])
+            .map_or((after, ""), |(word, tail)| (word, tail.trim_start()));
+        fn once<T>(slot: &mut Option<T>, value: T, what: &str) -> Result<(), String> {
+            match slot.replace(value) {
+                None => Ok(()),
+                Some(_) => Err(format!("{what} given twice")),
+            }
+        }
+        let number = |prefix: &str| word.strip_prefix(prefix).map(str::parse::<u32>);
+        match word {
+            "sleep" => {
+                if mode.is_some() || conn.is_some() || replies.is_some() {
+                    return Err("@sleep takes no annotation".into());
+                }
+                let millis = tail.parse().map_err(|_| "@sleep needs milliseconds")?;
                 return Ok(Step::Sleep(millis));
             }
-            let mode = match word {
-                "unordered" => Mode::Unordered,
-                "pairs" => Mode::Pairs,
-                "type" => Mode::Type,
-                "skip" => Mode::Skip,
-                other => match other.strip_prefix("within=").map(str::parse::<i64>) {
-                    Some(Ok(slack)) if slack >= 0 => Mode::Within(slack),
-                    _ => return Err(format!("unknown annotation @{other}")),
-                },
-            };
-            (mode, rest)
+            "read" => {
+                if replies.is_some() {
+                    return Err("@read takes its count itself, not @replies".into());
+                }
+                let replies = match tail.parse::<usize>() {
+                    Ok(replies) if replies >= 1 => replies,
+                    _ => return Err("@read needs a number of replies, at least 1".into()),
+                };
+                return Ok(Step::Read {
+                    mode: mode.unwrap_or(Mode::Exact),
+                    conn: conn.unwrap_or(MAIN_CONN),
+                    replies,
+                });
+            }
+            "unordered" => once(&mut mode, Mode::Unordered, "a comparison")?,
+            "pairs" => once(&mut mode, Mode::Pairs, "a comparison")?,
+            "type" => once(&mut mode, Mode::Type, "a comparison")?,
+            "skip" => once(&mut mode, Mode::Skip, "a comparison")?,
+            other => {
+                if let Some(slack) = other.strip_prefix("within=").map(str::parse::<i64>) {
+                    match slack {
+                        Ok(slack) if slack >= 0 => once(&mut mode, Mode::Within(slack), "a comparison")?,
+                        _ => return Err(format!("unknown annotation @{other}")),
+                    }
+                } else if let Some(number) = number("conn=") {
+                    match number {
+                        Ok(number) if (1..=MAX_CONN).contains(&number) => {
+                            once(&mut conn, number, "@conn")?
+                        }
+                        _ => return Err(format!("@conn needs a number from 1 to {MAX_CONN}")),
+                    }
+                } else if let Some(number) = number("replies=") {
+                    match number {
+                        Ok(number) if number >= 1 => once(&mut replies, number as usize, "@replies")?,
+                        _ => return Err("@replies needs a number, at least 1".into()),
+                    }
+                } else {
+                    return Err(format!("unknown annotation @{other}"));
+                }
+            }
         }
-    };
+        rest = tail;
+    }
     let args = tokenize(rest)?;
     if args.is_empty() {
         return Err("no command".into());
     }
-    Ok(Step::Command { mode, args })
+    Ok(Step::Command {
+        mode: mode.unwrap_or(Mode::Exact),
+        conn: conn.unwrap_or(MAIN_CONN),
+        replies: replies.unwrap_or(1),
+        args,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -371,17 +462,21 @@ fn parse_reply(buf: &[u8]) -> Parsed {
     }
 }
 
-/// What a server did in answer to one command.
+/// What a server did in answer to one line of a script.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
     Reply {
         raw: Vec<u8>,
         reply: Reply,
     },
-    /// Bytes that are not RESP2.
+    /// Bytes that are not RESP2, or replies nobody was to get.
     Garbage(Vec<u8>),
     Closed,
     Timeout,
+    /// What a line that reads several replies got (`@replies=N`, `@read N`
+    /// with N above 1): the replies in order, ending early with whatever
+    /// went wrong.
+    Several(Vec<Outcome>),
 }
 
 impl Outcome {
@@ -402,6 +497,18 @@ impl Outcome {
             Outcome::Garbage(raw) => format!("<not RESP> {}", escape(raw)),
             Outcome::Closed => "<connection closed without a reply>".into(),
             Outcome::Timeout => format!("<no reply within {REPLY_TIMEOUT:?}>"),
+            Outcome::Several(outcomes) => {
+                let shown: Vec<String> = outcomes.iter().map(Outcome::show).collect();
+                shown.join(" | ")
+            }
+        }
+    }
+
+    fn is_replies(&self) -> bool {
+        match self {
+            Outcome::Reply { .. } => true,
+            Outcome::Several(outcomes) => outcomes.iter().all(Outcome::is_replies),
+            _ => false,
         }
     }
 }
@@ -428,6 +535,10 @@ fn escape(raw: &[u8]) -> String {
 
 /// Do the two outcomes agree under `mode`?
 fn matches(mode: Mode, expected: &Outcome, actual: &Outcome) -> bool {
+    if let (Outcome::Several(expected), Outcome::Several(actual)) = (expected, actual) {
+        return expected.len() == actual.len()
+            && expected.iter().zip(actual).all(|(a, b)| matches(mode, a, b));
+    }
     let (
         Outcome::Reply {
             raw: raw_a,
@@ -467,6 +578,8 @@ fn matches(mode: Mode, expected: &Outcome, actual: &Outcome) -> bool {
 struct Conn {
     addr: String,
     stream: Option<TcpStream>,
+    /// Bytes received and not yet read as a reply. Only a `@read` leaves any.
+    unread: Vec<u8>,
 }
 
 impl Conn {
@@ -474,54 +587,122 @@ impl Conn {
         Conn {
             addr: addr.into(),
             stream: None,
+            unread: Vec::new(),
         }
     }
 
+    /// Send one command and read its one reply.
     async fn run(&mut self, args: &[Vec<u8>]) -> Outcome {
-        let outcome = tokio::time::timeout(REPLY_TIMEOUT, self.exchange(args))
+        self.step(Some(args), 1).await
+    }
+
+    /// One line of a script: send `args` if there are any, then read
+    /// `replies` replies. One reply is returned as itself, more as
+    /// [`Outcome::Several`].
+    async fn step(&mut self, args: Option<&[Vec<u8>]>, replies: usize) -> Outcome {
+        let mut outcomes = Vec::with_capacity(replies);
+        let finished = tokio::time::timeout(REPLY_TIMEOUT, self.exchange(args, replies, &mut outcomes))
             .await
-            .unwrap_or(Outcome::Timeout);
-        if !matches!(outcome, Outcome::Reply { .. }) {
+            .is_ok();
+        if !finished {
+            outcomes.push(Outcome::Timeout);
+        }
+        let outcome = if replies == 1 {
+            outcomes.pop().expect("an exchange ends with an outcome")
+        } else {
+            Outcome::Several(outcomes)
+        };
+        if !outcome.is_replies() {
             // Whatever is left on that connection cannot be trusted.
             self.stream = None;
+            self.unread.clear();
         }
         outcome
     }
 
-    async fn exchange(&mut self, args: &[Vec<u8>]) -> Outcome {
+    /// Fills `outcomes` with the replies as they come, so that a timeout
+    /// keeps the ones that did.
+    async fn exchange(&mut self, args: Option<&[Vec<u8>]>, replies: usize, outcomes: &mut Vec<Outcome>) {
         if self.stream.is_none() {
+            self.unread.clear();
             match TcpStream::connect(&self.addr).await {
                 Ok(stream) => self.stream = Some(stream),
-                Err(_) => return Outcome::Closed,
+                Err(_) => return outcomes.push(Outcome::Closed),
             }
         }
         let stream = self.stream.as_mut().unwrap();
-        let mut wire = format!("*{}\r\n", args.len()).into_bytes();
-        for arg in args {
-            wire.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
-            wire.extend_from_slice(arg);
-            wire.extend_from_slice(b"\r\n");
+        if let Some(args) = args {
+            if !self.unread.is_empty() {
+                // Replies nobody read: the command's own would be taken for
+                // them, or they for it.
+                return outcomes.push(Outcome::Garbage(std::mem::take(&mut self.unread)));
+            }
+            let mut wire = format!("*{}\r\n", args.len()).into_bytes();
+            for arg in args {
+                wire.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
+                wire.extend_from_slice(arg);
+                wire.extend_from_slice(b"\r\n");
+            }
+            if stream.write_all(&wire).await.is_err() {
+                return outcomes.push(Outcome::Closed);
+            }
         }
-        if stream.write_all(&wire).await.is_err() {
-            return Outcome::Closed;
-        }
-        let mut buffer = Vec::new();
-        loop {
-            match parse_reply(&buffer) {
-                // One command, one reply: anything after it would desynchronise
-                // the following commands, so it counts as garbage.
-                Parsed::Done(reply, used) if used == buffer.len() => {
-                    return Outcome::Reply { raw: buffer, reply };
+        while outcomes.len() < replies {
+            match parse_reply(&self.unread) {
+                Parsed::Done(reply, used) => {
+                    let raw: Vec<u8> = self.unread.drain(..used).collect();
+                    outcomes.push(Outcome::Reply { raw, reply });
+                    continue;
                 }
-                Parsed::Done(..) | Parsed::Invalid => return Outcome::Garbage(buffer),
+                Parsed::Invalid => {
+                    return outcomes.push(Outcome::Garbage(std::mem::take(&mut self.unread)));
+                }
                 Parsed::Incomplete => {}
             }
-            match stream.read_buf(&mut buffer).await {
-                Ok(0) | Err(_) if buffer.is_empty() => return Outcome::Closed,
-                Ok(0) | Err(_) => return Outcome::Garbage(buffer),
+            match stream.read_buf(&mut self.unread).await {
+                Ok(0) | Err(_) if self.unread.is_empty() => return outcomes.push(Outcome::Closed),
+                Ok(0) | Err(_) => {
+                    return outcomes.push(Outcome::Garbage(std::mem::take(&mut self.unread)));
+                }
                 Ok(_) => {}
             }
         }
+        // A command gets the replies it was to get and no more: anything
+        // after them would desynchronise the following commands, so it
+        // counts as garbage (with the reply it follows, to show both).
+        if args.is_some() && !self.unread.is_empty() {
+            let mut raw = match outcomes.pop() {
+                Some(Outcome::Reply { raw, .. }) => raw,
+                _ => Vec::new(),
+            };
+            raw.append(&mut self.unread);
+            outcomes.push(Outcome::Garbage(raw));
+        }
+    }
+}
+
+/// One of the two servers being compared, with the connections a script has
+/// to it: the first, which every line uses unless it says otherwise, and
+/// those opened by `@conn=N`.
+struct Side {
+    main: Conn,
+    others: BTreeMap<u32, Conn>,
+}
+
+impl Side {
+    fn new(main: Conn) -> Side {
+        Side {
+            main,
+            others: BTreeMap::new(),
+        }
+    }
+
+    fn conn(&mut self, number: u32) -> &mut Conn {
+        if number == MAIN_CONN {
+            return &mut self.main;
+        }
+        let addr = &self.main.addr;
+        self.others.entry(number).or_insert_with(|| Conn::new(addr.clone()))
     }
 }
 
@@ -555,25 +736,33 @@ struct ScriptResult {
     mismatches: Vec<Mismatch>,
 }
 
-/// Run a script on both servers. `expected` is the reference.
-async fn run_script(lines: &[Line], expected: &mut Conn, actual: &mut Conn) -> ScriptResult {
+/// Run a script on both servers. `expected` is the reference. The
+/// connections a script opens with `@conn=N` are closed when it ends.
+async fn run_script(lines: &[Line], expected: Conn, actual: Conn) -> ScriptResult {
+    let (mut expected, mut actual) = (Side::new(expected), Side::new(actual));
     let mut result = ScriptResult::default();
     for line in lines {
-        match &line.step {
-            Step::Sleep(millis) => tokio::time::sleep(Duration::from_millis(*millis)).await,
-            Step::Command { mode, args } => {
-                result.commands += 1;
-                let (want, got) = tokio::join!(expected.run(args), actual.run(args));
-                if !matches(*mode, &want, &got) {
-                    result.mismatches.push(Mismatch {
-                        line: line.number,
-                        text: line.text.clone(),
-                        command: command_name(&args[0]),
-                        expected: want,
-                        actual: got,
-                    });
-                }
+        let (mode, conn, replies, args) = match &line.step {
+            Step::Sleep(millis) => {
+                tokio::time::sleep(Duration::from_millis(*millis)).await;
+                continue;
             }
+            Step::Command { mode, conn, replies, args } => (*mode, *conn, *replies, Some(&args[..])),
+            Step::Read { mode, conn, replies } => (*mode, *conn, *replies, None),
+        };
+        result.commands += 1;
+        let (want, got) = tokio::join!(
+            expected.conn(conn).step(args, replies),
+            actual.conn(conn).step(args, replies)
+        );
+        if !matches(mode, &want, &got) {
+            result.mismatches.push(Mismatch {
+                line: line.number,
+                text: line.text.clone(),
+                command: args.map_or("@READ".to_owned(), |args| command_name(&args[0])),
+                expected: want,
+                actual: got,
+            });
         }
     }
     result
@@ -729,13 +918,13 @@ async fn replies_match_redis() {
             continue;
         }
         ran += 1;
-        let mut redis = flushed(&redis_addr).await;
-        let mut cachyon = match &target {
+        let redis = flushed(&redis_addr).await;
+        let cachyon = match &target {
             Some(addr) => flushed(addr).await,
             None => Conn::new(start_cachyon().await),
         };
 
-        let result = run_script(&lines, &mut redis, &mut cachyon).await;
+        let result = run_script(&lines, redis, cachyon).await;
         let mut accepted_here = 0;
         for mismatch in &result.mismatches {
             if known.contains_key(&(name.clone(), mismatch.line)) {
@@ -875,6 +1064,8 @@ fn script_parser_reads_annotations() {
         .collect();
     let command = |mode, line: &str| Step::Command {
         mode,
+        conn: MAIN_CONN,
+        replies: 1,
         args: words(line),
     };
     assert_eq!(
@@ -897,6 +1088,54 @@ fn script_parser_reads_annotations() {
         "@within=-1 TTL k",
         "@sleep",
         "@sleep soon",
+    ] {
+        let error = parse_script(&format!("PING\n{bad}\n")).unwrap_err();
+        assert!(error.starts_with("line 2: "), "{bad}: {error}");
+    }
+}
+
+#[test]
+fn script_parser_reads_connections_and_reply_counts() {
+    let script = "@conn=2 WATCH k\n@replies=2 SUBSCRIBE a b\n\
+                  @conn=3 @unordered @replies=2 SUBSCRIBE a b\n@unordered\t@conn=3  KEYS *\n\
+                  @read 1\n@conn=2 @type @read 3\n@conn=1 GET \"@conn=2\"\n@skip @conn=99 PING\n";
+    let steps: Vec<Step> = parse_script(script).unwrap().into_iter().map(|line| line.step).collect();
+    let command = |mode, conn, replies, line: &str| Step::Command {
+        mode,
+        conn,
+        replies,
+        args: words(line),
+    };
+    assert_eq!(
+        steps,
+        [
+            command(Mode::Exact, 2, 1, "WATCH k"),
+            command(Mode::Exact, 1, 2, "SUBSCRIBE a b"),
+            command(Mode::Unordered, 3, 2, "SUBSCRIBE a b"),
+            command(Mode::Unordered, 3, 1, "KEYS *"),
+            Step::Read { mode: Mode::Exact, conn: 1, replies: 1 },
+            Step::Read { mode: Mode::Type, conn: 2, replies: 3 },
+            command(Mode::Exact, 1, 1, "GET @conn=2"),
+            command(Mode::Skip, 99, 1, "PING"),
+        ]
+    );
+    for bad in [
+        "@conn=2",
+        "@conn=0 PING",
+        "@conn=100 PING",
+        "@conn=x PING",
+        "@conn=2 @conn=3 PING",
+        "@replies=0 PING",
+        "@replies=-1 PING",
+        "@replies=2 @replies=2 PING",
+        "@unordered @pairs KEYS *",
+        "@within=1 @within=1 TTL k",
+        "@read",
+        "@read 0",
+        "@read many",
+        "@replies=2 @read 2",
+        "@conn=2 @sleep 5",
+        "@conn=2 @nonsense PING",
     ] {
         let error = parse_script(&format!("PING\n{bad}\n")).unwrap_err();
         assert!(error.starts_with("line 2: "), "{bad}: {error}");
@@ -1043,6 +1282,31 @@ fn comparison_modes() {
 }
 
 #[test]
+fn several_replies_are_compared_one_by_one() {
+    let several = |raws: &[&[u8]]| Outcome::Several(raws.iter().map(|raw| Outcome::of(raw)).collect());
+    let ab = b"*2\r\n$1\r\na\r\n$1\r\nb\r\n";
+    let ba = b"*2\r\n$1\r\nb\r\n$1\r\na\r\n";
+    assert!(matches(Mode::Exact, &several(&[b":1\r\n", ab]), &several(&[b":1\r\n", ab])));
+    assert!(!matches(Mode::Exact, &several(&[b":1\r\n", ab]), &several(&[b":1\r\n", ba])));
+    assert!(matches(Mode::Unordered, &several(&[ab, ba]), &several(&[ba, ba])));
+    // The same replies in another order are not the same.
+    assert!(!matches(Mode::Unordered, &several(&[b":1\r\n", ab]), &several(&[ab, b":1\r\n"])));
+    assert!(matches(Mode::Type, &several(&[b":1\r\n", ab]), &several(&[b":7\r\n", b"*0\r\n"])));
+    assert!(!matches(Mode::Type, &several(&[b":1\r\n", ab]), &several(&[ab, b":1\r\n"])));
+    // Nor is a different number of them, whatever the annotation.
+    for mode in [Mode::Exact, Mode::Skip, Mode::Type, Mode::Unordered] {
+        assert!(!matches(mode, &several(&[ab, ab]), &several(&[ab])), "{mode:?}");
+        assert!(!matches(mode, &several(&[ab]), &Outcome::of(ab)), "{mode:?}");
+        let cut_short = Outcome::Several(vec![Outcome::of(ab), Outcome::Timeout]);
+        assert!(!matches(mode, &several(&[ab, ab]), &cut_short), "{mode:?}");
+    }
+    // Two servers that fail alike are alike.
+    let cut_short = || Outcome::Several(vec![Outcome::of(ab), Outcome::Timeout]);
+    assert!(matches(Mode::Exact, &cut_short(), &cut_short()));
+    assert_eq!(several(&[b":1\r\n", b"+OK\r\n"]).show(), r":1\r\n | +OK\r\n");
+}
+
+#[test]
 fn replies_are_printed_escaped() {
     assert_eq!(escape(b"$3\r\na\tb\r\n"), r"$3\r\na\tb\r\n");
     assert_eq!(escape(b"\x00\xff\\ ~"), r"\x00\xff\\ ~");
@@ -1059,17 +1323,17 @@ async fn harness_finds_differences_between_two_servers() {
     )
     .unwrap();
 
-    let mut left = Conn::new(start_cachyon().await);
-    let mut right = Conn::new(start_cachyon().await);
-    let result = run_script(&script, &mut left, &mut right).await;
+    let left = Conn::new(start_cachyon().await);
+    let right = Conn::new(start_cachyon().await);
+    let result = run_script(&script, left, right).await;
     assert_eq!(result.commands, 10);
     assert!(result.mismatches.is_empty(), "{:?}", result.mismatches);
 
-    let mut left = Conn::new(start_cachyon().await);
+    let left = Conn::new(start_cachyon().await);
     let mut right = Conn::new(start_cachyon().await);
     let seed = words("SET seeded 1");
     assert_eq!(right.run(&seed).await, Outcome::of(b"+OK\r\n"));
-    let result = run_script(&script, &mut left, &mut right).await;
+    let result = run_script(&script, left, right).await;
     let found: Vec<(usize, &str, String, String)> = result
         .mismatches
         .iter()
@@ -1115,4 +1379,135 @@ async fn harness_survives_a_misbehaving_server() {
     );
     // Nothing listens any more.
     assert_eq!(bad.run(&ping).await, Outcome::Closed);
+}
+
+/// A server that answers the n-th request of each connection with the n-th of
+/// `answers`, whatever was asked: the chunks of the answer are sent a tenth
+/// of a second apart, so that the later ones arrive like messages nobody
+/// asked for.
+async fn start_scripted(answers: Vec<Vec<&'static [u8]>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let answers = answers.clone();
+            tokio::spawn(async move {
+                for chunks in answers {
+                    let mut request = [0u8; 64];
+                    if !matches!(socket.read(&mut request).await, Ok(n) if n > 0) {
+                        return;
+                    }
+                    for (index, chunk) in chunks.iter().enumerate() {
+                        if index > 0 {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        let _ = socket.write_all(chunk).await;
+                    }
+                }
+                // Keep the connection open until the client goes.
+                let _ = socket.read(&mut [0u8; 64]).await;
+            });
+        }
+    });
+    addr
+}
+
+/// `@replies=N` reads exactly N replies, and `@read N` reads replies that
+/// come unasked; a reply too many is reported, not left to confuse the next
+/// command.
+#[tokio::test]
+async fn harness_reads_as_many_replies_as_a_line_says() {
+    let ping = words("PING");
+    let reply = Outcome::of;
+    let several = |raws: &[&[u8]]| Outcome::Several(raws.iter().map(|raw| Outcome::of(raw)).collect());
+
+    let addr = start_scripted(vec![
+        vec![b"+a\r\n:2\r\n"],
+        vec![b"+b\r\n", b"*1\r\n$1\r\nx\r\n", b":3\r\n:4\r\n:5\r\n"],
+        vec![b"+c\r\n"],
+        vec![b"+one\r\n+extra\r\n"],
+    ])
+    .await;
+    let mut conn = Conn::new(addr.clone());
+    // Two replies to one command, whether they come together or apart.
+    assert_eq!(conn.step(Some(&ping), 2).await, several(&[b"+a\r\n", b":2\r\n"]));
+    assert_eq!(conn.step(Some(&ping), 2).await, several(&[b"+b\r\n", b"*1\r\n$1\r\nx\r\n"]));
+    // Replies nobody asked for, read one line at a time: what arrived
+    // beyond the count waits for the next read.
+    assert_eq!(conn.step(None, 1).await, reply(b":3\r\n"));
+    assert_eq!(conn.step(None, 2).await, several(&[b":4\r\n", b":5\r\n"]));
+    assert_eq!(conn.step(Some(&ping), 1).await, reply(b"+c\r\n"));
+    // One reply too many for a command.
+    assert_eq!(conn.run(&ping).await, Outcome::Garbage(b"+one\r\n+extra\r\n".to_vec()));
+    // That closed the connection; the next command starts another.
+    assert_eq!(conn.step(Some(&ping), 2).await, several(&[b"+a\r\n", b":2\r\n"]));
+
+    // Replies left unread when a command is sent are reported, not taken
+    // for the command's own.
+    let mut conn = Conn::new(start_scripted(vec![vec![b"+a\r\n", b":1\r\n:2\r\n"]]).await);
+    assert_eq!(conn.run(&ping).await, reply(b"+a\r\n"));
+    assert_eq!(conn.step(None, 1).await, reply(b":1\r\n"));
+    assert_eq!(conn.run(&ping).await, Outcome::Garbage(b":2\r\n".to_vec()));
+
+    // Fewer replies than the line says: the ones that came, then the timeout.
+    let mut conn = Conn::new(start_scripted(vec![vec![b"+only\r\n"]]).await);
+    assert_eq!(
+        conn.step(Some(&ping), 2).await,
+        Outcome::Several(vec![reply(b"+only\r\n"), Outcome::Timeout])
+    );
+    // A server that hangs up half way.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut conn = Conn::new(listener.local_addr().unwrap().to_string());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = socket.read(&mut [0u8; 64]).await;
+        let _ = socket.write_all(b"+first\r\n").await;
+    });
+    assert_eq!(
+        conn.step(Some(&ping), 3).await,
+        Outcome::Several(vec![reply(b"+first\r\n"), Outcome::Closed])
+    );
+}
+
+/// `@conn=N` really is another connection, to the same server, with its own
+/// state, and lines on different connections run in the order written.
+#[tokio::test]
+async fn harness_runs_lines_on_other_connections() {
+    let mut side = Side::new(Conn::new(start_cachyon().await));
+    assert_eq!(side.conn(2).run(&words("CLIENT SETNAME second")).await, Outcome::of(b"+OK\r\n"));
+    assert_eq!(side.conn(1).run(&words("CLIENT GETNAME")).await, Outcome::of(b"$-1\r\n"));
+    assert_eq!(side.conn(3).run(&words("CLIENT GETNAME")).await, Outcome::of(b"$-1\r\n"));
+    assert_eq!(side.conn(2).run(&words("CLIENT GETNAME")).await, Outcome::of(b"$6\r\nsecond\r\n"));
+    // The same server: what one connection writes the other reads.
+    assert_eq!(side.conn(2).run(&words("SET k v")).await, Outcome::of(b"+OK\r\n"));
+    assert_eq!(side.conn(1).run(&words("GET k")).await, Outcome::of(b"$1\r\nv\r\n"));
+
+    let script = parse_script(
+        "SET k 1\nWATCH k\n@conn=2 CLIENT SETNAME other\n@conn=2 INCR k\nMULTI\nINCR k\nEXEC\n\
+         GET k\nCLIENT GETNAME\n@conn=2 CLIENT GETNAME\n@conn=2 MULTI\n@conn=2 @unordered KEYS *\n\
+         PING\n@conn=2 EXEC\n",
+    )
+    .unwrap();
+    let left = Conn::new(start_cachyon().await);
+    let right = Conn::new(start_cachyon().await);
+    let result = run_script(&script, left, right).await;
+    assert_eq!(result.commands, 14);
+    assert!(result.mismatches.is_empty(), "{:?}", result.mismatches);
+
+    // A difference on a second connection is found, and named by its line.
+    let left = Conn::new(start_cachyon().await);
+    let mut right = Conn::new(start_cachyon().await);
+    assert_eq!(right.run(&words("SET k 5")).await, Outcome::of(b"+OK\r\n"));
+    let script = parse_script("PING\n@conn=2 INCR k\n@conn=2 PING\nINCR k\n").unwrap();
+    let result = run_script(&script, left, right).await;
+    let found: Vec<(usize, String, String)> =
+        result.mismatches.iter().map(|m| (m.line, m.expected.show(), m.actual.show())).collect();
+    assert_eq!(
+        found,
+        [
+            (2, r":1\r\n".to_owned(), r":6\r\n".to_owned()),
+            (4, r":2\r\n".to_owned(), r":7\r\n".to_owned()),
+        ]
+    );
 }
