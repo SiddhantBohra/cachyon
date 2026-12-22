@@ -115,7 +115,7 @@ impl Engine {
         }
     }
 
-    fn dispatch(&self, args: &[Bytes], now: u64) -> Resp {
+    pub(crate) fn dispatch(&self, args: &[Bytes], now: u64) -> Resp {
         let Some((name, rest)) = args.split_first() else {
             return Resp::error("ERR empty command");
         };
@@ -133,7 +133,7 @@ impl Engine {
         let reply = match upper {
             b"PING" => self.ping(rest),
             b"ECHO" => self.echo(rest),
-            b"COMMAND" => Ok(Resp::Array(Vec::new())),
+            b"COMMAND" => commands::command::command(rest),
             b"SET" => self.set(rest, now),
             b"PSETEX" => self.psetex(rest, now),
             b"GET" => self.get(rest, now),
@@ -2052,7 +2052,7 @@ impl Condition {
 /// Redis's "unknown command" error, reproduced byte for byte because clients
 /// and tests match on it: the name is cut at 128 bytes, arguments are listed
 /// until the list reaches 128 bytes, and each is cut at its first NUL.
-fn unknown_command(name: &[u8], args: &[Bytes]) -> Resp {
+pub(crate) fn unknown_command(name: &[u8], args: &[Bytes]) -> Resp {
     const LIMIT: usize = 128;
     fn c_str_max(bytes: &[u8], limit: usize) -> &[u8] {
         let bytes = c_str(bytes);

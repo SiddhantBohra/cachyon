@@ -7,12 +7,14 @@ use crate::store::Store;
 use bytes::Bytes;
 
 pub mod bitmaps;
+pub mod command;
 pub mod geo;
 pub mod hashes;
 pub mod hll;
 pub mod keyspace;
 pub mod lists;
 pub mod sets;
+pub mod table;
 pub mod zsets;
 
 /// A copy of `arg` in an allocation of exactly its size, for keeping in the
