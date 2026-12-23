@@ -1,5 +1,12 @@
 //! List commands.
+//!
+//! The blocking ones (`BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`,
+//! `BLMOVEM`) are their plain commands with a timeout: here they do what
+//! the plain command does or, finding nothing, say that they would wait
+//! ([`would_block`]). The waiting is [`crate::blocking`]'s. Whatever adds
+//! to a list tells those blocked on its key ([`Shard::signal`]).
 
+use crate::blocking::{parse_timeout, would_block};
 use crate::engine::{c_str, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
 use crate::commands::owned;
 use crate::resp::Resp;
@@ -45,6 +52,12 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"RPOPLPUSH" => lmove(store, "rpoplpush", args, false, now),
         b"LMPOP" => lmpop(store, args, now),
         b"LMOVEM" => lmovem(store, args, now),
+        b"BLPOP" => blocking_pop(store, "blpop", args, true, now),
+        b"BRPOP" => blocking_pop(store, "brpop", args, false, now),
+        b"BLMOVE" => blmove(store, "blmove", args, true, now),
+        b"BRPOPLPUSH" => blmove(store, "brpoplpush", args, false, now),
+        b"BLMPOP" => blmpop(store, args, now),
+        b"BLMOVEM" => blmovem(store, args, now),
         _ => return None,
     })
 }
@@ -118,6 +131,7 @@ fn push(
     }
     let len = list.len();
     shard.mark_changed();
+    shard.signal(key);
     Ok(Resp::Integer(len as i64))
 }
 
@@ -304,6 +318,7 @@ fn linsert(store: &Store, args: &[Bytes], now: u64) -> Reply {
     list.insert(if before { at } else { at + 1 }, owned(element));
     let len = list.len();
     shard.mark_changed();
+    shard.signal(key);
     Ok(Resp::Integer(len as i64))
 }
 
@@ -585,6 +600,7 @@ fn push_end(shard: &mut Shard, key: &[u8], front: bool, value: Bytes, now: u64) 
         list.push_back(value);
     }
     shard.mark_changed();
+    shard.signal(key);
 }
 
 /// A number that must be at least 1, reported with `message` when it is not
@@ -627,11 +643,18 @@ fn take_many(shard: &mut Shard, key: &[u8], front: bool, count: usize, now: u64)
 /// and only up to the first list: a key of another type after it is never
 /// noticed, one before it is an error.
 fn lmpop(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let (keys, front, count) = lmpop_arguments("lmpop", args)?;
+    lmpop_keys(store, keys, front, count, now)
+}
+
+/// The arguments of `LMPOP` (or of `BLMPOP`, after its timeout): the keys,
+/// whether to pop from the head, and how many elements.
+fn lmpop_arguments<'a>(name: &str, args: &'a [Bytes]) -> Result<(&'a [Bytes], bool, usize), Resp> {
     let [numkeys, rest @ ..] = args else {
-        return Err(wrong_arity("lmpop"));
+        return Err(wrong_arity(name));
     };
     if rest.len() < 2 {
-        return Err(wrong_arity("lmpop"));
+        return Err(wrong_arity(name));
     }
     let numkeys = parse_at_least_one(numkeys, NUMKEYS_NOT_POSITIVE)?;
     // The side comes after the keys, so there must be an argument left for it.
@@ -651,6 +674,11 @@ fn lmpop(store: &Store, args: &[Bytes], now: u64) -> Reply {
         }
         _ => return Err(Resp::error(SYNTAX)),
     };
+    Ok((keys, front, count))
+}
+
+/// What `LMPOP` does once its arguments are read.
+fn lmpop_keys(store: &Store, keys: &[Bytes], front: bool, count: usize, now: u64) -> Reply {
     let mut locked = store.lock_many(keys);
     for key in keys {
         let shard = locked.shard(key);
@@ -762,11 +790,133 @@ fn lmovem(store: &Store, args: &[Bytes], now: u64) -> Reply {
             list.extend(moved.iter().cloned());
         }
         shard.mark_changed();
+        shard.signal(destination);
     }
     // The source is emptied only after the push, so `LMOVEM k k ...` keeps
     // the key and its expiry even when it moved every element.
     locked.shard(source).remove_if_empty(source);
     Ok(Resp::bulk_array(moved))
+}
+
+/// A record for the journal: the plain command that did what a blocking
+/// one did.
+fn effect(name: &'static str, args: &[&Bytes]) {
+    if crate::journal::recording() {
+        let mut record = vec![Bytes::from_static(name.as_bytes())];
+        record.extend(args.iter().map(|&arg| arg.clone()));
+        crate::journal::set_effect(vec![record]);
+    }
+}
+
+/// `BLPOP key [key ...] timeout` / `BRPOP key [key ...] timeout`: pop one
+/// element from the first of the keys that holds a list and reply with that
+/// key and the element; wait if none does. Logged as the `LPOP` or `RPOP`
+/// of the key that answered.
+///
+/// The timeout is read first; the keys are then looked at only up to the
+/// first list, as in [`lmpop`].
+fn blocking_pop(store: &Store, name: &str, args: &[Bytes], front: bool, now: u64) -> Reply {
+    let [keys @ .., timeout] = args else {
+        return Err(wrong_arity(name));
+    };
+    if keys.is_empty() {
+        return Err(wrong_arity(name));
+    }
+    let timeout = parse_timeout(timeout)?;
+    let mut locked = store.lock_many(keys);
+    for key in keys {
+        let shard = locked.shard(key);
+        match shard.get(key, now) {
+            None => continue,
+            Some(ValueRef::List(_)) => {}
+            Some(_) => return Err(Resp::error(WRONG_TYPE)),
+        }
+        let Some(value) = take_end(shard, key, front, now) else {
+            continue;
+        };
+        shard.remove_if_empty(key);
+        effect(if front { "LPOP" } else { "RPOP" }, &[key]);
+        return Ok(Resp::Array(vec![Resp::Bulk(key.clone()), Resp::Bulk(value)]));
+    }
+    would_block(timeout, Resp::NullArray)
+}
+
+/// `BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout` and
+/// `BRPOPLPUSH source destination timeout`: [`lmove`], waiting for the
+/// source to have an element. Logged as the `LMOVE` or `RPOPLPUSH` it did.
+///
+/// The sides are read before the timeout. Where it cannot wait it answers
+/// a null, not the null array a timeout is answered with.
+fn blmove(store: &Store, name: &str, args: &[Bytes], generic: bool, now: u64) -> Reply {
+    let [plain @ .., timeout] = args else {
+        return Err(wrong_arity(name));
+    };
+    if plain.len() != if generic { 4 } else { 2 } {
+        return Err(wrong_arity(name));
+    }
+    if generic {
+        parse_side(&plain[2])?;
+        parse_side(&plain[3])?;
+    }
+    let timeout = parse_timeout(timeout)?;
+    let plain_name = if generic { "lmove" } else { "rpoplpush" };
+    match lmove(store, plain_name, plain, generic, now)? {
+        Resp::Null => would_block(timeout, Resp::Null),
+        moved => {
+            let plain: Vec<&Bytes> = plain.iter().collect();
+            effect(if generic { "LMOVE" } else { "RPOPLPUSH" }, &plain);
+            Ok(moved)
+        }
+    }
+}
+
+/// `BLMPOP timeout numkeys key [key ...] LEFT|RIGHT [COUNT count]`:
+/// [`lmpop`], waiting for one of the keys to hold a list. Logged as the
+/// `LMPOP` it did. Everything else is read before the timeout.
+fn blmpop(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [timeout, plain @ ..] = args else {
+        return Err(wrong_arity("blmpop"));
+    };
+    let (keys, front, count) = lmpop_arguments("blmpop", plain)?;
+    let timeout = parse_timeout(timeout)?;
+    match lmpop_keys(store, keys, front, count, now)? {
+        Resp::NullArray => would_block(timeout, Resp::NullArray),
+        popped => {
+            let side = Bytes::from_static(if front { b"LEFT" } else { b"RIGHT" });
+            if let Resp::Array(reply) = &popped {
+                if let (Some(Resp::Bulk(key)), Some(Resp::Array(elements))) = (reply.first(), reply.get(1)) {
+                    let one = Bytes::from_static(b"1");
+                    let word = Bytes::from_static(b"COUNT");
+                    let count = Bytes::from(elements.len().to_string());
+                    effect("LMPOP", &[&one, key, &side, &word, &count]);
+                }
+            }
+            Ok(popped)
+        }
+    }
+}
+
+/// `BLMOVEM source destination LEFT|RIGHT LEFT|RIGHT timeout [COUNT
+/// count|EXACTLY count OBO|BULK]`: [`lmovem`], waiting until the source has
+/// an element (or, with `EXACTLY`, enough of them). Logged as the `LMOVEM`
+/// it did. The sides are read before the timeout, the rest after it.
+fn blmovem(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [source, destination, from, to, timeout, how @ ..] = args else {
+        return Err(wrong_arity("blmovem"));
+    };
+    parse_side(from)?;
+    parse_side(to)?;
+    let timeout = parse_timeout(timeout)?;
+    let mut plain = vec![source.clone(), destination.clone(), from.clone(), to.clone()];
+    plain.extend_from_slice(how);
+    match lmovem(store, &plain, now)? {
+        Resp::NullArray => would_block(timeout, Resp::NullArray),
+        moved => {
+            let plain: Vec<&Bytes> = plain.iter().collect();
+            effect("LMOVEM", &plain);
+            Ok(moved)
+        }
+    }
 }
 
 #[cfg(test)]

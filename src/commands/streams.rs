@@ -1,19 +1,18 @@
 //! Stream commands. The data structure is [`crate::stream`].
 //!
-//! # Reading, and where blocking would go
+//! # Reading, and waiting
 //!
 //! `XREAD` and `XREADGROUP` are parsed into a [`ReadRequest`] and answered
 //! by [`serve_read`], which returns `Ok(None)` when no stream has anything
-//! for the reader. Waiting is not implemented: a request with `BLOCK` that
-//! finds nothing is answered with an error saying so, rather than with the
-//! nil a client would take for a timeout.
-//!
-//! A server that can park a client needs nothing else from this module:
-//! call [`serve_read`], and on `Ok(None)` with [`ReadRequest::block`] set,
-//! wait until one of [`ReadRequest::keys`] is written to and call it again
-//! with the same request. The first call replaces `$`, `+` and every other
-//! ID with the position it stands for, so the second reads from where the
-//! first found nothing, however often it is repeated.
+//! for the reader. A request with `BLOCK` then waits, if its connection
+//! can: [`crate::blocking`] keeps the request, and calls
+//! [`read_or_wait`] with it again each time `XADD` (or anything that makes
+//! or removes the key, or `XGROUP DESTROY`) says one of
+//! [`ReadRequest::keys`] is worth another look. The first call replaces
+//! `$`, `+` and every other ID with the position it stands for, so a later
+//! one reads from where the first found nothing, however often it is
+//! repeated. Where nothing can wait (inside `EXEC`), the reply is the null
+//! array a timeout gets.
 //!
 //! # What the journal holds
 //!
@@ -79,8 +78,6 @@ const BUSY_GROUP: &str = "BUSYGROUP Consumer Group name already exists";
 const ENTRIES_READ_RANGE: &str = "ERR value for ENTRIESREAD must be positive or -1";
 const IDS_COUNT: &str = "ERR Number of IDs must be a positive integer";
 const IDS_MISMATCH: &str = "ERR The `numids` parameter must match the number of arguments";
-/// What `XREAD`/`XREADGROUP` answer when asked to wait and nothing is there.
-const BLOCK_UNSUPPORTED: &str = "ERR BLOCK is not implemented yet: no entry is available and this server cannot wait for one";
 
 /// The clock replay runs with (see [`crate::journal`]); no client's command
 /// ever runs at it.
@@ -783,6 +780,8 @@ fn xadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
         stream.idmp.record(producer, (auto, owned(&iid)), id);
     }
     shard.mark_changed();
+    // An entry for those blocked in XREAD or XREADGROUP on this key.
+    shard.signal(key);
     if !plain {
         log(records);
     }
@@ -1235,12 +1234,16 @@ pub(crate) fn serve_read(
     // Every stream is checked before any is read: a failed command must
     // leave no consumer created and nothing delivered.
     for (key, start) in &mut request.streams {
-        let Start::Unresolved(arg) = start else {
-            continue;
+        // A request that is served again (one that waited) is checked again
+        // only for its group: a reader without one does not care what has
+        // become of a stream it found nothing in.
+        let arg = match start {
+            Start::Unresolved(arg) => Some(&*arg),
+            _ if request.group.is_some() => None,
+            _ => continue,
         };
         let stream = read_stream(locked.shard(key), key, now)?;
-        let symbol = c_str(arg);
-        *start = if let Some((group, _)) = &request.group {
+        if let Some((group, _)) = &request.group {
             if !stream.is_some_and(|stream| stream.groups.contains_key(group.as_ref())) {
                 let parts: [&[u8]; 5] = [
                     b"NOGROUP No such key '",
@@ -1251,6 +1254,12 @@ pub(crate) fn serve_read(
                 ];
                 return Err(error_with(&parts));
             }
+        }
+        let Some(arg) = arg else {
+            continue;
+        };
+        let symbol = c_str(arg);
+        *start = if request.group.is_some() {
             if symbol == b">" {
                 Start::New
             } else if symbol == b"$" || symbol == b"+" {
@@ -1488,11 +1497,22 @@ impl GroupReader<'_> {
 
 fn xread(store: &Store, group_command: bool, args: &[Bytes], now: u64) -> Reply {
     let mut request = ReadRequest::parse(group_command, args, now)?;
-    match serve_read(store, &mut request, now)? {
-        Some(reply) => Ok(reply),
-        None if request.block().is_none() => Ok(Resp::NullArray),
-        None => Err(Resp::error(BLOCK_UNSUPPORTED)),
-    }
+    Ok(read_or_wait(store, &mut request, now))
+}
+
+/// Answer `request` from what the streams hold, or with the null array if
+/// they hold nothing for it, in which case a request with `BLOCK` also says
+/// that it would wait ([`crate::blocking::would_block`]).
+pub(crate) fn read_or_wait(store: &Store, request: &mut ReadRequest, now: u64) -> Resp {
+    let reply = match serve_read(store, request, now) {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => match request.block() {
+            Some(timeout) => crate::blocking::would_block(timeout, Resp::NullArray),
+            None => Ok(Resp::NullArray),
+        },
+        Err(error) => Err(error),
+    };
+    reply.unwrap_or_else(|error| error)
 }
 
 // ---------------------------------------------------------------------------
@@ -1667,6 +1687,8 @@ fn xgroup(store: &Store, args: &[Bytes], now: u64) -> Reply {
         let destroyed = stream.groups.remove(group_name.as_ref()).is_some();
         if destroyed {
             shard.mark_changed_unwatched();
+            // Those blocked in XREADGROUP on the group are told it is gone.
+            shard.signal(key);
         }
         return Ok(Resp::Integer(i64::from(destroyed)));
     }
@@ -2756,8 +2778,8 @@ mod tests {
             show(&run(&e, "XREADGROUP GROUP g c BLOCK 0 STREAMS s >")),
             r#"[["s", [["1-1", ["a", "1"]]]]]"#
         );
-        // Nothing to return: Redis would wait, which is not built yet. An
-        // error says so; a nil would look like a timeout.
+        // Nothing to return: a connection would wait (see `crate::blocking`).
+        // An engine by itself cannot, and answers what a timeout gets.
         for line in [
             "XREAD BLOCK 10 STREAMS s $",
             "XREAD BLOCK 0 STREAMS s 1-1",
@@ -2766,7 +2788,7 @@ mod tests {
             "XREADGROUP GROUP g c BLOCK 10 STREAMS s >",
             "XREADGROUP GROUP g c BLOCK 0 NOACK STREAMS s >",
         ] {
-            assert_eq!(run(&e, line), Resp::error(BLOCK_UNSUPPORTED), "{line}");
+            assert_eq!(run(&e, line), Resp::NullArray, "{line}");
         }
         // Without BLOCK the same reads are an ordinary "nothing".
         assert_eq!(run(&e, "XREAD STREAMS s $"), Resp::NullArray);
@@ -2775,7 +2797,7 @@ mod tests {
         assert_eq!(show(&run(&e, "XREADGROUP GROUP g c2 BLOCK 10 STREAMS s 0")), r#"[["s", []]]"#);
     }
 
-    /// What a later blocking lane calls: parse once, ask whether there is
+    /// What `crate::blocking` relies on: parse once, ask whether there is
     /// data now, and learn which keys would wake the reader.
     #[test]
     fn a_read_request_can_be_served_again_later() {

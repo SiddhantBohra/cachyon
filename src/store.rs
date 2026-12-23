@@ -14,6 +14,7 @@
 mod packed;
 mod table;
 
+use crate::blocking::Waiter;
 use crate::value::{Value, ValueRef};
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
@@ -264,6 +265,12 @@ pub struct Shard {
     /// [`Shard::get_or_insert_with`] lent since the lock was taken or
     /// [`Shard::mark_changed`] last ran: the keys that call is about.
     lent: Vec<Box<[u8]>>,
+    /// The connections blocked on a key of this shard (`BLPOP` and the
+    /// like), per key in the order they started waiting. See
+    /// [`crate::blocking`]. Empty unless someone is blocked here, so what
+    /// makes a key worth another look pays for one `is_empty` and nothing
+    /// else.
+    waiting: HashMap<Box<[u8]>, VecDeque<Arc<Waiter>>>,
 }
 
 /// What a shard keeps for one watched key.
@@ -352,6 +359,7 @@ impl Shard {
     /// Note that `key` was removed because it had expired.
     fn note_expired(&mut self, key: &[u8]) {
         self.touch(key);
+        self.signal(key);
         if self.journaled {
             self.expired.push(Bytes::copy_from_slice(key));
         }
@@ -439,6 +447,7 @@ impl Shard {
     fn store(&mut self, key: &[u8], payload: Payload<'_>, expires_at: Option<u64>) {
         self.changed = true;
         self.touch(key);
+        self.signal(key);
         let expires_at = representable(expires_at);
         match self.locate(key) {
             (_, Some(at)) => {
@@ -486,6 +495,7 @@ impl Shard {
                 let block = Block::new(key, Payload::Boxed(Box::new(make())), None);
                 self.changed = true;
                 self.touch(key);
+                self.signal(key);
                 self.table.insert(hash, block)
             }
         };
@@ -537,6 +547,7 @@ impl Shard {
                 self.remove_at(at);
                 self.changed = true;
                 self.touch(key);
+                self.signal(key);
                 true
             }
             _ => false,
@@ -553,6 +564,7 @@ impl Shard {
         }
         self.changed = true;
         self.touch(key);
+        self.signal(key);
         Some(block.into_value())
     }
 
@@ -568,6 +580,7 @@ impl Shard {
         }
         self.changed = true;
         self.touch(key);
+        self.signal(key);
         true
     }
 
@@ -612,6 +625,9 @@ impl Shard {
         self.changed = true;
         if !self.watched.is_empty() {
             self.touch_all_present();
+        }
+        if !self.waiting.is_empty() {
+            self.signal_all();
         }
         self.table.clear();
         self.expiries.clear();
@@ -800,6 +816,66 @@ impl Shard {
         self.watched.len()
     }
 
+    // ---- blocked connections -----------------------------------------------
+    //
+    // A connection that waits for a key (`BLPOP`, `XREAD BLOCK`, ...) is a
+    // [`Waiter`] listed here under each key it waits for. It is served by
+    // whoever gives the key something to serve it with, once that command
+    // has let go of its locks (see `crate::blocking`); all a shard does is
+    // keep the lists and say which keys are worth a look:
+    //
+    // * a key that is set, created or removed says so itself, in the
+    //   methods that do it (the same ones that tell the watchers, except a
+    //   change of expiry);
+    // * a command that adds to a value it borrowed (`RPUSH` to a list that
+    //   exists, `XADD`) calls [`Shard::signal`].
+    //
+    // With nobody blocked on the shard, each of these costs one `is_empty`.
+
+    /// Note that `key` may now have something for those blocked on it.
+    #[inline]
+    pub fn signal(&mut self, key: &[u8]) {
+        if !self.waiting.is_empty() {
+            self.signal_waited(key);
+        }
+    }
+
+    #[cold]
+    fn signal_waited(&mut self, key: &[u8]) {
+        if self.waiting.contains_key(key) {
+            READY.with(|ready| ready.borrow_mut().push_back(Bytes::copy_from_slice(key)));
+        }
+    }
+
+    /// [`Shard::clear`] for the blocked: every key waited for is gone.
+    #[cold]
+    fn signal_all(&mut self) {
+        READY.with(|ready| {
+            let mut ready = ready.borrow_mut();
+            ready.extend(self.waiting.keys().map(|key| Bytes::copy_from_slice(key)));
+        });
+    }
+
+    /// Put `waiter` at the end of those blocked on `key`.
+    pub(crate) fn wait(&mut self, key: &[u8], waiter: &Arc<Waiter>) {
+        self.waiting.entry(key.into()).or_default().push_back(Arc::clone(waiter));
+    }
+
+    /// Take `waiter` out of those blocked on `key`.
+    pub(crate) fn stop_waiting(&mut self, key: &[u8], waiter: &Arc<Waiter>) {
+        if let Some(waiters) = self.waiting.get_mut(key) {
+            waiters.retain(|other| !Arc::ptr_eq(other, waiter));
+            if waiters.is_empty() {
+                self.waiting.remove(key);
+            }
+        }
+    }
+
+    /// Those blocked on `key`, first come first.
+    pub(crate) fn waiters(&self, key: &[u8]) -> Vec<Arc<Waiter>> {
+        self.waiting.get(key).map_or_else(Vec::new, |waiters| waiters.iter().cloned().collect())
+    }
+
     /// Like [`Shard::iter_live`], with each key's table hash.
     fn iter_live_hashed(&self, now: u64) -> impl Iterator<Item = (u32, &[u8], ValueRef<'_>)> {
         self.table
@@ -872,6 +948,12 @@ pub struct Store {
     /// a shard with any watched key implies this is not zero; a lock of
     /// many shards reads this once instead of asking each shard.
     watches: AtomicUsize,
+    /// How many connections are blocked on keys of this store. Raised
+    /// before the shards are told of one and lowered after they have
+    /// forgotten it, so a shard with anyone waiting implies this is not
+    /// zero: a command that has just run reads this once to learn that it
+    /// has nobody to serve.
+    blocked: AtomicUsize,
 }
 
 impl Store {
@@ -887,6 +969,7 @@ impl Store {
             sweep_start: AtomicUsize::new(0),
             hooks: None,
             watches: AtomicUsize::new(0),
+            blocked: AtomicUsize::new(0),
         }
     }
 
@@ -1007,6 +1090,24 @@ impl Store {
             }
         }
         locked
+    }
+
+    // ---- blocked connections ------------------------------------------------
+
+    /// Whether any connection is blocked on a key of this store.
+    #[inline]
+    pub(crate) fn has_blocked(&self) -> bool {
+        self.blocked.load(Ordering::Relaxed) != 0
+    }
+
+    /// One more connection is about to be listed as blocked in the shards
+    /// (`true`), or one has just been taken out of them.
+    pub(crate) fn count_blocked(&self, more: bool) {
+        if more {
+            self.blocked.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.blocked.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     // ---- watching -----------------------------------------------------------
@@ -1633,6 +1734,20 @@ thread_local! {
             unheld: 0,
         })
     };
+}
+
+thread_local! {
+    /// The keys this thread's commands have signalled ([`Shard::signal`])
+    /// and nobody has looked at yet, oldest first. They are kept per thread
+    /// because the thread that made a key ready is the one that serves
+    /// those blocked on it, before it answers its own client: see
+    /// `crate::blocking`.
+    static READY: RefCell<VecDeque<Bytes>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// The oldest key this thread has signalled and not yet taken.
+pub(crate) fn take_ready() -> Option<Bytes> {
+    READY.with(|ready| ready.borrow_mut().pop_front())
 }
 
 /// A guard that pointed at shard `index` of this thread's [`Hold`] is gone.

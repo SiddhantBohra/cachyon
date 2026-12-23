@@ -1,0 +1,886 @@
+# Blocking commands: BLPOP BRPOP BLMOVE BRPOPLPUSH BLMPOP BLMOVEM BZPOPMIN
+# BZPOPMAX BZMPOP BZMOVE, XREAD and XREADGROUP with BLOCK, CLIENT UNBLOCK.
+#
+# How a line that blocks is written:
+#
+#  * a wait that is to time out is an ordinary line with a short timeout: the
+#    reply is the null that comes when it has passed;
+#  * a wait that another connection ends is sent with `@replies=0` (nothing is
+#    read), followed by `@sleep`, so that both servers have the connection
+#    blocked before the next line is sent on another; its reply is read later
+#    with `@conn=N @read 1`.
+#
+# Connection 1 never blocks for long: it is the one that pushes and looks.
+# Every scenario starts from keys of its own, or deletes what it left.
+
+# ---------------------------------------------------------------- arity ---
+BLPOP
+BLPOP bl:k
+BRPOP
+BRPOP bl:k
+BLMOVE
+BLMOVE bl:a bl:b LEFT RIGHT
+BLMOVE bl:a bl:b LEFT RIGHT 0 extra
+BRPOPLPUSH bl:a bl:b
+BRPOPLPUSH bl:a bl:b 0 extra
+BLMPOP
+BLMPOP 0.01
+BLMPOP 0.01 1
+BLMPOP 0.01 1 bl:k
+BLMOVEM
+BLMOVEM bl:a bl:b LEFT RIGHT
+BZPOPMIN
+BZPOPMIN bl:z
+BZPOPMAX
+BZPOPMAX bl:z
+BZMPOP
+BZMPOP 0.01 1 bl:z
+BZMOVE
+BZMOVE bl:a bl:b MIN
+
+# ------------------------------------------------------------- timeouts ---
+# Seconds, as C reads a long double; refused when not a number, negative or
+# beyond what a clock can count. (Not here: numbers past the range of a
+# double, such as 1e400, which a Redis built where a long double is a double
+# refuses and one built where it is wider reads.)
+BLPOP bl:k x
+BLPOP bl:k ""
+BLPOP bl:k " 1"
+BLPOP bl:k "1 "
+BLPOP bl:k nan
+BLPOP bl:k NAN
+BLPOP bl:k 1e
+BLPOP bl:k 0x
+BLPOP bl:k 1_0
+BLPOP bl:k "1\0"
+BLPOP bl:k -1
+BLPOP bl:k -0.5
+BLPOP bl:k -inf
+BLPOP bl:k inf
+BLPOP bl:k infinity
+BLPOP bl:k 1e16
+BLPOP bl:k 9223372036854775807
+BLPOP bl:k 9223372036854775.8
+BRPOP bl:k abc
+BRPOP bl:k -1
+BZPOPMIN bl:z x
+BZPOPMIN bl:z -0.5
+BZPOPMAX bl:z x
+BZPOPMAX bl:z inf
+BRPOPLPUSH bl:a bl:b x
+BRPOPLPUSH bl:a bl:b -1
+BLMOVE bl:a bl:b LEFT RIGHT x
+BLMOVE bl:a bl:b LEFT RIGHT -1
+BLMPOP x 1 bl:k LEFT
+BLMPOP -1 1 bl:k LEFT
+BLMPOP inf 1 bl:k LEFT
+BZMPOP x 1 bl:z MIN
+BZMPOP -1 1 bl:z MIN
+BLMOVEM bl:a bl:b LEFT RIGHT x
+BLMOVEM bl:a bl:b LEFT RIGHT -1
+BZMOVE bl:a bl:b MIN x
+BZMOVE bl:a bl:b MIN -1
+# Accepted, and short enough to wait out.
+BLPOP bl:k 0.01
+BLPOP bl:k 0.0001
+BLPOP bl:k +0.01
+BLPOP bl:k .01
+BLPOP bl:k 1e-2
+BLPOP bl:k 0x1p-7
+BRPOP bl:k 0.01
+BRPOP bl:k1 bl:k2 bl:k3 0.01
+BLMOVE bl:a bl:b LEFT RIGHT 0.01
+BRPOPLPUSH bl:a bl:b 0.01
+BLMPOP 0.01 1 bl:k LEFT
+BLMPOP 0.01 2 bl:k bl:k2 RIGHT COUNT 5
+BLMOVEM bl:a bl:b LEFT RIGHT 0.01
+BLMOVEM bl:a bl:b LEFT RIGHT 0.01 COUNT 2
+BLMOVEM bl:a bl:b LEFT RIGHT 0.01 EXACTLY 2 BULK
+BZPOPMIN bl:z 0.01
+BZPOPMAX bl:z 0.01
+BZPOPMIN bl:z1 bl:z2 0.01
+BZMPOP 0.01 1 bl:z MIN
+BZMPOP 0.01 2 bl:z bl:z2 MAX COUNT 3
+BZMOVE bl:a bl:b MIN 0.01
+BZMOVE bl:a bl:b MAX 0.01 COUNT 2
+EXISTS bl:k bl:a bl:b bl:z
+
+# ------------------------------------------- what is wrong is said first ---
+# The order in which each command reads its arguments.
+SET bl:str x
+RPUSH bl:full a b c
+ZADD bl:zfull 1 a 2 b 3 c
+BLPOP bl:str x
+BLPOP bl:str -1
+BLPOP bl:str 0.01
+BLPOP bl:none bl:str 0.01
+BLPOP bl:full bl:str 0.01
+BRPOP bl:str bl:full 0.01
+BZPOPMIN bl:str x
+BZPOPMIN bl:str 0.01
+BZPOPMIN bl:full 0.01
+BZPOPMAX bl:none bl:str 0.01
+BLPOP bl:zfull 0.01
+BLMOVE bl:a bl:b LEFT up x
+BLMOVE bl:a bl:b up RIGHT 0.01
+BLMOVE bl:a bl:b LEFT up 0.01
+BLMOVE bl:str bl:b LEFT RIGHT x
+BLMOVE bl:str bl:b LEFT RIGHT 0.01
+BLMOVE bl:none bl:str LEFT RIGHT 0.01
+BLMOVE bl:full bl:str LEFT RIGHT 0.01
+BRPOPLPUSH bl:str bl:b 0.01
+BRPOPLPUSH bl:none bl:str 0.01
+BRPOPLPUSH bl:full bl:str 0.01
+LRANGE bl:full 0 -1
+BLMPOP x 0 bl:k LEFT
+BLMPOP 0.01 0 bl:k LEFT
+BLMPOP 0.01 x bl:k LEFT
+BLMPOP 0.01 -1 bl:k LEFT
+BLMPOP 0.01 2 bl:k LEFT
+BLMPOP 0.01 5 bl:k LEFT
+BLMPOP x 5 bl:k LEFT
+BLMPOP 0.01 1 bl:k up
+BLMPOP x 1 bl:k up
+BLMPOP 0.01 1 bl:k LEFT COUNT 0
+BLMPOP x 1 bl:k LEFT COUNT 0
+BLMPOP 0.01 1 bl:k LEFT COUNT x
+BLMPOP 0.01 1 bl:k LEFT COUNT
+BLMPOP 0.01 1 bl:k LEFT COUNT 1 extra
+BLMPOP 0.01 1 bl:k LEFT BOGUS 1
+BLMPOP x 1 bl:full LEFT
+BLMPOP 0.01 1 bl:str LEFT
+BLMPOP 0.01 2 bl:none bl:str LEFT
+BLMPOP x 1 bl:str LEFT
+BZMPOP x 0 bl:z MIN
+BZMPOP 0.01 0 bl:z MIN
+BZMPOP 0.01 x bl:z MIN
+BZMPOP 0.01 5 bl:z MIN
+BZMPOP 0.01 1 bl:z up
+BZMPOP x 1 bl:z up
+BZMPOP 0.01 1 bl:z MIN COUNT 0
+BZMPOP x 1 bl:z MIN COUNT 0
+BZMPOP 0.01 1 bl:z MIN COUNT x
+BZMPOP 0.01 1 bl:z MIN COUNT 1 extra
+BZMPOP 0.01 1 bl:z MIN BOGUS 1
+BZMPOP 0.01 1 bl:str MIN
+BZMPOP x 1 bl:zfull MIN
+BLMOVEM bl:a bl:b up RIGHT x
+BLMOVEM bl:a bl:b LEFT up x
+BLMOVEM bl:a bl:b LEFT RIGHT x COUNT 0
+BLMOVEM bl:a bl:b LEFT RIGHT 0.01 COUNT 0
+BLMOVEM bl:a bl:b LEFT RIGHT 0.01 COUNT x
+BLMOVEM bl:a bl:b LEFT RIGHT 0.01 COUNT
+BLMOVEM bl:a bl:b LEFT RIGHT 0.01 COUNT 1 extra
+BLMOVEM bl:a bl:b LEFT RIGHT 0.01 EXACTLY 1
+BLMOVEM bl:a bl:b LEFT RIGHT 0.01 EXACTLY 0 OBO
+BLMOVEM bl:a bl:b LEFT RIGHT 0.01 EXACTLY 1 BOGUS
+BLMOVEM bl:a bl:b LEFT RIGHT 0.01 BOGUS 1
+BLMOVEM bl:a bl:b LEFT RIGHT x BOGUS 1 OBO
+BLMOVEM bl:str bl:b LEFT RIGHT 0.01
+BLMOVEM bl:none bl:str LEFT RIGHT 0.01
+BLMOVEM bl:full bl:str LEFT RIGHT 0.01
+BZMOVE bl:a bl:b up 0.01
+BZMOVE bl:a bl:b up x
+BZMOVE bl:a bl:b BYSCORE 0.01
+BZMOVE bl:a bl:b MIN x COUNT 0
+BZMOVE bl:a bl:b MIN 0.01 COUNT 0
+BZMOVE bl:a bl:b MIN 0.01 COUNT x
+BZMOVE bl:a bl:b MIN 0.01 COUNT
+BZMOVE bl:a bl:b MIN 0.01 COUNT 1 extra
+BZMOVE bl:a bl:b MIN 0.01 BOGUS 1
+BZMOVE bl:a bl:b MIN x BOGUS 1
+BZMOVE bl:str bl:b MIN 0.01
+BZMOVE bl:none bl:str MIN 0.01
+BZMOVE bl:zfull bl:str MIN 0.01
+BZMOVE bl:zfull bl:full MAX 0.01
+ZRANGE bl:zfull 0 -1 WITHSCORES
+LRANGE bl:full 0 -1
+DEL bl:str bl:full bl:zfull
+
+# ----------------------------------------- served at once when data is there ---
+RPUSH bl:l a b c d e f g h i j k l
+BLPOP bl:l 0
+BRPOP bl:l 0
+BLPOP bl:none bl:l 0
+BRPOP bl:none bl:l bl:none2 0
+BLPOP bl:l bl:l bl:l 0
+BLMPOP 0 1 bl:l LEFT
+BLMPOP 0 2 bl:none bl:l RIGHT COUNT 2
+LRANGE bl:l 0 -1
+BLMOVE bl:l bl:m LEFT RIGHT 0
+BRPOPLPUSH bl:l bl:m 0
+LRANGE bl:l 0 -1
+LRANGE bl:m 0 -1
+BLMOVE bl:m bl:m LEFT RIGHT 0
+BRPOPLPUSH bl:m bl:m 0
+LRANGE bl:m 0 -1
+RPUSH bl:l 1 2 3 4 5 6
+BLMOVEM bl:l bl:m LEFT RIGHT 0
+BLMOVEM bl:l bl:m LEFT RIGHT 0 COUNT 2
+BLMOVEM bl:l bl:m RIGHT LEFT 0 EXACTLY 2 BULK
+BLMOVEM bl:l bl:m LEFT RIGHT 0.01 EXACTLY 2 OBO
+BLMOVEM bl:l bl:m LEFT RIGHT 0 COUNT 9
+LRANGE bl:m 0 -1
+EXISTS bl:l
+DEL bl:m
+ZADD bl:z 1 a 2 b 3 c 4 d 5 e 6 f 7.5 g
+BZPOPMIN bl:z 0
+BZPOPMAX bl:z 0
+BZPOPMIN bl:none bl:z 0
+BZPOPMAX bl:z bl:none 0
+BZMPOP 0 1 bl:z MIN
+BZMPOP 0 2 bl:none bl:z MAX COUNT 2
+ZADD bl:z 1 a 2 b 3 c
+BZMOVE bl:z bl:y MIN 0
+BZMOVE bl:z bl:y MAX 0 COUNT 2
+BZMOVE bl:z bl:y MIN 0.01
+ZRANGE bl:y 0 -1 WITHSCORES
+EXISTS bl:z
+DEL bl:y
+
+# ----------------------------------------------------------- a push wakes ---
+@conn=2 @replies=0 BLPOP bl:w 0
+@sleep 60
+RPUSH bl:w a b c
+@conn=2 @read 1
+LRANGE bl:w 0 -1
+@conn=2 @replies=0 BRPOP bl:w2 bl:w 0
+@sleep 60
+EXISTS bl:w2
+@conn=2 @read 1
+# (bl:w had elements: the BRPOP above did not wait at all.)
+LRANGE bl:w 0 -1
+DEL bl:w
+@conn=2 @replies=0 BRPOP bl:w 5
+@sleep 60
+LPUSH bl:w x y z
+@conn=2 @read 1
+LRANGE bl:w 0 -1
+DEL bl:w
+# The whole wait is one command: what follows it on the connection waits too.
+@conn=2 @replies=0 BLPOP bl:w 0
+@conn=2 @replies=0 PING after
+@conn=2 @replies=0 LLEN bl:w
+@sleep 60
+RPUSH bl:w one two
+@conn=2 @read 3
+LLEN bl:w
+DEL bl:w
+# LPUSHX and RPUSHX never make the list a waiter is waiting for.
+@conn=2 @replies=0 BLPOP bl:w 0
+@sleep 60
+RPUSHX bl:w a
+LPUSHX bl:w a
+LINSERT bl:w BEFORE a b
+RPUSH bl:w first
+@conn=2 @read 1
+EXISTS bl:w
+
+# -------------------------------------------- first come, first served ---
+@conn=2 @replies=0 BLPOP bl:q 0
+@sleep 60
+@conn=3 @replies=0 BLPOP bl:q 0
+@sleep 60
+@conn=4 @replies=0 BRPOP bl:q 0
+@sleep 60
+RPUSH bl:q a
+@conn=2 @read 1
+RPUSH bl:q b
+@conn=3 @read 1
+RPUSH bl:q c
+@conn=4 @read 1
+EXISTS bl:q
+# One push of several elements serves several waiters, in their order, each
+# from the end it asked for.
+@conn=2 @replies=0 BLPOP bl:q 0
+@sleep 60
+@conn=3 @replies=0 BRPOP bl:q 0
+@sleep 60
+@conn=4 @replies=0 BLPOP bl:q 0
+@sleep 60
+RPUSH bl:q a b c d
+@conn=2 @read 1
+@conn=3 @read 1
+@conn=4 @read 1
+LRANGE bl:q 0 -1
+DEL bl:q
+# A waiter that is passed over (it wants more than there is) leaves the
+# element to the one behind it.
+@conn=2 @replies=0 BLMOVEM bl:q bl:q2 LEFT RIGHT 0 EXACTLY 3 BULK
+@sleep 60
+@conn=3 @replies=0 BLPOP bl:q 0
+@sleep 60
+RPUSH bl:q a
+@conn=3 @read 1
+RPUSH bl:q b c
+EXISTS bl:q bl:q2
+RPUSH bl:q d
+@conn=2 @read 1
+LRANGE bl:q 0 -1
+LRANGE bl:q2 0 -1
+DEL bl:q bl:q2
+
+# ------------------------------------- several keys: the first in its order ---
+@conn=2 @replies=0 BLPOP bl:k1 bl:k2 bl:k3 0
+@sleep 60
+RPUSH bl:k3 three
+@conn=2 @read 1
+@conn=2 @replies=0 BLPOP bl:k1 bl:k2 bl:k3 0
+@sleep 60
+MULTI
+RPUSH bl:k3 three
+RPUSH bl:k2 two
+RPUSH bl:k1 one
+EXEC
+@conn=2 @read 1
+LRANGE bl:k1 0 -1
+LRANGE bl:k2 0 -1
+LRANGE bl:k3 0 -1
+DEL bl:k1 bl:k2 bl:k3
+# A key of another type is passed over while the waiter is blocked.
+@conn=2 @replies=0 BLPOP bl:k1 bl:k2 0
+@sleep 60
+SET bl:k1 str
+RPUSH bl:k2 v
+@conn=2 @read 1
+DEL bl:k1 bl:k2
+@conn=2 @replies=0 BLMPOP 0 2 bl:k1 bl:k2 RIGHT COUNT 2
+@sleep 60
+RPUSH bl:k2 a b c
+@conn=2 @read 1
+LRANGE bl:k2 0 -1
+DEL bl:k2
+# The same key named more than once.
+@conn=2 @replies=0 BLPOP bl:k1 bl:k1 bl:k1 0
+@sleep 60
+RPUSH bl:k1 a b
+@conn=2 @read 1
+LRANGE bl:k1 0 -1
+DEL bl:k1
+
+# ---------------------------------------- the key made by something else ---
+@conn=2 @replies=0 BLPOP bl:n 0
+@sleep 60
+SET bl:n str
+@sleep 30
+DEL bl:n
+RPUSH bl:tmp a b
+RENAME bl:tmp bl:n
+@conn=2 @read 1
+LRANGE bl:n 0 -1
+DEL bl:n
+@conn=2 @replies=0 BLPOP bl:n 0
+@sleep 60
+RPUSH bl:tmp a b
+COPY bl:tmp bl:n
+@conn=2 @read 1
+LRANGE bl:n 0 -1
+DEL bl:n bl:tmp
+@conn=2 @replies=0 BLPOP bl:n 0
+@sleep 60
+RPUSH bl:tmp 3 1 2
+SORT bl:tmp STORE bl:n
+@conn=2 @read 1
+LRANGE bl:n 0 -1
+DEL bl:n bl:tmp
+@conn=2 @replies=0 BLPOP bl:n 0
+@sleep 60
+RPUSH bl:tmp a b
+LMOVE bl:tmp bl:n LEFT RIGHT
+@conn=2 @read 1
+EXISTS bl:n
+DEL bl:tmp
+@conn=2 @replies=0 BZPOPMIN bl:n 0
+@sleep 60
+ZADD bl:tmp 1 a 2 b
+ZUNIONSTORE bl:n 1 bl:tmp
+@conn=2 @read 1
+ZRANGE bl:n 0 -1 WITHSCORES
+DEL bl:n bl:tmp
+# In a transaction: only what is there when EXEC is over counts.
+@conn=2 @replies=0 BLPOP bl:n 0
+@sleep 60
+MULTI
+RPUSH bl:n a
+LPOP bl:n
+EXEC
+MULTI
+RPUSH bl:n a
+DEL bl:n
+EXEC
+MULTI
+RPUSH bl:n a
+DEL bl:n
+RPUSH bl:n w
+EXEC
+@conn=2 @read 1
+EXISTS bl:n
+
+# ------------------------------------------------- BLMOVE and BRPOPLPUSH ---
+@conn=2 @replies=0 BLMOVE bl:s bl:d RIGHT LEFT 0
+@sleep 60
+RPUSH bl:s a b c
+@conn=2 @read 1
+LRANGE bl:s 0 -1
+LRANGE bl:d 0 -1
+DEL bl:s bl:d
+@conn=2 @replies=0 BRPOPLPUSH bl:s bl:d 0
+@sleep 60
+RPUSH bl:s a b c
+@conn=2 @read 1
+LRANGE bl:s 0 -1
+LRANGE bl:d 0 -1
+DEL bl:s bl:d
+# The moved element wakes whoever waits for the destination.
+@conn=2 @replies=0 BLPOP bl:d 0
+@sleep 60
+@conn=3 @replies=0 BLMOVE bl:s bl:d LEFT RIGHT 0
+@sleep 60
+RPUSH bl:s chain
+@conn=3 @read 1
+@conn=2 @read 1
+EXISTS bl:s bl:d
+# The destination has become something else: the element stays.
+@conn=2 @replies=0 BLMOVE bl:s bl:d LEFT RIGHT 0
+@sleep 60
+SET bl:d str
+RPUSH bl:s a
+@conn=2 @read 1
+LRANGE bl:s 0 -1
+DEL bl:s bl:d
+@conn=2 @replies=0 BRPOPLPUSH bl:s bl:d 0
+@sleep 60
+SET bl:d str
+RPUSH bl:s a
+@conn=2 @read 1
+LRANGE bl:s 0 -1
+DEL bl:s bl:d
+# Onto itself.
+@conn=2 @replies=0 BLMOVE bl:s bl:s LEFT RIGHT 0
+@sleep 60
+RPUSH bl:s a b c
+@conn=2 @read 1
+LRANGE bl:s 0 -1
+DEL bl:s
+# BLMOVEM
+@conn=2 @replies=0 BLMOVEM bl:s bl:d LEFT RIGHT 0 COUNT 2
+@sleep 60
+RPUSH bl:s a b c
+@conn=2 @read 1
+LRANGE bl:s 0 -1
+LRANGE bl:d 0 -1
+DEL bl:s bl:d
+@conn=2 @replies=0 BLMOVEM bl:s bl:d LEFT RIGHT 0 EXACTLY 3 OBO
+@sleep 60
+RPUSH bl:s a
+RPUSH bl:s b
+LSET bl:s 0 A
+LINSERT bl:s AFTER b c
+@conn=2 @read 1
+EXISTS bl:s
+LRANGE bl:d 0 -1
+DEL bl:d
+
+# --------------------------------------------------------- sorted sets ---
+@conn=2 @replies=0 BZPOPMIN bl:z 0
+@sleep 60
+ZADD bl:z 2 b 1.5 a 3 c
+@conn=2 @read 1
+ZRANGE bl:z 0 -1 WITHSCORES
+DEL bl:z
+@conn=2 @replies=0 BZPOPMAX bl:z1 bl:z 0
+@sleep 60
+ZADD bl:z 2 b 1 a 3 c
+@conn=2 @read 1
+ZRANGE bl:z 0 -1 WITHSCORES
+DEL bl:z
+@conn=2 @replies=0 BZPOPMIN bl:z 0
+@sleep 60
+@conn=3 @replies=0 BZPOPMAX bl:z 0
+@sleep 60
+@conn=4 @replies=0 BZPOPMIN bl:z 0
+@sleep 60
+ZADD bl:z 1 a 2 b 3 c 4 d
+@conn=2 @read 1
+@conn=3 @read 1
+@conn=4 @read 1
+ZRANGE bl:z 0 -1 WITHSCORES
+DEL bl:z
+# ZADD XX adds nothing; ZINCRBY makes the set.
+@conn=2 @replies=0 BZPOPMIN bl:z 0
+@sleep 60
+ZADD bl:z XX 1 a
+ZINCRBY bl:z 2.5 m
+@conn=2 @read 1
+EXISTS bl:z
+@conn=2 @replies=0 BZMPOP 0 2 bl:z1 bl:z MAX COUNT 2
+@sleep 60
+ZADD bl:z 1 a 2 b 3 c
+@conn=2 @read 1
+ZRANGE bl:z 0 -1 WITHSCORES
+DEL bl:z
+@conn=2 @replies=0 BZMOVE bl:z bl:y MAX 0 COUNT 2
+@sleep 60
+ZADD bl:z 1 a 2 b 3 c
+@conn=2 @read 1
+ZRANGE bl:z 0 -1 WITHSCORES
+ZRANGE bl:y 0 -1 WITHSCORES
+DEL bl:z bl:y
+@conn=2 @replies=0 BZMOVE bl:z bl:y MIN 0
+@sleep 60
+SET bl:y str
+ZADD bl:z 1 a
+@conn=2 @read 1
+ZRANGE bl:z 0 -1 WITHSCORES
+DEL bl:z bl:y
+# A set over the key is not a sorted set.
+@conn=2 @replies=0 BZPOPMIN bl:z 0
+@sleep 60
+SADD bl:z m
+RPUSH bl:z2 x
+DEL bl:z
+ZADD bl:z 0 last
+@conn=2 @read 1
+DEL bl:z2
+
+# -------------------------------------------------- inside a transaction ---
+# Nothing waits there: what is not there is answered as a timeout is.
+RPUSH bl:l a
+ZADD bl:z 1 a
+MULTI
+BLPOP bl:none 0
+BRPOP bl:none 0
+BLMOVE bl:none bl:d LEFT RIGHT 0
+BRPOPLPUSH bl:none bl:d 0
+BLMPOP 0 1 bl:none LEFT
+BLMOVEM bl:none bl:d LEFT RIGHT 0
+BZPOPMIN bl:none 0
+BZPOPMAX bl:none 0
+BZMPOP 0 1 bl:none MIN
+BZMOVE bl:none bl:d MIN 0
+XREAD BLOCK 0 STREAMS bl:none $
+BLPOP bl:none -1
+BLPOP bl:none x
+BLPOP bl:l 0
+BZPOPMIN bl:z 0
+BLPOP bl:l 0
+EXEC
+EXISTS bl:l bl:z bl:d
+
+# ----------------------------------------------------------- WATCH hears ---
+# Serving a waiter changes the key after the push: a watcher sees it.
+@conn=2 @replies=0 BLPOP bl:w 0
+@sleep 60
+@conn=3 WATCH bl:w
+RPUSH bl:w a
+@conn=2 @read 1
+@conn=3 MULTI
+@conn=3 PING
+@conn=3 EXEC
+# A wait that times out changes nothing.
+@conn=3 WATCH bl:w
+@conn=2 BLPOP bl:w 0.01
+@conn=3 MULTI
+@conn=3 PING
+@conn=3 EXEC
+
+# ------------------------------------------------------ CLIENT UNBLOCK ---
+CLIENT UNBLOCK
+CLIENT UNBLOCK x
+CLIENT UNBLOCK @id=2 BOGUS
+CLIENT UNBLOCK @id=2 TIMEOUT extra
+CLIENT UNBLOCK @id=2
+CLIENT UNBLOCK @id=2 TIMEOUT
+CLIENT UNBLOCK @id=2 ERROR
+CLIENT UNBLOCK @id=1
+CLIENT UNBLOCK 999999999
+CLIENT UNBLOCK 0
+CLIENT UNBLOCK -1
+@conn=2 @replies=0 BLPOP bl:u 0
+@sleep 60
+CLIENT UNBLOCK @id=2
+@conn=2 @read 1
+CLIENT UNBLOCK @id=2
+@conn=2 @replies=0 BLPOP bl:u 0
+@sleep 60
+CLIENT UNBLOCK @id=2 TIMEOUT
+@conn=2 @read 1
+@conn=2 @replies=0 BLPOP bl:u 0
+@sleep 60
+CLIENT UNBLOCK @id=2 error
+@conn=2 @read 1
+@conn=2 @replies=0 BLMOVE bl:u bl:u2 LEFT RIGHT 0
+@sleep 60
+CLIENT UNBLOCK @id=2
+@conn=2 @read 1
+@conn=2 @replies=0 BRPOPLPUSH bl:u bl:u2 0
+@sleep 60
+CLIENT UNBLOCK @id=2 ERROR
+@conn=2 @read 1
+@conn=2 @replies=0 BZPOPMIN bl:u 0
+@sleep 60
+CLIENT UNBLOCK @id=2
+@conn=2 @read 1
+@conn=2 @replies=0 BZMPOP 0 1 bl:u MIN
+@sleep 60
+CLIENT UNBLOCK @id=2 ERROR
+@conn=2 @read 1
+@conn=2 @replies=0 XREAD BLOCK 0 STREAMS bl:u $
+@sleep 60
+CLIENT UNBLOCK @id=2
+@conn=2 @read 1
+@conn=2 @replies=0 XREAD BLOCK 0 STREAMS bl:u $
+@sleep 60
+CLIENT UNBLOCK @id=2 ERROR
+@conn=2 @read 1
+# The unblocked connection is out of the queue: the push is for the next.
+@conn=2 @replies=0 BLPOP bl:u 0
+@sleep 60
+@conn=3 @replies=0 BLPOP bl:u 0
+@sleep 60
+CLIENT UNBLOCK @id=2
+RPUSH bl:u a
+@conn=2 @read 1
+@conn=3 @read 1
+EXISTS bl:u
+@conn=2 PING
+# From a transaction.
+@conn=2 @replies=0 BLPOP bl:u 0
+@sleep 60
+MULTI
+CLIENT UNBLOCK @id=2
+RPUSH bl:u a
+CLIENT UNBLOCK @id=2
+EXEC
+@conn=2 @read 1
+LRANGE bl:u 0 -1
+DEL bl:u
+# The connection is as it was afterwards.
+@conn=2 BLPOP bl:u 0.01
+@conn=2 PING
+
+# ------------------------------------------------------- CLIENT KILL ---
+@conn=5 @replies=0 BLPOP bl:kill 0
+@sleep 60
+CLIENT KILL ID @id=5
+@sleep 30
+RPUSH bl:kill a
+LRANGE bl:kill 0 -1
+DEL bl:kill
+
+# -------------------------------------------- a timeout leaves the queue ---
+@conn=2 BLPOP bl:t 0.02
+@conn=3 @replies=0 BLPOP bl:t 0
+@sleep 60
+RPUSH bl:t a
+@conn=3 @read 1
+EXISTS bl:t
+@conn=2 PING
+
+# ---------------------------------------------------- CLIENT REPLY OFF ---
+@conn=6 @replies=0 CLIENT REPLY OFF
+@conn=6 @replies=0 BLPOP bl:off 0
+@sleep 60
+RPUSH bl:off a b
+@sleep 30
+LRANGE bl:off 0 -1
+@conn=6 CLIENT REPLY ON
+@conn=6 PING
+DEL bl:off
+
+# --------------------------------------------------------------- XREAD ---
+XREAD BLOCK x STREAMS bl:x $
+XREAD BLOCK -1 STREAMS bl:x $
+XREAD BLOCK 1.5 STREAMS bl:x $
+XREAD BLOCK STREAMS bl:x $
+XREAD BLOCK 10 STREAMS bl:x $
+XREAD BLOCK 10 STREAMS bl:x 0
+XREAD BLOCK 10 COUNT 2 STREAMS bl:x bl:x2 $ $
+XREAD COUNT 2 BLOCK 10 STREAMS bl:x +
+SET bl:str x
+XREAD BLOCK 10 STREAMS bl:str $
+XREAD BLOCK 10 STREAMS bl:x bl:str $ $
+DEL bl:str
+XADD bl:x 1-1 a 1
+XADD bl:x 2-1 b 2
+XREAD BLOCK 0 STREAMS bl:x 0
+XREAD BLOCK 0 COUNT 1 STREAMS bl:x 1-1
+XREAD BLOCK 10 STREAMS bl:x 2-1
+XREAD BLOCK 10 STREAMS bl:x $
+XREAD BLOCK 0 STREAMS bl:x +
+@conn=2 @replies=0 XREAD BLOCK 0 STREAMS bl:x $
+@sleep 60
+XADD bl:x 3-1 c 3
+@conn=2 @read 1
+@conn=2 @replies=0 XREAD BLOCK 0 STREAMS bl:x 3-1
+@sleep 60
+XADD bl:x 4-1 d 4
+@conn=2 @read 1
+@conn=2 @replies=0 XREAD BLOCK 5000 COUNT 1 STREAMS bl:x2 bl:x $ $
+@sleep 60
+MULTI
+XADD bl:x 5-1 e 5
+XADD bl:x 6-1 f 6
+XADD bl:x2 1-1 g 7
+XADD bl:x2 2-1 h 8
+EXEC
+@conn=2 @read 1
+# Two readers of one stream both get the entry.
+@conn=2 @replies=0 XREAD BLOCK 0 STREAMS bl:x $
+@sleep 60
+@conn=3 @replies=0 XREAD BLOCK 0 STREAMS bl:x $
+@sleep 60
+XADD bl:x 7-1 i 9
+@conn=2 @read 1
+@conn=3 @read 1
+# A reader does not hear the stream go, nor something else take its place;
+# it hears a new stream once that has an entry past where it stood.
+@conn=2 @replies=0 XREAD BLOCK 0 STREAMS bl:x $
+@sleep 60
+DEL bl:x
+SET bl:x str
+DEL bl:x
+XADD bl:x 5-1 low 1
+XADD bl:x 9-1 high 1
+@conn=2 @read 1
+# A stream that does not exist yet: `$` is its beginning.
+@conn=2 @replies=0 XREAD BLOCK 0 STREAMS bl:new $
+@sleep 60
+XADD bl:new 1-1 a 1
+@conn=2 @read 1
+# An entry added and deleted in one transaction is not there to read.
+@conn=2 @replies=0 XREAD BLOCK 0 STREAMS bl:new $
+@sleep 60
+MULTI
+XADD bl:new 2-1 a 1
+XDEL bl:new 2-1
+EXEC
+XADD bl:new 3-1 b 2
+@conn=2 @read 1
+DEL bl:x bl:x2 bl:new
+
+# ----------------------------------------------------------- XREADGROUP ---
+XADD bl:g 1-1 a 1
+XGROUP CREATE bl:g grp $
+XREADGROUP GROUP grp c1 BLOCK x STREAMS bl:g >
+XREADGROUP GROUP grp c1 BLOCK -1 STREAMS bl:g >
+XREADGROUP GROUP grp c1 BLOCK 10 STREAMS bl:g >
+XREADGROUP GROUP grp c1 BLOCK 10 STREAMS bl:g 0
+XREADGROUP GROUP nogroup c1 BLOCK 10 STREAMS bl:g >
+XREADGROUP GROUP grp c1 BLOCK 10 STREAMS bl:nokey >
+XREADGROUP GROUP grp c1 BLOCK 10 CLAIM 100000 STREAMS bl:g >
+@conn=2 @replies=0 XREADGROUP GROUP grp c2 BLOCK 0 STREAMS bl:g >
+@sleep 60
+XADD bl:g 2-1 b 2
+@conn=2 @read 1
+XPENDING bl:g grp
+# Each of two waiting consumers gets an entry, in the order they came.
+@conn=2 @replies=0 XREADGROUP GROUP grp c2 BLOCK 0 STREAMS bl:g >
+@sleep 60
+@conn=3 @replies=0 XREADGROUP GROUP grp c3 BLOCK 0 STREAMS bl:g >
+@sleep 60
+XADD bl:g 3-1 c 3
+@conn=2 @read 1
+XADD bl:g 4-1 d 4
+@conn=3 @read 1
+@conn=2 @replies=0 XREADGROUP GROUP grp c2 BLOCK 0 COUNT 1 STREAMS bl:g >
+@sleep 60
+@conn=3 @replies=0 XREADGROUP GROUP grp c3 BLOCK 0 COUNT 1 NOACK STREAMS bl:g >
+@sleep 60
+MULTI
+XADD bl:g 5-1 e 5
+XADD bl:g 6-1 f 6
+EXEC
+@conn=2 @read 1
+@conn=3 @read 1
+XPENDING bl:g grp
+# The consumer exists from when it starts to wait.
+@conn=2 @replies=0 XREADGROUP GROUP grp fresh BLOCK 0 STREAMS bl:g >
+@sleep 60
+XINFO GROUPS bl:g
+# SETID and CREATECONSUMER wake nobody; the next entry is read from the new
+# place.
+XGROUP CREATECONSUMER bl:g grp another
+XGROUP SETID bl:g grp 0
+@sleep 30
+XADD bl:g 7-1 g 7
+@conn=2 @read 1
+XGROUP SETID bl:g grp $
+# The group goes: the waiter is told.
+@conn=2 @replies=0 XREADGROUP GROUP grp c2 BLOCK 0 STREAMS bl:g >
+@sleep 60
+XGROUP DESTROY bl:g grp
+@conn=2 @read 1
+XGROUP CREATE bl:g grp $
+@conn=2 @replies=0 XREADGROUP GROUP grp c2 BLOCK 0 STREAMS bl:g >
+@sleep 60
+DEL bl:g
+@conn=2 @read 1
+XGROUP CREATE bl:g grp $ MKSTREAM
+@conn=2 @replies=0 XREADGROUP GROUP grp c2 BLOCK 0 STREAMS bl:g >
+@sleep 60
+RENAME bl:g bl:g2
+@conn=2 @read 1
+DEL bl:g2
+XGROUP CREATE bl:g grp $ MKSTREAM
+@conn=2 @replies=0 XREADGROUP GROUP grp c2 BLOCK 0 STREAMS bl:g >
+@sleep 60
+SET bl:g str
+@conn=2 @read 1
+DEL bl:g
+XGROUP CREATE bl:g grp $ MKSTREAM
+@conn=2 @replies=0 XREADGROUP GROUP grp c2 BLOCK 0 STREAMS bl:g >
+@sleep 60
+FLUSHALL
+@conn=2 @read 1
+XGROUP CREATE bl:g grp $ MKSTREAM
+@conn=2 @replies=0 XREADGROUP GROUP grp c2 BLOCK 0 STREAMS bl:g >
+@sleep 60
+PEXPIRE bl:g 50
+@conn=2 @read 1
+# Gone and made again within one transaction: the waiter stays.
+XGROUP CREATE bl:g grp $ MKSTREAM
+@conn=2 @replies=0 XREADGROUP GROUP grp c2 BLOCK 0 STREAMS bl:g >
+@sleep 60
+MULTI
+DEL bl:g
+XGROUP CREATE bl:g grp $ MKSTREAM
+EXEC
+@sleep 30
+XADD bl:g 1-1 a 1
+@conn=2 @read 1
+# Another stream renamed over the key, with the group: the waiter stays.
+XGROUP CREATE bl:g3 grp $ MKSTREAM
+@conn=2 @replies=0 XREADGROUP GROUP grp c2 BLOCK 0 STREAMS bl:g >
+@sleep 60
+RENAME bl:g3 bl:g
+@sleep 30
+XADD bl:g 1-1 a 1
+@conn=2 @read 1
+DEL bl:g
+
+# ----------------------------------------- pushes reach a blocked RESP3 client ---
+# In the RESP2 run a subscribed connection may not send BLPOP: the first
+# read is then that error and the second the message. In the RESP3 run the
+# first is the message, pushed while the connection is blocked, and the
+# second the reply to BLPOP.
+@conn=7 SUBSCRIBE bl:chan
+@conn=7 @replies=0 BLPOP bl:p 0
+@sleep 60
+PUBLISH bl:chan hello
+@conn=7 @read 1
+RPUSH bl:p v
+@conn=7 @read 1
+@conn=7 UNSUBSCRIBE bl:chan
+@conn=7 PING
+DEL bl:p
+
+# ------------------------------------------------------- the command table ---
+COMMAND INFO BLPOP BRPOP BLMOVE BRPOPLPUSH BLMPOP BLMOVEM
+COMMAND INFO BZPOPMIN BZPOPMAX BZMPOP BZMOVE
+COMMAND GETKEYS BLPOP a b c 0
+COMMAND GETKEYS BLMPOP 0 2 a b LEFT
+COMMAND GETKEYS BZMPOP 0 2 a b MIN
+COMMAND GETKEYS BLMOVE a b LEFT RIGHT 0
+COMMAND GETKEYS BLMOVEM a b LEFT RIGHT 0
+COMMAND GETKEYS BZMOVE a b MIN 0

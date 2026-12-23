@@ -136,6 +136,10 @@
 //! places would pass too. Every such line is printed, marked `UNANSWERED`,
 //! for whoever writes a script to check that it is one that was meant.
 //!
+//! An argument that is exactly `@id=N` is sent as the id each server gave
+//! its connection N (`CLIENT ID`), which the two servers number differently:
+//! `CLIENT UNBLOCK @id=2`. The connection is opened if it is not open yet.
+//!
 //! To send a command whose name starts with `@`, quote it.
 
 use cachyon::engine::Engine;
@@ -660,6 +664,11 @@ struct Conn {
     stream: Option<TcpStream>,
     /// Bytes received and not yet read as a reply. Only a `@read` leaves any.
     unread: Vec<u8>,
+    /// Ask the server for the connection's id whenever it is opened: set for
+    /// the connections of a script with an `@id=N` in it.
+    learn_id: bool,
+    /// The id the server gave the connection, if it was asked.
+    id: Option<Vec<u8>>,
 }
 
 impl Conn {
@@ -669,6 +678,8 @@ impl Conn {
             protocol: 2,
             stream: None,
             unread: Vec::new(),
+            learn_id: false,
+            id: None,
         }
     }
 
@@ -703,8 +714,41 @@ impl Conn {
                 }
             }
         }
+        self.id = None;
+        if self.learn_id {
+            let ask = b"*2\r\n$6\r\nCLIENT\r\n$2\r\nID\r\n";
+            stream.write_all(ask).await.map_err(|_| Outcome::Closed)?;
+            let mut answer = Vec::new();
+            loop {
+                match parse_reply(&answer) {
+                    Parsed::Done(Reply::Integer(id), used) if used == answer.len() => {
+                        self.id = Some(id);
+                        break;
+                    }
+                    Parsed::Incomplete => {}
+                    _ => return Err(Outcome::Garbage(answer)),
+                }
+                match stream.read_buf(&mut answer).await {
+                    Ok(0) | Err(_) => return Err(Outcome::Closed),
+                    Ok(_) => {}
+                }
+            }
+        }
         self.stream = Some(stream);
         Ok(())
+    }
+
+    /// The id the server gave this connection, which is opened if it is
+    /// not open; `?` if the server would not say.
+    async fn id(&mut self) -> Vec<u8> {
+        self.learn_id = true;
+        if self.stream.is_none() || self.id.is_none() {
+            // (Reopening loses nothing a script could count on: a
+            // connection of a script with ids in it learns its own when it
+            // is opened, so this one was closed or never open.)
+            let _ = self.open().await;
+        }
+        self.id.clone().unwrap_or_else(|| b"?".to_vec())
     }
 
     /// Send one command and read its one reply.
@@ -815,11 +859,32 @@ impl Side {
         if number == MAIN_CONN {
             return &mut self.main;
         }
-        let (addr, protocol) = (&self.main.addr, self.main.protocol);
-        self.others
-            .entry(number)
-            .or_insert_with(|| Conn::new(addr.clone()).speaking(protocol))
+        let (addr, protocol, learn_id) = (&self.main.addr, self.main.protocol, self.main.learn_id);
+        self.others.entry(number).or_insert_with(|| {
+            let mut conn = Conn::new(addr.clone()).speaking(protocol);
+            conn.learn_id = learn_id;
+            conn
+        })
     }
+
+    /// `args` as this server is sent them: each `@id=N` replaced by the id
+    /// of its connection N.
+    async fn with_ids(&mut self, args: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let mut sent = Vec::with_capacity(args.len());
+        for arg in args {
+            match named_conn(arg) {
+                Some(number) => sent.push(self.conn(number).id().await),
+                None => sent.push(arg.clone()),
+            }
+        }
+        sent
+    }
+}
+
+/// The N of an argument `@id=N`.
+fn named_conn(arg: &[u8]) -> Option<u32> {
+    let number = std::str::from_utf8(arg.strip_prefix(b"@id=")?).ok()?;
+    number.parse().ok().filter(|number| (1..=MAX_CONN).contains(number))
 }
 
 /// Start an empty Cachyon on a random local port.
@@ -860,6 +925,20 @@ struct ScriptResult {
 async fn run_script(lines: &[Line], expected: Conn, actual: Conn) -> ScriptResult {
     let (mut expected, mut actual) = (Side::new(expected), Side::new(actual));
     let mut result = ScriptResult::default();
+    let names_ids = |line: &Line| match &line.step {
+        Step::Command { args, .. } => args.iter().any(|arg| named_conn(arg).is_some()),
+        _ => false,
+    };
+    if lines.iter().any(names_ids) {
+        // The first connection is open already, and is asked when its id is
+        // wanted; the others ask as they are opened.
+        expected.main.learn_id = true;
+        actual.main.learn_id = true;
+        if expected.main.stream.is_some() {
+            expected.main.stream = None;
+            actual.main.stream = None;
+        }
+    }
     for line in lines {
         let (mode, conn, replies, args) = match &line.step {
             Step::Sleep(millis) => {
@@ -870,10 +949,16 @@ async fn run_script(lines: &[Line], expected: Conn, actual: Conn) -> ScriptResul
             Step::Read { mode, conn, replies } => (*mode, *conn, *replies, None),
         };
         result.commands += 1;
-        let (want, got) = tokio::join!(
-            expected.conn(conn).step(args, replies),
-            actual.conn(conn).step(args, replies)
-        );
+        let (want, got) = if names_ids(line) {
+            let args = args.expect("only a command names ids");
+            let (to_expected, to_actual) = (expected.with_ids(args).await, actual.with_ids(args).await);
+            tokio::join!(
+                expected.conn(conn).step(Some(&to_expected), replies),
+                actual.conn(conn).step(Some(&to_actual), replies)
+            )
+        } else {
+            tokio::join!(expected.conn(conn).step(args, replies), actual.conn(conn).step(args, replies))
+        };
         if !matches(mode, &want, &got) {
             result.mismatches.push(Mismatch {
                 line: line.number,

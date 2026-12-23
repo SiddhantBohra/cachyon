@@ -55,6 +55,9 @@ impl Engine {
     /// away.
     pub fn watch(&self, keys: &[Bytes], watches: &mut Vec<Watch>) {
         self.store().watch(keys, now_ms(), watches);
+        // Watching removes a key that has expired, which those blocked on
+        // it may have to hear of.
+        self.serve_blocked();
     }
 
     /// Forget every watched key in `watches` (`UNWATCH`, `DISCARD`, `RESET`,
@@ -92,6 +95,21 @@ impl Engine {
         &self,
         queue: &[Vec<Bytes>],
         watches: &mut Vec<Watch>,
+        connection: impl FnMut(&[Bytes]) -> Option<Resp>,
+        now: u64,
+    ) -> (Resp, Option<Ticket>) {
+        let done = self.exec_held(queue, watches, connection, now);
+        // Once the transaction is over and its shards are released, those
+        // blocked on keys it wrote to are served: see `crate::blocking`.
+        self.serve_blocked();
+        done
+    }
+
+    /// [`Engine::exec_at`], up to the release of the shards.
+    fn exec_held(
+        &self,
+        queue: &[Vec<Bytes>],
+        watches: &mut Vec<Watch>,
         mut connection: impl FnMut(&[Bytes]) -> Option<Resp>,
         now: u64,
     ) -> (Resp, Option<Ticket>) {
@@ -117,10 +135,7 @@ impl Engine {
         if all {
             indexes = (0..store.shard_count()).collect();
         }
-        let mut running = Running {
-            hold: store.hold(indexes),
-            log: self.journal().map(|journal| (&**journal, TransactionLog::new())),
-        };
+        let mut running = self.running(store.hold(indexes));
 
         if running.hold.end_watches(watches, now) {
             return (Resp::NullArray, None);
@@ -141,13 +156,21 @@ impl Engine {
         (Resp::Array(replies), ticket)
     }
 
+    /// What is run under `hold`, with its record if there is a journal.
+    pub(crate) fn running<'a>(&'a self, hold: Hold<'a>) -> Running<'a> {
+        Running {
+            hold,
+            log: self.journal().map(|journal| (&**journal, TransactionLog::new())),
+        }
+    }
+
     /// Run one queued command under the transaction's hold.
     ///
     /// A command that asks for a shard the hold could not give it (see
     /// [`Store::hold`](crate::store::Store::hold)) has not run: it asked
     /// before changing anything. It gets an error for its reply and the
     /// transaction carries on, like any command that fails inside `EXEC`.
-    fn dispatch_held(&self, args: &[Bytes], now: u64) -> Resp {
+    pub(crate) fn dispatch_held(&self, args: &[Bytes], now: u64) -> Resp {
         match catch_unwind(AssertUnwindSafe(|| self.dispatch(args, now))) {
             Ok(reply) => reply,
             Err(panic) if panic.is::<UnheldShard>() => {
@@ -173,14 +196,17 @@ impl Engine {
 /// the ones before it have changed the store, so dropping this logs them (and
 /// whatever the one that panicked had done), keeping the log in step with
 /// the store.
-struct Running<'a> {
-    hold: Hold<'a>,
-    log: Option<(&'a Journal, TransactionLog)>,
+///
+/// A blocking command that is tried or served runs the same way, as a
+/// transaction of one command (see [`crate::blocking`]).
+pub(crate) struct Running<'a> {
+    pub(crate) hold: Hold<'a>,
+    pub(crate) log: Option<(&'a Journal, TransactionLog)>,
 }
 
 impl Running<'_> {
     /// Log the transaction; the ticket is `None` if it changed nothing.
-    fn commit(&mut self) -> Option<Ticket> {
+    pub(crate) fn commit(&mut self) -> Option<Ticket> {
         let (journal, log) = self.log.take()?;
         journal.commit(log, &self.hold)
     }
