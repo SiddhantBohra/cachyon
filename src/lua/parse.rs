@@ -817,10 +817,8 @@ impl<'a> Parser<'a> {
                     return e.info | BITRK as i32;
                 }
             }
-            K::Const => {
-                if e.info as u32 <= MAXINDEXRK {
-                    return e.info | BITRK as i32;
-                }
+            K::Const if e.info as u32 <= MAXINDEXRK => {
+                return e.info | BITRK as i32;
             }
             _ => {}
         }

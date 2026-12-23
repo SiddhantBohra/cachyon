@@ -280,7 +280,7 @@ fn read_item(vm: &mut Vm, c: &mut Cursor) -> Result<Item, DecodeError> {
         }
         0xca => num(f32::from_bits(c.head(4)? as u32) as f64),
         0xcb => num(f64::from_bits(c.head(8)?)),
-        0xd9 | 0xda | 0xdb => {
+        0xd9..=0xdb => {
             let size = match b {
                 0xd9 => 1,
                 0xda => 2,

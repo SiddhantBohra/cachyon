@@ -102,10 +102,7 @@ fn cfg_table(vm: &Vm) -> TableId {
 /// arrays it makes so that an empty one is written back as `[]`.
 fn is_marked_array(l: &mut Lua, t: TableId) -> bool {
     match l.t(t).meta {
-        Some(m) => match l.raw_get_str(m, "__is_cjson_array") {
-            Value::Nil | Value::Bool(false) => false,
-            _ => true,
-        },
+        Some(m) => !matches!(l.raw_get_str(m, "__is_cjson_array"), Value::Nil | Value::Bool(false)),
         None => false,
     }
 }

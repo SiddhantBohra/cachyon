@@ -13,10 +13,10 @@ use std::sync::Arc;
 use super::lex::chunkid;
 use super::number;
 use super::opcode::*;
-use super::parse::{Proto, VARARG_HASARG, VARARG_ISVARARG, VARARG_NEEDSARG};
-use super::state::{CallInfo, Closure, Host, HookAction, Lua, Tm, UpVal, MIN_STACK};
+use super::parse::{Proto, VARARG_NEEDSARG};
+use super::state::{CallInfo, Closure, Host, HookAction, Lua, Tm, MIN_STACK};
 use super::table::{fb2int, Table};
-use super::value::{FuncId, LStr, TableId, Value};
+use super::value::{LStr, TableId, Value};
 
 /// A built-in function. Its arguments are `vm.arg(1)..`; it pushes its
 /// results and returns how many.
@@ -293,14 +293,6 @@ impl<'a> Vm<'a> {
                 None => Err(self.type_error_arg(i, "number")),
             },
             _ => Err(self.type_error_arg(i, "number")),
-        }
-    }
-
-    pub(crate) fn opt_num(&mut self, i: usize, def: f64) -> R<f64> {
-        if self.arg(i).is_nil() {
-            Ok(def)
-        } else {
-            self.check_num(i)
         }
     }
 
@@ -1044,8 +1036,8 @@ impl<'a> Vm<'a> {
             let y = self.l.cur.stack[top - 1];
             let mut n = 2;
             let xs = matches!(x, Value::Str(_) | Value::Num(_));
-            let ys = self.tostr(y);
-            if !xs || ys.is_none() {
+            let ys = if xs { self.tostr(y) } else { None };
+            let Some(ys) = ys else {
                 match self.bin_tm(x, y, Tm::Concat)? {
                     Some(v) => self.l.cur.stack[top - 2] = v,
                     None => {
@@ -1055,8 +1047,11 @@ impl<'a> Vm<'a> {
                         return Err(self.type_error(bad, Some(reg - base), "concatenate"));
                     }
                 }
-            } else {
-                let ys = ys.expect("checked above");
+                total -= n - 1;
+                last -= n - 1;
+                continue;
+            };
+            {
                 self.l.cur.stack[top - 1] = Value::Str(ys);
                 if self.l.strs.len(ys) == 0 {
                     let xs = self.tostr(x).expect("checked above");
@@ -1612,22 +1607,4 @@ impl<'a> Vm<'a> {
             }
         }
     }
-
-    /// The function id of a Lua or built-in function value.
-    pub(crate) fn func_id(v: Value) -> Option<FuncId> {
-        match v {
-            Value::Func(f) => Some(f),
-            _ => None,
-        }
-    }
-}
-
-/// Whether an upvalue is still on a stack.
-pub(crate) fn upval_is_open(u: &UpVal) -> bool {
-    matches!(u, UpVal::Open { .. })
-}
-
-/// Whether a function takes extra arguments.
-pub(crate) fn proto_is_vararg(p: &Proto) -> bool {
-    p.is_vararg & (VARARG_ISVARARG | VARARG_HASARG) != 0
 }

@@ -22,7 +22,7 @@ use bytes::Bytes;
 use super::parse::Proto;
 use super::table::Table;
 use super::value::{FuncId, LStr, StrPool, TableId, ThreadId, Value};
-use super::vm::{NativeFn, Vm};
+use super::vm::NativeFn;
 
 /// A function object.
 pub(crate) enum Closure {
@@ -119,6 +119,9 @@ pub(crate) const MIN_STACK: usize = 20;
 pub(crate) enum Tm {
     Index,
     NewIndex,
+    /// Never looked up (nothing here has finalizers); it keeps the
+    /// numbering.
+    #[allow(dead_code)]
     Gc,
     Mode,
     Eq,
@@ -927,11 +930,5 @@ impl Lua {
             self.funcs.len() - self.free_funcs.len(),
             self.threads.len() - self.free_threads.len(),
         )
-    }
-
-    /// Runs `f` with a [`Vm`] over this state and `host`.
-    pub(crate) fn with_vm<R>(&mut self, host: &mut dyn Host, f: impl FnOnce(&mut Vm<'_>) -> R) -> R {
-        let mut vm = Vm { l: self, host };
-        f(&mut vm)
     }
 }
