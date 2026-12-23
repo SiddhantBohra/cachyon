@@ -2769,7 +2769,7 @@ mod tests {
     }
 
     #[test]
-    fn block_returns_what_is_there_and_says_it_cannot_wait() {
+    fn block_returns_what_is_there_and_a_null_where_nothing_can_wait() {
         let e = engine();
         run(&e, "XADD s 1-1 a 1");
         run(&e, "XGROUP CREATE s g 0");

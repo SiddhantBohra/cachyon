@@ -4,8 +4,8 @@
 # Every ID is given: one made from the clock would differ between the two servers. A reply
 # that carries a time (an idle time, a delivery time, when a consumer was seen) is compared
 # by type only, and what it did is read back afterwards with a command that shows no time.
-# BLOCK is here only where there is something to return or the arguments are wrong: waiting
-# is not built yet (see src/commands/streams.rs).
+# BLOCK is here only where there is something to return or the arguments are wrong: the
+# reads that wait are in blocking.txt.
 
 # ============ XADD: arity, IDs, options
 FLUSHALL

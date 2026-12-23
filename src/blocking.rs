@@ -32,11 +32,12 @@
 //!
 //! Under its locks a writer only notes the key ([`Shard::signal`]: a key in
 //! a list of its thread). Afterwards, for each such key in turn, it takes
-//! the waiters on it as they were then, first come first, and for each
-//! locks the shards of *that waiter's* keys and runs its command there. A
-//! waiter that still finds nothing goes to the back of its queues, as on
-//! Redis. Serving one waiter may make another key ready (`BLMOVE` pushes),
-//! which is served in the same loop.
+//! the waiters on it first come first, for as long as the key holds
+//! something for the next of them, and for each locks the shards of *that
+//! waiter's* keys and runs its command there. A waiter that still finds
+//! nothing goes to the back of its queues, as on Redis, and is not tried
+//! again for that signal. Serving one waiter may make another key ready
+//! (`BLMOVE` pushes), which is served in the same loop.
 //!
 //! As on Redis, a key is worth a look when it is created, set over or
 //! pushed to, and a waiter is tried only if the key now holds its type:
@@ -122,13 +123,14 @@ impl Kind {
         })
     }
 
-    fn holds(self, value: &ValueRef<'_>) -> bool {
-        matches!(
-            (self, value),
-            (Kind::List, ValueRef::List(_))
-                | (Kind::ZSet, ValueRef::ZSet(_))
-                | (Kind::Stream, ValueRef::Stream(_))
-        )
+    /// The kind of waiter `value` can serve, if any.
+    fn held_by(value: &ValueRef<'_>) -> Option<Kind> {
+        match value {
+            ValueRef::List(_) => Some(Kind::List),
+            ValueRef::ZSet(_) => Some(Kind::ZSet),
+            ValueRef::Stream(_) => Some(Kind::Stream),
+            _ => None,
+        }
     }
 }
 
@@ -165,6 +167,12 @@ impl Waiter {
     /// The name of the command, as the client sent it.
     pub(crate) fn command(&self) -> &[u8] {
         &self.args[0]
+    }
+
+    /// Whether it is tried even when the key that was signalled is gone or
+    /// holds another type (`XREADGROUP`, which then fails).
+    pub(crate) fn tried_anyway(&self) -> bool {
+        self.on_missing
     }
 
     /// Keep this waiter from being served from now on, without a lock: for
@@ -252,12 +260,18 @@ struct Job<'a> {
     args: &'a [Bytes],
     request: Option<&'a mut ReadRequest>,
     resp3: bool,
+    /// For a waiter that is served: the key that was signalled, which must
+    /// hold this (or, if the flag is set, may hold anything or be gone) for
+    /// the command to be run at all.
+    ready: Option<(&'a Bytes, Kind, bool)>,
 }
 
 enum Outcome {
     Reply(Resp),
     /// Nothing there; the command would wait this many milliseconds.
     WouldBlock(u64),
+    /// Not run: the key that was signalled does not hold what it waits for.
+    Skipped,
 }
 
 /// `keys` without its repeats, in order, each in an allocation of its own.
@@ -326,9 +340,11 @@ impl Engine {
         };
 
         let mut running = self.hold_keys(&keys);
-        let mut job = Job { args, request: request.as_mut(), resp3 };
+        let mut job = Job { args, request: request.as_mut(), resp3, ready: None };
         let attempt = match self.run_held(&mut running, &mut job, now) {
             Outcome::Reply(reply) => Attempt::Done(reply, running.commit()),
+            // (Only a waiter that is served is ever skipped.)
+            Outcome::Skipped => Attempt::Done(Resp::NullArray, running.commit()),
             Outcome::WouldBlock(timeout) => {
                 let waiter = Arc::new(Waiter {
                     args: owned_args
@@ -398,55 +414,78 @@ impl Engine {
     fn serve_ready(&self) {
         // Serving may signal further keys, which join the end of the list.
         while let Some(key) = take_ready() {
-            // Those waiting now, in order: one that is put back behind them
-            // because it found nothing is not tried again for this signal.
-            let waiters = self.store().lock(&key).waiters(&key);
-            for waiter in waiters {
-                self.serve(&waiter, &key);
+            // Those tried for this signal and waiting still: each waiter
+            // gets one try, also one that went to the back of the queue
+            // because it found nothing.
+            let mut tried: Vec<*const Waiter> = Vec::new();
+            loop {
+                // The next in line that the key now holds something for.
+                // Looked up again after each, under the key's lock alone:
+                // one push to a list with a thousand waiters looks at the
+                // first of them, and at nobody once the list is empty.
+                let next = {
+                    let mut shard = self.store().lock(&key);
+                    let holds = shard.get(&key, now_ms()).and_then(|value| Kind::held_by(&value));
+                    shard.first_waiter(&key, holds.is_none(), |waiter| {
+                        (waiter.on_missing || Some(waiter.kind) == holds)
+                            && !tried.contains(&Arc::as_ptr(waiter))
+                    })
+                };
+                let Some(waiter) = next else {
+                    break;
+                };
+                if !self.serve(&waiter, &key) {
+                    tried.push(Arc::as_ptr(&waiter));
+                }
             }
         }
     }
 
     /// Run `waiter`'s command again because `ready`, one of its keys, was
-    /// signalled; hand it the reply if that served it.
-    fn serve(&self, waiter: &Arc<Waiter>, ready: &Bytes) {
+    /// signalled; hand it the reply if that served it. `false` if it waits
+    /// still.
+    fn serve(&self, waiter: &Arc<Waiter>, ready: &Bytes) -> bool {
         let now = now_ms();
         let mut running = self.hold_keys(&waiter.keys);
-        if waiter.done.load(Ordering::Acquire) || waiter.revoked.load(Ordering::Acquire) {
-            return;
+        if waiter.done.load(Ordering::Acquire) {
+            return true;
         }
-        let Some(shard) = running.hold.shard(ready) else {
-            return;
-        };
-        let worth_a_try = match shard.get(ready, now) {
-            Some(value) => waiter.on_missing || waiter.kind.holds(&value),
-            None => waiter.on_missing,
-        };
-        if !worth_a_try {
-            return;
+        if waiter.revoked.load(Ordering::Acquire) {
+            return false;
         }
         let mut request = waiter.request.lock();
-        let mut job = Job { args: &waiter.args, request: request.as_mut(), resp3: waiter.resp3 };
+        let mut job = Job {
+            args: &waiter.args,
+            request: request.as_mut(),
+            resp3: waiter.resp3,
+            ready: Some((ready, waiter.kind, waiter.on_missing)),
+        };
         let outcome = self.run_held(&mut running, &mut job, now);
         drop(request);
-        let served = matches!(outcome, Outcome::Reply(_));
+        let reply = match outcome {
+            Outcome::Reply(reply) => Some(reply),
+            Outcome::WouldBlock(_) => None,
+            // It keeps its place.
+            Outcome::Skipped => return false,
+        };
         for key in &waiter.keys {
             if let Some(shard) = running.hold.shard(key) {
                 shard.stop_waiting(key, waiter);
-                if !served {
+                if reply.is_none() {
                     // Behind whoever came while it was first in line.
                     shard.wait(key, waiter);
                 }
             }
         }
-        let Outcome::Reply(reply) = outcome else {
-            return;
+        let Some(reply) = reply else {
+            return false;
         };
         waiter.done.store(true, Ordering::Release);
         let ticket = running.commit();
         drop(running);
         self.store().count_blocked(false);
         (waiter.wake)(reply, ticket);
+        true
     }
 
     /// The shards of `keys`, held as a transaction holds its own, with the
@@ -464,14 +503,33 @@ impl Engine {
         WOULD_BLOCK.set(None);
         let args = job.args;
         let request = &mut job.request;
-        let mut run = || match request {
-            Some(request) => streams::read_or_wait(self.store(), request, now),
-            None => self.dispatch_held(args, now),
+        let ready = job.ready;
+        let skipped = Cell::new(false);
+        let mut run = || {
+            if let Some((key, kind, on_missing)) = ready {
+                // Looked at inside the step, so that a key found expired
+                // here is logged as gone.
+                let worth_a_try = match self.store().lock(key).get(key, now) {
+                    Some(value) => on_missing || Kind::held_by(&value) == Some(kind),
+                    None => on_missing,
+                };
+                if !worth_a_try {
+                    skipped.set(true);
+                    return Resp::NullArray;
+                }
+            }
+            match request {
+                Some(request) => streams::read_or_wait(self.store(), request, now),
+                None => self.dispatch_held(args, now),
+            }
         };
         let reply = match running.log.as_mut() {
             Some((journal, log)) => journal.step(log, &mut running.hold, args, now, run),
             None => run(),
         };
+        if skipped.get() {
+            return Outcome::Skipped;
+        }
         match WOULD_BLOCK.take() {
             Some(timeout) => Outcome::WouldBlock(timeout),
             None => Outcome::Reply(reply),

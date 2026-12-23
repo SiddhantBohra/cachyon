@@ -270,7 +270,17 @@ pub struct Shard {
     /// [`crate::blocking`]. Empty unless someone is blocked here, so what
     /// makes a key worth another look pays for one `is_empty` and nothing
     /// else.
-    waiting: HashMap<Box<[u8]>, VecDeque<Arc<Waiter>>>,
+    waiting: HashMap<Box<[u8]>, Queue>,
+}
+
+/// The connections blocked on one key.
+#[derive(Default)]
+struct Queue {
+    /// First come first.
+    waiters: VecDeque<Arc<Waiter>>,
+    /// How many of them are tried even when the key holds nothing for them
+    /// ([`Waiter::tried_anyway`]).
+    anyway: usize,
 }
 
 /// What a shard keeps for one watched key.
@@ -858,22 +868,41 @@ impl Shard {
 
     /// Put `waiter` at the end of those blocked on `key`.
     pub(crate) fn wait(&mut self, key: &[u8], waiter: &Arc<Waiter>) {
-        self.waiting.entry(key.into()).or_default().push_back(Arc::clone(waiter));
+        let queue = self.waiting.entry(key.into()).or_default();
+        queue.anyway += usize::from(waiter.tried_anyway());
+        queue.waiters.push_back(Arc::clone(waiter));
     }
 
     /// Take `waiter` out of those blocked on `key`.
     pub(crate) fn stop_waiting(&mut self, key: &[u8], waiter: &Arc<Waiter>) {
-        if let Some(waiters) = self.waiting.get_mut(key) {
-            waiters.retain(|other| !Arc::ptr_eq(other, waiter));
-            if waiters.is_empty() {
-                self.waiting.remove(key);
-            }
+        let Some(queue) = self.waiting.get_mut(key) else {
+            return;
+        };
+        let Some(at) = queue.waiters.iter().position(|other| Arc::ptr_eq(other, waiter)) else {
+            return;
+        };
+        queue.waiters.remove(at);
+        queue.anyway -= usize::from(waiter.tried_anyway());
+        if queue.waiters.is_empty() {
+            self.waiting.remove(key);
         }
     }
 
-    /// Those blocked on `key`, first come first.
-    pub(crate) fn waiters(&self, key: &[u8]) -> Vec<Arc<Waiter>> {
-        self.waiting.get(key).map_or_else(Vec::new, |waiters| waiters.iter().cloned().collect())
+    /// The first of those blocked on `key` that `pick` accepts. With
+    /// `nothing`, the key holds nothing anyone waits for, and only those
+    /// tried anyway are looked at: one comparison when there are none,
+    /// however long the queue.
+    pub(crate) fn first_waiter(
+        &self,
+        key: &[u8],
+        nothing: bool,
+        mut pick: impl FnMut(&Arc<Waiter>) -> bool,
+    ) -> Option<Arc<Waiter>> {
+        let queue = self.waiting.get(key)?;
+        if nothing && queue.anyway == 0 {
+            return None;
+        }
+        queue.waiters.iter().find(|waiter| pick(waiter)).cloned()
     }
 
     /// Like [`Shard::iter_live`], with each key's table hash.
