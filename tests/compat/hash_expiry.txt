@@ -1,0 +1,1013 @@
+# Fields of a hash with an expiry of their own: HEXPIRE HPEXPIRE HEXPIREAT
+# HPEXPIREAT HTTL HPTTL HEXPIRETIME HPEXPIRETIME HPERSIST HGETEX HSETEX, and
+# what HGETDEL and the other hash and key commands do to such fields.
+# Syntax and annotations are described at the top of tests/compat.rs.
+#
+# Times that are compared are absolute (4000000000 is the year 2096), or whole
+# seconds read back at once, so both servers give the same number. Redis
+# removes an expired field some tens of milliseconds late and until then still
+# counts it (HLEN, EXISTS, TYPE, DBSIZE); every line that would show that comes
+# after a sleep long enough for Redis to have caught up.
+
+# ---------------------------------------------------------------------------
+# Part 1: HEXPIRE, HPEXPIRE, HEXPIREAT, HPEXPIREAT
+# ---------------------------------------------------------------------------
+
+# --- arity
+HEXPIRE
+HEXPIRE hx:h
+HEXPIRE hx:h 100
+HEXPIRE hx:h 100 FIELDS
+HEXPIRE hx:h 100 FIELDS 1
+HPEXPIRE hx:h 100 FIELDS 1
+HEXPIREAT hx:h 100 FIELDS 1
+HPEXPIREAT hx:h 100 FIELDS 1
+hexpire hx:h 100 fields 1
+
+# --- missing key: -2 for every field, and nothing is made
+HEXPIRE hx:none 100 FIELDS 1 a
+HEXPIRE hx:none 100 FIELDS 3 a b a
+HPEXPIRE hx:none 100 FIELDS 2 a b
+HEXPIREAT hx:none 4000000000 FIELDS 2 a b
+HPEXPIREAT hx:none 4000000000000 FIELDS 2 a b
+HEXPIRE hx:none 0 FIELDS 1 a
+HEXPIRE hx:none 100 NX FIELDS 1 a
+EXISTS hx:none
+
+# --- the four commands, read back in every unit
+HSET hx:h a 1 b 2 c 3 d 4 e 5
+HEXPIREAT hx:h 4000000000 FIELDS 1 a
+HPEXPIREAT hx:h 4000000000500 FIELDS 1 b
+HEXPIRE hx:h 1000 FIELDS 1 c
+HPEXPIRE hx:h 1000000 FIELDS 1 d
+HEXPIRETIME hx:h FIELDS 6 a b c d e nope
+HPEXPIRETIME hx:h FIELDS 3 a b e
+HTTL hx:h FIELDS 4 c d e nope
+HPTTL hx:h FIELDS 2 e nope
+HEXPIREAT hx:h 4000000000 FIELDS 4 a nope e a
+HPEXPIRETIME hx:h FIELDS 2 a e
+HLEN hx:h
+@pairs HGETALL hx:h
+OBJECT ENCODING hx:h
+TYPE hx:h
+TTL hx:h
+
+# --- seconds are rounded up, in the time left and in the Unix time
+HSET hx:round a 1 b 2 c 3
+HPEXPIREAT hx:round 4000000000001 FIELDS 1 a
+HPEXPIREAT hx:round 4000000000999 FIELDS 1 b
+HPEXPIREAT hx:round 4000000001000 FIELDS 1 c
+HEXPIRETIME hx:round FIELDS 3 a b c
+HPEXPIRETIME hx:round FIELDS 3 a b c
+HPEXPIRE hx:round 1500 FIELDS 1 a
+HTTL hx:round FIELDS 1 a
+HPEXPIRE hx:round 99001 FIELDS 1 a
+HTTL hx:round FIELDS 1 a
+
+# --- lower case, mixed case, binary and empty fields
+HSET hx:case F 1 f 2 "" 3 "a b" 4 "\x00\xff" 5
+hexpireat hx:case 4000000000 fields 2 F ""
+HeXpIrEaT hx:case 4000000001 FiElDs 2 "a b" "\x00\xff"
+HEXPIRETIME hx:case FIELDS 5 F f "" "a b" "\x00\xff"
+
+# --- conditions
+HSET hx:c a 1 b 2
+HPEXPIREAT hx:c 4000000000000 FIELDS 1 a
+HPEXPIREAT hx:c 4000000005000 NX FIELDS 3 a b nope
+HPEXPIRETIME hx:c FIELDS 2 a b
+HPERSIST hx:c FIELDS 1 b
+HPEXPIREAT hx:c 4000000006000 XX FIELDS 3 a b nope
+HPEXPIRETIME hx:c FIELDS 2 a b
+HPEXPIREAT hx:c 4000000006000 GT FIELDS 3 a b nope
+HPEXPIREAT hx:c 4000000005999 GT FIELDS 1 a
+HPEXPIREAT hx:c 4000000006001 GT FIELDS 1 a
+HPEXPIRETIME hx:c FIELDS 2 a b
+HPEXPIREAT hx:c 4000000006001 LT FIELDS 3 a b nope
+HPEXPIRETIME hx:c FIELDS 2 a b
+HPEXPIREAT hx:c 4000000006002 LT FIELDS 2 a b
+HPEXPIREAT hx:c 4000000006000 LT FIELDS 2 a b
+HPEXPIRETIME hx:c FIELDS 2 a b
+HPEXPIREAT hx:c 4000000006000 FIELDS 2 a b
+HEXPIREAT hx:c 4000000007 nx FIELDS 1 a
+HEXPIREAT hx:c 4000000007 xX FIELDS 1 a
+HEXPIRE hx:c 100 GT FIELDS 1 a
+HEXPIRE hx:c 100 LT FIELDS 1 a
+HTTL hx:c FIELDS 1 a
+HPEXPIRE hx:c 100000 XX FIELDS 1 a
+HPEXPIRE hx:c 200000 NX FIELDS 1 a
+HTTL hx:c FIELDS 1 a
+
+# --- the condition may follow the fields, and may be said twice
+HSET hx:o a 1 b 2
+HEXPIREAT hx:o 4000000000 FIELDS 1 a NX
+HEXPIREAT hx:o 4000000001 FIELDS 2 a b NX
+HEXPIREAT hx:o 4000000002 NX NX FIELDS 2 a b
+HEXPIREAT hx:o 4000000002 XX FIELDS 2 a b XX
+HEXPIRETIME hx:o FIELDS 2 a b
+HEXPIREAT hx:o 4000000003 NX XX FIELDS 1 a
+HEXPIREAT hx:o 4000000003 GT LT FIELDS 1 a
+HEXPIREAT hx:o 4000000003 NX FIELDS 1 a GT
+HEXPIREAT hx:o 4000000003 FIELDS 1 a NX LT
+HEXPIREAT hx:o 4000000003 NX GT XX LT FIELDS 1 a
+HEXPIRETIME hx:o FIELDS 2 a b
+
+# --- a field named twice is done twice
+HSET hx:dup a 1 b 2
+HEXPIREAT hx:dup 4000000000 NX FIELDS 3 a a b
+HEXPIREAT hx:dup 4000000005 GT FIELDS 3 a a a
+HEXPIREAT hx:dup 1 FIELDS 3 a a b
+HGETALL hx:dup
+EXISTS hx:dup
+
+# --- a time that has passed removes the field: 2
+HSET hx:past a 1 b 2 c 3 d 4 e 5 f 6
+HEXPIREAT hx:past 1 FIELDS 2 a nope
+HPEXPIREAT hx:past 1 FIELDS 1 b
+HEXPIRE hx:past 0 FIELDS 1 c
+HPEXPIRE hx:past 0 FIELDS 1 d
+HEXPIREAT hx:past 0 FIELDS 1 e
+@pairs HGETALL hx:past
+HLEN hx:past
+HEXPIRETIME hx:past FIELDS 3 a e f
+# the condition is asked first
+HEXPIREAT hx:past 1 XX FIELDS 1 f
+HEXPIREAT hx:past 1 GT FIELDS 1 f
+HEXPIREAT hx:past 1 LT FIELDS 1 f
+EXISTS hx:past
+TYPE hx:past
+HSET hx:past2 a 1 b 2
+HEXPIREAT hx:past2 4000000000 FIELDS 1 a
+HEXPIREAT hx:past2 1 NX FIELDS 2 a b
+HEXPIREAT hx:past2 1 GT FIELDS 1 a
+HEXPIREAT hx:past2 1 XX FIELDS 1 a
+EXISTS hx:past2
+# the last field gone, the key is gone, and a new one starts afresh
+HSET hx:past2 a 1
+OBJECT ENCODING hx:past2
+HTTL hx:past2 FIELDS 1 a
+DEL hx:past2
+
+# --- the time: not a number, negative, too large
+HSET hx:t a 1
+HEXPIRE hx:t abc FIELDS 1 a
+HEXPIRE hx:t 1.5 FIELDS 1 a
+HEXPIRE hx:t "" FIELDS 1 a
+HEXPIRE hx:t " 100" FIELDS 1 a
+HEXPIRE hx:t +100 FIELDS 1 a
+HEXPIRE hx:t 0x10 FIELDS 1 a
+HEXPIRE hx:t 9223372036854775808 FIELDS 1 a
+HEXPIRE hx:t -1 FIELDS 1 a
+HPEXPIRE hx:t -1 FIELDS 1 a
+HEXPIREAT hx:t -1 FIELDS 1 a
+HPEXPIREAT hx:t -1 FIELDS 1 a
+HEXPIRE hx:t -9223372036854775808 FIELDS 1 a
+HEXPIRE hx:t 9223372036854775807 FIELDS 1 a
+HPEXPIRE hx:t 9223372036854775807 FIELDS 1 a
+HEXPIREAT hx:t 9223372036854775807 FIELDS 1 a
+HPEXPIREAT hx:t 9223372036854775807 FIELDS 1 a
+HPEXPIREAT hx:t 70368744177664 FIELDS 1 a
+HPEXPIREAT hx:t 70368744177663 FIELDS 1 a
+HPEXPIRETIME hx:t FIELDS 1 a
+HEXPIREAT hx:t 70368744178 FIELDS 1 a
+HEXPIREAT hx:t 70368744177 FIELDS 1 a
+HPEXPIRETIME hx:t FIELDS 1 a
+HEXPIRETIME hx:t FIELDS 1 a
+HPEXPIRE hx:t 70368744177663 FIELDS 1 a
+HEXPIRE hx:t 70368744177 FIELDS 1 a
+HEXPIRE hx:t 70368744178 FIELDS 1 a
+HEXPIRE hx:t 9223372036854775 FIELDS 1 a
+HPEXPIRE hx:t 60000000000000 FIELDS 1 a
+HTTL hx:t FIELDS 1 a
+# the time is read before the rest, and before the key is missed
+HEXPIRE hx:t abc NX XX FIELDS 0 a
+HEXPIRE hx:t -1 BOGUS 1 a
+HEXPIRE hx:none abc FIELDS 1 a
+HEXPIRE hx:none -1 FIELDS 1 a
+HEXPIREAT hx:none 9223372036854775807 FIELDS 1 a
+
+# --- FIELDS and the other arguments
+HEXPIRE hx:t 100 FIELD 1 a
+HEXPIRE hx:t 100 1 a b
+HEXPIRE hx:t 100 a FIELDS 1 a
+HEXPIRE hx:t 100 FIELDS 1 a b
+HEXPIRE hx:t 100 FIELDS 1 a NX b
+HEXPIRE hx:t 100 FIELDS 2 a
+HEXPIRE hx:t 100 FIELDS 3 a b
+HEXPIRE hx:t 100 FIELDS 0 a
+HEXPIRE hx:t 100 FIELDS -1 a
+HEXPIRE hx:t 100 FIELDS abc a
+HEXPIRE hx:t 100 FIELDS 1.5 a
+HEXPIRE hx:t 100 FIELDS "" a
+HEXPIRE hx:t 100 FIELDS 2147483647 a
+HEXPIRE hx:t 100 FIELDS 2147483648 a
+HEXPIRE hx:t 100 FIELDS 9223372036854775807 a
+HEXPIRE hx:t 100 FIELDS 9223372036854775808 a
+HEXPIRE hx:t 100 NX XX FIELDS
+HEXPIRE hx:t 100 NX FIELDS 1
+HEXPIRE hx:t 100 NX XX GT
+HEXPIRE hx:t 100 NX NX NX
+HEXPIRE hx:t 100 FIELDS 1 a FIELDS 1 a
+HEXPIRE hx:t 100 FIELDS 1 a FIELDS
+HEXPIRE hx:t 100 FIELDS 1 FIELDS 1 a
+HEXPIRE hx:t 100 FIELDS 2 FIELDS a
+HEXPIRE hx:t 100 FIELDS 2 NX a
+HEXPIRE hx:t 100 NX XX BOGUS 1
+HEXPIRE hx:t 100 NX XX FIELDS 0 a
+HEXPIRE hx:t 100 KEEPTTL FIELDS 1 a
+HPEXPIRE hx:t 100 FIELDS 2 a
+HEXPIREAT hx:t 100 FIELDS 0 a
+HPEXPIREAT hx:t 100 a b c
+# on a missing key too
+HEXPIRE hx:none 100 FIELDS 2 a
+HEXPIRE hx:none 100 FIELDS 0 a
+HEXPIRE hx:none 100 a b c
+HEXPIRE hx:none 100 NX XX FIELDS 1 a
+HGET hx:t a
+DEL hx:t
+
+# --- wrong type comes before every other error
+SET hx:str v
+HEXPIRE hx:str 100 FIELDS 1 a
+HEXPIRE hx:str abc FIELDS 1 a
+HEXPIRE hx:str -1 FIELDS 1 a
+HEXPIRE hx:str 100 FIELDS 0 a
+HEXPIRE hx:str 100 a b c
+HEXPIRE hx:str 100 a b
+HPEXPIRE hx:str 100 FIELDS 1 a
+HEXPIREAT hx:str 100 FIELDS 1 a
+HPEXPIREAT hx:str 100 NX XX FIELDS 1 a
+HTTL hx:str FIELDS 1 a
+HTTL hx:str FIELD 1 a
+HPTTL hx:str FIELDS 0 a
+HEXPIRETIME hx:str FIELDS 1 a
+HPEXPIRETIME hx:str FIELDS 1 a
+HPERSIST hx:str FIELDS 1 a
+HPERSIST hx:str a b c
+HGETEX hx:str FIELDS 1 a
+HGETEX hx:str EX abc FIELDS 1 a
+HGETEX hx:str a b c
+HSETEX hx:str FIELDS 1 a 1
+HSETEX hx:str FNX FIELDS 1 a 1
+HSETEX hx:str EX abc FIELDS 1 a 1
+HSETEX hx:str a b c d
+GET hx:str
+LPUSH hx:list a
+HEXPIRE hx:list 100 FIELDS 1 a
+HGETEX hx:list EX 100 FIELDS 1 a
+HSETEX hx:list EX 100 FIELDS 1 a 1
+SADD hx:set a
+HTTL hx:set FIELDS 1 a
+ZADD hx:zset 1 a
+HPERSIST hx:zset FIELDS 1 a
+
+# ---------------------------------------------------------------------------
+# Part 2: HTTL, HPTTL, HEXPIRETIME, HPEXPIRETIME, HPERSIST
+# ---------------------------------------------------------------------------
+
+# --- arity
+HTTL
+HTTL hx:r
+HTTL hx:r FIELDS
+HTTL hx:r FIELDS 1
+HPTTL hx:r FIELDS 1
+HEXPIRETIME hx:r FIELDS 1
+HPEXPIRETIME hx:r FIELDS 1
+HPERSIST hx:r FIELDS 1
+HPERSIST
+
+# --- missing key
+HTTL hx:none FIELDS 2 a b
+HPTTL hx:none FIELDS 1 a
+HEXPIRETIME hx:none FIELDS 1 a
+HPEXPIRETIME hx:none FIELDS 3 a b a
+HPERSIST hx:none FIELDS 2 a b
+EXISTS hx:none
+
+# --- FIELDS and the count
+HSET hx:r a 1 b 2
+HEXPIREAT hx:r 4000000000 FIELDS 1 a
+HTTL hx:r FIELD 1 a
+HTTL hx:r 1 FIELDS a
+HTTL hx:r fields 1 a
+HTTL hx:r FIELDS 0 a
+HTTL hx:r FIELDS -1 a
+HTTL hx:r FIELDS abc a
+HTTL hx:r FIELDS 1.0 a
+HTTL hx:r FIELDS 2 a
+HTTL hx:r FIELDS 1 a b
+HTTL hx:r FIELDS 2147483648 a
+HTTL hx:r FIELDS 9223372036854775807 a
+HTTL hx:r FIELDS 9223372036854775808 a
+HPTTL hx:r FIELD 1 a
+HPTTL hx:r FIELDS 0 a
+HPTTL hx:r FIELDS 2 a
+HEXPIRETIME hx:r FIELD 1 a
+HEXPIRETIME hx:r FIELDS 0 a
+HEXPIRETIME hx:r FIELDS 2 a
+HPEXPIRETIME hx:r FIELD 1 a
+HPEXPIRETIME hx:r FIELDS 0 a
+HPEXPIRETIME hx:r FIELDS 2 a
+HPERSIST hx:r FIELD 1 a
+HPERSIST hx:r FIELDS 0 a
+HPERSIST hx:r FIELDS 2 a
+HPERSIST hx:r FIELDS 1 a b
+HTTL hx:none FIELD 1 a
+HTTL hx:none FIELDS 0 a
+HTTL hx:none FIELDS 2 a
+HPERSIST hx:none FIELDS 2 a
+HEXPIRETIME hx:r FIELDS 1 a
+
+# --- HPERSIST
+HSET hx:p a 1 b 2 c 3
+HEXPIREAT hx:p 4000000000 FIELDS 2 a b
+HPERSIST hx:p FIELDS 4 a c nope a
+HEXPIRETIME hx:p FIELDS 3 a b c
+hpersist hx:p fields 1 b
+HPERSIST hx:p FIELDS 1 b
+HEXPIRETIME hx:p FIELDS 3 a b c
+@pairs HGETALL hx:p
+OBJECT ENCODING hx:p
+
+# ---------------------------------------------------------------------------
+# Part 3: HGETEX
+# ---------------------------------------------------------------------------
+
+# --- arity
+HGETEX
+HGETEX hx:g
+HGETEX hx:g FIELDS
+HGETEX hx:g FIELDS 1
+HGETEX hx:g EX 100
+
+# --- missing key
+HGETEX hx:none FIELDS 2 a b
+HGETEX hx:none EX 100 FIELDS 2 a b
+HGETEX hx:none PERSIST FIELDS 1 a
+HGETEX hx:none EXAT 1 FIELDS 1 a
+EXISTS hx:none
+
+# --- reading, and each way of giving a time
+HSET hx:g a 1 b 2 c 3 d 4 e 5 f 6
+HGETEX hx:g FIELDS 3 a nope b
+HTTL hx:g FIELDS 2 a b
+HGETEX hx:g EXAT 4000000000 FIELDS 2 a nope
+HGETEX hx:g PXAT 4000000000500 FIELDS 1 b
+HGETEX hx:g EX 1000 FIELDS 1 c
+HGETEX hx:g PX 1000000 FIELDS 1 d
+HPEXPIRETIME hx:g FIELDS 3 a b nope
+HTTL hx:g FIELDS 3 c d e
+hgetex hx:g exat 4000000001 fields 1 a
+HGETEX hx:g FIELDS 1 a EXAT 4000000002
+HEXPIRETIME hx:g FIELDS 1 a
+HGETEX hx:g FIELDS 2 a a
+HGETEX hx:g EXAT 4000000003 FIELDS 3 a a e
+HEXPIRETIME hx:g FIELDS 2 a e
+OBJECT ENCODING hx:g
+
+# --- PERSIST
+HGETEX hx:g PERSIST FIELDS 4 a f nope a
+HEXPIRETIME hx:g FIELDS 2 a f
+HGETEX hx:g FIELDS 1 b PERSIST
+HEXPIRETIME hx:g FIELDS 1 b
+HGETEX hx:g persist FIELDS 1 b
+
+# --- a time that has passed: the value is read, the field removed
+HGETEX hx:g EXAT 1 FIELDS 3 a nope a
+HGETEX hx:g PXAT 1 FIELDS 1 b
+HGETEX hx:g EX 0 FIELDS 1 c
+HGETEX hx:g PX 0 FIELDS 1 d
+@pairs HGETALL hx:g
+HGETEX hx:g EXAT 0 FIELDS 2 e f
+EXISTS hx:g
+TYPE hx:g
+
+# --- arguments
+HSET hx:g a 1 b 2
+HGETEX hx:g EX FIELDS 1 a
+HGETEX hx:g EX abc FIELDS 1 a
+HGETEX hx:g EX 1.5 FIELDS 1 a
+HGETEX hx:g EX -1 FIELDS 1 a
+HGETEX hx:g PX -1 FIELDS 1 a
+HGETEX hx:g EXAT -1 FIELDS 1 a
+HGETEX hx:g PXAT -1 FIELDS 1 a
+HGETEX hx:g EX 9223372036854775807 FIELDS 1 a
+HGETEX hx:g PX 9223372036854775807 FIELDS 1 a
+HGETEX hx:g EXAT 70368744178 FIELDS 1 a
+HGETEX hx:g PXAT 70368744177664 FIELDS 1 a
+HGETEX hx:g EX 70368744178 FIELDS 1 a
+HGETEX hx:g FIELDS 1 a EX
+HGETEX hx:g FIELDS 1 a EX abc
+HGETEX hx:g EX 100 PX 100 FIELDS 1 a
+HGETEX hx:g EX 100 EX 100 FIELDS 1 a
+HGETEX hx:g EX 100 PERSIST FIELDS 1 a
+HGETEX hx:g PERSIST PERSIST FIELDS 1 a
+HGETEX hx:g PERSIST EX FIELDS 1 a
+HGETEX hx:g EX 100 FIELDS 1 a PXAT 5
+HGETEX hx:g EX abc EX 100 FIELDS 1 a
+HGETEX hx:g KEEPTTL FIELDS 1 a
+HGETEX hx:g FNX FIELDS 1 a
+HGETEX hx:g NX FIELDS 1 a
+HGETEX hx:g BOGUS FIELDS 1 a
+HGETEX hx:g FIELD 1 a
+HGETEX hx:g 1 a b
+HGETEX hx:g FIELDS 0 a
+HGETEX hx:g FIELDS -1 a
+HGETEX hx:g FIELDS abc a
+HGETEX hx:g FIELDS 2147483647 a
+HGETEX hx:g FIELDS 2147483648 a
+HGETEX hx:g FIELDS 9223372036854775808 a
+HGETEX hx:g FIELDS 2 a
+HGETEX hx:g FIELDS 1 a b
+HGETEX hx:g FIELDS 1 a FIELDS 1 b
+HGETEX hx:g FIELDS 1 a FIELDS
+HGETEX hx:g EX 100 FIELDS
+HGETEX hx:g EX 100 a
+HGETEX hx:g PERSIST a b
+HGETEX hx:g EX 100 PERSIST
+HGETEX hx:g FIELDS 2 EX 100
+HTTL hx:g FIELDS 3 a b EX
+HGETEX hx:none FIELDS 0 a
+HGETEX hx:none EX abc FIELDS 1 a
+HGETEX hx:none BOGUS FIELDS 1 a
+HGETEX hx:none FIELDS 2 a
+HGETEX hx:none EX 100
+@pairs HGETALL hx:g
+
+# ---------------------------------------------------------------------------
+# Part 4: HSETEX
+# ---------------------------------------------------------------------------
+
+# --- arity
+HSETEX
+HSETEX hx:s
+HSETEX hx:s FIELDS
+HSETEX hx:s FIELDS 1
+HSETEX hx:s FIELDS 1 a
+HSETEX hx:s EX 100 FIELDS
+
+# --- setting, with each way of giving a time
+HSETEX hx:s FIELDS 1 a 1
+HSETEX hx:s FIELDS 2 b 2 c 3
+HSETEX hx:s EXAT 4000000000 FIELDS 1 d 4
+HSETEX hx:s PXAT 4000000000500 FIELDS 2 e 5 f 6
+HSETEX hx:s EX 1000 FIELDS 1 g 7
+HSETEX hx:s PX 1000000 FIELDS 1 h 8
+hsetex hx:s exat 4000000001 fields 1 i 9
+HSETEX hx:s FIELDS 1 j 10 EXAT 4000000002
+HPEXPIRETIME hx:s FIELDS 7 a b d e f i j
+HTTL hx:s FIELDS 2 g h
+@pairs HGETALL hx:s
+OBJECT ENCODING hx:s
+HLEN hx:s
+
+# --- without a time the field loses the one it had; KEEPTTL keeps it
+HSETEX hx:s FIELDS 1 d 44
+HSETEX hx:s KEEPTTL FIELDS 2 e 55 a 11
+HSETEX hx:s keepttl FIELDS 1 new 0
+HSETEX hx:s FIELDS 1 f 66 KEEPTTL
+HPEXPIRETIME hx:s FIELDS 5 d e a new f
+HMGET hx:s d e a new f
+HSETEX hx:s EXAT 4000000009 FIELDS 1 e 555
+HEXPIRETIME hx:s FIELDS 1 e
+
+# --- a field named twice: the last value
+HSETEX hx:s2 EXAT 4000000000 FIELDS 3 a 1 a 2 a 3
+HGETALL hx:s2
+HEXPIRETIME hx:s2 FIELDS 1 a
+HSETEX hx:s2 FNX FIELDS 2 b 1 b 2
+@pairs HGETALL hx:s2
+HSETEX hx:s2 FXX FIELDS 2 b 3 b 4
+HGET hx:s2 b
+
+# --- FNX: none of the fields may exist; FXX: all of them must
+HSETEX hx:x FXX FIELDS 1 a 1
+EXISTS hx:x
+HSETEX hx:x FXX EX 100 FIELDS 1 a 1
+EXISTS hx:x
+HSETEX hx:x FNX FIELDS 2 a 1 b 2
+HSETEX hx:x FNX FIELDS 2 c 3 a 9
+HSETEX hx:x fnx EX 100 FIELDS 1 b 9
+HSETEX hx:x FNX EXAT 4000000000 FIELDS 1 c 3
+HSETEX hx:x FXX FIELDS 2 a 10 nope 9
+HSETEX hx:x fxx FIELDS 2 a 10 b 20
+HSETEX hx:x FXX KEEPTTL FIELDS 1 c 30
+HSETEX hx:x FIELDS 1 d 4 FXX
+HSETEX hx:x FIELDS 1 d 4 FNX
+HSETEX hx:x EXAT 4000000005 FIELDS 1 e 5 FNX
+@pairs HGETALL hx:x
+HEXPIRETIME hx:x FIELDS 5 a b c d e
+
+# --- a time that has passed: the fields are removed, the reply is still 1
+HSETEX hx:x EXAT 1 FIELDS 2 a gone new gone
+HSETEX hx:x PXAT 1 FIELDS 1 b gone
+HSETEX hx:x EX 0 FIELDS 1 c gone
+HSETEX hx:x PX 0 FIELDS 1 nope gone
+HSETEX hx:x FNX EXAT 1 FIELDS 1 d gone
+HSETEX hx:x FXX EXAT 1 FIELDS 1 nope gone
+@pairs HGETALL hx:x
+HSETEX hx:x FXX EXAT 1 FIELDS 2 d gone e gone
+EXISTS hx:x
+HSETEX hx:x EXAT 1 FIELDS 1 a 1
+HSETEX hx:x FNX EX 0 FIELDS 1 a 1
+EXISTS hx:x
+TYPE hx:x
+
+# --- arguments, which are read before the key is looked at
+HSET hx:a a 1
+HSETEX hx:a EX FIELDS 1 a 1
+HSETEX hx:a EX abc FIELDS 1 a 1
+HSETEX hx:a EX -1 FIELDS 1 a 1
+HSETEX hx:a PX -1 FIELDS 1 a 1
+HSETEX hx:a EXAT -1 FIELDS 1 a 1
+HSETEX hx:a PXAT -1 FIELDS 1 a 1
+HSETEX hx:a EX 9223372036854775807 FIELDS 1 a 1
+HSETEX hx:a PX 9223372036854775807 FIELDS 1 a 1
+HSETEX hx:a EXAT 70368744178 FIELDS 1 a 1
+HSETEX hx:a PXAT 70368744177664 FIELDS 1 a 1
+HSETEX hx:a PXAT 70368744177663 FIELDS 1 a 1
+HPEXPIRETIME hx:a FIELDS 1 a
+HSETEX hx:a FIELDS 1 a 1 EX
+HSETEX hx:a EX 100 PX 100 FIELDS 1 a 1
+HSETEX hx:a EX 100 EX 100 FIELDS 1 a 1
+HSETEX hx:a EX 100 KEEPTTL FIELDS 1 a 1
+HSETEX hx:a KEEPTTL KEEPTTL FIELDS 1 a 1
+HSETEX hx:a KEEPTTL EX FIELDS 1 a 1
+HSETEX hx:a FNX FXX FIELDS 1 a 1
+HSETEX hx:a FNX FNX FIELDS 1 a 1
+HSETEX hx:a FXX FXX FIELDS 1 a 1
+HSETEX hx:a FXX FIELDS 1 a 1 FNX
+HSETEX hx:a PERSIST FIELDS 1 a 1
+HSETEX hx:a NX FIELDS 1 a 1
+HSETEX hx:a XX FIELDS 1 a 1
+HSETEX hx:a BOGUS FIELDS 1 a 1
+HSETEX hx:a FIELD 1 a 1
+HSETEX hx:a 1 a 1 b
+HSETEX hx:a FIELDS 0 a 1
+HSETEX hx:a FIELDS -1 a 1
+HSETEX hx:a FIELDS abc a 1
+HSETEX hx:a FIELDS 2147483647 a 1
+HSETEX hx:a FIELDS 2147483648 a 1
+HSETEX hx:a FIELDS 9223372036854775808 a 1
+HSETEX hx:a FIELDS 2 a 1
+HSETEX hx:a FIELDS 2 a 1 b
+HSETEX hx:a FIELDS 1 a 1 b
+HSETEX hx:a FIELDS 1 a 1 b 2
+HSETEX hx:a FIELDS 1 a 1 FIELDS 1 b 2
+HSETEX hx:a FIELDS 1 a 1 FIELDS
+HSETEX hx:a EX 100 FIELDS 1 a
+HSETEX hx:a EX 100 a b
+HSETEX hx:a FNX FXX EX 100
+HSETEX hx:a FNX EX 100 KEEPTTL
+HSETEX hx:a FIELDS 2 EX 100 FNX 1
+@pairs HGETALL hx:a
+HSETEX hx:none EX abc FIELDS 1 a 1
+HSETEX hx:none FIELDS 0 a 1
+HSETEX hx:none BOGUS FIELDS 1 a 1
+EXISTS hx:none
+DEL hx:a
+
+# ---------------------------------------------------------------------------
+# Part 5: what the other commands do to a field's expiry
+# ---------------------------------------------------------------------------
+
+# --- HSET and HMSET take it away, even with the same value; HSETNX does not
+HSET hx:w a 1 b 2 c 3 d 4 n 10 x 1.5
+HEXPIREAT hx:w 4000000000 FIELDS 6 a b c d n x
+HSET hx:w a 1
+HMSET hx:w b changed
+HSETNX hx:w c other
+HSETNX hx:w fresh 1
+HEXPIRETIME hx:w FIELDS 5 a b c d fresh
+HGET hx:w c
+# --- HINCRBY and HINCRBYFLOAT keep it
+HINCRBY hx:w n 5
+HINCRBYFLOAT hx:w x 1
+HEXPIRETIME hx:w FIELDS 2 n x
+HINCRBY hx:w newn 5
+HEXPIRETIME hx:w FIELDS 1 newn
+# --- HDEL and HGETDEL remove the field with it
+HDEL hx:w d
+HGETDEL hx:w FIELDS 2 n nope
+HEXPIRETIME hx:w FIELDS 2 d n
+HSET hx:w d again n again
+HEXPIRETIME hx:w FIELDS 2 d n
+# --- reading changes nothing
+HGET hx:w c
+HMGET hx:w c x
+HEXISTS hx:w c
+HSTRLEN hx:w c
+@unordered HKEYS hx:w
+@unordered HVALS hx:w
+HLEN hx:w
+HEXPIRETIME hx:w FIELDS 2 c x
+OBJECT ENCODING hx:w
+
+# --- the key's own expiry and its fields' are apart
+HSET hx:k a 1 b 2
+HEXPIREAT hx:k 4000000000 FIELDS 1 a
+TTL hx:k
+EXPIREAT hx:k 4100000000
+HEXPIRETIME hx:k FIELDS 2 a b
+EXPIRETIME hx:k
+HEXPIREAT hx:k 4000000001 FIELDS 1 b
+EXPIRETIME hx:k
+PERSIST hx:k
+HEXPIRETIME hx:k FIELDS 2 a b
+TTL hx:k
+HPERSIST hx:k FIELDS 2 a b
+EXPIREAT hx:k 4100000000
+HGETEX hx:k EXAT 4000000000 FIELDS 1 a
+HSETEX hx:k EXAT 4000000000 FIELDS 1 c 3
+EXPIRETIME hx:k
+PERSIST hx:k
+
+# --- RENAME and COPY carry them
+HSET hx:m a 1 b 2
+HEXPIREAT hx:m 4000000000 FIELDS 1 a
+RENAME hx:m hx:m2
+EXISTS hx:m
+HEXPIRETIME hx:m2 FIELDS 2 a b
+OBJECT ENCODING hx:m2
+COPY hx:m2 hx:m3
+HEXPIRETIME hx:m3 FIELDS 2 a b
+OBJECT ENCODING hx:m3
+HPERSIST hx:m3 FIELDS 1 a
+HEXPIRETIME hx:m2 FIELDS 1 a
+HEXPIRETIME hx:m3 FIELDS 1 a
+HEXPIREAT hx:m2 1 FIELDS 1 a
+HGETALL hx:m2
+@pairs HGETALL hx:m3
+RENAMENX hx:m2 hx:m4
+HEXPIRETIME hx:m4 FIELDS 1 b
+SET hx:over v
+HSET hx:m5 a 1
+HEXPIREAT hx:m5 4000000000 FIELDS 1 a
+RENAME hx:m5 hx:over
+HEXPIRETIME hx:over FIELDS 1 a
+COPY hx:over hx:m3 REPLACE
+HEXPIRETIME hx:m3 FIELDS 1 a
+# --- a key written over has no field expiry left
+SET hx:over v
+DEL hx:over
+HSET hx:over a 1
+HEXPIRETIME hx:over FIELDS 1 a
+OBJECT ENCODING hx:over
+
+# --- OBJECT ENCODING: listpackex from the first expiry on, for good
+HSET hx:e a 1 b 2
+OBJECT ENCODING hx:e
+HEXPIREAT hx:e 4000000000 NX FIELDS 1 nope
+OBJECT ENCODING hx:e
+HEXPIREAT hx:e 4000000000 FIELDS 1 a
+OBJECT ENCODING hx:e
+HPERSIST hx:e FIELDS 1 a
+OBJECT ENCODING hx:e
+HDEL hx:e a
+OBJECT ENCODING hx:e
+HSET hx:e a 1 c 3
+OBJECT ENCODING hx:e
+COPY hx:e hx:e2
+OBJECT ENCODING hx:e2
+HSET hx:e big xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+OBJECT ENCODING hx:e
+HEXPIREAT hx:e 4000000000 FIELDS 2 a big
+OBJECT ENCODING hx:e
+HEXPIRETIME hx:e FIELDS 3 a big c
+HSET hx:e3 a 1
+HGETEX hx:e3 FIELDS 1 a
+OBJECT ENCODING hx:e3
+HGETEX hx:e3 PERSIST FIELDS 1 a
+OBJECT ENCODING hx:e3
+HTTL hx:e3 FIELDS 1 a
+HPERSIST hx:e3 FIELDS 1 a
+OBJECT ENCODING hx:e3
+HGETEX hx:e3 EXAT 4000000000 FIELDS 1 a
+OBJECT ENCODING hx:e3
+HSETEX hx:e4 FIELDS 1 a 1
+OBJECT ENCODING hx:e4
+HSETEX hx:e4 KEEPTTL FIELDS 1 a 1
+OBJECT ENCODING hx:e4
+HSETEX hx:e5 EXAT 4000000000 FIELDS 1 a 1
+OBJECT ENCODING hx:e5
+HSETEX hx:e6 FIELDS 1 a 1
+HEXPIREAT hx:e6 1 FIELDS 1 nope
+OBJECT ENCODING hx:e6
+# every command that gets as far as its fields with a time to give them
+HSET hx:e7 a 1 b 2
+HPERSIST hx:e7 FIELDS 2 a nope
+HTTL hx:e7 FIELDS 1 a
+HGETEX hx:e7 FIELDS 1 a
+HGETDEL hx:e7 FIELDS 1 nope
+HSETEX hx:e7 KEEPTTL FIELDS 1 a 1
+HSETEX hx:e7 FNX EX 100 FIELDS 1 a 1
+HSETEX hx:e7 FXX EX 100 FIELDS 1 nope 1
+HEXPIRE hx:e7 abc FIELDS 1 a
+HEXPIRE hx:e7 100 FIELDS 0 a
+HEXPIRE hx:e7 100 NX XX FIELDS 1 a
+HGETEX hx:e7 EX 100 FIELDS 0 a
+HGETEX hx:e7 EX 100 PERSIST FIELDS 1 a
+OBJECT ENCODING hx:e7
+HEXPIRE hx:e7 100 XX FIELDS 1 a
+OBJECT ENCODING hx:e7
+HSET hx:e8 a 1
+HGETEX hx:e8 EX 100 FIELDS 1 nope
+OBJECT ENCODING hx:e8
+DUMP hx:e8
+HSET hx:e9 a 1
+HGETEX hx:e9 PERSIST FIELDS 1 nope
+OBJECT ENCODING hx:e9
+HSET hx:e10 a 1 b 2
+HGETEX hx:e10 EXAT 1 FIELDS 1 a
+OBJECT ENCODING hx:e10
+HSET hx:e11 a 1 b 2
+HSETEX hx:e11 EXAT 1 FIELDS 1 nope 1
+OBJECT ENCODING hx:e11
+HSET hx:e12 a 1 b 2
+HSETEX hx:e12 EXAT 1 FIELDS 1 a 1
+OBJECT ENCODING hx:e12
+DUMP hx:e12
+HSET hx:e13 a 1 big xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+HEXPIRE hx:e13 100 XX FIELDS 1 a
+OBJECT ENCODING hx:e13
+
+# --- HSCAN and HRANDFIELD
+HSET hx:scan a 1 b 2
+HEXPIREAT hx:scan 4000000000 FIELDS 1 a
+@pairs HSCAN hx:scan 0
+HSCAN hx:scan 0 NOVALUES MATCH a
+HSET hx:one a 1
+HEXPIREAT hx:one 4000000000 FIELDS 1 a
+HRANDFIELD hx:one
+HRANDFIELD hx:one 3 WITHVALUES
+HRANDFIELD hx:one -3
+
+# --- DUMP and RESTORE
+HSET hx:d a 1
+HPEXPIREAT hx:d 1999999999000 FIELDS 1 a
+RESTORE hx:d2 0 "\x19\x18\x1c\x4a\xa9\xd1\x01\x00\x00\x16\x16\x00\x00\x00\x03\x00\x81\x61\x02\x01\x01\xf4\x18\x1c\x4a\xa9\xd1\x01\x00\x00\x09\xff\x11\x00\xc8\xb1\x6b\x19\xbf\x78\x66\x62"
+HGETALL hx:d2
+HPEXPIRETIME hx:d2 FIELDS 1 a
+OBJECT ENCODING hx:d2
+DUMP hx:d2
+RESTORE hx:d3 0 "\x19\x00\x00\x00\x00\x00\x00\x00\x00\x0e\x0e\x00\x00\x00\x03\x00\x81\x61\x02\x01\x01\x00\x01\xff\x11\x00\xb3\x20\x6e\x6e\xb9\xf2\xdd\x6a"
+HGETALL hx:d3
+HPEXPIRETIME hx:d3 FIELDS 1 a
+OBJECT ENCODING hx:d3
+DUMP hx:d3
+
+# ---------------------------------------------------------------------------
+# Part 6: fields that really expire
+# ---------------------------------------------------------------------------
+
+# --- one field of several
+HSET hx:live keep 1 gone 2 gone2 3 n 5
+HPEXPIRE hx:live 100 FIELDS 1 gone
+HSETEX hx:live PX 100 FIELDS 1 set v
+HGETEX hx:live PX 100 FIELDS 1 gone2
+HPEXPIRE hx:live 150 FIELDS 1 n
+HINCRBY hx:live n 1
+HTTL hx:live FIELDS 2 gone keep
+# --- the last field of a hash, and of a hash with an expiry of its own
+HSET hx:last a 1
+HPEXPIRE hx:last 100 FIELDS 1 a
+HSETEX hx:made PX 100 FIELDS 2 a 1 b 2
+HSET hx:both a 1
+EXPIRE hx:both 1000
+HPEXPIRE hx:both 100 FIELDS 1 a
+# --- a field that would have expired, saved in time
+HSET hx:saved a 1 b 2 c 3 d 4
+HPEXPIRE hx:saved 100 FIELDS 4 a b c d
+HPERSIST hx:saved FIELDS 1 a
+HSET hx:saved b 2
+HGETEX hx:saved PERSIST FIELDS 1 c
+HEXPIREAT hx:saved 4000000000 FIELDS 1 d
+# --- renamed and copied while waiting
+HSET hx:mv a 1 b 2
+HPEXPIRE hx:mv 100 FIELDS 1 a
+RENAME hx:mv hx:mv2
+COPY hx:mv2 hx:mv3
+DBSIZE
+@sleep 700
+DBSIZE
+HGET hx:live gone
+HGET hx:live keep
+HMGET hx:live keep gone gone2 set n
+HEXISTS hx:live gone
+HSTRLEN hx:live gone
+HLEN hx:live
+HKEYS hx:live
+HVALS hx:live
+HGETALL hx:live
+HSCAN hx:live 0
+HRANDFIELD hx:live -3
+HRANDFIELD hx:live 5 WITHVALUES
+HTTL hx:live FIELDS 3 gone keep n
+HPTTL hx:live FIELDS 1 gone
+HEXPIRETIME hx:live FIELDS 1 gone
+HPERSIST hx:live FIELDS 1 gone
+HEXPIRE hx:live 100 FIELDS 1 gone
+HGETEX hx:live EX 100 FIELDS 1 gone
+HGETDEL hx:live FIELDS 1 gone
+HDEL hx:live gone
+HINCRBY hx:live n 1
+HTTL hx:live FIELDS 1 n
+HSETNX hx:live gone back
+HTTL hx:live FIELDS 1 gone
+HSETEX hx:live FXX FIELDS 1 set v
+HSETEX hx:live FNX FIELDS 1 set v
+HTTL hx:live FIELDS 1 set
+OBJECT ENCODING hx:live
+TYPE hx:live
+EXISTS hx:last
+TYPE hx:last
+HGETALL hx:last
+HLEN hx:last
+HTTL hx:last FIELDS 1 a
+OBJECT ENCODING hx:last
+TTL hx:last
+EXISTS hx:made hx:both
+TTL hx:both
+@unordered KEYS hx:la*
+@unordered KEYS hx:ma*
+@unordered KEYS hx:bo*
+@unordered SCAN 0 MATCH hx:last COUNT 1000
+RENAME hx:last hx:last2
+COPY hx:last hx:last2
+HEXPIRE hx:last 100 FIELDS 1 a
+HSETEX hx:last FXX FIELDS 1 a 1
+HSETNX hx:last a new
+HTTL hx:last FIELDS 1 a
+OBJECT ENCODING hx:last
+@pairs HGETALL hx:saved
+HEXPIRETIME hx:saved FIELDS 4 a b c d
+HGETALL hx:mv2
+HGETALL hx:mv3
+EXISTS hx:mv
+
+# --- sorting by a field that has expired, and by one that has not
+HSET hx:w1 f 2 g 2
+HSET hx:w2 f 1 g 1
+HPEXPIRE hx:w1 100 FIELDS 1 f
+RPUSH hx:sortme 1 2
+SORT hx:sortme BY hx:w*->g GET hx:w*->f
+@sleep 700
+SORT hx:sortme BY hx:w*->g GET hx:w*->f
+SORT hx:sortme BY hx:w*->f
+
+# ---------------------------------------------------------------------------
+# Part 7: WATCH
+# ---------------------------------------------------------------------------
+
+# --- an expiry that is set or changed, even to the time it was
+HSET hx:wa a 1 b 2
+HEXPIREAT hx:wa 4000000000 FIELDS 1 a
+WATCH hx:wa
+@conn=2 HEXPIREAT hx:wa 4000000000 FIELDS 1 a
+MULTI
+PING
+EXEC
+WATCH hx:wa
+@conn=2 HEXPIREAT hx:wa 1 FIELDS 1 b
+MULTI
+PING
+EXEC
+WATCH hx:wa
+@conn=2 HPERSIST hx:wa FIELDS 1 a
+MULTI
+PING
+EXEC
+WATCH hx:wa
+@conn=2 HGETEX hx:wa EX 100 FIELDS 1 a
+MULTI
+PING
+EXEC
+WATCH hx:wa
+@conn=2 HGETEX hx:wa PERSIST FIELDS 1 a
+MULTI
+PING
+EXEC
+WATCH hx:wa
+@conn=2 HSETEX hx:wa KEEPTTL FIELDS 1 a 1
+MULTI
+PING
+EXEC
+WATCH hx:wa
+@conn=2 HSETEX hx:wa FIELDS 1 a 1
+MULTI
+PING
+EXEC
+WATCH hx:wa
+@conn=2 HSETEX hx:wa EXAT 1 FIELDS 1 nope 1
+MULTI
+PING
+EXEC
+WATCH hx:wa
+@conn=2 HGETEX hx:wa EXAT 1 FIELDS 1 a
+MULTI
+PING
+EXEC
+EXISTS hx:wa
+# --- HSETEX with a time that has passed, on a key that is still not there
+WATCH hx:wnone
+@conn=2 HSETEX hx:wnone EX 0 FIELDS 1 a 1
+MULTI
+PING
+EXEC
+
+# --- what changes nothing lets EXEC run
+HSET hx:wb a 1 b 2
+HEXPIREAT hx:wb 4000000000 FIELDS 1 a
+WATCH hx:wb hx:wnone
+@conn=2 HEXPIREAT hx:wb 4000000001 NX FIELDS 1 a
+@conn=2 HEXPIREAT hx:wb 4000000001 XX FIELDS 1 b
+@conn=2 HEXPIREAT hx:wb 4000000000 GT FIELDS 2 a b
+@conn=2 HEXPIREAT hx:wb 4000000000 LT FIELDS 1 a
+@conn=2 HEXPIREAT hx:wb 1 NX FIELDS 1 a
+@conn=2 HEXPIREAT hx:wb 4000000001 FIELDS 1 nope
+@conn=2 HEXPIREAT hx:wb 1 FIELDS 1 nope
+@conn=2 HEXPIRE hx:wb abc FIELDS 1 a
+@conn=2 HEXPIRE hx:wb 100 FIELDS 0 a
+@conn=2 HTTL hx:wb FIELDS 2 a b
+@conn=2 HEXPIRETIME hx:wb FIELDS 2 a b
+@conn=2 HPERSIST hx:wb FIELDS 2 b nope
+@conn=2 HGETEX hx:wb FIELDS 2 a b
+@conn=2 HGETEX hx:wb PERSIST FIELDS 2 b nope
+@conn=2 HGETEX hx:wb EX 100 FIELDS 1 nope
+@conn=2 HGETEX hx:wb EXAT 1 FIELDS 1 nope
+@conn=2 HSETEX hx:wb FNX FIELDS 1 a 2
+@conn=2 HSETEX hx:wb FXX EX 100 FIELDS 1 nope 2
+@conn=2 HSETEX hx:wb EX abc FIELDS 1 a 2
+@conn=2 HGETDEL hx:wb FIELDS 1 nope
+@conn=2 HEXPIRE hx:wnone 100 FIELDS 1 a
+@conn=2 HPERSIST hx:wnone FIELDS 1 a
+@conn=2 HGETEX hx:wnone EX 100 FIELDS 1 a
+@conn=2 HGETEX hx:wnone EXAT 1 FIELDS 1 a
+@conn=2 HSETEX hx:wnone FXX FIELDS 1 a 1
+MULTI
+HEXPIRETIME hx:wb FIELDS 2 a b
+EXEC
+
+# --- the commands inside a transaction
+MULTI
+HSET hx:tx a 1 b 2 c 3
+HEXPIREAT hx:tx 4000000000 FIELDS 2 a b
+HPERSIST hx:tx FIELDS 1 b
+HGETEX hx:tx EXAT 4000000001 FIELDS 1 c
+HSETEX hx:tx EXAT 4000000002 FIELDS 1 d 4
+HEXPIREAT hx:tx 1 FIELDS 1 a
+HEXPIRE hx:tx abc FIELDS 1 a
+HEXPIRETIME hx:tx FIELDS 4 a b c d
+EXEC
+HEXPIRETIME hx:tx FIELDS 4 a b c d
+
+# --- a field that expires after the WATCH: EXEC runs nothing
+HSET hx:wx a 1 b 2
+HPEXPIRE hx:wx 100 FIELDS 1 a
+WATCH hx:wx
+@sleep 700
+MULTI
+PING
+EXEC
+# --- and so does the last one, taking the key with it
+HSET hx:wy a 1
+HPEXPIRE hx:wy 100 FIELDS 1 a
+WATCH hx:wy
+@sleep 700
+MULTI
+PING
+EXEC
+# --- one that was gone before the WATCH is not a change
+HSET hx:wz a 1 b 2
+HPEXPIRE hx:wz 100 FIELDS 1 a
+@sleep 700
+WATCH hx:wz
+MULTI
+HGETALL hx:wz
+EXEC
+HSET hx:wv a 1
+HPEXPIRE hx:wv 100 FIELDS 1 a
+@sleep 700
+WATCH hx:wv
+MULTI
+EXISTS hx:wv
+EXEC
+
+# ---------------------------------------------------------------------------
+# Part 8: RESP3
+# ---------------------------------------------------------------------------
+
+HSET hx:three a 1 b 2
+@conn=3 @type HELLO 3
+@conn=3 HEXPIREAT hx:three 4000000000 FIELDS 3 a nope a
+@conn=3 HEXPIRETIME hx:three FIELDS 3 a b nope
+@conn=3 HTTL hx:three FIELDS 2 b nope
+@conn=3 HPERSIST hx:three FIELDS 3 a b nope
+@conn=3 HGETEX hx:three EXAT 4000000000 FIELDS 3 a nope b
+@conn=3 HGETEX hx:none FIELDS 2 a b
+@conn=3 HSETEX hx:three EXAT 4000000000 FIELDS 1 c 3
+@conn=3 HSETEX hx:three FNX FIELDS 1 c 3
+@conn=3 HGETDEL hx:three FIELDS 2 a nope
+@conn=3 HEXPIREAT hx:three 1 FIELDS 1 b
+@conn=3 HGETALL hx:three
+@conn=3 HEXPIRE hx:three abc FIELDS 1 a
+@conn=3 HTTL hx:none FIELDS 1 a

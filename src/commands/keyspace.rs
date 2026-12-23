@@ -474,6 +474,9 @@ mod limits {
 ///   and all of them are short; a set of nothing but integers is an `intset`
 ///   up to a larger size; beyond that they are a `hashtable`, a `hashtable`
 ///   and a `btree`.
+///   A hash that is a `listpack` by this rule is a `listpackex` once one of
+///   its fields has been given an expiry, and from then on (that much of a
+///   hash's history is kept; see [`crate::value::Hash`]).
 ///
 /// Redis's answer also depends on the value's history, which is not kept, so
 /// in these cases the name here is the one a value built up afresh would have
@@ -522,12 +525,14 @@ fn encoding(key: &[u8], value: ValueRef<'_>) -> &'static str {
             }
         }
         ValueRef::Hash(hash) => {
-            if hash.len() <= HASH_LISTPACK_ENTRIES
-                && hash.iter().all(|(field, value)| short(field) && short(value))
-            {
-                "listpack"
-            } else {
-                "hashtable"
+            let packed = hash.len() <= HASH_LISTPACK_ENTRIES
+                && hash.iter().all(|(field, value)| short(field) && short(value));
+            // A small hash that has held a field with an expiry stays
+            // `listpackex` when the last expiry is gone.
+            match (packed, hash.tracks_expiry()) {
+                (true, true) => "listpackex",
+                (true, false) => "listpack",
+                (false, _) => "hashtable",
             }
         }
         ValueRef::Set(set) => {

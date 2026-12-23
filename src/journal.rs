@@ -59,6 +59,22 @@
 //! Keys that expired but were never removed survive replay with their
 //! absolute expiry in the past, and are simply expired once the server runs.
 //!
+//! The fields of a hash that have an expiry of their own are treated the
+//! same way. Every field taken out of its hash because it expired (by a
+//! command that met the hash, or by the sweeper) is logged as `HDEL key
+//! field...`, under the same lock and before the command that met it; the
+//! hash that loses its last field so goes with that `HDEL`, on replay as it
+//! did here. The commands that give fields an expiry are logged with the
+//! absolute time and without their conditions: `HEXPIRE`, `HPEXPIRE`,
+//! `HEXPIREAT` and `HPEXPIREAT` as `HPEXPIREAT key t FIELDS n field...` of
+//! the fields they changed, `HGETEX` with a time likewise, and `HSETEX` as
+//! `HSETEX key [PXAT t|KEEPTTL] FIELDS n field value...`. A time that had
+//! already passed removed the fields, so it is logged as `HDEL` of them. At
+//! the replay clock no time has passed, so none of these removes a field
+//! again or differently. The commands report these effects themselves
+//! ([`set_effect`]), since which fields they changed is not in their
+//! arguments.
+//!
 //! # Ordering and durability
 //!
 //! The store calls [`Hooks::unlocking`] before releasing a command's locks,
@@ -128,11 +144,10 @@ use crate::engine::Engine;
 use crate::persist::{DataDir, FsyncPolicy, Recovery, Snapshot, Source, Ticket};
 use crate::resp::Resp;
 use crate::store::{Hold, Hooks, Shard, Store};
-use crate::value::{Set, Value, ValueRef, ZSet};
+use crate::value::{Hash, Set, Value, ValueRef, ZSet};
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -396,11 +411,16 @@ impl Journal {
 
         let mut changed = false;
         let mut expired = Vec::new();
+        let mut expired_fields = Vec::new();
         hold.each(|_, shard| {
             changed |= shard.take_changed();
             expired.append(&mut shard.take_expired());
+            expired_fields.append(&mut shard.take_expired_fields());
         });
-        // Keys a command found expired were gone before it ran.
+        // Fields and keys a command found expired were gone before it ran.
+        for record in field_deletes(&expired_fields) {
+            log.push(&record);
+        }
         for keys in expired.chunks(CHUNK) {
             log.push(std::iter::once(&Bytes::from_static(b"DEL")).chain(keys));
         }
@@ -655,12 +675,17 @@ impl Hooks for Journal {
         };
         let mut changed = false;
         let mut expired = Vec::new();
+        let mut expired_fields = Vec::new();
         for shard in shards.iter_mut() {
             changed |= shard.take_changed();
             expired.append(&mut shard.take_expired());
+            expired_fields.append(&mut shard.take_expired_fields());
         }
         let mut ticket = None;
-        // Keys a command found expired were gone before it ran.
+        // Fields and keys a command found expired were gone before it ran.
+        for record in field_deletes(&expired_fields) {
+            ticket = self.submit(lane, &record).or(ticket);
+        }
         for keys in expired.chunks(CHUNK) {
             let mut record = Vec::with_capacity(keys.len() + 1);
             record.push(Bytes::from_static(b"DEL"));
@@ -698,6 +723,23 @@ impl Hooks for Journal {
             current.ticket = ticket.or(current.ticket);
         });
     }
+}
+
+/// The records that remove `expired`, the fields a shard took out of their
+/// hashes because they had expired (see [`Shard::take_expired_fields`]):
+/// `HDEL key field...`, at most [`CHUNK`] fields to a record.
+fn field_deletes(expired: &[(Bytes, Vec<Bytes>)]) -> Vec<Vec<Bytes>> {
+    let mut records = Vec::new();
+    for (key, fields) in expired {
+        for fields in fields.chunks(CHUNK) {
+            let mut record = Vec::with_capacity(fields.len() + 2);
+            record.push(Bytes::from_static(b"HDEL"));
+            record.push(key.clone());
+            record.extend_from_slice(fields);
+            records.push(record);
+        }
+    }
+    records
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,6 +1119,10 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
 //   STRING key expiry value
 //   LIST   key expiry item...            (front to back)
 //   HASH   key expiry field value...
+//   HASHX  key expiry field value field-expiry...
+//                                        (a hash that has held a field with
+//                                        an expiry: the field's is empty for
+//                                        none or absolute milliseconds)
 //   SET    key expiry member...
 //   ZSET   key expiry member score-bits...  (f64::to_bits, in decimal)
 //   STREAM key expiry kind ...           (see `commands::streams::dump`)
@@ -1114,6 +1160,24 @@ fn dump_shard(shard: &Shard) -> Vec<Vec<Bytes>> {
                 records.push(record);
             }
             ValueRef::List(list) => chunked(b"LIST", &mut list.iter().cloned()),
+            ValueRef::Hash(hash) if hash.tracks_expiry() => {
+                // In threes, so no record is cut inside one.
+                let mut record = head(b"HASHX");
+                for (field, value) in hash {
+                    let at = hash.expiry_of(field);
+                    record.extend([
+                        field.clone(),
+                        value.clone(),
+                        at.map_or_else(Bytes::new, |at| bytes(&at.to_string())),
+                    ]);
+                    if record.len() > CHUNK {
+                        records.push(std::mem::replace(&mut record, head(b"HASHX")));
+                    }
+                }
+                if record.len() > 3 {
+                    records.push(record);
+                }
+            }
             ValueRef::Hash(hash) => chunked(
                 b"HASH",
                 &mut hash.iter().flat_map(|(f, v)| [f.clone(), v.clone()]),
@@ -1163,9 +1227,36 @@ fn load_record(store: &Store, record: &[Bytes]) -> io::Result<()> {
             }
             let pairs = data.chunks(2).map(|pair| (owned(&pair[0]), owned(&pair[1])));
             match existing {
-                None => shard.set(key, Value::Hash(pairs.collect::<HashMap<_, _>>()), expiry),
+                None => shard.set(key, Value::Hash(pairs.collect::<Hash>()), expiry),
                 Some(Value::Hash(hash)) => hash.extend(pairs),
                 Some(_) => return Err(corrupt_record("hash after another type")),
+            }
+        }
+        (b"HASHX", existing) => {
+            if data.len() % 3 != 0 {
+                return Err(corrupt_record("hash with field expiries"));
+            }
+            let mut fresh = Hash::new();
+            let hash = match existing {
+                None => &mut fresh,
+                Some(Value::Hash(hash)) => hash,
+                Some(_) => return Err(corrupt_record("hash after another type")),
+            };
+            hash.track_expiry();
+            for triple in data.chunks(3) {
+                hash.insert(owned(&triple[0]), owned(&triple[1]));
+                if !triple[2].is_empty() {
+                    let at = std::str::from_utf8(&triple[2])
+                        .ok()
+                        .and_then(|at| at.parse::<u64>().ok())
+                        .ok_or_else(|| corrupt_record("field expiry"))?;
+                    hash.set_expiry(&triple[0], at);
+                }
+            }
+            if fresh.is_empty() {
+                shard.refile_fields(key);
+            } else {
+                shard.set(key, Value::Hash(fresh), expiry);
             }
         }
         (b"SET", None) => shard.set(key, Value::Set(data.iter().map(|e| owned(e)).collect::<Set>()), expiry),

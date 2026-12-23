@@ -150,9 +150,15 @@ impl Client {
         }
     }
 
-    /// The value under `key` as commands show it, sets and hashes sorted.
+    /// The value under `key` as commands show it, sets and hashes sorted,
+    /// and each field of a hash with the time it expires at.
     fn contents(&mut self, key: &[u8]) -> Vec<Vec<u8>> {
-        let kind = self.call(&[b"TYPE", key]).to_bytes();
+        let mut kind = self.call(&[b"TYPE", key]).to_bytes();
+        // Redis still has, for a moment, a hash whose every field has
+        // expired; it shows no field of it.
+        if kind.as_slice() == b"+hash\r\n" && self.call(&[b"HGETALL", key]) == Resp::Array(Vec::new()) {
+            kind = b"+none\r\n".to_vec();
+        }
         let reply = match kind.as_slice() {
             b"+string\r\n" => self.call(&[b"GET", key]),
             b"+list\r\n" => self.call(&[b"LRANGE", key, b"0", b"-1"]),
@@ -168,6 +174,12 @@ impl Client {
             }
             other => vec![other.to_bytes()],
         };
+        if kind.as_slice() == b"+hash\r\n" {
+            for row in &mut rows {
+                let Some((Resp::Bulk(field), _)) = parse_reply(row) else { panic!("a field of a hash") };
+                row.extend(self.call(&[b"HPEXPIRETIME", key, b"FIELDS", b"1", &field]).to_bytes());
+            }
+        }
         if matches!(kind.as_slice(), b"+set\r\n" | b"+hash\r\n") {
             rows.sort();
         }
@@ -482,6 +494,68 @@ async fn dumps_cross_restore() {
         }
     }
 
+    // Hashes with field expiries. One field is identical, whether it has an
+    // expiry or lost it again; so is a hash built one field at a time with
+    // ever later expiries, which is the order Redis keeps it in.
+    let at = |seconds: u64| (4_000_000_000 + seconds).to_string().into_bytes();
+    let expire = |seconds: u64, fields: &[Vec<u8>]| {
+        let mut args = vec![at(seconds), b"FIELDS".to_vec(), fields.len().to_string().into_bytes()];
+        args.extend_from_slice(fields);
+        command("HEXPIREAT", &args)
+    };
+    let fields_word = |count: usize| vec![b"FIELDS".to_vec(), count.to_string().into_bytes()];
+    for value in [b"v".to_vec(), b"12345".to_vec(), vec![b'v'; 64], vec![b'v'; 65], b"abcdefghijklmnopqrstuvwxyz".repeat(40)] {
+        let label = format!("hash of one expiring field of {} bytes", value.len());
+        let set = command("HSET", &[b"f".to_vec(), value]);
+        case(pair, tally, &label, Identical, &[set.clone(), expire(7, &[b"f".to_vec()])]);
+        let persist = command("HPERSIST", &[fields_word(1), vec![b"f".to_vec()]].concat());
+        case(pair, tally, &format!("{label}, made to stay"), RoundTrip, &[set, expire(7, &[b"f".to_vec()]), persist]);
+    }
+    let mut setex = vec![b"PXAT".to_vec(), b"4000000000123".to_vec()];
+    setex.extend(fields_word(1));
+    setex.extend([b"f".to_vec(), b"v".to_vec()]);
+    case(pair, tally, "hash of one field set with its expiry", Identical, &[command("HSETEX", &setex)]);
+    let mut ascending = Vec::new();
+    for i in 0..20u64 {
+        let field = format!("field-{i}").into_bytes();
+        ascending.push(command("HSET", &[field.clone(), format!("value-{i}").into_bytes()]));
+        ascending.push(expire(i * 10, &[field]));
+    }
+    case(pair, tally, "hash of fields with ever later expiries", Identical, &ascending);
+    for count in [2usize, 5, 100, 512, 513, 2000] {
+        for longest in [3usize, 64, 65, 500] {
+            let mut pairs = Vec::new();
+            let mut some = Vec::new();
+            for i in 0..count {
+                let field = format!("field-{i}").into_bytes();
+                if rng.below(3) != 0 {
+                    some.push(field.clone());
+                }
+                pairs.push(field);
+                let mut value = rng.text();
+                value.truncate(longest);
+                pairs.push(value);
+            }
+            let all: Vec<Vec<u8>> = pairs.iter().step_by(2).cloned().collect();
+            let label = format!("hash of {count} fields up to {longest} bytes");
+            let set = command("HSET", &pairs);
+            case(pair, tally, &format!("{label}, all expiring"), RoundTrip, &[set.clone(), expire(5, &all)]);
+            if !some.is_empty() {
+                let mut builds = vec![set.clone(), expire(50, &some)];
+                // Other times for some of them, and none again for a few.
+                for (round, field) in some.iter().enumerate().filter(|(round, _)| round % 3 == 0).take(40) {
+                    builds.push(expire(round as u64, std::slice::from_ref(field)));
+                }
+                let stay: Vec<Vec<u8>> = some.iter().step_by(7).cloned().collect();
+                builds.push(command("HPERSIST", &[fields_word(stay.len()), stay].concat()));
+                case(pair, tally, &format!("{label}, some expiring"), RoundTrip, &builds);
+                // Every expiry taken away again: Redis remembers there were some.
+                let persist = command("HPERSIST", &[fields_word(some.len()), some.clone()].concat());
+                case(pair, tally, &format!("{label}, none expiring any more"), RoundTrip, &[set, expire(50, &some), persist]);
+            }
+        }
+    }
+
     // Sorted sets: ordered by score in both encodings, so always identical.
     for count in [1usize, 3, 20, 128, 129, 400, 3000] {
         for longest in [10usize, 64, 65] {
@@ -628,6 +702,8 @@ async fn corrupt_payloads_are_judged_alike() {
         command("SADD", &text(&["a", "1", "bb"])),
         command("HSET", &text(&["f1", "v1", "f2", "2"])),
         command("HSET", &text(&["f1", &long, "f2", "3"])),
+        command("HSETEX", &text(&["PXAT", "4000000000123", "FIELDS", "2", "f1", "v1", "f2", "2"])),
+        command("HSETEX", &text(&["PXAT", "4000000000123", "FIELDS", "2", "f1", &long, "f2", "3"])),
         command("ZADD", &text(&["1", "a", "2.5", "b", "-3", "c"])),
         command("ZADD", &text(&["1.5", &long, "-inf", "b", "inf", "c"])),
         command("ZADD", &text(&["1", "a", "1", "b", "inf", "c", "1e30", "d"])),
@@ -665,6 +741,12 @@ async fn corrupt_payloads_are_judged_alike() {
         }
 
         for (change, bytes) in corrupted {
+            // A set whose members have an expiry of their own (34 and 35),
+            // which Redis 8.12 has and Cachyon does not: a hash with field
+            // expiries reads as one when its type byte is changed.
+            if matches!(bytes.first(), Some(34 | 35)) {
+                continue;
+            }
             let label = format!("{} {:?}, {change}: {}", lossy(&build[0]), lossy(&build[1]), hex(&bytes));
             let payload = sealed(&bytes);
             pair.redis.ok(&[b"DEL", b"dst"]);

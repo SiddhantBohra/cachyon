@@ -24,13 +24,40 @@
 //! | string     | 0 (integer, LZF or plain)                 |                          |
 //! | list       | 18 (quicklist of listpacks, plain nodes)  | 1 (plain list)           |
 //! | set        | 11 (intset), 20 (listpack), 2 (table)     |                          |
-//! | hash       | 16 (listpack), 4 (table)                  |                          |
+//! | hash       | 16 (listpack), 4 (table); with field      |                          |
+//! |            | expiries 25 (listpack), 24 (table)        |                          |
 //! | sorted set | 17 (listpack), 5 (binary scores)          | 3 (scores as text)       |
 //!
 //! Every other type is refused with `ERR Bad data format`: streams (15, 19,
-//! 21, 27) and modules (6, 7), which do not exist here; hashes with expiring
-//! fields (22 to 25); and the ziplist and zipmap encodings Redis wrote
-//! before version 7 (9, 10, 12, 13, 14).
+//! 21, 27) and modules (6, 7), which do not exist here; and the ziplist and
+//! zipmap encodings Redis wrote before version 7 (9, 10, 12, 13, 14).
+//!
+//! # Hashes with field expiries
+//!
+//! A hash that has held a field with an expiry is written as Redis writes
+//! its `listpackex` encoding (25) while it is small: eight bytes of the
+//! soonest expiry (zero for none), then a listpack of field, value and
+//! expiry (zero for none) in threes, the fields with an expiry first and
+//! soonest first. A hash too large for that is written as 24 if a field
+//! has an expiry now (the soonest expiry, then each field behind its own
+//! expiry, counted from the soonest plus one, zero for none) and as a plain
+//! table (4) if none has. Times are absolute milliseconds. `RESTORE` keeps
+//! a field whose time has passed as it keeps any other: it expires as soon
+//! as it is looked at. It also reads the two encodings that pre-releases of
+//! Redis 7.4 wrote and Redis still reads: 22 (each field behind its
+//! absolute expiry, with no soonest one before them) and 23 (25 without
+//! its eight bytes). Whatever the encoding read, the hash is `listpackex`
+//! or `hashtable` by its size, as in Redis. As for the other types, what
+//! Redis refuses with `sanitize-dump-payload yes` is refused: an expiry
+//! that does not fit in 48 bits, and a listpack whose fields are not in
+//! the order above.
+//!
+//! The eight bytes are the soonest expiry the hash really has. In Redis
+//! they are the time the hash is filed under in its index of expiring
+//! hashes, which it does not move for a change of less than four seconds,
+//! nor when `HPERSIST`, `HSET` or `HDEL` takes the soonest expiry away; so
+//! after such a history Redis's dump differs in those bytes (and reads back
+//! the same).
 //!
 //! # Which dumps are byte for byte Redis's
 //!
@@ -54,9 +81,10 @@
 //!   order of insertion until a removal; a table-encoded set is in the order
 //!   of Redis's hash table, which changes from one server start to the next,
 //!   and only reads back equal.
-//! * **hashes**: identical only for a hash of one field. Redis keeps a small
-//!   hash in insertion order and a large one in hash-table order; fields are
-//!   in no order here.
+//! * **hashes**: identical only for a hash of one field, with or without an
+//!   expiry. Redis keeps a small hash in insertion order (one with field
+//!   expiries by expiry, then by insertion) and a large one in hash-table
+//!   order; fields are in no order here.
 //! * **sorted sets**: identical (both encodings are ordered by score), but
 //!   for a score of -0 in a sorted set too large for a listpack: Redis keeps
 //!   the sign there and `ZADD` here does not (`ZADD z -0 <a member of 65
@@ -94,10 +122,10 @@ use crate::commands::zsets::{format_score, parse_score};
 use crate::engine::{NOT_INTEGER, Reply, SYNTAX, c_str, invalid_expire, parse_i64, wrong_arity};
 use crate::resp::Resp;
 use crate::store::Store;
-use crate::value::{Set, Value, ValueRef, ZSet};
+use crate::value::{Hash, Set, Value, ValueRef, ZSet};
 use bytes::Bytes;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 const BAD_PAYLOAD: &str = "ERR DUMP payload version or checksum are wrong";
 const BAD_DATA: &str = "ERR Bad data format";
@@ -119,6 +147,10 @@ const TYPE_HASH_LISTPACK: u8 = 16;
 const TYPE_ZSET_LISTPACK: u8 = 17;
 const TYPE_LIST_QUICKLIST_2: u8 = 18;
 const TYPE_SET_LISTPACK: u8 = 20;
+const TYPE_HASH_METADATA_PRE_GA: u8 = 22;
+const TYPE_HASH_LISTPACK_EX_PRE_GA: u8 = 23;
+const TYPE_HASH_METADATA: u8 = 24;
+const TYPE_HASH_LISTPACK_EX: u8 = 25;
 
 /// A quicklist node holding one element as it is.
 const NODE_PLAIN: u64 = 1;
@@ -608,7 +640,25 @@ fn encode(value: ValueRef<'_>) -> Option<Vec<u8>> {
         ValueRef::Hash(hash) => {
             let packed = hash.len() <= HASH_LISTPACK_ENTRIES
                 && hash.iter().all(|(field, value)| short(field) && short(value));
-            if packed {
+            let soonest = hash.soonest_expiry();
+            if packed && hash.tracks_expiry() {
+                out.push(TYPE_HASH_LISTPACK_EX);
+                out.extend_from_slice(&soonest.unwrap_or(0).to_le_bytes());
+                let mut pack = Listpack::new();
+                for (field, at) in hash.expiries() {
+                    pack.push(field);
+                    pack.push(&hash[field]);
+                    pack.push(at.to_string().as_bytes());
+                }
+                for (field, value) in hash {
+                    if hash.expiry_of(field).is_none() {
+                        pack.push(field);
+                        pack.push(value);
+                        pack.push(b"0");
+                    }
+                }
+                write_string(&mut out, &pack.finish());
+            } else if packed {
                 out.push(TYPE_HASH_LISTPACK);
                 let mut pack = Listpack::new();
                 for (field, value) in hash {
@@ -616,6 +666,16 @@ fn encode(value: ValueRef<'_>) -> Option<Vec<u8>> {
                     pack.push(value);
                 }
                 write_string(&mut out, &pack.finish());
+            } else if let Some(soonest) = soonest {
+                out.push(TYPE_HASH_METADATA);
+                out.extend_from_slice(&soonest.to_le_bytes());
+                write_len(&mut out, hash.len() as u64);
+                for (field, value) in hash {
+                    // Counted from the soonest, plus one: zero is "none".
+                    write_len(&mut out, hash.expiry_of(field).map_or(0, |at| at - soonest + 1));
+                    write_string(&mut out, field);
+                    write_string(&mut out, value);
+                }
             } else {
                 out.push(TYPE_HASH);
                 write_len(&mut out, hash.len() as u64);
@@ -880,6 +940,19 @@ fn stored(bytes: &[u8]) -> Bytes {
     Bytes::copy_from_slice(bytes)
 }
 
+/// Give `field` of a hash being read from a payload the expiry `at`, where
+/// zero is none. Redis refuses a time that does not fit in 48 bits (which
+/// is later than any a command would set).
+fn set_field_expiry(hash: &mut Hash, field: &[u8], at: u64) -> Decoded<()> {
+    if at >= 1 << 48 {
+        return Err(Malformed);
+    }
+    if at != 0 {
+        hash.set_expiry(field, at);
+    }
+    Ok(())
+}
+
 /// A cursor over a payload. Every read is checked against what is left.
 struct Reader<'a> {
     data: &'a [u8],
@@ -1018,7 +1091,7 @@ fn decode(payload: &[u8]) -> Decoded<Value> {
             Value::Set(set)
         }
         TYPE_HASH => {
-            let mut hash = HashMap::new();
+            let mut hash = Hash::new();
             for _ in 0..reader.len()? {
                 let field = reader.string()?;
                 unique(hash.insert(field, reader.string()?).is_none())?;
@@ -1026,11 +1099,55 @@ fn decode(payload: &[u8]) -> Decoded<Value> {
             Value::Hash(hash)
         }
         TYPE_HASH_LISTPACK => {
-            let mut hash = HashMap::new();
+            let mut hash = Hash::new();
             let mut elements = listpack(&reader.string()?)?.into_iter();
             while let Some(field) = elements.next() {
                 let value = elements.next().ok_or(Malformed)?;
                 unique(hash.insert(field, value).is_none())?;
+            }
+            Value::Hash(hash)
+        }
+        kind @ (TYPE_HASH_METADATA | TYPE_HASH_METADATA_PRE_GA) => {
+            // What each field's expiry is counted from, less one: zero is
+            // "none". Before 7.4 was released the expiries were absolute.
+            let base = match kind {
+                TYPE_HASH_METADATA => u64::from_le_bytes(reader.array()?),
+                _ => 1,
+            };
+            let mut hash = Hash::new();
+            hash.track_expiry();
+            for _ in 0..reader.len()? {
+                let offset = reader.len_or_encoding()?.0;
+                let field = reader.string()?;
+                unique(hash.insert(field.clone(), reader.string()?).is_none())?;
+                if offset != 0 {
+                    set_field_expiry(&mut hash, &field, offset.checked_add(base).ok_or(Malformed)? - 1)?;
+                }
+            }
+            Value::Hash(hash)
+        }
+        kind @ (TYPE_HASH_LISTPACK_EX | TYPE_HASH_LISTPACK_EX_PRE_GA) => {
+            if kind == TYPE_HASH_LISTPACK_EX {
+                // The soonest expiry, which the fields say again.
+                let _: [u8; 8] = reader.array()?;
+            }
+            let mut hash = Hash::new();
+            hash.track_expiry();
+            let mut elements = listpack(&reader.string()?)?.into_iter();
+            // Redis keeps the fields soonest expiry first and those with
+            // none last, and refuses a listpack in another order.
+            let mut last = 0;
+            while let Some(field) = elements.next() {
+                let value = elements.next().ok_or(Malformed)?;
+                let at = elements.next().ok_or(Malformed)?;
+                let at = parse_i64(&at).and_then(|at| u64::try_from(at).ok()).ok_or(Malformed)?;
+                let rank = if at == 0 { u64::MAX } else { at };
+                if rank < last {
+                    return Err(Malformed);
+                }
+                last = rank;
+                unique(hash.insert(field.clone(), value).is_none())?;
+                set_field_expiry(&mut hash, &field, at)?;
             }
             Value::Hash(hash)
         }
@@ -2106,19 +2223,15 @@ mod tests {
 
     #[test]
     fn restore_refuses_types_this_server_does_not_have() {
-        // Modules, streams, hashes with expiring fields, ziplists, zipmaps,
-        // and numbers that are no type at all.
-        for kind in (6..=10).chain(12..=15).chain([19]).chain(21..=40).chain([255]) {
+        // Modules, streams, ziplists, zipmaps, and numbers that are no type
+        // at all.
+        for kind in (6..=10).chain(12..=15).chain([19, 21]).chain(26..=40).chain([255]) {
             assert!(bad_data(&restored(&[&[kind][..], b"\x05hello"].concat()).0), "{kind}");
         }
-        // A stream and a hash with an expiring field, as the reference dumps them.
+        // A stream, as the reference dumps it.
         let stream = hex("1b0110000000000000000100000000000000011d1d0000000a0001010001010181610200010201000100018162020401ff010101010100000100406440640000001100de9e2ae45701b460");
-        let expiring = hex("1924e9d99da201000017170000000300816602817602f424e9d99da201000009ff110012ea0b193bceb5a0");
-        for payload in [stream, expiring] {
-            assert!(verify(&payload));
-            let e = engine();
-            assert!(bad_data(&raw(&e, &[b"RESTORE", b"k", b"0", &payload])));
-        }
+        assert!(verify(&stream));
+        assert!(bad_data(&raw(&engine(), &[b"RESTORE", b"k", b"0", &stream])));
         // Every type takes more than a string.
         for kind in 1..=40 {
             assert!(bad_data(&restored(&[&[kind][..], b"\x05hello"].concat()).0), "{kind}");
