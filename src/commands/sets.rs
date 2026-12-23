@@ -46,7 +46,9 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"SUNIONSTORE" => store_combine(store, "sunionstore", Combine::Union, args, now),
         b"SINTERSTORE" => store_combine(store, "sinterstore", Combine::Inter, args, now),
         b"SDIFFSTORE" => store_combine(store, "sdiffstore", Combine::Diff, args, now),
-        b"SINTERCARD" => sintercard(store, args, now),
+        b"SINTERCARD" => card(store, "sintercard", Combine::Inter, args, now),
+        b"SUNIONCARD" => card(store, "sunioncard", Combine::Union, args, now),
+        b"SDIFFCARD" => card(store, "sdiffcard", Combine::Diff, args, now),
         b"SSCAN" => sscan(store, args, now),
         _ => return None,
     })
@@ -187,7 +189,7 @@ fn smembers(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut shard = store.lock(key);
     let set = read_set(&mut shard, key, now)?;
-    Ok(Resp::bulk_array(set.into_iter().flatten().cloned()))
+    Ok(Resp::Set(set.into_iter().flatten().cloned().map(Resp::Bulk).collect()))
 }
 
 /// `SISMEMBER key member`
@@ -227,7 +229,7 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut shard = store.lock(key);
     let Some(set) = write_set(&mut shard, key, now)? else {
-        return Ok(if count.is_some() { Resp::Array(Vec::new()) } else { Resp::Null });
+        return Ok(if count.is_some() { Resp::Set(Vec::new()) } else { Resp::Null });
     };
     let mut rng = rand::thread_rng();
     let Some(count) = count else {
@@ -244,7 +246,7 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
         // Everything goes, and an empty set must not stay behind.
         let all = std::mem::take(set);
         shard.remove(key, now);
-        return Ok(Resp::bulk_array(all));
+        return Ok(Resp::Set(all.into_iter().map(Resp::Bulk).collect()));
     }
     // Drawing without replacement, one uniform pick at a time, gives every
     // subset of `count` members the same chance, in O(count).
@@ -255,7 +257,7 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
         log_popped(key, &popped);
         shard.mark_changed();
     }
-    Ok(Resp::bulk_array(popped))
+    Ok(Resp::Set(popped.into_iter().map(Resp::Bulk).collect()))
 }
 
 /// Have the journal log a random pop as what it did: `SREM` of the members
@@ -375,7 +377,7 @@ fn combine(store: &Store, name: &str, how: Combine, keys: &[Bytes], now: u64) ->
     }
     let mut locked = store.lock_many(keys);
     let result = combine_members(&mut locked, how, keys, now)?;
-    Ok(Resp::bulk_array(result))
+    Ok(Resp::Set(result.into_iter().map(Resp::Bulk).collect()))
 }
 
 /// SUNIONSTORE, SINTERSTORE and SDIFFSTORE: `dst key [key ...]` replaces
@@ -404,14 +406,20 @@ fn store_combine(store: &Store, name: &str, how: Combine, args: &[Bytes], now: u
     Ok(Resp::Integer(len as i64))
 }
 
-/// `SINTERCARD numkeys key [key ...] [LIMIT limit]`: the cardinality of the
-/// intersection, counted no further than `limit` (0 counts it all).
-fn sintercard(store: &Store, args: &[Bytes], now: u64) -> Reply {
+/// `SINTERCARD numkeys key [key ...] [LIMIT limit]`, and `SDIFFCARD` and
+/// `SUNIONCARD` (Redis 8.10) with the same arguments: the cardinality of the
+/// combination, counted no further than `limit` (0 counts it all).
+/// `SUNIONCARD` also takes `APPROX`, which estimates the cardinality instead
+/// of counting it (see [`approximate_union`]).
+///
+/// The options are read in order and may be repeated, the last `LIMIT`
+/// winning; a bad one is reported before the keys are looked at.
+fn card(store: &Store, name: &str, how: Combine, args: &[Bytes], now: u64) -> Reply {
     let [numkeys, rest @ ..] = args else {
-        return Err(wrong_arity("sintercard"));
+        return Err(wrong_arity(name));
     };
     if rest.is_empty() {
-        return Err(wrong_arity("sintercard"));
+        return Err(wrong_arity(name));
     }
     let numkeys = parse_i64(numkeys)
         .filter(|numkeys| *numkeys >= 1)
@@ -421,24 +429,175 @@ fn sintercard(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Err(Resp::error(SINTERCARD_TOO_MANY_KEYS));
     }
     let (keys, options) = rest.split_at(numkeys);
-    let limit = match options {
-        [] => 0,
-        [option, value] if c_str(option).eq_ignore_ascii_case(b"LIMIT") => parse_i64(value)
-            .filter(|limit| *limit >= 0)
-            .ok_or_else(|| Resp::error(SINTERCARD_LIMIT))?,
-        _ => return Err(Resp::error(SYNTAX)),
-    };
+    let (mut limit, mut approximate) = (0, false);
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let option = c_str(option);
+        if option.eq_ignore_ascii_case(b"LIMIT") {
+            let value = options.next().ok_or_else(|| Resp::error(SYNTAX))?;
+            limit = parse_i64(value)
+                .filter(|limit| *limit >= 0)
+                .and_then(|limit| usize::try_from(limit).ok())
+                .ok_or_else(|| Resp::error(SINTERCARD_LIMIT))?;
+        } else if matches!(how, Combine::Union) && option.eq_ignore_ascii_case(b"APPROX") {
+            approximate = true;
+        } else {
+            return Err(Resp::error(SYNTAX));
+        }
+    }
     let mut locked = store.lock_many(keys);
-    // The whole intersection is built and then capped at `limit`, rather than
-    // stopping at it: the reply is the same, and the set algebra stays in one
-    // place.
-    let len = combine_members(&mut locked, Combine::Inter, keys, now)?.len();
-    let capped = if limit > 0 {
-        len.min(usize::try_from(limit).unwrap_or(usize::MAX))
-    } else {
-        len
+    let len = match keys {
+        // Whatever the combination, one set combines to itself.
+        [key] if !approximate => read_set(locked.shard(key), key, now)?.map_or(0, Set::len),
+        _ if approximate => approximate_union(&mut locked, keys, now)?,
+        // The whole combination is built and then capped at `limit`, rather
+        // than stopping at it: the reply is the same, and the set algebra
+        // stays in one place.
+        _ => combine_members(&mut locked, how, keys, now)?.len(),
     };
+    let capped = if limit > 0 { len.min(limit) } else { len };
     Ok(Resp::Integer(capped as i64))
+}
+
+/// `SUNIONCARD ... APPROX`: Redis's estimate of how many distinct members the
+/// sets under `keys` hold between them, which `locked` must already hold.
+///
+/// Redis answers this with the HyperLogLog behind `PFCOUNT`, fed every member
+/// of every set, and the reply is the estimate itself (it can be over or
+/// under the true count, already at a hundred or so members). Clients see
+/// that number, so this is the same sketch computed the same way, bit for
+/// bit: 2^14 registers, each member hashed with MurmurHash64A under Redis's
+/// seed, and the estimator of Ertl's "New cardinality estimation algorithms
+/// for HyperLogLog sketches" as Redis's `hllCount` evaluates it. It costs one
+/// hash per member and no allocation, however large the union.
+fn approximate_union(locked: &mut Locked<'_>, keys: &[Bytes], now: u64) -> Result<usize, Resp> {
+    // As in `combine_members`: a key of another type is an error whatever
+    // the other keys hold.
+    for key in keys {
+        read_set(locked.shard(key), key, now)?;
+    }
+    let mut registers = [0u8; hll::REGISTERS];
+    for key in keys {
+        if let Some(set) = read_set(locked.shard(key), key, now)? {
+            for member in set {
+                hll::add(&mut registers, member);
+            }
+        }
+    }
+    Ok(hll::count(&registers))
+}
+
+/// Redis's HyperLogLog (`hyperloglog.c`), as far as counting goes: the
+/// registers of the dense representation, one byte each here, and the
+/// estimate Redis computes from them. Every constant and every floating-point
+/// step follows Redis, because the estimate is what a client is told.
+mod hll {
+    /// Bits of the hash that pick a register (`HLL_P`).
+    const INDEX_BITS: u32 = 14;
+    /// The remaining bits, in which the run of zeros is counted (`HLL_Q`).
+    const COUNT_BITS: u32 = u64::BITS - INDEX_BITS;
+    pub(super) const REGISTERS: usize = 1 << INDEX_BITS;
+    /// `HLL_ALPHA_INF`, 0.5 / ln 2: Redis's `0.721347520444481703680`, to the
+    /// digits a double holds.
+    const ALPHA_INF: f64 = 0.721_347_520_444_481_7;
+    /// The seed Redis hashes HyperLogLog elements with.
+    const SEED: u64 = 0xadc8_3b19;
+
+    /// Note `element` in `registers` (`hllPatLen` and `hllDenseSet`).
+    pub(super) fn add(registers: &mut [u8; REGISTERS], element: &[u8]) {
+        let hash = murmur64a(element, SEED);
+        let index = (hash & (REGISTERS as u64 - 1)) as usize;
+        // The length of the run of zeros, from the lowest bit up, in the
+        // bits that did not pick the register, plus one; the bit set above
+        // them bounds it at `COUNT_BITS + 1`.
+        let rest = (hash >> INDEX_BITS) | (1 << COUNT_BITS);
+        let run = rest.trailing_zeros() as u8 + 1;
+        if run > registers[index] {
+            registers[index] = run;
+        }
+    }
+
+    /// The estimated number of distinct elements noted (`hllCount`).
+    pub(super) fn count(registers: &[u8; REGISTERS]) -> usize {
+        let mut histogram = [0u32; COUNT_BITS as usize + 2];
+        for &register in registers {
+            histogram[usize::from(register)] += 1;
+        }
+        let m = REGISTERS as f64;
+        let top = COUNT_BITS as usize + 1;
+        let mut z = m * tau((m - f64::from(histogram[top])) / m);
+        for &registers_at in histogram[1..top].iter().rev() {
+            z += f64::from(registers_at);
+            z *= 0.5;
+        }
+        z += m * sigma(f64::from(histogram[0]) / m);
+        // With every register empty `z` is infinite and the estimate 0.
+        (ALPHA_INF * m * m / z).round() as usize
+    }
+
+    /// `hllSigma`.
+    fn sigma(mut x: f64) -> f64 {
+        if x == 1.0 {
+            return f64::INFINITY;
+        }
+        let mut y = 1.0;
+        let mut z = x;
+        loop {
+            x *= x;
+            let before = z;
+            z += x * y;
+            y += y;
+            if before == z {
+                return z;
+            }
+        }
+    }
+
+    /// `hllTau`.
+    fn tau(mut x: f64) -> f64 {
+        if x == 0.0 || x == 1.0 {
+            return 0.0;
+        }
+        let mut y = 1.0;
+        let mut z = 1.0 - x;
+        loop {
+            x = x.sqrt();
+            let before = z;
+            y *= 0.5;
+            z -= (1.0 - x) * (1.0 - x) * y;
+            if before == z {
+                return z / 3.0;
+            }
+        }
+    }
+
+    /// MurmurHash64A (Austin Appleby's MurmurHash2 for 64-bit platforms), as
+    /// Redis has it, reading the input in little-endian words.
+    fn murmur64a(data: &[u8], seed: u64) -> u64 {
+        const M: u64 = 0xc6a4_a793_5bd1_e995;
+        const R: u32 = 47;
+        let mut h = seed ^ (data.len() as u64).wrapping_mul(M);
+        let mut words = data.chunks_exact(8);
+        for word in &mut words {
+            let mut k = u64::from_le_bytes(word.try_into().expect("a chunk of eight bytes"));
+            k = k.wrapping_mul(M);
+            k ^= k >> R;
+            k = k.wrapping_mul(M);
+            h ^= k;
+            h = h.wrapping_mul(M);
+        }
+        let tail = words.remainder();
+        if !tail.is_empty() {
+            for (at, &byte) in tail.iter().enumerate() {
+                h ^= u64::from(byte) << (8 * at);
+            }
+            h = h.wrapping_mul(M);
+        }
+        h ^= h >> R;
+        h = h.wrapping_mul(M);
+        h ^= h >> R;
+        h
+    }
 }
 
 /// A member's fixed place in the `SSCAN` order: a hash of its own bytes, so it
@@ -1126,6 +1285,170 @@ mod tests {
         );
         // Every key's type is read before a missing one ends the count.
         assert_eq!(run(&e, "SINTERCARD 2 missing str"), Resp::error(WRONG_TYPE));
+        // LIMIT may be repeated: each is checked, and the last one counts.
+        run(&e, "SADD s b c");
+        assert_eq!(run(&e, "SINTERCARD 1 s LIMIT 1 LIMIT 2"), Resp::Integer(2));
+        assert_eq!(run(&e, "SINTERCARD 1 s LIMIT 1 LIMIT"), Resp::error(SYNTAX));
+        assert_eq!(
+            run(&e, "SINTERCARD 1 s LIMIT -1 LIMIT 2"),
+            Resp::error(SINTERCARD_LIMIT)
+        );
+        // APPROX is SUNIONCARD's alone.
+        assert_eq!(run(&e, "SINTERCARD 1 s APPROX"), Resp::error(SYNTAX));
+    }
+
+    #[test]
+    fn sdiffcard_counts_the_difference() {
+        let e = engine();
+        run(&e, "SADD s 1 2 3 4 5");
+        run(&e, "SADD t 4 5 6");
+        run(&e, "SADD u 1 9");
+        assert_eq!(run(&e, "SDIFFCARD 1 s"), Resp::Integer(5));
+        assert_eq!(run(&e, "SDIFFCARD 2 s t"), Resp::Integer(3));
+        assert_eq!(run(&e, "sdiffcard 3 s t u"), Resp::Integer(2));
+        assert_eq!(run(&e, "SDIFFCARD 2 t s"), Resp::Integer(1));
+        assert_eq!(run(&e, "SDIFFCARD 2 s s"), Resp::Integer(0));
+        assert_eq!(run(&e, "SDIFFCARD 2 s missing"), Resp::Integer(5));
+        assert_eq!(run(&e, "SDIFFCARD 2 missing s"), Resp::Integer(0));
+        assert_eq!(run(&e, "SDIFFCARD 1 missing"), Resp::Integer(0));
+        // A LIMIT of 0 counts the whole difference; a smaller one caps it.
+        assert_eq!(run(&e, "SDIFFCARD 2 s t LIMIT 0"), Resp::Integer(3));
+        assert_eq!(run(&e, "SDIFFCARD 2 s t LIMIT 1"), Resp::Integer(1));
+        assert_eq!(run(&e, "SDIFFCARD 2 s t limit 3"), Resp::Integer(3));
+        assert_eq!(run(&e, "SDIFFCARD 2 s t LIMIT 9223372036854775807"), Resp::Integer(3));
+        assert_eq!(run(&e, "SDIFFCARD 1 s LIMIT 1 LIMIT 2"), Resp::Integer(2));
+        // A key named LIMIT is a key while numkeys says so.
+        assert_eq!(run(&e, "SDIFFCARD 3 s LIMIT 1"), Resp::Integer(5));
+        // Nothing was created or changed.
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(3));
+    }
+
+    #[test]
+    fn sunioncard_counts_the_union() {
+        let e = engine();
+        run(&e, "SADD s 1 2 3 4 5");
+        run(&e, "SADD t 4 5 6");
+        run(&e, "SADD u 1 9");
+        assert_eq!(run(&e, "SUNIONCARD 1 s"), Resp::Integer(5));
+        assert_eq!(run(&e, "SUNIONCARD 2 s t"), Resp::Integer(6));
+        assert_eq!(run(&e, "sunioncard 3 s t u"), Resp::Integer(7));
+        assert_eq!(run(&e, "SUNIONCARD 2 s s"), Resp::Integer(5));
+        assert_eq!(run(&e, "SUNIONCARD 2 s missing"), Resp::Integer(5));
+        assert_eq!(run(&e, "SUNIONCARD 2 missing gone"), Resp::Integer(0));
+        assert_eq!(run(&e, "SUNIONCARD 3 s t u LIMIT 0"), Resp::Integer(7));
+        assert_eq!(run(&e, "SUNIONCARD 3 s t u LIMIT 2"), Resp::Integer(2));
+        assert_eq!(run(&e, "SUNIONCARD 3 s t u limit 100"), Resp::Integer(7));
+        assert_eq!(run(&e, "SUNIONCARD 1 s LIMIT 1 LIMIT 2"), Resp::Integer(2));
+        // APPROX goes anywhere among the options, any number of times; these
+        // sets are small enough for the estimate to be the count.
+        assert_eq!(run(&e, "SUNIONCARD 3 s t u APPROX"), Resp::Integer(7));
+        assert_eq!(run(&e, "SUNIONCARD 1 s approx"), Resp::Integer(5));
+        assert_eq!(run(&e, "SUNIONCARD 3 s t u APPROX LIMIT 2"), Resp::Integer(2));
+        assert_eq!(run(&e, "SUNIONCARD 3 s t u LIMIT 2 APPROX"), Resp::Integer(2));
+        assert_eq!(run(&e, "SUNIONCARD 3 s t u APPROX LIMIT 3 APPROX"), Resp::Integer(3));
+        assert_eq!(run(&e, "SUNIONCARD 1 missing APPROX"), Resp::Integer(0));
+        // Keys named like the options are keys while numkeys says so.
+        assert_eq!(run(&e, "SUNIONCARD 3 s APPROX LIMIT"), Resp::Integer(5));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(3));
+    }
+
+    /// `SADD key` of `members`, a thousand at a time.
+    fn add_all(e: &Engine, key: &str, members: impl Iterator<Item = String>) {
+        let members: Vec<String> = members.collect();
+        for chunk in members.chunks(1000) {
+            run(e, &format!("SADD {key} {}", chunk.join(" ")));
+        }
+    }
+
+    /// The numbers Redis 8.12.2 answers for the same sets: the estimate is
+    /// its HyperLogLog's, over or under the true count, bit for bit.
+    #[test]
+    fn sunioncard_approx_is_the_estimate_redis_gives() {
+        for (members, of_ints, of_strings) in [
+            (100, 100, 100),
+            (128, 129, 129),
+            (150, 151, 151),
+            (513, 516, 512),
+            (1_000, 1_001, 1_002),
+            (5_000, 4_985, 5_030),
+            (20_000, 19_891, 20_160),
+        ] {
+            let e = engine();
+            add_all(&e, "ints", (0..members).map(|i| i.to_string()));
+            add_all(&e, "strings", (0..members).map(|i| format!("m{i}")));
+            assert_eq!(
+                run(&e, "SUNIONCARD 1 ints APPROX"),
+                Resp::Integer(of_ints),
+                "{members} integers"
+            );
+            assert_eq!(
+                run(&e, "SUNIONCARD 1 strings APPROX"),
+                Resp::Integer(of_strings),
+                "{members} strings"
+            );
+            // Without APPROX the count is exact.
+            assert_eq!(run(&e, "SUNIONCARD 2 ints strings"), Resp::Integer(2 * members));
+        }
+        // Several sets, overlapping, on different shards.
+        let e = engine();
+        add_all(&e, "low", (0..5_000).map(|i| i.to_string()));
+        add_all(&e, "high", (2_500..7_500).map(|i| i.to_string()));
+        add_all(&e, "strings", (0..5_000).map(|i| format!("m{i}")));
+        assert_eq!(run(&e, "SUNIONCARD 2 low high"), Resp::Integer(7_500));
+        assert_eq!(run(&e, "SUNIONCARD 2 low high APPROX"), Resp::Integer(7_462));
+        assert_eq!(run(&e, "SUNIONCARD 3 low high strings APPROX"), Resp::Integer(12_407));
+        // LIMIT caps the estimate, not the count: 4985 is the estimate for
+        // `low`, which holds 5000.
+        assert_eq!(run(&e, "SUNIONCARD 1 low APPROX LIMIT 4984"), Resp::Integer(4_984));
+        assert_eq!(run(&e, "SUNIONCARD 1 low APPROX LIMIT 4990"), Resp::Integer(4_985));
+        assert_eq!(run(&e, "SUNIONCARD 1 low LIMIT 4990"), Resp::Integer(4_990));
+    }
+
+    #[test]
+    fn card_argument_errors() {
+        let e = engine();
+        run(&e, "SADD s a");
+        run(&e, "SET str x");
+        for (command, name) in [("SDIFFCARD", "sdiffcard"), ("SUNIONCARD", "sunioncard")] {
+            let check = |rest: &str, expected: &str| {
+                let line = format!("{command} {rest}");
+                assert_eq!(run(&e, &line), Resp::error(expected), "{line}");
+            };
+            assert!(arity(&run(&e, command), name), "{command}");
+            assert!(arity(&run(&e, &format!("{command} 1")), name), "{command} 1");
+            for numkeys in ["0", "-1", "abc", "+1", "01", "9223372036854775808"] {
+                check(&format!("{numkeys} s"), SINTERCARD_NUMKEYS);
+            }
+            check("0 s LIMIT -1", SINTERCARD_NUMKEYS);
+            check("2 s", SINTERCARD_TOO_MANY_KEYS);
+            check("9223372036854775807 s", SINTERCARD_TOO_MANY_KEYS);
+            check("5 s LIMIT -1", SINTERCARD_TOO_MANY_KEYS);
+            check("1 s t", SYNTAX);
+            check("2 s LIMIT 1", SYNTAX);
+            check("1 s LIMIT", SYNTAX);
+            check("1 s LIMIT 1 extra", SYNTAX);
+            check("1 s FOO LIMIT -2", SYNTAX);
+            for limit in ["-1", "abc", "+1", "9223372036854775808"] {
+                check(&format!("1 s LIMIT {limit}"), SINTERCARD_LIMIT);
+            }
+            check("1 s LIMIT -2 FOO", SINTERCARD_LIMIT);
+            // The options are read before the keys are.
+            check("2 s str LIMIT -1", SINTERCARD_LIMIT);
+            check("2 s str FOO", SYNTAX);
+            // Every key's type is read, wherever the key is.
+            for keys in ["1 str", "2 s str", "2 str s", "2 missing str", "3 s s str LIMIT 1"] {
+                check(keys, WRONG_TYPE);
+            }
+        }
+        // APPROX is SUNIONCARD's alone, and changes none of the checks.
+        assert_eq!(run(&e, "SDIFFCARD 1 s APPROX"), Resp::error(SYNTAX));
+        assert_eq!(run(&e, "SDIFFCARD 1 s APPROX LIMIT 2"), Resp::error(SYNTAX));
+        assert_eq!(run(&e, "SUNIONCARD 1 s APPROX LIMIT"), Resp::error(SYNTAX));
+        assert_eq!(run(&e, "SUNIONCARD 1 s APPROX FOO"), Resp::error(SYNTAX));
+        assert_eq!(run(&e, "SUNIONCARD 1 s APPROX LIMIT -1"), Resp::error(SINTERCARD_LIMIT));
+        assert_eq!(run(&e, "SUNIONCARD 1 s LIMIT -1 APPROX"), Resp::error(SINTERCARD_LIMIT));
+        assert_eq!(run(&e, "SUNIONCARD 2 s str APPROX"), Resp::error(WRONG_TYPE));
+        assert_eq!(run(&e, "SUNIONCARD 2 missing str APPROX"), Resp::error(WRONG_TYPE));
     }
 
     #[test]

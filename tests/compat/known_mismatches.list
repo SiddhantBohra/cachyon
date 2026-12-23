@@ -23,27 +23,3 @@ server.txt:93 GET in1
 server.txt:95 DBSIZE
 server.txt:96 SELECT 15
 server.txt:109 DBSIZE
-
-# Not yet implemented: CLIENT has only SETNAME, GETNAME, SETINFO and ID.
-server.txt:128 @type CLIENT INFO
-server.txt:129 @type CLIENT LIST
-server.txt:136 CLIENT NO-EVICT on
-server.txt:137 CLIENT NO-EVICT off
-server.txt:138 CLIENT NO-EVICT maybe
-server.txt:139 CLIENT NO-TOUCH on
-server.txt:140 CLIENT NO-TOUCH off
-server.txt:141 CLIENT UNPAUSE
-server.txt:142 CLIENT GETREDIR
-server.txt:143 @type CLIENT HELP
-
-# Not yet implemented: ZRANGE's REV, BYSCORE, BYLEX and LIMIT options.
-zsets.txt:239 ZRANGE g1 0 -1 REV
-zsets.txt:240 ZRANGE g1 0 1 REV WITHSCORES
-zsets.txt:241 ZRANGE g1 2 4 BYSCORE
-zsets.txt:242 ZRANGE g1 (2 (4 BYSCORE
-zsets.txt:243 ZRANGE g1 4 2 BYSCORE REV
-zsets.txt:244 ZRANGE g1 -inf +inf BYSCORE LIMIT 1 2
-zsets.txt:245 ZRANGE g1 -inf +inf BYSCORE LIMIT 1 2 WITHSCORES
-zsets.txt:246 ZRANGE g1 0 -1 LIMIT 1 2
-zsets.txt:247 ZRANGE g1 - + BYLEX
-zsets.txt:248 ZRANGE g1 [b (d BYLEX

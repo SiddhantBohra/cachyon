@@ -1,0 +1,244 @@
+//! Transactions: what `MULTI`/`EXEC` and `WATCH` need from the engine.
+//!
+//! The queue, the "this transaction has failed" flag and the list of watched
+//! keys belong to a connection and live in the server (`server::Client`).
+//! The engine provides the three things that need the store:
+//!
+//! * [`Engine::watch`] and [`Engine::unwatch`], which register a
+//!   connection's interest in keys with the shards that own them;
+//! * [`Engine::exec`], which runs a queue of commands as one atomic step.
+//!
+//! # How `EXEC` is atomic
+//!
+//! Commands lock the shards of their keys themselves, one command at a time,
+//! which is no good for a transaction: another client could run between two
+//! of its commands. So `EXEC` works out which shards the queued commands
+//! name ([`commands::command::shards`], from the reference's key
+//! specifications), locks them all first, in ascending order like every
+//! multi-key command, and keeps them with [`Store::hold`]; while the hold
+//! lasts, the locks the commands ask for are answered from it. Nothing else
+//! runs on those shards from the first queued command to the last, and
+//! readers that lock several of them (`MGET`) see the transaction's keys
+//! before it or after it, never half way.
+//!
+//! The watched keys' shards are locked along with the rest, so "was a
+//! watched key touched?" is answered under the same locks the transaction
+//! then runs under: no change can slip in between the check and the first
+//! command.
+//!
+//! With persistence the whole transaction is one log record; see
+//! [`crate::journal`], "Transactions".
+//!
+//! [`Store::hold`]: crate::store::Store::hold
+
+use crate::commands::command::{self, Shards};
+use crate::engine::{wrong_arity, Engine, Reply};
+use crate::journal::{transaction_fits, Journal, TransactionLog};
+use crate::persist::Ticket;
+use crate::resp::Resp;
+use crate::store::{now_ms, Hold, UnheldShard, Watch};
+use bytes::Bytes;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+/// What `EXEC` replies when a queued command was refused at queue time.
+pub(crate) const EXEC_ABORT: &str = "EXECABORT Transaction discarded because of previous errors.";
+
+/// What `EXEC` replies, with persistence on, to a transaction too large to
+/// be logged as one record; nothing of it is run.
+const TOO_LARGE: &str =
+    "EXECABORT Transaction discarded because it is too large to be logged as one record";
+
+impl Engine {
+    /// `WATCH key [key ...]` for a connection whose watched keys so far are
+    /// `watches`: the new ones are added to it. The connection must hand
+    /// the list to [`Engine::exec`] or [`Engine::unwatch`] before it goes
+    /// away.
+    pub fn watch(&self, keys: &[Bytes], watches: &mut Vec<Watch>) {
+        self.store().watch(keys, now_ms(), watches);
+    }
+
+    /// Forget every watched key in `watches` (`UNWATCH`, `DISCARD`, `RESET`,
+    /// or the connection closing).
+    pub fn unwatch(&self, watches: &mut Vec<Watch>) {
+        self.store().unwatch(watches);
+    }
+
+    /// `EXEC`: run the commands of `queue` as one atomic step, unless a key
+    /// in `watches` was touched since it was watched. Either way `watches`
+    /// is emptied.
+    ///
+    /// The reply is the array of the commands' replies (an error in one of
+    /// them is that command's reply; the others still run), or the null
+    /// array if a watched key was touched, in which case nothing ran. The
+    /// ticket is to be waited for before replying, as with
+    /// [`Engine::execute_deferred`].
+    ///
+    /// `connection` gets each command first and answers the ones that
+    /// belong to the connection rather than the store (HELLO, CLIENT, ...);
+    /// the engine runs those it returns `None` for. Every command must have
+    /// passed [`commands::command::check`](crate::commands::command::check).
+    pub fn exec(
+        &self,
+        queue: &[Vec<Bytes>],
+        watches: &mut Vec<Watch>,
+        connection: impl FnMut(&[Bytes]) -> Option<Resp>,
+    ) -> (Resp, Option<Ticket>) {
+        self.exec_at(queue, watches, connection, now_ms())
+    }
+
+    /// [`Engine::exec`] with the clock supplied: `now`, in milliseconds
+    /// since the epoch, is the time of every command of the transaction.
+    pub fn exec_at(
+        &self,
+        queue: &[Vec<Bytes>],
+        watches: &mut Vec<Watch>,
+        mut connection: impl FnMut(&[Bytes]) -> Option<Resp>,
+        now: u64,
+    ) -> (Resp, Option<Ticket>) {
+        let store = self.store();
+        if self.journal().is_some() && !transaction_fits(queue) {
+            store.unwatch(watches);
+            return (Resp::error(TOO_LARGE), None);
+        }
+
+        // The shards of every key named, and of every key watched.
+        let mut indexes: Vec<usize> = watches
+            .iter()
+            .map(|watch| store.shard_index(watch.key()))
+            .collect();
+        let mut all = false;
+        for args in queue {
+            match command::shards(args) {
+                Shards::None => {}
+                Shards::Of(keys) => indexes.extend(keys.iter().map(|key| store.shard_index(key))),
+                Shards::All => all = true,
+            }
+        }
+        if all {
+            indexes = (0..store.shard_count()).collect();
+        }
+        let mut running = Running {
+            hold: store.hold(indexes),
+            log: self.journal().map(|journal| (&**journal, TransactionLog::new())),
+        };
+
+        if running.hold.end_watches(watches, now) {
+            return (Resp::NullArray, None);
+        }
+
+        let mut replies = Vec::with_capacity(queue.len());
+        for args in queue {
+            let mut run = || match connection(args) {
+                Some(reply) => reply,
+                None => self.dispatch_held(args, now),
+            };
+            replies.push(match running.log.as_mut() {
+                Some((journal, log)) => journal.step(log, &mut running.hold, args, now, run),
+                None => run(),
+            });
+        }
+        let ticket = running.commit();
+        (Resp::Array(replies), ticket)
+    }
+
+    /// Run one queued command under the transaction's hold.
+    ///
+    /// A command that asks for a shard the hold could not give it (see
+    /// [`Store::hold`](crate::store::Store::hold)) has not run: it asked
+    /// before changing anything. It gets an error for its reply and the
+    /// transaction carries on, like any command that fails inside `EXEC`.
+    fn dispatch_held(&self, args: &[Bytes], now: u64) -> Resp {
+        match catch_unwind(AssertUnwindSafe(|| self.dispatch(args, now))) {
+            Ok(reply) => reply,
+            Err(panic) if panic.is::<UnheldShard>() => {
+                tracing::error!(
+                    command = %String::from_utf8_lossy(args.first().map_or(&b""[..], |name| name)),
+                    "a command in a transaction needed a shard that was not locked for it \
+                     and could not be locked safely; it was not run"
+                );
+                Resp::error(
+                    "ERR this command needed a key the transaction had not locked; it was not run",
+                )
+            }
+            Err(panic) => resume_unwind(panic),
+        }
+    }
+}
+
+/// A transaction being run: the shards it holds, and with persistence the
+/// record of what it has changed so far.
+///
+/// The record is logged before the shards are released, like any command's.
+/// That is true however the transaction ends: if one of its commands panics,
+/// the ones before it have changed the store, so dropping this logs them (and
+/// whatever the one that panicked had done), keeping the log in step with
+/// the store.
+struct Running<'a> {
+    hold: Hold<'a>,
+    log: Option<(&'a Journal, TransactionLog)>,
+}
+
+impl Running<'_> {
+    /// Log the transaction; the ticket is `None` if it changed nothing.
+    fn commit(&mut self) -> Option<Ticket> {
+        let (journal, log) = self.log.take()?;
+        journal.commit(log, &self.hold)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.commit();
+        // `hold` is dropped after this, releasing the shards.
+    }
+}
+
+/// The transaction commands as an engine with no connection behind it can
+/// answer them (`None` if `name`, in upper case, is not one of them).
+///
+/// A transaction is a connection's state, and [`Engine::execute`] has no
+/// connection: the server handles these commands itself and never sends them
+/// here, except a queued `UNWATCH` (whose watches `EXEC` has already
+/// dropped by then). Asked directly, the engine checks the arguments as
+/// Redis does and then tells the truth: nothing is being queued, so `EXEC`
+/// and `DISCARD` have no `MULTI`; nothing is watched, so `UNWATCH` has
+/// nothing to do; and `MULTI` and `WATCH`, which could only pretend, are
+/// refused. `QUIT` has no connection to close.
+pub(crate) fn without_connection(name: &[u8], args: &[Bytes]) -> Option<Reply> {
+    let no_arguments = |name: &str, reply: Reply| {
+        if args.is_empty() {
+            reply
+        } else {
+            Err(wrong_arity(name))
+        }
+    };
+    let needs_connection = |name: &str| {
+        Err(Resp::error(format!(
+            "ERR {name} needs a connection: transactions are kept per connection"
+        )))
+    };
+    Some(match name {
+        b"MULTI" => no_arguments("multi", needs_connection("MULTI")),
+        b"WATCH" if args.is_empty() => Err(wrong_arity("watch")),
+        b"WATCH" => needs_connection("WATCH"),
+        b"EXEC" if !args.is_empty() => Err(exec_abort(&wrong_arity("exec"))),
+        b"EXEC" => Err(Resp::error("ERR EXEC without MULTI")),
+        b"DISCARD" => no_arguments("discard", Err(Resp::error("ERR DISCARD without MULTI"))),
+        b"UNWATCH" => no_arguments("unwatch", Ok(Resp::ok())),
+        b"QUIT" => Ok(Resp::ok()),
+        _ => return None,
+    })
+}
+
+/// What `EXEC` replies when it is itself refused (wrong arguments): the
+/// transaction is discarded, and the reply says why, without the refusal's
+/// `ERR `.
+pub(crate) fn exec_abort(refusal: &Resp) -> Resp {
+    let reason: &[u8] = match refusal {
+        Resp::Error(message) => message.strip_prefix(b"ERR ").unwrap_or(message),
+        _ => b"",
+    };
+    Resp::Error(Bytes::from(
+        [b"EXECABORT Transaction discarded because of: ", reason].concat(),
+    ))
+}

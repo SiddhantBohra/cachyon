@@ -1,0 +1,590 @@
+# DUMP and RESTORE.
+# Syntax and annotations are described at the top of tests/compat.rs.
+#
+# The payloads below were dumped by the reference image (redis:8.12.2); they
+# end in the RDB version (17) and a CRC64, so they cannot be edited by hand:
+# the script that wrote them recomputed the checksum of the corrupted ones.
+#
+# DUMP is compared byte for byte wherever Cachyon promises Redis's own bytes
+# (see src/commands/dump.rs): strings, sorted sets, sets of integers, sets of
+# strings that were only ever added to, hashes of one field, and lists pushed
+# at the tail one element at a time.
+#
+# Left out, because the reply is not determined by the data, or differs on
+# purpose:
+#
+# * DUMP of a hash of several fields, or of a set that is a hash table in
+#   Redis (more than 128 members, a member over 64 bytes, more than 512
+#   integers): the payload is in the order of Redis's hash table, which
+#   changes from one server start to the next. tests/dump_compat.rs restores
+#   each server's dump of such values on the other instead.
+# * DUMP of a list built other than by pushes at the tail one at a time: the
+#   payload shows where Redis's quicklist nodes ended up. Also in
+#   tests/dump_compat.rs.
+# * OBJECT IDLETIME and OBJECT FREQ after RESTORE ... IDLETIME / FREQ: Cachyon
+#   checks the options and ignores them.
+# * Payloads that only `sanitize-dump-payload yes` makes Redis refuse (a
+#   listpack or an intset that is corrupt inside, a hash naming a field
+#   twice). Redis at its default accepts them and may crash reading the key;
+#   Cachyon always refuses them. tests/dump_compat.rs compares those with the
+#   setting on.
+# * Streams and hashes with expiring fields: Redis restores them, Cachyon has
+#   no such types and replies ERR Bad data format.
+
+# --- DUMP: missing key, arity
+DUMP missing
+DUMP
+DUMP a b
+
+# --- DUMP of strings: integers, plain, LZF-compressed
+SET s ""
+DUMP s
+SET s a
+DUMP s
+SET s hello
+DUMP s
+SET s 0
+DUMP s
+SET s -1
+DUMP s
+SET s 127
+DUMP s
+SET s 128
+DUMP s
+SET s -128
+DUMP s
+SET s -129
+DUMP s
+SET s 32767
+DUMP s
+SET s 32768
+DUMP s
+SET s -32768
+DUMP s
+SET s -32769
+DUMP s
+SET s 2147483647
+DUMP s
+SET s 2147483648
+DUMP s
+SET s -2147483648
+DUMP s
+SET s -2147483649
+DUMP s
+SET s 9223372036854775807
+DUMP s
+SET s 12345678901
+DUMP s
+SET s 007
+DUMP s
+SET s +1
+DUMP s
+SET s -0
+DUMP s
+SET s " 1"
+DUMP s
+SET s 1.5
+DUMP s
+SET s aaaaaaaaaaaaaaaaaaaa
+DUMP s
+SET s aaaaaaaaaaaaaaaaaaaaa
+DUMP s
+SET s aaaaaaaaaaaaaaaaaaaaaa
+DUMP s
+SET s aaaaaaaaaaaaaaaaaaaaaaaa
+DUMP s
+SET s aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+DUMP s
+SET s aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+DUMP s
+SET s abcdefghijabcdefghijabcdefghij
+DUMP s
+SET s abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz
+DUMP s
+SET s kemubcrdlsbqgbcnnchcx
+DUMP s
+SET s "the quick brown fox jumps over the lazy dog; the lazy dog sleeps; the quick fox jumps again and again"
+DUMP s
+SET s ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababccccccccccccccccccccabababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab
+DUMP s
+SET s "\x00\x01\x02\xff\xfe binary \x0d\x0a"
+DUMP s
+SET s "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+DUMP s
+SET s 012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789x012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789
+DUMP s
+SET s hello PX 100000
+# The expiry is not part of the payload.
+DUMP s
+APPEND s -and-some-more-text-to-compress-compress-compress
+DUMP s
+SET n 10
+INCR n
+DUMP n
+
+# --- DUMP of lists pushed at the tail
+RPUSH l a
+DUMP l
+RPUSH l b
+RPUSH l c
+DUMP l
+RPUSH l2 0
+RPUSH l2 127
+RPUSH l2 128
+RPUSH l2 -1
+RPUSH l2 -4096
+RPUSH l2 4095
+RPUSH l2 4096
+RPUSH l2 -4097
+RPUSH l2 32767
+RPUSH l2 -32768
+RPUSH l2 32768
+RPUSH l2 8388607
+RPUSH l2 -8388608
+RPUSH l2 8388608
+RPUSH l2 2147483647
+RPUSH l2 -2147483648
+RPUSH l2 2147483648
+RPUSH l2 9223372036854775807
+RPUSH l2 -9223372036854775808
+RPUSH l2 1.0
+RPUSH l2 01
+RPUSH l2 +1
+RPUSH l2 -0
+RPUSH l2 ""
+RPUSH l2 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+RPUSH l2 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+RPUSH l2 yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+DUMP l2
+RPUSH l3 a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a
+DUMP l3
+# Past 8192 bytes the list is cut into nodes; an element over 8192 bytes gets a node to itself.
+RPUSH l4 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+RPUSH l4 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+RPUSH l4 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+RPUSH l4 dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+DUMP l4
+RPUSH l4 tail
+DUMP l4
+
+# --- DUMP of sets of integers (always sorted)
+SADD i 3 1 2 -32768 32767
+DUMP i
+SADD i 70000
+DUMP i
+SADD i -9223372036854775808 9999999999
+DUMP i
+SREM i -9223372036854775808 9999999999 70000
+SADD i2 5
+DUMP i2
+
+# --- DUMP of small sets of strings that were only added to
+SADD t a b c
+DUMP t
+SADD t 1
+SADD t -70000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+DUMP t
+SADD t2 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+# One member: a hash table of one is in one order.
+DUMP t2
+
+# --- DUMP of hashes of one field
+HSET h field value
+DUMP h
+HSET h field 12345
+DUMP h
+HSET h field vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv
+DUMP h
+HSET h2 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij
+DUMP h2
+
+# --- DUMP of sorted sets
+ZADD z 1 a 2.5 b -3 c
+DUMP z
+ZADD z inf d -inf e 1e20 f 0.1 g 3.0000000000000004 h 4503599627370496 i 1e-5 j 1e21 k 123456789.125 l 9007199254740993 m 1e17 n 1.5e300 o 9223372036854775807 p 4611686018427387904 q 1e-7 r 0 s 17 12 17 -5 17 007
+DUMP z
+ZINCRBY z 2.25 a
+ZREM z b
+DUMP z
+# A member over 64 bytes: scores in binary, written from the highest down.
+ZADD z 5 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+DUMP z
+ZADD z2 1.5 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx -inf b inf c 2 a2 2 a1 0.1 d
+DUMP z2
+
+# --- RESTORE: arity and options
+RESTORE
+RESTORE k
+RESTORE k 0
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+GET k
+PTTL k
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" replace REPLACE
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" RePlAcE ABSTTL absttl
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" "REPLACE\x00junk"
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE IDLETIME 5
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE idletime 5 IDLETIME 7
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE IDLETIME 9223372036854775807
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE FREQ 0
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE freq 255 FREQ 7
+GET k
+# Options are checked before anything else, also before BUSYKEY.
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" BOGUS
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE BOGUS
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" IDLETIME
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" FREQ
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE IDLETIME
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" IDLETIME 5 FREQ 7
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" FREQ 5 IDLETIME 7
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE FREQ 5 IDLETIME x
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" IDLETIME x
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" IDLETIME 1.5
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" IDLETIME 99999999999999999999
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" FREQ x
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" IDLETIME -1
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" FREQ 256
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" FREQ -1
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE FREQ 300
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" IDLETIME -1 BOGUS
+RESTORE k 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" BOGUS IDLETIME -1
+GET k
+
+# --- RESTORE: the order of errors
+# BUSYKEY comes before the TTL and the payload are looked at...
+SET busy v
+RESTORE busy x garbagegarbage
+RESTORE busy -1 garbagegarbage
+RESTORE busy 9223372036854775807 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+RESTORE busy 0 "\x02\x05\x11\x00V\x1b\xd6\x8a\x0c\xfd\xcb\x0d"
+# ...then the TTL, then the checksum, then a TTL too far off, then the contents.
+RESTORE busy x garbagegarbage REPLACE
+RESTORE busy -1 garbagegarbage REPLACE
+RESTORE busy -1 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE ABSTTL
+RESTORE busy 0 garbagegarbage REPLACE
+RESTORE busy 9223372036854775807 garbagegarbage REPLACE
+RESTORE busy 9223372036854775807 "\x02\x05\x11\x00V\x1b\xd6\x8a\x0c\xfd\xcb\x0d" REPLACE
+RESTORE busy 9223372036854775807 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE
+RESTORE busy 1 "\x02\x05\x11\x00V\x1b\xd6\x8a\x0c\xfd\xcb\x0d" REPLACE ABSTTL
+RESTORE busy 0 "\x02\x05\x11\x00V\x1b\xd6\x8a\x0c\xfd\xcb\x0d" REPLACE
+GET busy
+RESTORE new x garbagegarbage
+RESTORE new 1.5 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+RESTORE new " 1" "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+RESTORE new 99999999999999999999 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+RESTORE new -1 garbagegarbage
+RESTORE new 0 garbagegarbage
+RESTORE new 0 ""
+RESTORE new 0 "\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+RESTORE new 1 garbagegarbage ABSTTL
+RESTORE new 9223372036854775806 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+RESTORE new 0 "\x02\x05\x11\x00V\x1b\xd6\x8a\x0c\xfd\xcb\x0d"
+EXISTS new
+
+# --- RESTORE: versions and checksums
+RESTORE v0 0 "\x00\x05hello\x00\x00>\xe9\x836jK\x82\xd0"
+GET v0
+RESTORE v1 0 "\x00\x05hello\x01\x00W6>E\x97\xd4kY"
+GET v1
+RESTORE v6 0 "\x00\x05hello\x06\x00\xf5\x9f\xb7\xf6\x90a\x1c\x99"
+GET v6
+RESTORE v9 0 "\x00\x05hello\x09\x00\xb3\x80\x8e\xba1\xb2C\xbb"
+GET v9
+RESTORE v12 0 "\x00\x05hello\x0c\x00\xa8\x04\xeb\xb6\x9f\x1e\xbeC"
+GET v12
+RESTORE v16 0 "\x00\x05hello\x10\x00\x9d\x17u\x91t\xa0\x8b?"
+GET v16
+RESTORE v17 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+GET v17
+RESTORE v18 0 "\x00\x05hello\x12\x00$:\x99.\xdd\xb9\x01\x07"
+RESTORE v255 0 "\x00\x05hello\xff\x00\xce$\x04\x08y\xee\x92\x81"
+RESTORE v256 0 "\x00\x05hello\x00\x01G`\xb6\x06\xa2;Z\xaa"
+RESTORE v65535 0 "\x00\x05hello\xff\xff\xe6\xa3\xe8\xe7>>%\xa8"
+RESTORE wrong 0 "\x10\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+RESTORE wrong 0 "\x00\x05hullo\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+RESTORE wrong 0 "\x00\x05hello\x01\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+RESTORE wrong 0 "\x00\x05hello\x11\x10\xf4\xc8\xc8\xe2\x89?b\xb6"
+RESTORE wrong 0 "\x00\x05hello\x11\x00\xe4\xc8\xc8\xe2\x89?b\xb6"
+RESTORE wrong 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xa6"
+RESTORE wrong 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b"
+RESTORE wrong 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6\x00"
+EXISTS wrong v18
+
+# --- RESTORE: TTL
+RESTORE rel 5000 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+@within=1000 PTTL rel
+GET rel
+RESTORE abs 4102444800000 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" ABSTTL
+PEXPIRETIME abs
+# 0 is never, with ABSTTL too.
+RESTORE never 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" ABSTTL
+PTTL never
+# A time already past creates nothing; with REPLACE it deletes.
+RESTORE past 1 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" ABSTTL
+EXISTS past
+RESTORE never 1 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" ABSTTL
+EXISTS never
+RESTORE never 1 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" ABSTTL REPLACE
+EXISTS never
+RESTORE far 9223372036854775807 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" ABSTTL
+PEXPIRETIME far
+RESTORE far2 9223372036854775807 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+# REPLACE takes the old type and the old expiry away.
+RPUSH typed a
+PEXPIRE typed 100000
+RESTORE typed 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE
+TYPE typed
+PTTL typed
+SET ttl v
+RESTORE ttl 100000 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE
+@within=1000 PTTL ttl
+RESTORE ttl 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE
+PTTL ttl
+# An expired key is not in the way.
+SET gone v PX 1
+@sleep 20
+RESTORE gone 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+GET gone
+# The empty key name is a key.
+RESTORE "" 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+GET ""
+
+# --- RESTORE of what the reference dumps, and DUMP of the result
+RESTORE r0 0 "\x00\x00\x11\x00\xca!K\xd4\xe3t\xe0f"
+TYPE r0
+GET r0
+DUMP r0
+RESTORE r1 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+TYPE r1
+GET r1
+DUMP r1
+RESTORE r2 0 "\x00\xc0\x00\x11\x00\x0f\xfa\xb0\xec\x14[A\xb4"
+TYPE r2
+GET r2
+DUMP r2
+RESTORE r3 0 "\x00\xc1\x7f\xff\x11\x00\x80\xda\x95\xbc\xb8\x8b\xc6<"
+TYPE r3
+GET r3
+DUMP r3
+RESTORE r4 0 "\x00\xc2\x00\x80\x00\x00\x11\x00\xd2b9y9\xb6\xeb\xac"
+TYPE r4
+GET r4
+DUMP r4
+RESTORE r5 0 "\x00\x0b-2147483649\x11\x00U\xdb \xed\xe4\xf9@0"
+TYPE r5
+GET r5
+DUMP r5
+RESTORE r6 0 "\x00\x139223372036854775807\x11\x00\xad\xdfi\x00m\xe3\x1d\x9e"
+TYPE r6
+GET r6
+DUMP r6
+RESTORE r7 0 "\x00\x03007\x11\x00\xe5\xe2\xf5\xef\xa0b\xf8e"
+TYPE r7
+GET r7
+DUMP r7
+RESTORE r8 0 "\x00\xc3\x06\x15\x01aa\xe0\x0a\x00\x11\x00j\xb6\xa4\xfc\xebJ}\xd4"
+TYPE r8
+GET r8
+DUMP r8
+RESTORE r9 0 "\x00\xc3\x09@@\x01aa\xe03\x00\x01aa\x11\x00T\xdf\x81\x86\"\x17\x86\xd0"
+TYPE r9
+GET r9
+DUMP r9
+RESTORE r10 0 "\x00\xc3\"A\x04\x1aabcdefghijklmnopqrstuvwxyza\xe0\xde\x19\x01yz\x11\x00s\x19#\x9e\xcd[\x950"
+TYPE r10
+GET r10
+DUMP r10
+RESTORE r11 0 "\x12\x01\x02\x10\x10\x00\x00\x00\x03\x00\x81a\x02\x81b\x02\x81c\x02\xff\x11\x00_\xa2\xae\x98y8\x10\""
+TYPE r11
+LRANGE r11 0 -1
+DUMP r11
+RESTORE r12 0 "\x12\x01\x02\xc3@{@\xfd\x1c\xfd\x00\x00\x00\x18\x00\x00\x01\x7f\x01\xc0\x80\x02\xdf\xff\x02\xd0\x00\x02\xcf\xff\x02\xf1\x00\x10\x03\xf1\xff\xef \x03\x15\x7f\x03\xf1\x00\x80\x03\xf2\x00\x80\x00\x04\xf2\xff\xff\x7f\x04\xf2\x00\x00\x80\x04\xf3 \x04\x03\x00\x05\xf3\xff \x10\x00\x05 \x0b\x03\x00\x80\x05\xf4@\x05 \x03\x02\x00\x09\xf4 \x15@\x00\x01\x7f\x09@\x13@\x00\x0f\x80\x09\x831.0\x04\x8201\x03\x80\x01\xe0@x\xe06\x00\x03B\xe0Fy\xe0<\x00\x01H\xff\x11\x00\xb2\xc1\xda\xa4\x83A50"
+TYPE r12
+LRANGE r12 0 -1
+DUMP r12
+RESTORE r13 0 "\x12\x01\x02\xc3\x10@\x7f\x08\x7f\x00\x00\x00(\x00\x81a\x02\xe0k\x02\x01\x02\xff\x11\x00Z\x10\xb6\xa9\xf5\x008\xa5"
+TYPE r13
+LRANGE r13 0 -1
+DUMP r13
+RESTORE r14 0 "\x12\x01\x02\x10\x10\x00\x00\x00\x03\x00\x81a\x02\x81b\x02\x81c\x02\xff\x11\x00_\xa2\xae\x98y8\x10\""
+TYPE r14
+LRANGE r14 0 -1
+DUMP r14
+RESTORE r15 0 "\x12\x04\x02\xc3@\\W\x7f\x08\x7f\x17\x00\x00\x02\x00\xeb\xb8p\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0V\x00\x04\x17\xba\xeb\xb8q\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0V\x00\x02\x17\xba\xff\x02\xc32K\xc3\x08\xc3\x0b\x00\x00\x01\x00\xeb\xb8r\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0V\x00\x02\x17\xba\xff\x01\xc3@oc(\x01ss\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\xff\x00\xe0\x0b\x00\x01ss\x02\x0a\x0a\x00\x00\x00\x01\x00\x81t\x02\xff\x11\x00fk_uh\xdb\x88\x04"
+TYPE r15
+LRANGE r15 0 -1
+DUMP r15
+RESTORE r16 0 "\x0b\x12\x02\x00\x00\x00\x05\x00\x00\x00\x00\x80\x01\x00\x02\x00\x03\x00\xff\x7f\x11\x00\xea|\x0a\xe0*S)B"
+TYPE r16
+@unordered SMEMBERS r16
+SCARD r16
+DUMP r16
+RESTORE r17 0 "\x0b\x14\x04\x00\x00\x00\x03\x00\x00\x00\xfd\xff\xff\xff\x01\x00\x00\x00p\x11\x01\x00\x11\x00\xec7ZIC)\xc4k"
+TYPE r17
+@unordered SMEMBERS r17
+SCARD r17
+DUMP r17
+RESTORE r18 0 "\x0b\xc3\x17 \x04\x08\x00\x00\x00\x03 \x03\xa0\x00\x01\x80\x01\xa0\x08\x04\xff\xe3\x0bT\x02 \x0b\x11\x00:\x8b\x8cKR\xf6u)"
+TYPE r18
+@unordered SMEMBERS r18
+SCARD r18
+DUMP r18
+RESTORE r19 0 "\x14\x10\x10\x00\x00\x00\x03\x00\x81a\x02\x81b\x02\x81c\x02\xff\x11\x00\x93P\xfe\x80\xda\x9c2\x02"
+TYPE r19
+@unordered SMEMBERS r19
+SCARD r19
+RESTORE r20 0 "\x14\x14\x14\x00\x00\x00\x04\x00\x81a\x02\x01\x01\x81b\x02\xf2\x90\xee\xfe\x04\xff\x11\x00\xa7\x90?05\x90\x0dL"
+TYPE r20
+@unordered SMEMBERS r20
+SCARD r20
+RESTORE r21 0 "\x02\x03\xc0\x0c\xc3\x09@A\x01xx\xe04\x00\x01xx\x01b\x11\x00\xae\xa9d/\xdbM\xc5G"
+TYPE r21
+@unordered SMEMBERS r21
+SCARD r21
+RESTORE r22 0 "\x10\x15\x15\x00\x00\x00\x02\x00\x85field\x06\x85value\x06\xff\x11\x00f\xfb\xf3X\x8a\xb2\x8c\x0d"
+TYPE r22
+@pairs HGETALL r22
+HLEN r22
+DUMP r22
+RESTORE r23 0 "\x10\x1c\x1c\x00\x00\x00\x06\x00\x82f1\x03\x82v1\x03\x82f2\x03\x02\x01\x82f3\x03\xde\xd4\x02\xff\x11\x00\xd4q\xa2\x91\xa7\x0b\xa2\x0d"
+TYPE r23
+@pairs HGETALL r23
+HLEN r23
+RESTORE r24 0 "\x04\x03\x02f3\xc3\x09@A\x01xx\xe04\x00\x01xx\x02f2\xc0\x02\x02f1\x02v1\x11\x00jR93\x15\x8ba\xf4"
+TYPE r24
+@pairs HGETALL r24
+HLEN r24
+RESTORE r25 0 "\x11\x1a\x1a\x00\x00\x00\x06\x00\x81c\x02\xdf\xfd\x02\x81a\x02\x01\x01\x81b\x02\x832.5\x04\xff\x11\x0010\x0d%E\xf9\x9e~"
+TYPE r25
+ZRANGE r25 0 -1 WITHSCORES
+DUMP r25
+RESTORE r26 0 "\x11\xc3@\xa6@\xb7\x1f\xb7\x00\x00\x00\x1c\x00\x81b\x02\x84-inf\x05\x81o\x02\x85-1.25\x06\x81t\x02\x00\x01\x81i\x04\x02\x870.0 \x00\x0e1\x08\x81d\x02\x830.1\x04\x81e\x02\x923`\x13\xe0\x02\x00\x174\x13\x81k\x02\x8d123456789.125\x0e\x81f\x02\xf4 ] \x00\x04\x10\x00\x09\x81l\xc0\x0c\x00  \x0c\x12q\x02\x939223372036854776 L\x0c\x14\x81c\x02\x851e+20\x06\x81j\x80\x09\x121\x06\x81n\x02\x881.5e+300\x09\x81a\x02\x83 \xa6\x01\x04\xff\x11\x00\x03\xab$s\xb5\xe9G\xa1"
+TYPE r26
+ZRANGE r26 0 -1 WITHSCORES
+DUMP r26
+RESTORE r27 0 "\x05\x06\x01c\x00\x00\x00\x00\x00\x00\xf0\x7f\x02a2\x00\x00\x00\x00\x00\x00\x00@\x02a1\x00\x00\x00\x00\x00\x00\x00@\xc3\x09@A\x01xx\xe04\x00\x01xx\x00\x00\x00\x00\x00\x00\xf8?\x01d\x9a\x99\x99\x99\x99\x99\xb9?\x01b\x00\x00\x00\x00\x00\x00\xf0\xff\x11\x00/\x83\xf9\x0a`+\x96\x0d"
+TYPE r27
+ZRANGE r27 0 -1 WITHSCORES
+DUMP r27
+# A restored value is a value like any other.
+APPEND r1 " world"
+GET r1
+INCR r2
+RPUSH r11 d
+LRANGE r11 0 -1
+SADD r16 4
+SCARD r16
+HSET r22 f v
+HLEN r22
+ZADD r25 0 new
+ZRANGE r25 0 -1 WITHSCORES
+
+# --- RESTORE: payloads written by hand
+# The decoder reads on into the version and checksum, and ignores what follows the value:
+# a string two bytes short, ten zero bytes, a string with bytes after it.
+RESTORE cut 0 "\x00\x05hel\x11\x00G\xd1\x88\x03\xe8A\xfb\xc6"
+GET cut
+RESTORE zeros 0 "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+GET zeros
+RESTORE junk 0 "\x00\x05hellojunkjunk\x11\x00\"\xaa\xfc\xd4\x0a9n\xbf"
+GET junk
+RESTORE cut2 0 "\x00\x0ehel\x11\x00a\x95\x09\xfd\xd5<b\x05"
+RESTORE cut2 0 "\x11\x00\xca!K\xd4\xe3t\xe0f"
+RESTORE cut2 0 "\x00\x11\x00\xca!K\xd4\xe3t\xe0f"
+# Every way RDB writes a string.
+RESTORE str0 0 "\x00\x00\x11\x00\xca!K\xd4\xe3t\xe0f"
+GET str0
+RESTORE str1 0 "\x00@\x03abc\x11\x00\x9b\xf2\xe1\xcdO=\x07f"
+GET str1
+RESTORE str2 0 "\x00\x80\x00\x00\x00\x03abc\x11\x00\x1cl\xd4\xd2\xcah]Q"
+GET str2
+RESTORE str3 0 "\x00\x81\x00\x00\x00\x00\x00\x00\x00\x03abc\x11\x00\xa4Z\xcbL\xa0\xc6\xa4\xdb"
+GET str3
+RESTORE str4 0 "\x00\xc0\xff\x11\x00\x9b)i\xb0i\x03\xdfy"
+GET str4
+RESTORE str5 0 "\x00\xc1\x05\x00\x11\x00\xeb\x157\xca#i\xd6J"
+GET str5
+RESTORE str6 0 "\x00\xc2\x00\x00\x00\x80\x11\x00P\xf5\x90\xaa\xdf^\xc3;"
+GET str6
+RESTORE str7 0 "\x00\xc3\x04\x03\x02abc\x11\x00\xc3\xcaA\xb4\x04+u\xc9"
+GET str7
+RESTORE str8 0 "\x00\xc3\x06\x15\x01aa\xe0\x0a\x00\x11\x00j\xb6\xa4\xfc\xebJ}\xd4"
+GET str8
+RESTORE str9 0 "\x00\xc3\x00\x00\x11\x00\x1ff\xc9\xf1\x7f'\x09\xc9"
+GET str9
+RESTORE str10 0 "\x00\xc3\x02\x00\xff\xff\x11\x00\x9c\x93\x96\xbf\xea\x11\x9e\x81"
+GET str10
+RESTORE badstr 0 "\x00\x80\xff\xff\xff\xff\x11\x00\x8b\xd3\xa4\xbd\xf4\x86\x021"
+RESTORE badstr 0 "\x00\x81\x00\x00\x00\xff\xff\xff\xff\xff\x11\x00C@zxLi{I"
+RESTORE badstr 0 "\x00\x81\xff\xff\xff\xff\xff\xff\xff\xff\x11\x00pVvH\xda\x11]\xeb"
+RESTORE badstr 0 "\x00\x82\x00\x00\x00\x03abc\x11\x00\xefrA]\x86\xaa1%"
+RESTORE badstr 0 "\x00\xc3\x02\x05\x00\x00\x11\x00\x06 \x9a\xd7\x0b-F\x85"
+RESTORE badstr 0 "\x00\xc3\x04\x09\x02abc\x11\x00\x0a\xdf\xeb\x83\x0b\x15\x86d"
+RESTORE badstr 0 "\x00\xc3\x04\x02\x02abc\x11\x001%CW\xe2v\xdc\xab"
+RESTORE badstr 0 "\x00\xc3\x80\xff\xff\xff\xff\x03\x02abc\x11\x00\xdd\xaf}!\xf1\x16\xd9\x04"
+RESTORE badstr 0 "\x00\xc4\x02\x05\x00\x00\x11\x00\xb3<\x01&\xe8\x9aA\x83"
+RESTORE badstr 0 "\x00\xff\x11\x00^\xf2\x92\x88\x9e,~\xab"
+# The list and sorted set types of old versions.
+RESTORE old1 0 "\x01\x03\x01a\xc0\x07\x00\x11\x00\xd7\x98I\"\xcdi\xbbO"
+LRANGE old1 0 -1
+RESTORE old3 0 "\x03\x04\x01a\x031.5\x01b\xff\x01c\xfe\x01d\x041e30\x11\x00\x8er\xc9\"a\xec\x14\xa5"
+ZRANGE old3 0 -1 WITHSCORES
+RESTORE old3x 0 "\x03\x01\x01a\xfd\x11\x00D)p\xdd\x06\xd4|i"
+RESTORE old3x 0 "\x03\x01\x01a\x01x\x11\x00\x0f\x0e`\x93\"\xe5\xc3}"
+# A score of -0 stays -0 only where Redis does not pack the set into a listpack.
+RESTORE nz1 0 "\x05\x02\x01a\x00\x00\x00\x00\x00\x00\x00\x80\x01b\x00\x00\x00\x00\x00\x00\x00\x80\x11\x00\xd0GZ\x08a\xe3\xc9?"
+ZRANGE nz1 0 -1 WITHSCORES
+RESTORE nz2 0 "\x05\x02@Axxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\x00\x00\x00\x00\x00\x00\x00\x80\x01b\x00\x00\x00\x00\x00\x00\x00\x80\x11\x00\xa9\xde\xbd-\x7f\xcaz\x0d"
+ZRANGE nz2 0 -1 WITHSCORES
+RESTORE nz3 0 "\x03\x02@Axxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\x02-0\x01b\x02-0\x11\x00\xe3\x8a\xc0\xa7\xa8\xc2\x11\xed"
+ZRANGE nz3 0 -1 WITHSCORES
+RESTORE nz4 0 "\x11\x14\x14\x00\x00\x00\x04\x00\x81a\x02\x82-0\x03\x81b\x02\x810\x02\xff\x11\x00\xfc^7\x05\x81\xffK\x87"
+ZRANGE nz4 0 -1 WITHSCORES
+# Scores in any order; plain list nodes; members written as integers.
+RESTORE zo 0 "\x05\x03\x01a\x00\x00\x00\x00\x00\x00\xf0?\x01b\x00\x00\x00\x00\x00\x00\x04\xc0\x01c\x00\x00\x00\x00\x00\x00\xf0\x7f\x11\x00\x96\x05x\xc7\xaf\xfd\x9b\xb0"
+ZRANGE zo 0 -1 WITHSCORES
+RESTORE pl 0 "\x12\x02\x01\x03abc\x01\xc0\x05\x11\x00\xa92\x93\x91\xe8]\xf0\xdb"
+LRANGE pl 0 -1
+RESTORE si 0 "\x02\x02\xc0\x01\x01a\x11\x00'\xde\xf4G\x80\xbb<\x0a"
+@unordered SMEMBERS si
+RESTORE hi 0 "\x04\x01\xc0\x01\xc1\x00\x01\x11\x00b\xcc` \xc0\xe8S\xb8"
+@pairs HGETALL hi
+# Refused: empty collections, members named twice, a score that is no number,
+# counts beyond the bytes there are, unknown node kinds and types.
+RESTORE refused 0 "\x12\x00\x11\x00\xfeL\x93\xcf\x86\x10\xfd\xeb"
+RESTORE refused 0 "\x02\x00\x11\x00\xadt.\x94w\x82{T"
+RESTORE refused 0 "\x04\x00\x11\x00\x04\x8b\x81T\xcb\x99\xd7\x03"
+RESTORE refused 0 "\x05\x00\x11\x00\x02\xe8\xf8\xd8\xa8\xf16\x8f"
+RESTORE refused 0 "\x03\x00\x11\x00\xab\x17W\x18\x14\xea\x9a\xd8"
+RESTORE refused 0 "\x01\x00\x11\x00\xccB2X\x80\x1c\x01\xea"
+RESTORE refused 0 "\x0b\x08\x02\x00\x00\x00\x00\x00\x00\x00\x11\x00\xcd\xf9,\x89y\xd0\xcf\x85"
+RESTORE refused 0 "\x12\x01\x01\x00\x11\x00\x18|\xd7\xc3\xf0\x01\xf1\x80"
+RESTORE refused 0 "\x14\x07\x07\x00\x00\x00\x00\x00\xff\x11\x00\xd5\x1d\xed\xba\x1c\xf8\xbf\x01"
+RESTORE refused 0 "\x10\x07\x07\x00\x00\x00\x00\x00\xff\x11\x00M\xa8\x81\x1c\x98\x92\x18\x84"
+RESTORE refused 0 "\x11\x07\x07\x00\x00\x00\x00\x00\xff\x11\x00+\x85\x1a59Hq\xa5"
+RESTORE refused 0 "\x12\x01\x02\x07\x07\x00\x00\x00\x00\x00\xff\x11\x00s\x0a65\xebH.\xa6"
+RESTORE refused 0 "\x02\x02\x01a\x01a\x11\x00\xc0\x04a\xbb.\xdd\x10\x86"
+RESTORE refused 0 "\x05\x02\x01a\x00\x00\x00\x00\x00\x00\xf0?\x01a\x00\x00\x00\x00\x00\x00\xf0?\x11\x00\xdf\xa9\x82\xb8Q\xde3r"
+RESTORE refused 0 "\x05\x01\x01a\x00\x00\x00\x00\x00\x00\xf8\x7f\x11\x00gC>=\xea_\x1b\x9b"
+# A set declaring billions of members is not sent: some builds of the reference
+# spend seconds on it. Cachyon refusing it is a unit test in src/commands/dump.rs.
+RESTORE refused 0 "\x12\x81\xff\xff\xff\xff\xff\xff\xff\xff\x02\x11\x00b\xae;t\xb1\x125\xd9"
+RESTORE refused 0 "\x12\x01\x00\x03abc\x11\x00ib}\xa9\x996\xf2\x84"
+RESTORE refused 0 "\x12\x01\x03\x03abc\x11\x00\x7fRz\x8c\xb2\xd0\x09#"
+RESTORE refused 0 "\x12\x02\x01\x03abc\x11\x00WA\xce\x11Ak|\xae"
+RESTORE refused 0 "\x06\x05hello\x11\x00,\xf3\x9e\xd2/\xf1~\xf5"
+RESTORE refused 0 "\x07\x05hello\x11\x00\x88\x07x%\xe1\xd3\x04\xea"
+RESTORE refused 0 "\x1e\x05hello\x11\x00'\x8fQK\xe4\xedT\xd2"
+RESTORE refused 0 "\xff\x05hello\x11\x00\x8d)=?\x0e<\x88M"
+RESTORE refused 0 "\x14\x0a\x0b\x00\x00\x00\x01\x00\x81a\x02\xff\x11\x004w\xc4\x0e{2\x12Q"
+RESTORE refused 0 "\x14\x0a\x0a\x00\x00\x00\x01\x00\x81a\x02\x00\x11\x00\x9di\x0c`\xf5#N\x8c"
+RESTORE refused 0 "\x0b\x04\x02\x00\x00\x00\x11\x00-\xc5+6\xa8\x02\xe9\x88"
+RESTORE refused 0 "\x0b\x0a\x03\x00\x00\x00\x01\x00\x00\x00\x05\x00\x11\x00a\xb2\xad\x0f;\xe6\xb2\xfd"
+RESTORE refused 0 "\x0b\x0a\x02\x00\x00\x00\x02\x00\x00\x00\x05\x00\x11\x00\x90\xb3\x0df\xf6\xafW\xa5"
+EXISTS refused
+# A refused payload leaves the key it would have replaced.
+SET kept v
+RESTORE kept 0 "\x02\x00\x11\x00\xadt.\x94w\x82{T" REPLACE
+GET kept
+DBSIZE

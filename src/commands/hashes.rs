@@ -1,6 +1,8 @@
 //! Hash commands.
 
-use crate::engine::{NOT_INTEGER, Reply, SYNTAX, WRONG_TYPE, c_str, parse_i64, wrong_arity};
+use crate::engine::{
+    HexFloat, NOT_INTEGER, Reply, SYNTAX, WRONG_TYPE, c_str, parse_i64, wrong_arity,
+};
 use crate::commands::keyspace::glob_match;
 use crate::commands::owned;
 use crate::resp::Resp;
@@ -221,8 +223,8 @@ fn hgetall(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let pairs = hash
         .into_iter()
         .flatten()
-        .flat_map(|(field, value)| [field.clone(), value.clone()]);
-    Ok(Resp::bulk_array(pairs))
+        .flat_map(|(field, value)| [Resp::Bulk(field.clone()), Resp::Bulk(value.clone())]);
+    Ok(Resp::Map(pairs.collect()))
 }
 
 fn hlen(store: &Store, args: &[Bytes], now: u64) -> Reply {
@@ -501,12 +503,12 @@ fn hrandfield(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut items = Vec::with_capacity(picked.len() * if with_values { 2 } else { 1 });
     for (field, value) in picked {
-        items.push(field.clone());
+        items.push(Resp::Bulk(field.clone()));
         if with_values {
-            items.push(value.clone());
+            items.push(Resp::Bulk(value.clone()));
         }
     }
-    Ok(Resp::bulk_array(items))
+    Ok(if with_values { Resp::Pairs(items) } else { Resp::Array(items) })
 }
 
 /// A field's place in `HSCAN`'s total order (FNV-1a), which, unlike `SCAN`'s
@@ -568,9 +570,10 @@ fn parse_cursor(text: &[u8]) -> Option<u64> {
 /// the whole text (no surrounding space) or an infinity written `inf`,
 /// `+inf`, `-inf` or `infinity` in any case. `None` for `nan`, for a text no
 /// number fills, and for a number a double cannot hold: C's `strtod` reports
-/// those as out of range and Redis refuses them. Redis reads a `long double`,
-/// so magnitudes and hexadecimal floats beyond a double's reach are refused
-/// here that it accepts.
+/// those as out of range and Redis refuses them. A hexadecimal literal
+/// (`0x10`, `0x1p-3`) is a number too, as it is to `strtold`. Redis reads a
+/// `long double`, so magnitudes beyond a double's reach are refused here
+/// that it accepts.
 fn parse_float(text: &[u8]) -> Option<f64> {
     let text = std::str::from_utf8(text).ok()?;
     let (sign, body) = match text.as_bytes() {
@@ -580,6 +583,9 @@ fn parse_float(text: &[u8]) -> Option<f64> {
     };
     if body.eq_ignore_ascii_case(b"inf") || body.eq_ignore_ascii_case(b"infinity") {
         return Some(sign * f64::INFINITY);
+    }
+    if let [b'0', b'x' | b'X', ..] = body {
+        return hex_to_f64(&HexFloat::parse(body)?).map(|value| sign * value);
     }
     let value: f64 = text.parse().ok()?;
     if value.is_nan() {
@@ -598,6 +604,35 @@ fn parse_float(text: &[u8]) -> Option<f64> {
         return None;
     }
     Some(value)
+}
+
+/// The double nearest a hexadecimal literal, or [`None`] if it is beyond a
+/// double: too large, or so small that it rounds to zero.
+fn hex_to_f64(literal: &HexFloat) -> Option<f64> {
+    if literal.digits.is_empty() {
+        return Some(0.0);
+    }
+    // Far outside a double's range (which runs from 2^-1074 to 2^1024);
+    // this also keeps the arithmetic below well within an `i64`.
+    if !(-1100..=1100).contains(&literal.leading_exponent()) {
+        return None;
+    }
+    // Sixteen digits fill a `u64`, eleven bits more than a double keeps.
+    // Digits past them only matter as "something more is there", which the
+    // lowest bit records so that a tie rounds the right way.
+    let kept = literal.digits.len().min(16);
+    let mut mantissa = literal.digits[..kept]
+        .iter()
+        .fold(0u64, |acc, &digit| acc << 4 | u64::from(digit));
+    if literal.digits.len() > kept {
+        mantissa |= 1;
+    }
+    let exponent = literal.exponent + 4 * (literal.digits.len() - kept) as i64;
+    // Scale in two steps: 2^exponent alone can be out of range where the
+    // product is not.
+    let half = (exponent / 2) as i32;
+    let value = mantissa as f64 * 2f64.powi(half) * 2f64.powi(exponent as i32 - half);
+    (value.is_finite() && value != 0.0).then_some(value)
 }
 
 /// A number the way `HINCRBYFLOAT` writes it: fixed notation (never an
@@ -1056,6 +1091,17 @@ mod tests {
             run(&e, "HINCRBYFLOAT h tiny 1e-30"),
             bulk("0.000000000000000000000000000001")
         );
+        // Hexadecimal literals, as C's strtold reads them. The replies are
+        // the reference's.
+        for (increment, sum) in [("0x.8", "0.5"), ("0X1P3", "8.5"), ("-0x10", "-7.5")] {
+            assert_eq!(run(&e, &format!("HINCRBYFLOAT hex f {increment}")), bulk(sum));
+        }
+        assert_eq!(run(&e, "HINCRBYFLOAT hex f 0x1p-2"), bulk("-7.25"));
+        run(&e, "HSET hex s 0x10");
+        assert_eq!(run(&e, "HINCRBYFLOAT hex s 1"), bulk("17"));
+        // More digits than a double keeps: the nearest double, ties to even.
+        assert_eq!(run(&e, "HINCRBYFLOAT hex long 0x20000000000001"), bulk("9007199254740992"));
+        assert_eq!(run(&e, "HINCRBYFLOAT hex long -0x20000000000003"), bulk("-4"));
         // A stored value is read as a float too, and keeps its text.
         run(&e, "HSET h text 2");
         assert_eq!(run(&e, "HINCRBYFLOAT h text 0.5"), bulk("2.5"));
@@ -1066,7 +1112,10 @@ mod tests {
     fn hincrbyfloat_errors_change_nothing() {
         let e = engine();
         run(&e, "HSET h float 1.5 text abc inf inf nan nan");
-        for increment in ["abc", "", "1.5e", "nan", "-nan", "1e400", "1e-400", "0x10"] {
+        for increment in [
+            "abc", "", "1.5e", "nan", "-nan", "1e400", "1e-400", "0x", "0x1p", "0xg", "0x1p1024",
+            "0x1p-1080", "0x1p99999999999999999999", "0x1p-99999999999999999999",
+        ] {
             assert_eq!(
                 exec(&e, &["HINCRBYFLOAT", "h", "float", increment]),
                 Resp::error(NOT_FLOAT),

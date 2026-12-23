@@ -17,7 +17,12 @@
 //!   understands). A time that had already passed deleted the key, so it is
 //!   logged as `DEL key`. `SET`'s conditions (`NX`, `XX`, `IFEQ`, ...) and
 //!   `GET` are dropped: the command is logged only if it changed something,
-//!   so the condition held.
+//!   so the condition held. `MSETEX` is treated the same way (`MSETEX n
+//!   pairs PXAT t`, or `DEL` of its keys), and so is `INCREX`, which keeps
+//!   its increment, bounds and `ENX` and gets `PXAT t` (or `DEL key`). An
+//!   `INCREX ... ENX` whose time had already passed deleted the key only if
+//!   the key had no expiry, which the arguments do not say, so the engine
+//!   reports that outcome itself (`DEL key`, or `SET key sum KEEPTTL`).
 //! * **Randomness is logged as its outcome.** `SPOP` is logged as `SREM` of
 //!   the members it popped (an `SPOP` whose count takes the whole set is
 //!   deterministic and logged as itself); `SRANDMEMBER` writes nothing.
@@ -72,6 +77,36 @@
 //! ([`fail_stop`]), so no client is told that a write it cannot keep
 //! succeeded.
 //!
+//! # Transactions
+//!
+//! `EXEC` is all or nothing after a crash, so a transaction is logged as
+//! **one** record, [`TRANSACTION`]: the name, then for each effect its number
+//! of elements followed by the elements, in the order they happened. An
+//! effect is what any command logs: the `DEL` of keys a queued command found
+//! expired, then that command's own effect (itself, its rewrite at the
+//! transaction's one `now`, or what it reported with [`set_effect`]). Queued
+//! commands that changed nothing add nothing, and a transaction that
+//! changed nothing is not logged at all. A record is one contiguous unit of
+//! the log, and a torn final record is dropped at startup, so replay sees
+//! the whole transaction or none of it; replay applies the effects in order.
+//!
+//! The record is built by [`Journal::step`], which `EXEC` calls for each
+//! queued command while it holds the transaction's shards
+//! ([`Store::hold`]): the commands' own locks are borrowed from that hold
+//! and call no hook, so the step collects from the held shards what
+//! [`Hooks::unlocking`] would have. [`Journal::commit`] submits the record
+//! before the hold is released, which orders it against every other change
+//! to those shards and keeps a snapshot's cut exact: the cut locks every
+//! shard, so it falls before the transaction's first change or after its
+//! record, never between.
+//!
+//! The record is held to the limits of any record ([`crate::persist`]): at
+//! most 2^31 - 1 elements of at most 512 MB each. `EXEC` refuses beforehand
+//! a transaction whose queued commands alone would not fit
+//! ([`transaction_fits`]); one that outgrows the limit only through its
+//! effects (billions of expired keys) fails as every persistence error
+//! does, by stopping the server before anyone is told it succeeded.
+//!
 //! # Snapshots
 //!
 //! When the current log file passes the threshold, a background thread
@@ -92,7 +127,7 @@ use crate::commands::owned;
 use crate::engine::Engine;
 use crate::persist::{DataDir, FsyncPolicy, Recovery, Snapshot, Source, Ticket};
 use crate::resp::Resp;
-use crate::store::{Hooks, Shard, Store};
+use crate::store::{Hold, Hooks, Shard, Store};
 use crate::value::{Set, Value, ValueRef, ZSet};
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -317,6 +352,89 @@ impl Journal {
         let ticket = CURRENT.with(|current| current.borrow().as_ref().and_then(|c| c.ticket));
         drop(clear);
         (reply, ticket)
+    }
+
+    /// [`record`](Journal::record) for one command of a transaction: run
+    /// `execute` (the command `args`, at the transaction's time `now`) under
+    /// `hold`, and add what it changed to `log`. Nothing is submitted until
+    /// [`commit`](Journal::commit).
+    ///
+    /// The command's locks are borrowed from `hold`, so no unlock hook runs
+    /// for them; what the hook would have taken from the shards (the changed
+    /// flag and the keys found expired) is taken here instead, once
+    /// `execute` has returned and its guards are gone.
+    ///
+    /// If `execute` panics, what it had changed by then is added to `log`
+    /// all the same (as the unlock hook logs a command that panics), and
+    /// the panic goes on; whoever owns `log` should still commit it, since
+    /// the commands before this one have changed the store.
+    pub fn step(
+        &self,
+        log: &mut TransactionLog,
+        hold: &mut Hold<'_>,
+        args: &[Bytes],
+        now: u64,
+        execute: impl FnOnce() -> Resp,
+    ) -> Resp {
+        CURRENT.with(|current| {
+            let mut current = current.borrow_mut();
+            debug_assert!(current.is_none(), "Journal::step is not re-entrant");
+            // As in `record`: `args` outlives this call, and `ClearCurrent`
+            // clears the pointer on every way out.
+            *current = Some(Current {
+                args: args as *const [Bytes],
+                now,
+                effect: None,
+                logged: false,
+                ticket: None,
+            })
+        });
+        let clear = ClearCurrent;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute));
+        let effect = CURRENT.with(|current| current.borrow_mut().as_mut().and_then(|c| c.effect.take()));
+        drop(clear);
+
+        let mut changed = false;
+        let mut expired = Vec::new();
+        hold.each(|_, shard| {
+            changed |= shard.take_changed();
+            expired.append(&mut shard.take_expired());
+        });
+        // Keys a command found expired were gone before it ran.
+        for keys in expired.chunks(CHUNK) {
+            log.push(std::iter::once(&Bytes::from_static(b"DEL")).chain(keys));
+        }
+        if changed {
+            match effect {
+                Some(records) => {
+                    for record in &records {
+                        log.push(record);
+                    }
+                }
+                None => match effect_of(args, now) {
+                    Some(rewritten) => log.push(&rewritten),
+                    None => log.push(args),
+                },
+            }
+        }
+        match outcome {
+            Ok(reply) => reply,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// Log the transaction `log` as one record, while `hold` still holds
+    /// the shards it changed. Returns the ticket to wait for before
+    /// replying, or `None` if the transaction changed nothing.
+    pub fn commit(&self, log: TransactionLog, hold: &Hold<'_>) -> Option<Ticket> {
+        if log.record.is_empty() {
+            return None;
+        }
+        let lane = match hold.indexes().as_slice() {
+            [index] => Some(*index),
+            _ => None,
+        };
+        self.submit(lane, &log.record)
     }
 
     /// Block until the record behind `ticket` is as durable as the fsync
@@ -583,6 +701,72 @@ impl Hooks for Journal {
 }
 
 // ---------------------------------------------------------------------------
+// Transactions
+// ---------------------------------------------------------------------------
+
+/// The first element of the record a transaction is logged as; see the
+/// module docs. Only the replayer understands it: as a command, `EXEC`
+/// takes no argument.
+pub const TRANSACTION: &[u8] = b"EXEC";
+
+/// The effects of a transaction so far, as the one record they will be
+/// logged as. Filled by [`Journal::step`].
+#[derive(Debug, Default)]
+pub struct TransactionLog {
+    /// Empty until the first effect; then [`TRANSACTION`] followed by the
+    /// effects, each behind its length.
+    record: Vec<Bytes>,
+}
+
+impl TransactionLog {
+    pub fn new() -> TransactionLog {
+        TransactionLog::default()
+    }
+
+    fn push<'a>(&mut self, effect: impl IntoIterator<Item = &'a Bytes>) {
+        if self.record.is_empty() {
+            self.record.push(Bytes::from_static(TRANSACTION));
+        }
+        let length_at = self.record.len();
+        self.record.push(Bytes::new());
+        self.record.extend(effect.into_iter().cloned());
+        self.record[length_at] = bytes(&(self.record.len() - length_at - 1).to_string());
+    }
+}
+
+/// Whether a transaction of these queued commands can be logged as one
+/// record if every one of them is logged as itself: the record has one
+/// element per argument, one more per command, and its name, and may hold
+/// at most [`crate::resp::MAX_COMMAND_ARGS`] of them.
+pub fn transaction_fits(queue: &[Vec<Bytes>]) -> bool {
+    fits(queue.iter().map(Vec::len), crate::resp::MAX_COMMAND_ARGS)
+}
+
+fn fits(commands: impl Iterator<Item = usize>, limit: u64) -> bool {
+    let mut elements = 1u64;
+    for arguments in commands {
+        elements = elements.saturating_add(arguments as u64).saturating_add(1);
+    }
+    elements <= limit
+}
+
+/// Apply a [`TRANSACTION`] record: each effect in turn.
+fn replay_transaction(engine: &Engine, mut effects: &[Bytes]) -> Resp {
+    while let Some((length, rest)) = effects.split_first() {
+        let length = std::str::from_utf8(length).ok().and_then(|n| n.parse::<usize>().ok());
+        let Some(length) = length.filter(|n| (1..=rest.len()).contains(n)) else {
+            return Resp::error("ERR bad transaction record (bad effect length)");
+        };
+        let (effect, rest) = rest.split_at(length);
+        if let Resp::Error(message) = replay(engine, effect) {
+            return Resp::Error(message);
+        }
+        effects = rest;
+    }
+    Resp::ok()
+}
+
+// ---------------------------------------------------------------------------
 // Rewriting commands into effects
 // ---------------------------------------------------------------------------
 
@@ -617,6 +801,10 @@ fn effect_of(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
         }
     } else if is(b"GETEX") {
         rewrite_getex(rest, now)
+    } else if is(b"MSETEX") {
+        rewrite_msetex(rest, now)
+    } else if is(b"INCREX") {
+        rewrite_increx(rest, now)
     } else {
         None
     }
@@ -745,6 +933,109 @@ fn rewrite_getex(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
     effect
 }
 
+/// The absolute time an expiry option (`name`, upper-cased, and its
+/// `amount`) meant at `now`; `None` if `name` is not an expiry option.
+fn absolute_expiry(name: &[u8], amount: &[u8], now: u64) -> Option<u64> {
+    let (scale, relative) = match name {
+        b"EX" => (1000, true),
+        b"PX" => (1, true),
+        b"EXAT" => (1000, false),
+        b"PXAT" => (1, false),
+        _ => return None,
+    };
+    let amount = crate::engine::parse_i64(amount)?;
+    if relative {
+        crate::engine::deadline(amount, scale, now)
+    } else {
+        u64::try_from(amount.checked_mul(scale)?).ok()
+    }
+}
+
+/// `MSETEX numkeys key value ... [NX|XX] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL]`
+/// that took effect: the same pairs with an absolute expiry, `KEEPTTL`, or
+/// nothing, and no condition (it held); or `DEL` of the keys if the expiry
+/// had already passed.
+fn rewrite_msetex(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
+    let [numkeys, rest @ ..] = args else {
+        return None;
+    };
+    let count = usize::try_from(crate::engine::parse_i64(numkeys)?).ok()?;
+    let pairs = rest.get(..count.checked_mul(2)?)?;
+    let mut options = rest[pairs.len()..].iter();
+    if options.len() == 0 {
+        return None;
+    }
+    let mut keep_ttl = false;
+    let mut at = None;
+    // The same walk as the engine's: the last expiry given wins.
+    while let Some(option) = options.next() {
+        let name = crate::engine::c_str(option).to_ascii_uppercase();
+        match name.as_slice() {
+            b"KEEPTTL" => keep_ttl = true,
+            b"EX" | b"PX" | b"EXAT" | b"PXAT" => {
+                at = Some(absolute_expiry(&name, options.next()?, now)?);
+            }
+            _ => {}
+        }
+    }
+    if at.is_some_and(|at| at <= now) {
+        let mut record = vec![Bytes::from_static(b"DEL")];
+        record.extend(pairs.iter().step_by(2).cloned());
+        return Some(record);
+    }
+    let mut record = Vec::with_capacity(pairs.len() + 4);
+    record.push(Bytes::from_static(b"MSETEX"));
+    record.push(numkeys.clone());
+    record.extend_from_slice(pairs);
+    if let Some(at) = at {
+        record.push(Bytes::from_static(b"PXAT"));
+        record.push(bytes(&at.to_string()));
+    } else if keep_ttl {
+        record.push(Bytes::from_static(b"KEEPTTL"));
+    }
+    Some(record)
+}
+
+/// `INCREX key [options]` that took effect with `EX`, `PX`, `EXAT` or
+/// `PXAT`: the same command with the expiry as `PXAT`, every other option
+/// kept (the bounds, and `ENX`, decide the same way against the replayed
+/// state); or `DEL key` if the expiry had already passed. Without an expiry
+/// option the command is deterministic and logged as it is.
+///
+/// One case cannot be told from the arguments: an expiry already passed
+/// with `ENX` deleted the key only if it had no expiry of its own. The
+/// engine reports what happened there itself, with [`set_effect`], so this
+/// function is not asked.
+fn rewrite_increx(args: &[Bytes], now: u64) -> Option<Vec<Bytes>> {
+    let [key, options @ ..] = args else {
+        return None;
+    };
+    let mut record = vec![Bytes::from_static(b"INCREX"), key.clone()];
+    let mut at = None;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let name = crate::engine::c_str(option).to_ascii_uppercase();
+        match name.as_slice() {
+            b"EX" | b"PX" | b"EXAT" | b"PXAT" => {
+                at = Some(absolute_expiry(&name, options.next()?, now)?);
+            }
+            // Options with an operand, which might look like an option.
+            b"BYINT" | b"BYFLOAT" | b"LBOUND" | b"UBOUND" => {
+                record.push(option.clone());
+                record.push(options.next()?.clone());
+            }
+            _ => record.push(option.clone()),
+        }
+    }
+    let at = at?;
+    if at <= now {
+        return Some(vec![Bytes::from_static(b"DEL"), key.clone()]);
+    }
+    record.push(Bytes::from_static(b"PXAT"));
+    record.push(bytes(&at.to_string()));
+    Some(record)
+}
+
 // ---------------------------------------------------------------------------
 // Replay
 // ---------------------------------------------------------------------------
@@ -755,6 +1046,11 @@ fn corrupt_record(what: &str) -> io::Error {
 
 /// Apply one logged record.
 fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
+    if let [name, effects @ ..] = record {
+        if name.as_ref() == TRANSACTION {
+            return replay_transaction(engine, effects);
+        }
+    }
     if let [name, key, at] = record {
         if name.as_ref() == b"PEXPIREAT" {
             let at = std::str::from_utf8(at).ok().and_then(|at| at.parse::<u64>().ok());
@@ -783,6 +1079,7 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
 //   HASH   key expiry field value...
 //   SET    key expiry member...
 //   ZSET   key expiry member score-bits...  (f64::to_bits, in decimal)
+//   STREAM key expiry kind ...           (see `commands::streams::dump`)
 
 /// The records that rebuild everything in `shard`, expired keys included.
 fn dump_shard(shard: &Shard) -> Vec<Vec<Bytes>> {
@@ -828,6 +1125,11 @@ fn dump_shard(shard: &Shard) -> Vec<Vec<Bytes>> {
                     .iter()
                     .flat_map(|(member, score)| [member.clone(), bytes(&score.to_bits().to_string())]),
             ),
+            ValueRef::Stream(stream) => crate::commands::streams::dump(stream, CHUNK, &mut |data| {
+                let mut record = head(b"STREAM");
+                record.extend(data);
+                records.push(record);
+            }),
         }
     }
     records
@@ -889,6 +1191,20 @@ fn load_record(store: &Store, record: &[Bytes]) -> io::Result<()> {
                 shard.set(key, Value::ZSet(fresh), expiry);
             }
         }
+        (b"STREAM", existing) => {
+            // The header record makes the stream; the others add to it.
+            let stream = match (existing, data.first().map(|kind| kind.as_ref())) {
+                (None, Some(b"H")) => {
+                    shard.set(key, Value::Stream(Box::default()), expiry);
+                    shard.get_mut(key, REPLAY_NOW)
+                }
+                (existing, _) => existing,
+            };
+            let Some(Value::Stream(stream)) = stream else {
+                return Err(corrupt_record("stream without its header, or after another type"));
+            };
+            crate::commands::streams::load(stream, data).map_err(corrupt_record)?;
+        }
         _ => return Err(corrupt_record("unknown type, or a key repeated")),
     }
     Ok(())
@@ -945,6 +1261,46 @@ mod tests {
         line.split_whitespace().map(bytes).collect()
     }
 
+    #[test]
+    fn a_transaction_record_is_its_effects_behind_their_lengths() {
+        let mut log = TransactionLog::new();
+        assert!(log.record.is_empty());
+        log.push(&args("SET k v"));
+        log.push(&args("DEL a b c"));
+        log.push(&args("PEXPIREAT k 5"));
+        assert_eq!(log.record, args("EXEC 3 SET k v 4 DEL a b c 3 PEXPIREAT k 5"));
+
+        let engine = Engine::new(crate::store::Store::new(4));
+        engine.execute_at(&args("MSET a 1 b 2 x 3"), 0);
+        assert_eq!(replay(&engine, &log.record), Resp::ok());
+        assert_eq!(engine.execute_at(&args("MGET k a b x"), 0), Resp::Array(vec![
+            Resp::bulk("v"),
+            Resp::Null,
+            Resp::Null,
+            Resp::bulk("3"),
+        ]));
+        // The synthetic PEXPIREAT set the time without expiring the key.
+        assert_eq!(engine.execute_at(&args("PEXPIRETIME k"), 0), Resp::Integer(5));
+        // A record that does not add up is refused, not half applied
+        // silently; recovery stops on it.
+        for bad in ["EXEC 0", "EXEC x SET k v", "EXEC 4 SET k v", "EXEC 3 SET k v 2 DEL", "EXEC -1 SET"] {
+            assert!(matches!(replay(&engine, &args(bad)), Resp::Error(_)), "{bad}");
+        }
+        assert_eq!(replay(&engine, &args("EXEC")), Resp::ok());
+    }
+
+    #[test]
+    fn a_transaction_too_long_for_one_record_does_not_fit() {
+        // One element for the name, and one more than its arguments for
+        // each command.
+        assert!(fits([3, 2].into_iter(), 8));
+        assert!(!fits([3, 2].into_iter(), 7));
+        assert!(fits(std::iter::empty(), 1));
+        assert!(!fits([usize::MAX, usize::MAX].into_iter(), u64::MAX - 1));
+        let queue = vec![args("SET k v"); 1_000];
+        assert!(transaction_fits(&queue));
+    }
+
     fn effect(line: &str, now: u64) -> String {
         let args = args(line);
         let record = effect_of(&args, now).unwrap_or(args);
@@ -984,6 +1340,34 @@ mod tests {
         assert_eq!(effect("GETEX k", 1_000), "GETEX k");
         assert_eq!(effect("GETEX k EX 2 PERSIST", 1_000), "PERSIST k");
         assert_eq!(effect("GETEX k PERSIST EX 2", 1_000), "PEXPIREAT k 3000");
+        // MSETEX is logged only if its condition held, so the condition goes.
+        assert_eq!(effect("MSETEX 2 a 1 b 2 EX 10", 1_000), "MSETEX 2 a 1 b 2 PXAT 11000");
+        assert_eq!(effect("msetex 2 a 1 b 2 nx px 10", 1_000), "MSETEX 2 a 1 b 2 PXAT 1010");
+        assert_eq!(effect("MSETEX 1 a 1 EXAT 5 XX", 1_000), "MSETEX 1 a 1 PXAT 5000");
+        assert_eq!(effect("MSETEX 1 a 1 EX 5 EX 7", 1_000), "MSETEX 1 a 1 PXAT 8000");
+        assert_eq!(effect("MSETEX 2 a 1 b 2 PXAT 999", 1_000), "DEL a b");
+        assert_eq!(effect("MSETEX 2 a 1 b 2 XX PXAT 1000", 1_000), "DEL a b");
+        assert_eq!(effect("MSETEX 1 a 1 NX KEEPTTL", 1_000), "MSETEX 1 a 1 KEEPTTL");
+        assert_eq!(effect("MSETEX 1 a 1 XX", 1_000), "MSETEX 1 a 1");
+        assert_eq!(effect("MSETEX 2 a 1 b 2", 1_000), "MSETEX 2 a 1 b 2");
+        // Keys and values that look like options are still keys and values.
+        assert_eq!(effect("MSETEX 2 EX 10 NX 5 PX 5", 1_000), "MSETEX 2 EX 10 NX 5 PXAT 1005");
+        // INCREX keeps every other option: they decide the same way again.
+        assert_eq!(effect("INCREX k EX 10", 1_000), "INCREX k PXAT 11000");
+        assert_eq!(
+            effect("INCREX k BYINT 5 UBOUND 9 SATURATE EX 10 ENX", 1_000),
+            "INCREX k BYINT 5 UBOUND 9 SATURATE ENX PXAT 11000"
+        );
+        assert_eq!(
+            effect("increx k px 10 byfloat 1.5 lbound -inf", 1_000),
+            "INCREX k byfloat 1.5 lbound -inf PXAT 1010"
+        );
+        assert_eq!(effect("INCREX k EXAT 5 BYINT 2", 1_000), "INCREX k BYINT 2 PXAT 5000");
+        assert_eq!(effect("INCREX k PXAT 999", 1_000), "DEL k");
+        assert_eq!(effect("INCREX k BYINT 3 PXAT 1000", 1_000), "DEL k");
+        assert_eq!(effect("INCREX k", 1_000), "INCREX k");
+        assert_eq!(effect("INCREX k PERSIST", 1_000), "INCREX k PERSIST");
+        assert_eq!(effect("INCREX k BYINT 2 LBOUND 0", 1_000), "INCREX k BYINT 2 LBOUND 0");
     }
 
     #[test]

@@ -85,6 +85,7 @@ fn contents(engine: &Engine) -> BTreeMap<Vec<u8>, (String, Option<u64>)> {
                     let items: Vec<_> = zset.iter().map(|(m, s)| (m, s.to_bits())).collect();
                     format!("zset {items:?}")
                 }
+                ValueRef::Stream(stream) => format!("stream {stream:?}"),
             };
             all.insert(key.to_vec(), (text, expiry));
         }
@@ -246,6 +247,187 @@ fn spop_is_logged_as_what_it_popped() {
     let recovered = reopen_matches(dir.path(), engine, journal);
     assert_eq!(run(&recovered, T, "SCARD s"), Resp::Integer(182));
     assert_eq!(run(&recovered, T, "EXISTS small one"), Resp::Integer(0));
+}
+
+/// MSETEX and INCREX take relative expiries, and INCREX with ENX applies
+/// one only to a key that has none: each is logged as what it did.
+#[test]
+fn msetex_and_increx_are_logged_with_absolute_times() {
+    let dir = TempDir::new("msetex-increx");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "MSETEX 2 a 1 b 2 EX 10");
+    run(&engine, T, "MSETEX 1 c 3 PX 4000 NX");
+    run(&engine, T + 1_000, "MSETEX 2 a 5 c 6 XX KEEPTTL");
+    run(&engine, T, "MSETEX 2 d 1 e 2");
+    run(&engine, T, "MSETEX 2 d x e y PXAT 1");
+    // A condition that fails writes nothing, whatever its expiry.
+    run(&engine, T, "MSETEX 2 a 9 nokey 9 NX EX 99");
+    run(&engine, T, "MSETEX 2 a 9 nokey 9 XX PXAT 1");
+    run(&engine, T, "INCREX n BYINT 5 EX 10");
+    run(&engine, T + 2_000, "INCREX n PX 500 ENX");
+    run(&engine, T, "INCREX m BYFLOAT 1.5 LBOUND 0 UBOUND 1 SATURATE PX 6000 ENX");
+    // A rejected increment applies no expiry.
+    run(&engine, T, "INCREX m BYFLOAT 1 UBOUND 1 EX 99");
+    run(&engine, T, "SET gone 1");
+    run(&engine, T, "INCREX gone EXAT 1");
+    // An expiry already passed, with ENX: the key that has an expiry keeps
+    // it and its new value, the one that has none is deleted.
+    run(&engine, T, "SET kept 1 EX 20");
+    run(&engine, T, "INCREX kept BYINT 4 PXAT 1 ENX");
+    run(&engine, T, "SET dropped 1");
+    run(&engine, T, "INCREX dropped BYINT 4 PXAT 1 ENX");
+    run(&engine, T, "SET free 1 EX 20");
+    run(&engine, T, "INCREX free BYFLOAT 0.5 PERSIST");
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    let later = T + 3_000;
+    assert_eq!(run(&recovered, later, "PTTL a"), Resp::Integer(7_000));
+    assert_eq!(run(&recovered, later, "PTTL b"), Resp::Integer(7_000));
+    assert_eq!(run(&recovered, later, "PTTL c"), Resp::Integer(1_000));
+    assert_eq!(run(&recovered, later, "MGET a b c"), {
+        let bulk = |text: &'static str| Resp::Bulk(Bytes::from_static(text.as_bytes()));
+        Resp::Array(vec![bulk("5"), bulk("2"), bulk("6")])
+    });
+    assert_eq!(run(&recovered, later, "EXISTS d e nokey gone dropped"), Resp::Integer(0));
+    assert_eq!(run(&recovered, later, "GET n"), Resp::Bulk(Bytes::from_static(b"6")));
+    assert_eq!(run(&recovered, later, "PTTL n"), Resp::Integer(7_000));
+    assert_eq!(run(&recovered, later, "GET m"), Resp::Bulk(Bytes::from_static(b"1")));
+    assert_eq!(run(&recovered, later, "PTTL m"), Resp::Integer(3_000));
+    assert_eq!(run(&recovered, later, "GET kept"), Resp::Bulk(Bytes::from_static(b"5")));
+    assert_eq!(run(&recovered, later, "PTTL kept"), Resp::Integer(17_000));
+    assert_eq!(run(&recovered, later, "GET free"), Resp::Bulk(Bytes::from_static(b"1.5")));
+    assert_eq!(run(&recovered, later, "PTTL free"), Resp::Integer(-1));
+}
+
+/// Random string and bitmap commands over a few keys, some of them of the
+/// wrong type, with the clock moving so that keys expire under them.
+#[test]
+fn random_string_and_bitmap_commands_replay_exactly() {
+    use rand::{Rng, SeedableRng};
+    let templates = [
+        "MSETEX 2 {s} {v} {s} {v}", "MSETEX 1 {s} {v} PX {t}", "MSETEX 2 {s} {v} {s} {v} EX 1 NX",
+        "MSETEX 2 {s} {v} {k} {v} XX KEEPTTL", "MSETEX 1 {s} {v} PXAT 1",
+        "MSETEX 1 {k} {v} XX EXAT 1",
+        "MSETEX 2 {s} {v} {s} {v} XX PX {t}", "INCREX {s}", "INCREX {s} BYINT {n}",
+        "INCREX {s} BYINT {n} PX {t}", "INCREX {s} BYINT {n} PX {t} ENX", "INCREX {s} PXAT 1 ENX",
+        "INCREX {s} BYINT {n} PXAT 1", "INCREX {s} PERSIST",
+        "INCREX {s} BYINT {n} LBOUND 0 UBOUND 50",
+        "INCREX {s} BYINT {v} LBOUND 0 UBOUND 500 SATURATE EX 1",
+        "INCREX {s} BYFLOAT {n}.5 PX {t} ENX", "INCREX {s} BYFLOAT 0.25 UBOUND 9 SATURATE PX {t}",
+        "INCREX {k} EX 1", "INCREX {s} BYFLOAT 0", "INCREX {s} BYINT 0 PXAT 1 ENX",
+        "INCREX {s} BYINT 0 PX {t}", "SET {s} {v}", "SET {s} {v} PX {t}",
+        "DEL {k}", "PEXPIRE {s} {t}", "PERSIST {s}", "RPUSH {l} {v}", "SETBIT {s} {t} 1",
+        "SETBIT {s} {t} 0", "SETBIT {b} {t}{t} 1", "SETBIT {b} {t} 0", "SETBIT {k} {t} 1",
+        "GETBIT {s} {t}", "BITCOUNT {b}", "BITPOS {b} 1", "BITOP AND {b} {b} {s}",
+        "BITOP OR {b} {b} {s}", "BITOP XOR {s} {b} {b}", "BITOP NOT {b} {b}",
+        "BITOP DIFF {b} {s} {b}", "BITOP ONE {b} {b} {s} {s}",
+        "BITOP AND {s} nokey", "BITOP OR {k} {k}", "BITFIELD {b} SET u8 {t} {v}",
+        "BITFIELD {b} INCRBY i5 {t} {n}", "BITFIELD {s} OVERFLOW FAIL INCRBY u2 {t} {n}",
+        "BITFIELD {b} OVERFLOW SAT INCRBY i16 #{t} {v} GET u8 0", "BITFIELD {b} GET u8 {t}",
+        "BITFIELD {k} SET i64 #1 -{v}", "BITFIELD_RO {b} GET u8 {t}", "PEXPIRE {b} {t}",
+        "BITRANGEINTARRAY {b} 0 -1 LIMIT 3", "LCS {s} {s}",
+    ];
+    for seed in 0..4 {
+        let dir = TempDir::new("random-bits");
+        let (engine, journal) = open(dir.path(), 0);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut now = T;
+        for step in 0..15_000 {
+            let template = templates[rng.gen_range(0..templates.len())];
+            let mut line = String::new();
+            let mut rest = template;
+            while let Some(at) = rest.find('{') {
+                line.push_str(&rest[..at]);
+                let end = rest[at..].find('}').unwrap() + at;
+                let part = match &rest[at + 1..end] {
+                    kind @ ("s" | "b" | "l") => format!("{kind}{}", rng.gen_range(0..4)),
+                    "k" => {
+                        let kind = ["s", "b", "l"][rng.gen_range(0..3)];
+                        format!("{kind}{}", rng.gen_range(0..4))
+                    }
+                    "v" => format!("{}", rng.gen_range(0..1_000)),
+                    "n" => format!("{}", rng.gen_range(-3..6)),
+                    _ => format!("{}", rng.gen_range(1..400)),
+                };
+                line.push_str(&part);
+                rest = &rest[end + 1..];
+            }
+            line.push_str(rest);
+            run(&engine, now, &line);
+            now += rng.gen_range(0..20);
+            if step % 500 == 0 {
+                engine.store().sweep(now, 5);
+            }
+            if step % 6_000 == 5_999 {
+                journal.snapshot(engine.store()).unwrap();
+            }
+        }
+        reopen_matches(dir.path(), engine, journal);
+    }
+}
+
+/// Bitmap writes that leave every byte as it was, and increments that are
+/// rejected, are not logged.
+#[test]
+fn string_and_bitmap_commands_that_change_nothing_are_not_logged() {
+    let dir = TempDir::new("noop-bits");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "SET n 10");
+    run(&engine, T, "SETBIT bits 9 1");
+    run(&engine, T, "SETBIT long 9000 1");
+    run(&engine, T, "RPUSH l a");
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    for line in [
+        "INCREX n BYINT 5 UBOUND 12",
+        "INCREX n BYINT 5 UBOUND 12 EX 10",
+        "INCREX n BYINT 5 UBOUND 12 PXAT 1",
+        "INCREX nokey LBOUND 5 EX 10",
+        "INCREX nokey PXAT 1",
+        "INCREX n BYINT 0",
+        "INCREX n BYINT 5 UBOUND 10 SATURATE",
+        "INCREX n PERSIST BYINT 0",
+        "INCREX l EX 10",
+        "MSETEX 1 n 5 NX",
+        "MSETEX 2 n 5 nokey 5 XX EX 10",
+        "MSETEX 1 nokey 5 XX PXAT 1",
+        "MSETEX 1 nokey 5 PXAT 1",
+        "LCS n bits",
+        "SETBIT bits 9 1",
+        "SETBIT bits 10 0",
+        "SETBIT long 9000 1",
+        "SETBIT long 77 0",
+        "SETBIT l 1 1",
+        "GETBIT bits 9",
+        "BITCOUNT bits",
+        "BITPOS bits 1",
+        "BITRANGEINTARRAY bits 0 -1",
+        "BITFIELD bits GET u8 0",
+        "BITFIELD_RO bits GET u8 0",
+        "BITFIELD bits SET u2 9 2 INCRBY u2 9 0",
+        "BITFIELD long SET u1 9000 1",
+        "BITFIELD bits OVERFLOW FAIL INCRBY u2 9 3",
+        "BITFIELD l SET u8 0 1",
+        "BITOP AND nokey nokey2",
+        "BITOP AND nokey bits l",
+    ] {
+        run(&engine, T, line);
+    }
+    assert_eq!(records(), before);
+    for (count, line) in [
+        "SETBIT bits 10 1",
+        "BITFIELD bits INCRBY u2 9 1",
+        "BITFIELD bits OVERFLOW FAIL INCRBY u2 900 5",
+        "BITOP NOT bits bits",
+        "BITOP AND bits nokey",
+        "INCREX n BYINT 0 EX 10",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(&engine, T, line);
+        assert_eq!(records(), before + count as u64 + 1, "{line}");
+    }
+    reopen_matches(dir.path(), engine, journal);
 }
 
 #[test]
@@ -469,6 +651,284 @@ fn snapshot_while_writing() {
     }
     let engine = Arc::try_unwrap(engine).ok().unwrap();
     reopen_matches(dir.path(), engine, journal);
+}
+
+/// Run `lines` as one transaction at time `now`.
+fn exec(engine: &Engine, now: u64, lines: &[&str]) -> Resp {
+    let queue: Vec<Vec<Bytes>> = lines
+        .iter()
+        .map(|line| {
+            line.split_whitespace().map(|part| Bytes::copy_from_slice(part.as_bytes())).collect()
+        })
+        .collect();
+    let (reply, ticket) = engine.exec_at(&queue, &mut Vec::new(), |_| None, now);
+    if let (Some(journal), Some(ticket)) = (engine.journal(), ticket) {
+        journal.wait_blocking(ticket);
+    }
+    reply
+}
+
+/// A transaction is logged as one record, whatever it did: relative
+/// expiries, random pops, expired keys met on the way, commands that fail
+/// and commands that change nothing. The reopened store is identical.
+#[test]
+fn a_transaction_is_one_record_and_replays_exactly() {
+    let dir = TempDir::new("transaction");
+    let (engine, journal) = open(dir.path(), 0);
+    let members: Vec<String> = (0..200).map(|i| format!("m{i}")).collect();
+    run(&engine, T, &format!("SADD s {}", members.join(" ")));
+    run(&engine, T, "SET gone old PX 10");
+    run(&engine, T, "SET stale old PX 10");
+    run(&engine, T, "RPUSH l a b c");
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    let later = T + 100;
+    let reply = exec(
+        &engine,
+        later,
+        &[
+            "SET a v EX 10",
+            "SET b v",
+            "PEXPIRE b 4000",
+            "INCR n",
+            "INCRBYFLOAT f 1.5",
+            "SPOP s",
+            "SPOP s 17",
+            // Meets an expired key and writes over it; and one only read.
+            "SETNX gone new",
+            "GET stale",
+            // Fails, and changes nothing.
+            "INCR l",
+            "LPOP nothing",
+            "SREM s nomember",
+            "GET a",
+            "RPOPLPUSH l l2",
+            "MSET m1 1 m2 2 m3 3",
+            "DEL m2 nothing",
+            "SET c v",
+            "EXPIRE c -1",
+            "GETEX a PERSIST",
+            "SET a w KEEPTTL",
+            "EXPIRE a 20",
+        ],
+    );
+    let Resp::Array(replies) = reply else { panic!("{reply:?}") };
+    assert_eq!(replies.len(), 21);
+    assert_eq!(replies[3], Resp::Integer(1));
+    assert_eq!(replies[7], Resp::Integer(1));
+    assert_eq!(replies[8], Resp::Null);
+    assert!(matches!(replies[9], Resp::Error(_)));
+    assert_eq!(records(), before + 1, "a transaction is one record");
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    // Expiries count from the transaction's time, not from the replay.
+    let much_later = later + 3_000;
+    assert_eq!(run(&recovered, much_later, "PTTL a"), Resp::Integer(17_000));
+    assert_eq!(run(&recovered, much_later, "PTTL b"), Resp::Integer(1_000));
+    assert_eq!(run(&recovered, much_later, "SCARD s"), Resp::Integer(182));
+    assert_eq!(run(&recovered, much_later, "GET gone"), Resp::bulk("new"));
+    assert_eq!(run(&recovered, much_later, "EXISTS stale c m2"), Resp::Integer(0));
+    assert_eq!(run(&recovered, much_later, "LRANGE l2 0 -1"), Resp::bulk_array(["c"]));
+}
+
+/// A transaction that changes nothing logs nothing; one that only met
+/// expired keys logs their removal and nothing else.
+#[test]
+fn a_transaction_that_changes_nothing_is_not_logged() {
+    let dir = TempDir::new("transaction-noop");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "SET k v");
+    run(&engine, T, "RPUSH l a");
+    run(&engine, T, "SET stale old PX 10");
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    assert_eq!(exec(&engine, T, &[]), Resp::Array(Vec::new()));
+    exec(&engine, T, &["GET k", "SET k w NX", "DEL missing", "INCR l", "LTRIM l 0 -1", "PING"]);
+    assert_eq!(records(), before);
+    // A transaction abandoned because a watched key changed runs nothing.
+    let mut watches = Vec::new();
+    engine.watch(&[Bytes::from("k")], &mut watches);
+    run(&engine, T, "SET k x");
+    assert_eq!(records(), before + 1);
+    let queue = vec![vec![Bytes::from("SET"), Bytes::from("k"), Bytes::from("lost")]];
+    let (reply, ticket) = engine.exec_at(&queue, &mut watches, |_| None, T);
+    assert_eq!(reply, Resp::NullArray);
+    assert!(ticket.is_none() && watches.is_empty());
+    assert_eq!(records(), before + 1);
+    exec(&engine, T + 100, &["GET stale", "GET k"]);
+    assert_eq!(records(), before + 2);
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run(&recovered, T, "GET k"), Resp::bulk("x"));
+    assert_eq!(run(&recovered, T, "EXISTS stale"), Resp::Integer(0));
+}
+
+/// WATCH on a key that has already expired removes it, outside any command:
+/// the removal is logged like any other, or a later write would replay
+/// against a key the original no longer had.
+#[test]
+fn watching_an_expired_key_logs_its_removal() {
+    let dir = TempDir::new("watch-expired");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "SET k old PX 10");
+    run(&engine, T, "SET other old PX 10");
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    let mut watches = Vec::new();
+    engine.store().watch(&[Bytes::from("k"), Bytes::from("other")], T + 100, &mut watches);
+    assert_eq!(records(), before + 1);
+    // The transaction runs: nothing has happened to the keys since.
+    let queue: Vec<Vec<Bytes>> = ["SETNX k new", "SETNX other new"]
+        .iter()
+        .map(|line| line.split(' ').map(Bytes::from).collect())
+        .collect();
+    let (reply, _) = engine.exec_at(&queue, &mut watches, |_| None, T + 100);
+    assert_eq!(reply, Resp::Array(vec![Resp::Integer(1), Resp::Integer(1)]));
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run(&recovered, T + 10_000, "MGET k other"), Resp::bulk_array(["new", "new"]));
+}
+
+/// A command that panics half way through a transaction does not leave the
+/// log behind the store: what the transaction had done is logged.
+#[test]
+fn a_transaction_that_panics_is_logged_as_far_as_it_got() {
+    let dir = TempDir::new("transaction-panic");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "SET k 1");
+    let queue: Vec<Vec<Bytes>> = ["INCR k", "SET other v EX 10", "PING", "INCR k"]
+        .iter()
+        .map(|line| line.split(' ').map(Bytes::from).collect())
+        .collect();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.exec_at(&queue, &mut Vec::new(), |args| {
+            assert_ne!(args[0], "PING", "a command panics");
+            None
+        }, T)
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(run(&engine, T, "GET k"), Resp::bulk("2"));
+    // The shards were released, and the engine carries on.
+    assert_eq!(exec(&engine, T, &["INCR k", "MGET k other"]), Resp::Array(vec![
+        Resp::Integer(3),
+        Resp::bulk_array(["3", "v"]),
+    ]));
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run(&recovered, T + 4_000, "PTTL other"), Resp::Integer(6_000));
+}
+
+/// A crash while a transaction's record is being written leaves part of it.
+/// Wherever the record is cut, recovery drops all of it: the store is as it
+/// was before the transaction, never part way through.
+#[test]
+fn a_torn_transaction_record_replays_to_the_state_before_it() {
+    let dir = TempDir::new("transaction-torn");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "SET from 100");
+    run(&engine, T, "SET to 0");
+    run(&engine, T, "SADD s a b c d e");
+    let before = contents(&engine);
+    // The last thing in the log, and long enough that every cut below
+    // falls inside it.
+    let padding = "x".repeat(100_000);
+    let reply = exec(
+        &engine,
+        T,
+        &[
+            "DECRBY from 30",
+            "INCRBY to 30",
+            "SPOP s 2",
+            "SET ttl v EX 100",
+            &format!("SET padding {padding}"),
+            "RPUSH l a b c",
+        ],
+    );
+    assert!(matches!(reply, Resp::Array(ref replies) if replies.len() == 6));
+    let after = contents(&engine);
+    assert_ne!(before, after);
+    journal.close().unwrap();
+    drop((engine, journal));
+
+    let wal = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("wal-"))
+        .max()
+        .unwrap();
+    let whole = fs::read(&wal).unwrap();
+    assert!(whole.len() > 100_000);
+    for cut in [1, 2, 3, 10, 40, 60, 1_000, 50_000, 100_050] {
+        fs::write(&wal, &whole[..whole.len() - cut]).unwrap();
+        let (recovered, journal) = open(dir.path(), 0);
+        assert_eq!(contents(&recovered), before, "cut {cut} bytes from the end");
+        journal.close().unwrap();
+    }
+    // And whole, it is all there.
+    fs::write(&wal, &whole).unwrap();
+    let (recovered, journal) = open(dir.path(), 0);
+    assert_eq!(contents(&recovered), after);
+    journal.close().unwrap();
+}
+
+/// Transactions that move an amount between keys of different shards run
+/// while snapshots are taken and plain writers change the same keys. A
+/// snapshot's cut must fall before or after each transaction's record,
+/// never inside what it did, so the reopened store matches and no amount
+/// was created or lost.
+#[test]
+fn snapshot_while_transactions_run() {
+    let dir = TempDir::new("transaction-snapshot");
+    let (engine, journal) = open_with(Store::new(16), dir.path(), 0);
+    let engine = Arc::new(engine);
+    const ACCOUNTS: u64 = 64;
+    for i in 0..ACCOUNTS {
+        run(&engine, T, &format!("SET account{i} 1000"));
+    }
+    let mut workers: Vec<_> = (0..4u64)
+        .map(|w| {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                for i in 0..4_000u64 {
+                    let from = (i * 7 + w) % ACCOUNTS;
+                    let to = (i * 13 + w * 5 + 1) % ACCOUNTS;
+                    exec(
+                        &engine,
+                        T,
+                        &[
+                            &format!("DECRBY account{from} 3"),
+                            &format!("SET seen{w} {i} PX 50"),
+                            &format!("INCRBY account{to} 3"),
+                            &format!("RPUSH log{w} {i}"),
+                        ],
+                    );
+                }
+            })
+        })
+        .collect();
+    // Plain writers on the same keys, and on keys that expire.
+    workers.extend((0..2u64).map(|w| {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            for i in 0..4_000u64 {
+                run(&engine, T, &format!("INCRBY account{} 0", (i + w) % ACCOUNTS));
+                run(&engine, T + 100, &format!("SETNX seen{} plain", i % 4));
+                run(&engine, T, &format!("RPUSH plain{w} {i}"));
+            }
+        })
+    }));
+    for _ in 0..3 {
+        journal.snapshot(engine.store()).unwrap();
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let engine = Arc::try_unwrap(engine).ok().unwrap();
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    let mut total = 0;
+    for i in 0..ACCOUNTS {
+        let Resp::Bulk(balance) = run(&recovered, T, &format!("GET account{i}")) else {
+            panic!("account{i} is missing")
+        };
+        total += std::str::from_utf8(&balance).unwrap().parse::<i64>().unwrap();
+    }
+    assert_eq!(total, ACCOUNTS as i64 * 1000);
 }
 
 #[test]

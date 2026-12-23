@@ -6,10 +6,18 @@ use crate::engine::Reply;
 use crate::store::Store;
 use bytes::Bytes;
 
+pub mod bitmaps;
+pub mod command;
+pub mod dump;
+pub mod geo;
 pub mod hashes;
+pub mod hll;
 pub mod keyspace;
 pub mod lists;
 pub mod sets;
+pub mod sort;
+pub mod streams;
+pub mod table;
 pub mod zsets;
 
 /// A copy of `arg` in an allocation of exactly its size, for keeping in the
@@ -34,6 +42,12 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         .or_else(|| lists::dispatch(store, name, args, now))
         .or_else(|| sets::dispatch(store, name, args, now))
         .or_else(|| zsets::dispatch(store, name, args, now))
+        .or_else(|| bitmaps::dispatch(store, name, args, now))
+        .or_else(|| hll::dispatch(store, name, args, now))
+        .or_else(|| geo::dispatch(store, name, args, now))
+        .or_else(|| sort::dispatch(store, name, args, now))
+        .or_else(|| dump::dispatch(store, name, args, now))
+        .or_else(|| streams::dispatch(store, name, args, now))
 }
 
 /// Helpers shared by the command modules' tests.

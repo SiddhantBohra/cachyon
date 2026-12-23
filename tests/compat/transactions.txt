@@ -1,0 +1,1220 @@
+# Transactions: MULTI EXEC DISCARD WATCH UNWATCH, and what RESET and QUIT do
+# to them.
+#
+# Lines marked @conn=2 are sent on a second connection: that is the "other
+# client" whose writes a WATCH must notice. Every line runs after the line
+# before it was answered, so the order here is the order on the servers.
+
+# ---------------------------------------------------------------------------
+# Part 1: MULTI, EXEC and DISCARD
+# ---------------------------------------------------------------------------
+
+# --- outside a transaction
+EXEC
+DISCARD
+exec
+discard
+
+# --- commands are queued, then run in order
+MULTI
+SET t:a 1
+INCR t:a
+GET t:a
+@conn=2 GET t:a
+EXEC
+GET t:a
+EXEC
+
+# --- lower case, and an empty transaction
+multi
+exec
+MULTI
+EXEC
+
+# --- DISCARD runs nothing
+MULTI
+SET t:a 9
+DEL t:a
+DISCARD
+GET t:a
+DISCARD
+EXEC
+
+# --- every type in one transaction, with the replies of each
+MULTI
+SET t:s hello
+APPEND t:s " world"
+STRLEN t:s
+RPUSH t:l a b c
+LPOP t:l
+LRANGE t:l 0 -1
+HSET t:h f1 v1 f2 v2
+HGET t:h f1
+HLEN t:h
+SADD t:set m1
+SCARD t:set
+SISMEMBER t:set m1
+ZADD t:z 1 a 2 b
+ZSCORE t:z b
+ZRANGE t:z 0 -1 WITHSCORES
+MSET t:m1 1 t:m2 2
+MGET t:m1 t:m2 t:nokey
+DEL t:m1 t:nokey
+EXISTS t:m1 t:m2
+TYPE t:h
+EXEC
+MGET t:s t:m1 t:m2
+
+# --- expiries set inside a transaction
+MULTI
+SET t:e v EX 100
+TTL t:e
+PERSIST t:e
+TTL t:e
+EXPIRE t:e 50
+TTL t:e
+SET t:e2 v PX 100000
+PTTL t:e2
+TTL t:nokey
+EXEC
+@within=2 TTL t:e
+
+# --- a command that fails when it runs is one reply; the rest still run
+SET t:str text
+MULTI
+SET t:b 1
+LPUSH t:str x
+INCR t:str
+SET t:c 3
+SET t:d 1 BADOPTION
+SET t:d 1 EX notanumber
+EXPIRE t:c notanumber
+HINCRBY t:nohash f x
+SET t:f 4
+EXEC
+MGET t:b t:c t:d t:f
+
+# --- keyless commands inside a transaction
+FLUSHALL
+MULTI
+PING
+PING hello
+ECHO hi
+SET t:k1 1
+SET t:k2 2
+DBSIZE
+@unordered KEYS t:*
+EXISTS t:k1
+FLUSHALL
+DBSIZE
+SET t:k3 3
+FLUSHDB
+DBSIZE
+SELECT 0
+UNWATCH
+@unordered EXEC
+DBSIZE
+
+# --- connection commands are queued too, and run at EXEC
+MULTI
+CLIENT SETNAME queued
+CLIENT GETNAME
+EXEC
+CLIENT GETNAME
+MULTI
+CLIENT GETNAME
+CLIENT SETNAME ""
+CLIENT GETNAME
+HELLO 4
+HELLO 2 AUTH default wrongpass extra
+CONFIG GET maxmemory-nosuch
+EXEC
+CLIENT GETNAME
+# (the id differs from server to server: only the shape is compared)
+MULTI
+CLIENT ID
+@type EXEC
+
+# ---------------------------------------------------------------------------
+# Part 2: what is refused
+# ---------------------------------------------------------------------------
+
+# --- wrong arguments to the transaction commands, outside a transaction
+MULTI extra
+EXEC extra
+DISCARD extra
+WATCH
+UNWATCH extra
+EXEC
+
+# --- MULTI and WATCH inside a transaction are refused without spoiling it
+MULTI
+MULTI
+multi
+WATCH t:a
+SET t:n 1
+EXEC
+GET t:n
+
+# --- a command refused when queued spoils the transaction
+MULTI
+SET t:q 1
+GET
+SET t:q 2
+EXEC
+GET t:q
+EXEC
+
+MULTI
+NOSUCHCOMMAND a b
+SET t:q 1
+EXEC
+GET t:q
+
+MULTI
+SET t:q 1
+SET
+EXEC
+
+MULTI
+GET a b c
+EXEC
+
+MULTI
+CLIENT
+EXEC
+
+MULTI
+CLIENT BOGUS
+EXEC
+
+MULTI
+CLIENT SETNAME
+EXEC
+
+MULTI
+CLIENT GETNAME extra
+EXEC
+
+MULTI
+CONFIG
+EXEC
+
+MULTI
+CONFIG GET
+EXEC
+
+MULTI
+MULTI extra
+EXEC
+
+MULTI
+WATCH
+EXEC
+
+MULTI
+DISCARD extra
+EXEC
+
+MULTI
+UNWATCH extra
+EXEC
+
+MULTI
+RESET extra
+EXEC
+
+MULTI
+PING a b
+EXEC
+
+MULTI
+MSET a
+EXEC
+
+MULTI
+ZADD t:z
+EXEC
+
+# --- what is only wrong when it runs does not spoil it
+MULTI
+MSET t:o1 1 t:o2
+ZADD t:oz notascore m
+SET t:o3 v NX XX
+EXEC
+GET t:o3
+
+# --- several refusals, and DISCARD of a spoiled transaction
+MULTI
+GET
+NOSUCH
+SET t:q 1
+DISCARD
+MULTI
+SET t:q fine
+EXEC
+GET t:q
+
+# --- an EXEC with arguments ends the transaction without running it
+MULTI
+SET t:x 1
+EXEC extra
+EXEC
+GET t:x
+MULTI
+GET
+EXEC extra
+EXEC
+
+# ---------------------------------------------------------------------------
+# Part 3: RESET and QUIT
+# ---------------------------------------------------------------------------
+
+# --- RESET inside a transaction runs at once and ends it
+CLIENT SETNAME before
+MULTI
+SET t:r 1
+RESET
+EXEC
+DISCARD
+GET t:r
+CLIENT GETNAME
+
+# --- RESET forgets the watched keys
+SET t:r 1
+WATCH t:r
+@conn=2 SET t:r 2
+RESET
+MULTI
+GET t:r
+EXEC
+
+# --- QUIT inside a transaction closes the connection; nothing queued runs
+@conn=3 MULTI
+@conn=3 SET t:quit 1
+@conn=3 QUIT
+GET t:quit
+
+# ---------------------------------------------------------------------------
+# Part 4: WATCH
+# ---------------------------------------------------------------------------
+
+# --- a watched key changed by another client: EXEC runs nothing
+SET w:k 1
+WATCH w:k
+@conn=2 SET w:k 2
+MULTI
+SET w:k 3
+SET w:other 3
+EXEC
+MGET w:k w:other
+
+# --- EXEC ended the watch, whatever its outcome
+@conn=2 SET w:k 4
+MULTI
+INCR w:k
+EXEC
+
+# --- not changed: the transaction runs
+WATCH w:k
+@conn=2 GET w:k
+@conn=2 SET w:unrelated 1
+MULTI
+INCR w:k
+EXEC
+
+# --- several keys, in one WATCH or in several; one change is enough
+WATCH w:a w:b w:c
+@conn=2 SET w:b 1
+MULTI
+PING
+EXEC
+WATCH w:a
+WATCH w:b
+WATCH w:c w:c w:a
+@conn=2 SET w:c 1
+MULTI
+PING
+EXEC
+WATCH w:a w:b w:c
+@conn=2 SET w:d 1
+MULTI
+PING
+EXEC
+
+# --- the watching client's own write before MULTI counts
+WATCH w:k
+SET w:k mine
+MULTI
+PING
+EXEC
+
+# --- its writes inside the transaction do not
+SET w:n 1
+WATCH w:n
+MULTI
+INCR w:n
+INCR w:n
+DEL w:n
+SET w:n 10
+EXEC
+GET w:n
+
+# --- watching again does not forgive a change already made
+WATCH w:k
+@conn=2 SET w:k changed
+WATCH w:k
+MULTI
+PING
+EXEC
+
+# --- UNWATCH forgets every watched key
+WATCH w:k w:a
+@conn=2 SET w:k 5
+UNWATCH
+MULTI
+GET w:k
+EXEC
+UNWATCH
+
+# --- so does DISCARD
+WATCH w:k
+@conn=2 SET w:k 6
+MULTI
+DISCARD
+MULTI
+GET w:k
+EXEC
+
+# --- and an EXEC that was refused
+WATCH w:k
+@conn=2 SET w:k 7
+MULTI
+GET
+EXEC
+MULTI
+GET w:k
+EXEC
+
+WATCH w:k
+@conn=2 SET w:k 8
+EXEC extra
+MULTI
+GET w:k
+EXEC
+
+# --- a queued UNWATCH comes too late to matter
+WATCH w:k
+@conn=2 SET w:k 9
+MULTI
+UNWATCH
+GET w:k
+EXEC
+
+# --- each client has its own watches
+WATCH w:k
+@conn=2 WATCH w:k
+MULTI
+SET w:k first
+EXEC
+@conn=2 MULTI
+@conn=2 SET w:k second
+@conn=2 EXEC
+GET w:k
+
+# --- a watch outlives commands that do not touch the key
+WATCH w:k
+@conn=2 UNWATCH
+@conn=2 MULTI
+@conn=2 GET w:k
+@conn=2 EXEC
+MULTI
+GET w:k
+EXEC
+
+# --- a key that does not exist can be watched: creating it is a change
+WATCH w:new
+@conn=2 SET w:new 1
+MULTI
+PING
+EXEC
+DEL w:new
+WATCH w:new
+@conn=2 GET w:new
+@conn=2 DEL w:new
+MULTI
+SET w:new created
+EXEC
+GET w:new
+
+# ---------------------------------------------------------------------------
+# Part 5: which commands of another client count as a change to a watched key
+#
+# Each case watches w:t, lets the other client run something, and then tries
+# a transaction: a null array means the key counted as changed.
+# ---------------------------------------------------------------------------
+
+# --- writes that change nothing still count, when the command is a write that ran
+
+# SET to the value it has
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 SET w:t v
+MULTI
+PING
+EXEC
+
+# GETSET to the value it has
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 GETSET w:t v
+MULTI
+PING
+EXEC
+
+# SET XX GET to the value it has
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 SET w:t v XX GET
+MULTI
+PING
+EXEC
+
+# APPEND of nothing
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 APPEND w:t ""
+MULTI
+PING
+EXEC
+
+# INCRBY 0
+DEL w:t w:t2
+SET w:t 5
+WATCH w:t
+@conn=2 INCRBY w:t 0
+MULTI
+PING
+EXEC
+
+# DECRBY 0
+DEL w:t w:t2
+SET w:t 5
+WATCH w:t
+@conn=2 DECRBY w:t 0
+MULTI
+PING
+EXEC
+
+# INCRBYFLOAT 0
+DEL w:t w:t2
+SET w:t 5
+WATCH w:t
+@conn=2 INCRBYFLOAT w:t 0
+MULTI
+PING
+EXEC
+
+# EXPIRE
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 EXPIRE w:t 100
+MULTI
+PING
+EXEC
+
+# EXPIRE to the time it has
+DEL w:t w:t2
+SET w:t v
+EXPIREAT w:t 99999999999
+WATCH w:t
+@conn=2 EXPIREAT w:t 99999999999
+MULTI
+PING
+EXEC
+
+# PEXPIREAT
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 PEXPIREAT w:t 99999999999999
+MULTI
+PING
+EXEC
+
+# PERSIST that removes an expiry
+DEL w:t w:t2
+SET w:t v EX 100
+WATCH w:t
+@conn=2 PERSIST w:t
+MULTI
+PING
+EXEC
+
+# GETEX that sets an expiry
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 GETEX w:t EX 100
+MULTI
+PING
+EXEC
+
+# GETDEL
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 GETDEL w:t
+MULTI
+PING
+EXEC
+
+# DEL
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 DEL w:t
+MULTI
+PING
+EXEC
+
+# UNLINK
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 UNLINK w:t
+MULTI
+PING
+EXEC
+
+# deleted and made again the same
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 DEL w:t
+@conn=2 SET w:t v
+MULTI
+PING
+EXEC
+
+# SETRANGE
+DEL w:t w:t2
+SET w:t hello
+WATCH w:t
+@conn=2 SETRANGE w:t 1 a
+MULTI
+PING
+EXEC
+
+# RENAME away
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 RENAME w:t w:t2
+MULTI
+PING
+EXEC
+
+# RENAME onto it
+DEL w:t w:t2
+SET w:t v
+SET w:t2 v
+WATCH w:t
+@conn=2 RENAME w:t2 w:t
+MULTI
+PING
+EXEC
+
+# MSET
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 MSET w:t2 1 w:t v
+MULTI
+PING
+EXEC
+
+# FLUSHALL when the key exists
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 FLUSHALL
+MULTI
+PING
+EXEC
+
+# FLUSHDB when the key exists
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 FLUSHDB
+MULTI
+PING
+EXEC
+
+# LTRIM that keeps everything
+DEL w:t w:t2
+RPUSH w:t a b c
+WATCH w:t
+@conn=2 LTRIM w:t 0 -1
+MULTI
+PING
+EXEC
+
+# LSET to the value it has
+DEL w:t w:t2
+RPUSH w:t a b c
+WATCH w:t
+@conn=2 LSET w:t 0 a
+MULTI
+PING
+EXEC
+
+# RPOPLPUSH onto itself
+DEL w:t w:t2
+RPUSH w:t a
+WATCH w:t
+@conn=2 RPOPLPUSH w:t w:t
+MULTI
+PING
+EXEC
+
+# LPUSH
+DEL w:t w:t2
+RPUSH w:t a
+WATCH w:t
+@conn=2 LPUSH w:t b
+MULTI
+PING
+EXEC
+
+# LPOP
+DEL w:t w:t2
+RPUSH w:t a b
+WATCH w:t
+@conn=2 LPOP w:t
+MULTI
+PING
+EXEC
+
+# LMOVE from it
+DEL w:t w:t2
+RPUSH w:t a b
+WATCH w:t
+@conn=2 LMOVE w:t w:t2 LEFT RIGHT
+MULTI
+PING
+EXEC
+
+# LMOVE onto it
+DEL w:t w:t2
+RPUSH w:t2 a b
+WATCH w:t
+@conn=2 LMOVE w:t2 w:t LEFT RIGHT
+MULTI
+PING
+EXEC
+
+# HSET to the value it has
+DEL w:t w:t2
+HSET w:t f v
+WATCH w:t
+@conn=2 HSET w:t f v
+MULTI
+PING
+EXEC
+
+# HMSET to the value it has
+DEL w:t w:t2
+HSET w:t f v
+WATCH w:t
+@conn=2 HMSET w:t f v
+MULTI
+PING
+EXEC
+
+# HINCRBY 0
+DEL w:t w:t2
+HSET w:t f 1
+WATCH w:t
+@conn=2 HINCRBY w:t f 0
+MULTI
+PING
+EXEC
+
+# HINCRBYFLOAT 0
+DEL w:t w:t2
+HSET w:t f 1
+WATCH w:t
+@conn=2 HINCRBYFLOAT w:t f 0
+MULTI
+PING
+EXEC
+
+# HDEL
+DEL w:t w:t2
+HSET w:t f v g v
+WATCH w:t
+@conn=2 HDEL w:t f
+MULTI
+PING
+EXEC
+
+# SADD of a new member
+DEL w:t w:t2
+SADD w:t a
+WATCH w:t
+@conn=2 SADD w:t b
+MULTI
+PING
+EXEC
+
+# SREM
+DEL w:t w:t2
+SADD w:t a b
+WATCH w:t
+@conn=2 SREM w:t a
+MULTI
+PING
+EXEC
+
+# SPOP
+DEL w:t w:t2
+SADD w:t a b
+WATCH w:t
+@conn=2 @skip SPOP w:t
+MULTI
+PING
+EXEC
+
+# SMOVE from it
+DEL w:t w:t2
+SADD w:t a b
+WATCH w:t
+@conn=2 SMOVE w:t w:t2 a
+MULTI
+PING
+EXEC
+
+# SMOVE onto it
+DEL w:t w:t2
+SADD w:t2 a b
+WATCH w:t
+@conn=2 SMOVE w:t2 w:t a
+MULTI
+PING
+EXEC
+
+# SUNIONSTORE into it
+DEL w:t w:t2
+SADD w:t2 a b
+WATCH w:t
+@conn=2 SUNIONSTORE w:t w:t2
+MULTI
+PING
+EXEC
+
+# ZADD of a new score
+DEL w:t w:t2
+ZADD w:t 1 a
+WATCH w:t
+@conn=2 ZADD w:t 2 a
+MULTI
+PING
+EXEC
+
+# ZINCRBY
+DEL w:t w:t2
+ZADD w:t 1 a
+WATCH w:t
+@conn=2 ZINCRBY w:t 1 a
+MULTI
+PING
+EXEC
+
+# ZREM
+DEL w:t w:t2
+ZADD w:t 1 a 2 b
+WATCH w:t
+@conn=2 ZREM w:t a
+MULTI
+PING
+EXEC
+
+# ZPOPMIN
+DEL w:t w:t2
+ZADD w:t 1 a 2 b
+WATCH w:t
+@conn=2 ZPOPMIN w:t
+MULTI
+PING
+EXEC
+
+# --- reads, and writes that did nothing, do not count
+
+# GET
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 GET w:t
+@conn=2 STRLEN w:t
+@conn=2 EXISTS w:t
+@conn=2 TYPE w:t
+@conn=2 TTL w:t
+MULTI
+PING
+EXEC
+
+# TOUCH
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 TOUCH w:t
+MULTI
+PING
+EXEC
+
+# GETEX with no option
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 GETEX w:t
+MULTI
+PING
+EXEC
+
+# DEL of a missing key
+DEL w:t w:t2
+WATCH w:t
+@conn=2 DEL w:t
+@conn=2 UNLINK w:t
+@conn=2 GETDEL w:t
+MULTI
+PING
+EXEC
+
+# PERSIST with no expiry to remove
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 PERSIST w:t
+MULTI
+PING
+EXEC
+
+# EXPIRE on a missing key
+DEL w:t w:t2
+WATCH w:t
+@conn=2 EXPIRE w:t 100
+MULTI
+PING
+EXEC
+
+# EXPIRE held back by XX, NX, GT
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 EXPIRE w:t 100 XX
+@conn=2 EXPIRE w:t 100 GT
+MULTI
+PING
+EXEC
+
+# SETNX and SET NX on a key that exists
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 SETNX w:t x
+@conn=2 SET w:t x NX
+MULTI
+PING
+EXEC
+
+# SET XX on a missing key
+DEL w:t w:t2
+WATCH w:t
+@conn=2 SET w:t x XX
+MULTI
+PING
+EXEC
+
+# MSETNX that fails
+DEL w:t w:t2
+SET w:t2 v
+WATCH w:t
+@conn=2 MSETNX w:t 1 w:t2 2
+MULTI
+PING
+EXEC
+
+# SETRANGE of nothing
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 SETRANGE w:t 0 ""
+MULTI
+PING
+EXEC
+
+# INCR that fails
+DEL w:t w:t2
+SET w:t text
+WATCH w:t
+@conn=2 INCR w:t
+@conn=2 INCRBYFLOAT w:t 1
+MULTI
+PING
+EXEC
+
+# a command for another type
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 LPUSH w:t a
+@conn=2 SADD w:t a
+@conn=2 HSET w:t f v
+@conn=2 ZADD w:t 1 a
+@conn=2 LPOP w:t
+MULTI
+PING
+EXEC
+
+# RENAME onto itself
+DEL w:t w:t2
+SET w:t v
+WATCH w:t
+@conn=2 RENAME w:t w:t
+MULTI
+PING
+EXEC
+
+# RENAME of a missing key
+DEL w:t w:t2
+WATCH w:t
+@conn=2 RENAME w:t w:t2
+MULTI
+PING
+EXEC
+
+# FLUSHALL when the key is missing
+DEL w:t w:t2
+WATCH w:t
+@conn=2 FLUSHALL
+MULTI
+PING
+EXEC
+
+# LSET out of range
+DEL w:t w:t2
+RPUSH w:t a
+WATCH w:t
+@conn=2 LSET w:t 5 x
+MULTI
+PING
+EXEC
+
+# LPUSHX and RPUSHX on a missing key
+DEL w:t w:t2
+WATCH w:t
+@conn=2 LPUSHX w:t x
+@conn=2 RPUSHX w:t x
+MULTI
+PING
+EXEC
+
+# LREM of nothing
+DEL w:t w:t2
+RPUSH w:t a
+WATCH w:t
+@conn=2 LREM w:t 0 zz
+MULTI
+PING
+EXEC
+
+# LINSERT with no pivot
+DEL w:t w:t2
+RPUSH w:t a
+WATCH w:t
+@conn=2 LINSERT w:t BEFORE zz x
+MULTI
+PING
+EXEC
+
+# LPOP of nothing
+DEL w:t w:t2
+RPUSH w:t a
+WATCH w:t
+@conn=2 LPOP w:t 0
+MULTI
+PING
+EXEC
+
+# LPOP on a missing key
+DEL w:t w:t2
+WATCH w:t
+@conn=2 LPOP w:t
+@conn=2 RPOP w:t
+@conn=2 RPOPLPUSH w:t w:t2
+MULTI
+PING
+EXEC
+
+# HDEL of a missing field
+DEL w:t w:t2
+HSET w:t f v
+WATCH w:t
+@conn=2 HDEL w:t nosuch
+MULTI
+PING
+EXEC
+
+# HSETNX on a field that exists
+DEL w:t w:t2
+HSET w:t f v
+WATCH w:t
+@conn=2 HSETNX w:t f x
+MULTI
+PING
+EXEC
+
+# SADD of a member it has
+DEL w:t w:t2
+SADD w:t a
+WATCH w:t
+@conn=2 SADD w:t a
+MULTI
+PING
+EXEC
+
+# SREM of a missing member
+DEL w:t w:t2
+SADD w:t a
+WATCH w:t
+@conn=2 SREM w:t nosuch
+MULTI
+PING
+EXEC
+
+# SPOP of nothing
+DEL w:t w:t2
+SADD w:t a
+WATCH w:t
+@conn=2 SPOP w:t 0
+MULTI
+PING
+EXEC
+
+# SMOVE of a missing member
+DEL w:t w:t2
+SADD w:t a
+WATCH w:t
+@conn=2 SMOVE w:t w:t2 nosuch
+MULTI
+PING
+EXEC
+
+# SMOVE onto itself
+DEL w:t w:t2
+SADD w:t a
+WATCH w:t
+@conn=2 SMOVE w:t w:t a
+MULTI
+PING
+EXEC
+
+# ZADD of the score it has
+DEL w:t w:t2
+ZADD w:t 1 a
+WATCH w:t
+@conn=2 ZADD w:t 1 a
+MULTI
+PING
+EXEC
+
+# ZADD held back by NX, XX, GT
+DEL w:t w:t2
+ZADD w:t 5 a
+WATCH w:t
+@conn=2 ZADD w:t NX 9 a
+@conn=2 ZADD w:t XX 9 nosuch
+@conn=2 ZADD w:t GT 1 a
+MULTI
+PING
+EXEC
+
+# ZINCRBY 0
+DEL w:t w:t2
+ZADD w:t 1 a
+WATCH w:t
+@conn=2 ZINCRBY w:t 0 a
+MULTI
+PING
+EXEC
+
+# ZREM of a missing member
+DEL w:t w:t2
+ZADD w:t 1 a
+WATCH w:t
+@conn=2 ZREM w:t nosuch
+MULTI
+PING
+EXEC
+
+# ZPOPMIN on a missing key
+DEL w:t w:t2
+WATCH w:t
+@conn=2 ZPOPMIN w:t
+MULTI
+PING
+EXEC
+
+# ---------------------------------------------------------------------------
+# Part 6: WATCH and expiry
+# ---------------------------------------------------------------------------
+
+# --- a watched key that expires counts as changed
+SET x:a v PX 100
+WATCH x:a
+@sleep 300
+MULTI
+PING
+EXEC
+
+# --- whether or not anyone has looked at it since
+SET x:b v PX 100
+WATCH x:b
+@sleep 300
+@conn=2 GET x:b
+MULTI
+PING
+EXEC
+
+# --- a key that had already expired when it was watched is just a missing key
+SET x:c v PX 100
+@sleep 300
+WATCH x:c
+MULTI
+SET x:c again
+EXEC
+GET x:c
+
+# --- a missing key that is created and expires is a change
+WATCH x:d
+@conn=2 SET x:d v PX 100
+@sleep 300
+MULTI
+PING
+EXEC
+
+# --- an expiry in the future is no change by itself
+SET x:e v EX 100
+WATCH x:e
+@sleep 50
+MULTI
+GET x:e
+EXEC

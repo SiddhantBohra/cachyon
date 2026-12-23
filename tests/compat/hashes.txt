@@ -440,3 +440,19 @@ HSCAN hx2 0
 TTL hx2
 HINCRBYFLOAT hx2 f 1.5
 TTL hx2
+# Hexadecimal float literals: strtold reads them, so they are numbers.
+DEL hexh
+HINCRBYFLOAT hexh f 0x
+HINCRBYFLOAT hexh f 0x.8
+HINCRBYFLOAT hexh f 0X1P3
+HINCRBYFLOAT hexh f -0x10
+HINCRBYFLOAT hexh f 0x1p
+HINCRBYFLOAT hexh f 0x1p-2
+HINCRBYFLOAT hexh f 0x1.8p1
+HINCRBYFLOAT hexh f 0xg
+HINCRBYFLOAT hexh f 0x1p99999
+HINCRBYFLOAT hexh f 0x1p-99999
+HSET hexh s 0x10 bad 0x1z
+HINCRBYFLOAT hexh s 1
+HINCRBYFLOAT hexh bad 1
+@pairs HGETALL hexh

@@ -1,0 +1,406 @@
+# Pub/sub: SUBSCRIBE, PSUBSCRIBE, SSUBSCRIBE and their opposites, PUBLISH,
+# SPUBLISH and PUBSUB.
+#
+# The script is run once over RESP2 and once over RESP3, and a subscribed
+# connection is not the same thing in the two: in RESP2 it may only send a
+# handful of commands, in RESP3 anything. Connections 1 and 2 speak the
+# protocol of the run, so the same lines check both; connection 3 says
+# HELLO 2 and connection 4 HELLO 3, for what only one protocol has.
+#
+# What keeps this script the same on every run:
+#  * a message is read (`@read`) before the connection it was sent to is given
+#    another command, so that no reply can overtake it;
+#  * a connection never has two patterns matching one channel, and
+#    UNSUBSCRIBE, PUNSUBSCRIBE and SUNSUBSCRIBE without arguments are only
+#    sent with at most one subscription of that kind: Redis keeps both in hash
+#    tables and walks them in an order of its own.
+
+# ---------------------------------------------------------------- nobody listens
+PUBLISH
+PUBLISH ps:a
+PUBLISH ps:a m extra
+PUBLISH ps:a m
+SPUBLISH ps:a m
+SPUBLISH ps:a
+SPUBLISH ps:a m extra
+PUBSUB
+PUBSUB CHANNELS
+PUBSUB CHANNELS *
+PUBSUB CHANNELS a b
+PUBSUB NUMSUB
+PUBSUB NUMSUB ps:a ps:b ps:a
+PUBSUB NUMPAT
+PUBSUB NUMPAT x
+PUBSUB SHARDCHANNELS
+PUBSUB SHARDCHANNELS *
+PUBSUB SHARDCHANNELS a b
+PUBSUB SHARDNUMSUB
+PUBSUB SHARDNUMSUB ps:a ps:b
+PUBSUB NOSUCH
+PUBSUB nosuch arg
+PUBSUB HELP
+PUBSUB HELP x
+pubsub numpat
+SUBSCRIBE
+PSUBSCRIBE
+SSUBSCRIBE
+
+# Leaving what one never joined is answered, and changes nothing.
+UNSUBSCRIBE
+PUNSUBSCRIBE
+SUNSUBSCRIBE
+@replies=2 UNSUBSCRIBE ps:a ps:b
+@replies=2 PUNSUBSCRIBE ps:* x
+SUNSUBSCRIBE ps:a
+SET ps:key value
+GET ps:key
+
+# ------------------------------------------------- one subscriber, one publisher
+@replies=3 SUBSCRIBE ps:a ps:b ps:a
+@conn=2 PUBSUB CHANNELS ps:a
+@conn=2 @unordered PUBSUB CHANNELS
+@conn=2 @unordered PUBSUB CHANNELS ps:*
+@conn=2 PUBSUB CHANNELS "ps:[a]"
+@conn=2 PUBSUB CHANNELS nomatch*
+@conn=2 PUBSUB NUMSUB ps:a ps:b ps:c
+@conn=2 PUBSUB NUMPAT
+@conn=2 PUBSUB SHARDCHANNELS
+@conn=2 PUBLISH ps:a hello
+@read 1
+@conn=2 PUBLISH ps:b ""
+@read 1
+@conn=2 PUBLISH ps:c nobody
+@conn=2 SPUBLISH ps:a "not a shard subscriber"
+@conn=2 PUBLISH ps:a "bin\x00\r\n\xff"
+@read 1
+@conn=2 publish ps:a lower
+@read 1
+
+# What a subscribed connection may send: little in RESP2, anything in RESP3.
+PING
+PING hello
+PING a b
+GET ps:key
+get ps:key
+Get
+NOSUCHCMD x
+CLIENT GETNAME
+CLIENT NOSUCH
+client getname extra
+PUBSUB NUMPAT
+PUBSUB NOSUCH
+PUBLISH ps:c x
+MULTI
+DISCARD
+SET ps:key2 v
+@conn=2 GET ps:key2
+
+# A pattern counts with the channels, and has its own kind of message, which
+# comes after the channel's.
+PSUBSCRIBE ps:*
+@conn=2 PUBSUB NUMPAT
+@conn=2 PUBSUB NUMSUB ps:a
+@conn=2 PUBLISH ps:a both
+@read 2
+@conn=2 PUBLISH ps:zzz pattern
+@read 1
+PSUBSCRIBE ps:*
+
+# A shard channel is another world: its own count, its own messages.
+SSUBSCRIBE ps:a
+SSUBSCRIBE ps:a
+@conn=2 PUBSUB SHARDCHANNELS
+@conn=2 PUBSUB SHARDCHANNELS ps:*
+@conn=2 PUBSUB SHARDCHANNELS nomatch*
+@conn=2 PUBSUB SHARDNUMSUB ps:a ps:b
+@conn=2 PUBSUB NUMSUB ps:a
+@conn=2 SPUBLISH ps:a shard
+@read 1
+@conn=2 PUBLISH ps:a "not shard"
+@read 2
+
+# Leaving, one kind at a time.
+UNSUBSCRIBE ps:b
+UNSUBSCRIBE ps:b
+@replies=2 UNSUBSCRIBE ps:nosuch ps:nosuch2
+UNSUBSCRIBE
+UNSUBSCRIBE
+@conn=2 PUBLISH ps:a "pattern only"
+@read 1
+PUNSUBSCRIBE
+PUNSUBSCRIBE
+# Only the shard channel is left, and the connection is still a subscriber.
+PING
+GET ps:key
+@conn=2 PUBLISH ps:a "nobody now"
+@conn=2 SPUBLISH ps:a "still there"
+@read 1
+SUNSUBSCRIBE
+SUNSUBSCRIBE
+PING
+GET ps:key
+@conn=2 PUBSUB CHANNELS
+@conn=2 PUBSUB NUMPAT
+@conn=2 PUBSUB SHARDCHANNELS
+
+# ---------------------------------------------------------------------- patterns
+@replies=2 PSUBSCRIBE ps:h?llo ps:[ab]*
+@conn=2 PUBSUB NUMPAT
+@conn=2 PUBSUB CHANNELS
+@conn=2 PUBLISH ps:hello 1
+@read 1
+@conn=2 PUBLISH ps:b 2
+@read 1
+@conn=2 PUBLISH ps:hllo 3
+@conn=2 PUBLISH PS:HELLO 4
+@conn=2 PUBLISH "" empty
+PSUBSCRIBE *
+@conn=2 PUBLISH "" empty
+@conn=2 PUBLISH other 5
+@read 1
+PUNSUBSCRIBE *
+@replies=2 PUNSUBSCRIBE ps:[ab]* ps:h?llo
+PSUBSCRIBE ""
+@conn=2 PUBLISH "" "empty pattern"
+@read 1
+PUNSUBSCRIBE ""
+PSUBSCRIBE "ps:\\*"
+@conn=2 PUBLISH ps:* literal
+@read 1
+@conn=2 PUBLISH ps:x "not literal"
+PUNSUBSCRIBE
+@conn=2 PUBSUB NUMPAT
+
+# -------------------------------------------------------------- two subscribers
+SUBSCRIBE ps:two
+@conn=5 SUBSCRIBE ps:two
+@conn=5 PSUBSCRIBE ps:t*
+@conn=2 PUBSUB NUMSUB ps:two
+@conn=2 PUBSUB NUMPAT
+@conn=2 PUBSUB CHANNELS
+@conn=2 PUBLISH ps:two both
+@read 1
+@conn=5 @read 2
+UNSUBSCRIBE ps:two
+@conn=2 PUBLISH ps:two one
+@conn=5 @read 2
+
+# A connection that goes away takes its subscriptions with it. (The pause is
+# for the server to notice.)
+@conn=5 SSUBSCRIBE ps:two
+@conn=6 SUBSCRIBE ps:gone
+@conn=6 QUIT
+@conn=5 QUIT
+@sleep 100
+@conn=2 PUBSUB NUMSUB ps:two ps:gone
+@conn=2 PUBSUB NUMPAT
+@conn=2 PUBSUB CHANNELS
+@conn=2 PUBSUB SHARDCHANNELS
+@conn=2 PUBLISH ps:two nobody
+
+# RESET ends them too, without a word about it.
+@conn=7 SUBSCRIBE ps:reset
+@conn=7 PSUBSCRIBE ps:r*
+@conn=7 SSUBSCRIBE ps:reset
+@conn=7 RESET
+@conn=7 GET ps:key
+@conn=7 PING
+@conn=2 PUBSUB NUMSUB ps:reset
+@conn=2 PUBSUB NUMPAT
+@conn=2 PUBSUB SHARDNUMSUB ps:reset
+@conn=2 PUBLISH ps:reset nobody
+
+# ------------------------------------------------------- RESP2, whatever the run
+@conn=3 @type HELLO 2
+@conn=3 SUBSCRIBE ps:r2
+@conn=3 PING
+@conn=3 PING x
+@conn=3 PING x y
+@conn=3 ping
+@conn=3 GET ps:key
+@conn=3 GET
+@conn=3 HELLO 3
+@conn=3 HELLO
+@conn=3 PUBLISH ps:r2 x
+@conn=3 PUBSUB CHANNELS
+@conn=3 CLIENT REPLY OFF
+@conn=3 CLIENT SETNAME x
+@conn=3 MULTI
+@conn=3 EXEC
+@conn=3 EXEC x
+@conn=3 DISCARD
+@conn=3 DISCARD x
+@conn=3 RESET x
+@conn=3 WATCH ps:key
+@conn=3 WATCH
+@conn=3 AUTH nobody
+@conn=3 NOSUCHCMD
+@conn=3 "" x
+@conn=3 SELECT 0
+@conn=3 PSUBSCRIBE
+@conn=3 @replies=10 UNSUBSCRIBE a b c d e f g h i j
+@conn=3 PSUBSCRIBE ps:r*
+@conn=2 PUBLISH ps:r2 x
+@conn=3 @read 2
+@conn=3 PUNSUBSCRIBE
+@conn=3 UNSUBSCRIBE
+@conn=3 PING
+@conn=3 GET ps:key
+
+# A transaction may subscribe: the confirmations are where the replies would
+# be, and from there on the transaction's PING is a subscriber's. What it
+# publishes to itself comes after the transaction's reply. (SUBSCRIBE with two
+# channels is one command with two confirmations, so the array EXEC says has
+# five replies is full one reply early: the last one is read as a second
+# reply, and the message as a third.)
+@conn=3 MULTI
+@conn=3 SUBSCRIBE ps:m1 ps:m2
+@conn=3 PING
+@conn=3 PUBLISH ps:m1 x
+@conn=3 GET ps:key
+@conn=3 PUBSUB NUMSUB ps:m1
+@conn=3 @replies=3 EXEC
+@conn=3 GET ps:key
+@conn=3 PING
+@conn=3 MULTI
+@conn=3 RESET
+@conn=3 GET ps:key
+@conn=3 MULTI
+@conn=3 SUBSCRIBE ps:m1
+@conn=3 UNSUBSCRIBE ps:m1
+@conn=3 PING
+@conn=3 EXEC
+@conn=3 PING
+@conn=3 MULTI
+@conn=3 SUBSCRIBE
+@conn=3 PING
+@conn=3 EXEC
+
+# ------------------------------------------------------- RESP3, whatever the run
+@conn=4 @type HELLO 3
+@conn=4 @replies=2 SUBSCRIBE ps:p1 ps:p2
+@conn=4 PING
+@conn=4 PING x
+@conn=4 GET ps:key
+@conn=4 HGETALL ps:nohash
+@conn=4 PUBSUB NUMSUB ps:p1
+@conn=4 @replies=2 PUBLISH ps:p1 self
+@conn=2 PUBLISH ps:p2 other
+@conn=4 @read 1
+@conn=4 PSUBSCRIBE ps:q*
+@conn=4 SSUBSCRIBE ps:s
+@conn=2 PUBLISH ps:qq x
+@conn=4 @read 1
+@conn=2 SPUBLISH ps:s x
+@conn=4 @read 1
+@conn=4 @replies=2 UNSUBSCRIBE ps:nosuch ps:p2
+@conn=4 UNSUBSCRIBE
+@conn=4 UNSUBSCRIBE
+@conn=4 PUNSUBSCRIBE
+@conn=4 PUNSUBSCRIBE
+@conn=4 SUNSUBSCRIBE
+@conn=4 SUNSUBSCRIBE
+@conn=4 MULTI
+@conn=4 SUBSCRIBE ps:p3
+@conn=4 PUBLISH ps:p3 x
+@conn=4 PING
+@conn=4 GET ps:key
+@conn=4 @replies=2 EXEC
+# Back to RESP2 with a subscription: the restrictions are back too.
+@conn=4 @type HELLO 2
+@conn=4 GET ps:key
+@conn=4 PING
+@conn=4 HELLO 3
+@conn=2 PUBLISH ps:p3 "to resp2"
+@conn=4 @read 1
+@conn=4 UNSUBSCRIBE ps:p3
+@conn=4 GET ps:key
+@conn=4 @type HELLO 3
+@conn=4 GET ps:nokey
+@conn=4 SUBSCRIBE ps:p4
+@conn=4 RESET
+@conn=4 GET ps:nokey
+@conn=2 PUBSUB CHANNELS
+@conn=2 PUBSUB NUMPAT
+
+# ----------------------------------------------------------------- CLIENT REPLY
+# Replies can be turned off; confirmations and messages cannot.
+@conn=8 @replies=0 CLIENT REPLY OFF
+@conn=8 @replies=0 PING
+@conn=8 @replies=0 SET ps:quiet 1
+@conn=8 @replies=0 NOSUCHCMD
+@conn=8 SUBSCRIBE ps:quiet
+@conn=2 PUBLISH ps:quiet m
+@conn=8 @read 1
+@conn=8 UNSUBSCRIBE
+@conn=8 CLIENT REPLY ON
+@conn=8 GET ps:quiet
+@conn=8 @replies=0 CLIENT REPLY SKIP
+@conn=8 @replies=0 PING skipped
+@conn=8 PING shown
+@conn=8 @replies=0 CLIENT REPLY SKIP
+@conn=8 @replies=0 CLIENT REPLY SKIP
+@conn=8 @replies=0 PING skipped
+@conn=8 PING shown
+@conn=8 @replies=0 CLIENT REPLY SKIP
+@conn=8 CLIENT REPLY ON
+@conn=8 PING shown
+@conn=8 CLIENT REPLY maybe
+@conn=8 CLIENT REPLY
+@conn=8 CLIENT REPLY ON x
+@conn=8 client reply on
+# A transaction's reply is cut where the transaction turns replies off, but
+# the length it began with has been sent: the array is short of what it says.
+# So nothing is read after such an EXEC, and the replies that follow are read
+# with it, as the rest of its array.
+@conn=8 MULTI
+@conn=8 CLIENT REPLY OFF
+@conn=8 @replies=0 EXEC
+@conn=8 CLIENT REPLY ON
+@conn=8 MULTI
+@conn=8 PING
+@conn=8 CLIENT REPLY OFF
+@conn=8 PING
+@conn=8 @replies=0 EXEC
+@conn=8 @replies=0 PING
+@conn=8 @replies=0 CLIENT REPLY ON
+@conn=8 PING filler
+# SKIP has no reply of its own, there either, and skips the command after EXEC,
+# even if the transaction went on to say ON.
+@conn=8 MULTI
+@conn=8 PING
+@conn=8 CLIENT REPLY SKIP
+@conn=8 PING
+@conn=8 @replies=0 EXEC
+@conn=8 @replies=0 PING skipped
+@conn=8 PING filler
+@conn=8 MULTI
+@conn=8 CLIENT REPLY SKIP
+@conn=8 CLIENT REPLY ON
+@conn=8 @replies=0 EXEC
+@conn=8 @replies=0 PING skipped
+@conn=8 PING filler
+@conn=8 MULTI
+@conn=8 CLIENT REPLY OFF
+@conn=8 CLIENT REPLY SKIP
+@conn=8 CLIENT REPLY ON
+@conn=8 PING
+@conn=8 @replies=0 EXEC
+@conn=8 @replies=0 PING filler
+@conn=8 PING filler
+@conn=8 PING shown
+# A transaction that turns replies on is answered from there on.
+@conn=8 @replies=0 CLIENT REPLY OFF
+@conn=8 @replies=0 MULTI
+@conn=8 @replies=0 PING
+@conn=8 @replies=0 CLIENT REPLY ON
+@conn=8 @replies=0 PING
+@conn=8 @replies=2 EXEC
+@conn=8 PING after
+# RESET turns them on again; after SKIP it is the command that is skipped.
+@conn=8 @replies=0 CLIENT REPLY OFF
+@conn=8 RESET
+@conn=8 PING back
+@conn=8 @replies=0 CLIENT REPLY SKIP
+@conn=8 @replies=0 RESET
+@conn=8 PING back

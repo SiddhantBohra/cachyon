@@ -1,4 +1,19 @@
-//! RESP2 wire protocol: a standalone parser and encoder.
+//! The RESP wire protocol: a standalone RESP2 parser, and an encoder for
+//! RESP2 and RESP3.
+//!
+//! # Replies in two protocols
+//!
+//! A connection speaks RESP2 until it says `HELLO 3`, and some replies have
+//! a different shape in each protocol: `HGETALL` is a flat array in RESP2
+//! and a map in RESP3, a sorted-set score is a bulk string in one and a
+//! double in the other. A command does not know which protocol its
+//! connection speaks. It builds one [`Resp`] that says what the reply *is*
+//! ([`Resp::Map`], [`Resp::Set`], [`Resp::Double`], ...), and the connection
+//! writes it with [`Resp::encode`] (RESP2) or [`Resp::encode3`] (RESP3).
+//! Each of those variants holds exactly what RESP2 sends (but for
+//! [`Resp::Keyed`], which holds what RESP3 does), so encoding RESP2 is the
+//! same work it was before RESP3 existed, and nothing is converted or
+//! allocated at write time in either protocol.
 //!
 //! [`parse`] never blocks and never consumes input: it looks at a byte slice and
 //! either returns one complete value plus the number of bytes it occupied, or
@@ -18,7 +33,8 @@ pub const MAX_DEPTH: usize = 32;
 /// Longest line (simple string, error, integer, or length header).
 pub const MAX_LINE_LEN: usize = 64 * 1024;
 
-/// One RESP2 value.
+/// One RESP value: something [`parse`] read (the first seven variants), or
+/// a reply to be written in either protocol (all of them).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resp {
     /// `+OK\r\n`
@@ -29,12 +45,43 @@ pub enum Resp {
     Integer(i64),
     /// `$3\r\nfoo\r\n`
     Bulk(Bytes),
-    /// `$-1\r\n`
+    /// `$-1\r\n`; in RESP3 `_\r\n`
     Null,
     /// `*2\r\n...`
     Array(Vec<Resp>),
-    /// `*-1\r\n`
+    /// `*-1\r\n`; in RESP3 `_\r\n`
     NullArray,
+    /// A map, held as key, value, key, value: a flat array (`*4`) in RESP2,
+    /// a map (`%2`) in RESP3.
+    Map(Vec<Resp>),
+    /// A set: an array (`*2`) in RESP2, a set (`~2`) in RESP3.
+    Set(Vec<Resp>),
+    /// Pairs, held as a, b, a, b: a flat array (`*4`) in RESP2, an array of
+    /// two-element arrays (`*2` of `*2`) in RESP3. What `WITHSCORES` and
+    /// `WITHVALUES` reply with.
+    Pairs(Vec<Resp>),
+    /// A map whose entries RESP2 keeps apart, held as key, value, key,
+    /// value: an array of two-element arrays (`*2` of `*2`) in RESP2, a map
+    /// (`%2`) in RESP3. The other way around from [`Resp::Pairs`]; what
+    /// `XREAD` and `XREADGROUP` reply with, a stream's name and its entries.
+    Keyed(Vec<Resp>),
+    /// A floating point number, already formatted: a bulk string in RESP2,
+    /// a double (`,1.5`) in RESP3. Both protocols send the same digits.
+    Double(Bytes),
+    /// Text meant for people: a bulk string in RESP2, a verbatim string
+    /// (`=7\r\ntxt:abc`) in RESP3.
+    Verbatim(Bytes),
+    /// Something the client did not ask for (a pub/sub message, or the
+    /// confirmation of a subscription): an array (`*3`) in RESP2, a push
+    /// (`>3`) in RESP3.
+    Push(Vec<Resp>),
+    /// Several replies to one command, written one after the other with
+    /// nothing around them: `SUBSCRIBE a b` is answered twice. Empty, it is
+    /// no reply at all.
+    Several(Vec<Resp>),
+    /// A reply already in its wire form, written as it is in either
+    /// protocol.
+    Wire(Bytes),
 }
 
 /// Why [`parse`] did not return a value.
@@ -730,8 +777,54 @@ impl Resp {
         Resp::Array(items.into_iter().map(|b| Resp::Bulk(b.into())).collect())
     }
 
-    /// Append the wire form of this value to `out`.
+    /// Append the RESP2 wire form of this value to `out`.
     pub fn encode(&self, out: &mut BytesMut) {
+        match self {
+            Resp::Simple(s) => put_line(out, b'+', s),
+            Resp::Error(s) => put_line(out, b'-', s),
+            Resp::Integer(n) => put_number(out, b':', *n < 0, n.unsigned_abs()),
+            Resp::Bulk(b) | Resp::Double(b) | Resp::Verbatim(b) => {
+                put_number(out, b'$', false, b.len() as u64);
+                out.put_slice(b);
+                out.put_slice(b"\r\n");
+            }
+            Resp::Null => out.put_slice(b"$-1\r\n"),
+            Resp::Array(items)
+            | Resp::Map(items)
+            | Resp::Set(items)
+            | Resp::Pairs(items)
+            | Resp::Push(items) => {
+                put_number(out, b'*', false, items.len() as u64);
+                for item in items {
+                    item.encode(out);
+                }
+            }
+            Resp::Keyed(items) => {
+                put_number(out, b'*', false, (items.len() / 2) as u64);
+                for entry in items.chunks(2) {
+                    out.put_slice(b"*2\r\n");
+                    for item in entry {
+                        item.encode(out);
+                    }
+                }
+            }
+            Resp::NullArray => out.put_slice(b"*-1\r\n"),
+            Resp::Several(items) => {
+                for item in items {
+                    item.encode(out);
+                }
+            }
+            Resp::Wire(bytes) => out.put_slice(bytes),
+        }
+    }
+
+    /// Append the RESP3 wire form of this value to `out`.
+    pub fn encode3(&self, out: &mut BytesMut) {
+        let all = |out: &mut BytesMut, items: &[Resp]| {
+            for item in items {
+                item.encode3(out);
+            }
+        };
         match self {
             Resp::Simple(s) => put_line(out, b'+', s),
             Resp::Error(s) => put_line(out, b'-', s),
@@ -741,21 +834,83 @@ impl Resp {
                 out.put_slice(b);
                 out.put_slice(b"\r\n");
             }
-            Resp::Null => out.put_slice(b"$-1\r\n"),
+            Resp::Null | Resp::NullArray => out.put_slice(b"_\r\n"),
             Resp::Array(items) => {
                 put_number(out, b'*', false, items.len() as u64);
-                for item in items {
-                    item.encode(out);
+                all(out, items);
+            }
+            Resp::Map(items) | Resp::Keyed(items) => {
+                put_number(out, b'%', false, (items.len() / 2) as u64);
+                all(out, items);
+            }
+            Resp::Set(items) => {
+                put_number(out, b'~', false, items.len() as u64);
+                all(out, items);
+            }
+            Resp::Pairs(items) => {
+                put_number(out, b'*', false, (items.len() / 2) as u64);
+                for pair in items.chunks(2) {
+                    out.put_slice(b"*2\r\n");
+                    all(out, pair);
                 }
             }
-            Resp::NullArray => out.put_slice(b"*-1\r\n"),
+            Resp::Double(text) => put_line(out, b',', text),
+            Resp::Verbatim(text) => {
+                put_number(out, b'=', false, text.len() as u64 + 4);
+                out.put_slice(b"txt:");
+                out.put_slice(text);
+                out.put_slice(b"\r\n");
+            }
+            Resp::Push(items) => {
+                put_number(out, b'>', false, items.len() as u64);
+                all(out, items);
+            }
+            Resp::Several(items) => all(out, items),
+            Resp::Wire(bytes) => out.put_slice(bytes),
         }
     }
 
-    /// The wire form of this value as a fresh buffer.
+    /// Turn this value into the one RESP2 sends for it, in place: maps, sets,
+    /// pairs and pushes become arrays, doubles and verbatim strings become
+    /// bulk strings. Nothing is copied, but for the small arrays a keyed
+    /// map's entries become. (Several replies stay several, and wire bytes
+    /// stay what they are: neither is one RESP2 value.)
+    pub fn make_resp2(&mut self) {
+        match self {
+            Resp::Array(items) | Resp::Several(items) => {
+                items.iter_mut().for_each(Resp::make_resp2);
+            }
+            Resp::Map(items) | Resp::Set(items) | Resp::Pairs(items) | Resp::Push(items) => {
+                items.iter_mut().for_each(Resp::make_resp2);
+                *self = Resp::Array(std::mem::take(items));
+            }
+            Resp::Keyed(items) => {
+                items.iter_mut().for_each(Resp::make_resp2);
+                let mut entries = Vec::with_capacity(items.len() / 2);
+                let mut items = std::mem::take(items).into_iter();
+                while let (Some(key), Some(value)) = (items.next(), items.next()) {
+                    entries.push(Resp::Array(vec![key, value]));
+                }
+                *self = Resp::Array(entries);
+            }
+            Resp::Double(text) | Resp::Verbatim(text) => {
+                *self = Resp::Bulk(std::mem::take(text));
+            }
+            _ => {}
+        }
+    }
+
+    /// The RESP2 wire form of this value as a fresh buffer.
     pub fn to_bytes(&self) -> Bytes {
         let mut out = BytesMut::new();
         self.encode(&mut out);
+        out.freeze()
+    }
+
+    /// The RESP3 wire form of this value as a fresh buffer.
+    pub fn to_bytes3(&self) -> Bytes {
+        let mut out = BytesMut::new();
+        self.encode3(&mut out);
         out.freeze()
     }
 }
@@ -843,6 +998,37 @@ pub(crate) mod alloc_probe {
         COUNT.with(|count| count.set(0));
         f();
         COUNT.with(Cell::get)
+    }
+}
+
+thread_local! {
+    /// Whether the command this thread is running is for a RESP3 connection.
+    static FOR_RESP3: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the command being run on this thread will be answered in RESP3.
+///
+/// A reply is written in its connection's protocol when it is sent, so a
+/// command need not know; this is for the rare one whose work depends on
+/// the bytes its reply will take (`XREAD ... MAXSIZE`). It is `false`
+/// outside a [`Resp3Scope`], and so for everything a plain connection runs.
+pub(crate) fn for_resp3() -> bool {
+    FOR_RESP3.with(|flag| flag.get())
+}
+
+/// While one of these lives, [`for_resp3`] is `true` on its thread.
+pub(crate) struct Resp3Scope(());
+
+impl Resp3Scope {
+    pub(crate) fn enter() -> Resp3Scope {
+        FOR_RESP3.with(|flag| flag.set(true));
+        Resp3Scope(())
+    }
+}
+
+impl Drop for Resp3Scope {
+    fn drop(&mut self) {
+        FOR_RESP3.with(|flag| flag.set(false));
     }
 }
 
@@ -1366,6 +1552,81 @@ mod tests {
     #[test]
     fn error_replies_stay_on_one_line() {
         assert_eq!(&Resp::error("ERR a\r\nb").to_bytes()[..], b"-ERR a  b\r\n");
+    }
+
+    #[test]
+    fn replies_take_the_shape_of_their_protocol() {
+        let bulk = |text: &'static str| Resp::Bulk(b(text.as_bytes()));
+        let double = |text: &'static str| Resp::Double(b(text.as_bytes()));
+        // (value, RESP2, RESP3)
+        let cases: Vec<(Resp, &[u8], &[u8])> = vec![
+            (Resp::Null, b"$-1\r\n", b"_\r\n"),
+            (Resp::NullArray, b"*-1\r\n", b"_\r\n"),
+            (
+                Resp::Map(vec![bulk("a"), Resp::Integer(1), bulk("b"), Resp::Null]),
+                b"*4\r\n$1\r\na\r\n:1\r\n$1\r\nb\r\n$-1\r\n",
+                b"%2\r\n$1\r\na\r\n:1\r\n$1\r\nb\r\n_\r\n",
+            ),
+            (Resp::Map(Vec::new()), b"*0\r\n", b"%0\r\n"),
+            (
+                Resp::Set(vec![bulk("a"), bulk("b")]),
+                b"*2\r\n$1\r\na\r\n$1\r\nb\r\n",
+                b"~2\r\n$1\r\na\r\n$1\r\nb\r\n",
+            ),
+            (Resp::Set(Vec::new()), b"*0\r\n", b"~0\r\n"),
+            (
+                Resp::Pairs(vec![bulk("a"), double("1"), bulk("b"), double("inf")]),
+                b"*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$3\r\ninf\r\n",
+                b"*2\r\n*2\r\n$1\r\na\r\n,1\r\n*2\r\n$1\r\nb\r\n,inf\r\n",
+            ),
+            (Resp::Pairs(Vec::new()), b"*0\r\n", b"*0\r\n"),
+            (
+                Resp::Keyed(vec![bulk("a"), Resp::Array(vec![bulk("x")]), bulk("b"), Resp::Null]),
+                b"*2\r\n*2\r\n$1\r\na\r\n*1\r\n$1\r\nx\r\n*2\r\n$1\r\nb\r\n$-1\r\n",
+                b"%2\r\n$1\r\na\r\n*1\r\n$1\r\nx\r\n$1\r\nb\r\n_\r\n",
+            ),
+            (Resp::Keyed(Vec::new()), b"*0\r\n", b"%0\r\n"),
+            (double("-1.5"), b"$4\r\n-1.5\r\n", b",-1.5\r\n"),
+            (Resp::Verbatim(b(b"a\r\nb")), b"$4\r\na\r\nb\r\n", b"=8\r\ntxt:a\r\nb\r\n"),
+            (
+                Resp::Push(vec![bulk("message"), bulk("c"), bulk("m")]),
+                b"*3\r\n$7\r\nmessage\r\n$1\r\nc\r\n$1\r\nm\r\n",
+                b">3\r\n$7\r\nmessage\r\n$1\r\nc\r\n$1\r\nm\r\n",
+            ),
+            (Resp::Several(vec![Resp::Integer(1), Resp::Null]), b":1\r\n$-1\r\n", b":1\r\n_\r\n"),
+            (Resp::Several(Vec::new()), b"", b""),
+            (Resp::Wire(b(b"$-1\r\n")), b"$-1\r\n", b"$-1\r\n"),
+            (
+                Resp::Array(vec![Resp::Set(vec![double("2")]), Resp::Null]),
+                b"*2\r\n*1\r\n$1\r\n2\r\n$-1\r\n",
+                b"*2\r\n~1\r\n,2\r\n_\r\n",
+            ),
+        ];
+        for (value, resp2, resp3) in cases {
+            assert_eq!(&value.to_bytes()[..], resp2, "{value:?}");
+            assert_eq!(&value.to_bytes3()[..], resp3, "{value:?}");
+            // What RESP2 sends for it parses back as its RESP2 value,
+            // unless it is not one value.
+            let mut plain = value.clone();
+            plain.make_resp2();
+            assert_eq!(&plain.to_bytes()[..], resp2, "{value:?}");
+            if !matches!(value, Resp::Several(_) | Resp::Wire(_)) {
+                assert_eq!(parse(resp2), Ok((plain, resp2.len())), "{value:?}");
+            }
+        }
+        // The values RESP2 has are sent alike in both, nulls apart.
+        for (wire, value) in samples() {
+            if !wire.windows(2).any(|pair| pair == b"-1") {
+                assert_eq!(&value.to_bytes3()[..], wire);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_is_no_larger_for_having_two_protocols() {
+        // Replies are built and dropped for every command: the variants
+        // RESP3 added must not have grown them.
+        assert_eq!(std::mem::size_of::<Resp>(), std::mem::size_of::<Bytes>() + 8);
     }
 
     #[test]

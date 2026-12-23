@@ -1,0 +1,2442 @@
+//! `DUMP` and `RESTORE`: a key's value as Redis serializes it.
+//!
+//! ```text
+//! DUMP key
+//! RESTORE key ttl payload [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency]
+//! ```
+//!
+//! # The payload
+//!
+//! ```text
+//! <type: 1 byte> <the value in Redis's RDB format> <RDB version: 2 bytes LE> <CRC64: 8 bytes LE>
+//! ```
+//!
+//! The checksum (CRC-64/Jones) covers everything before it. The version
+//! written is 17, that of Redis 8.12; `RESTORE` takes any version up to it.
+//!
+//! Nothing here is stored as Redis stores it, so `DUMP` works out which of
+//! its encodings Redis would hold the value in (by the same size limits
+//! `OBJECT ENCODING` goes by) and writes that one, and `RESTORE` reads all
+//! of them into the one representation each type has here:
+//!
+//! | type       | written by `DUMP`                         | also read by `RESTORE`   |
+//! |------------|-------------------------------------------|--------------------------|
+//! | string     | 0 (integer, LZF or plain)                 |                          |
+//! | list       | 18 (quicklist of listpacks, plain nodes)  | 1 (plain list)           |
+//! | set        | 11 (intset), 20 (listpack), 2 (table)     |                          |
+//! | hash       | 16 (listpack), 4 (table)                  |                          |
+//! | sorted set | 17 (listpack), 5 (binary scores)          | 3 (scores as text)       |
+//!
+//! Every other type is refused with `ERR Bad data format`: streams (15, 19,
+//! 21, 27) and modules (6, 7), which do not exist here; hashes with expiring
+//! fields (22 to 25); and the ziplist and zipmap encodings Redis wrote
+//! before version 7 (9, 10, 12, 13, 14).
+//!
+//! # Which dumps are byte for byte Redis's
+//!
+//! What Redis writes depends on the value, on how it came to be, and on the
+//! layout of its hash tables. `DUMP` here writes what Redis writes for a
+//! value built up afresh in the simplest way:
+//!
+//! * **strings**: always identical.
+//! * **lists**: identical for a list built by pushes at the tail, one
+//!   element at a time, and for a list that never outgrew one listpack (8
+//!   kilobytes), however it was built. Redis's quicklist nodes are cut where
+//!   its pushes and pops left them, which is not known here, so a longer
+//!   list built otherwise, or one that was longer once (Redis does not join
+//!   nodes again as a list shrinks), is written with its nodes cut as tail
+//!   pushes would have, and only reads back equal.
+//! * **sets**: identical for a set of integers small enough to be an intset
+//!   (always sorted) that never held a wider integer than it holds now:
+//!   Redis does not narrow an intset when its only 32- or 64-bit member is
+//!   removed. A listpack set is identical when its members were
+//!   added in order and none was removed, the order kept here being the
+//!   order of insertion until a removal; a table-encoded set is in the order
+//!   of Redis's hash table, which changes from one server start to the next,
+//!   and only reads back equal.
+//! * **hashes**: identical only for a hash of one field. Redis keeps a small
+//!   hash in insertion order and a large one in hash-table order; fields are
+//!   in no order here.
+//! * **sorted sets**: identical (both encodings are ordered by score), but
+//!   for a score of -0 in a sorted set too large for a listpack: Redis keeps
+//!   the sign there and `ZADD` here does not (`ZADD z -0 <a member of 65
+//!   bytes>` then `ZSCORE` is `-0` in Redis and `0` here), so the eight
+//!   bytes of that score differ. `RESTORE` does keep -0 exactly where Redis
+//!   keeps it.
+//!
+//! "Afresh" matters because Redis does not go back to a compact encoding
+//! when a value shrinks (a set that once held a long member stays a table).
+//! All of these read back as the same value in Redis whatever the order.
+//!
+//! # Reading untrusted payloads
+//!
+//! `RESTORE` checks the checksum and then decodes every byte of the value
+//! into this server's own types; nothing of the payload is kept as it came.
+//! Every length is checked against the bytes that are really there before
+//! anything is read or allocated by it, so a malformed payload is refused
+//! with `ERR Bad data format`. This is stricter than Redis at its default
+//! `sanitize-dump-payload no`, which takes a listpack or an intset as a blob
+//! after a glance at its header and can end up holding a corrupt value (two
+//! fields of one name, an intset out of order, a listpack that runs past its
+//! end). What is refused here is what Redis refuses with
+//! `sanitize-dump-payload yes`; `tests/dump_compat.rs` holds the two to that
+//! over some tens of thousands of corrupted payloads. One thing both accept
+//! and then differ on: a listpack sorted set whose entries are not in score
+//! order, which Redis keeps as it came (and so misreads) and which is simply
+//! sorted here.
+//!
+//! Like Redis, the decoder reads from the whole payload, footer included,
+//! and ignores what is left once the value is complete: a string cut short
+//! by a few bytes is "completed" from the version and checksum, and trailing
+//! bytes do no harm.
+
+use crate::commands::zsets::{format_score, parse_score};
+use crate::engine::{NOT_INTEGER, Reply, SYNTAX, c_str, invalid_expire, parse_i64, wrong_arity};
+use crate::resp::Resp;
+use crate::store::Store;
+use crate::value::{Set, Value, ValueRef, ZSet};
+use bytes::Bytes;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+
+const BAD_PAYLOAD: &str = "ERR DUMP payload version or checksum are wrong";
+const BAD_DATA: &str = "ERR Bad data format";
+const BUSY_KEY: &str = "BUSYKEY Target key name already exists.";
+
+/// The RDB version written, and the newest read: Redis 8.12's.
+const RDB_VERSION: u16 = 17;
+/// Version and checksum, after the value.
+const FOOTER_LEN: usize = 10;
+
+const TYPE_STRING: u8 = 0;
+const TYPE_LIST: u8 = 1;
+const TYPE_SET: u8 = 2;
+const TYPE_ZSET: u8 = 3;
+const TYPE_HASH: u8 = 4;
+const TYPE_ZSET_2: u8 = 5;
+const TYPE_SET_INTSET: u8 = 11;
+const TYPE_HASH_LISTPACK: u8 = 16;
+const TYPE_ZSET_LISTPACK: u8 = 17;
+const TYPE_LIST_QUICKLIST_2: u8 = 18;
+const TYPE_SET_LISTPACK: u8 = 20;
+
+/// A quicklist node holding one element as it is.
+const NODE_PLAIN: u64 = 1;
+/// A quicklist node holding a listpack of elements.
+const NODE_PACKED: u64 = 2;
+
+/// Redis's limits on its compact encodings, at their default settings (the
+/// same ones `OBJECT ENCODING` reports by).
+mod limits {
+    /// `list-max-listpack-size -2`: a listpack of up to 8 kilobytes; a longer
+    /// element gets a plain node.
+    pub(super) const LIST_NODE_BYTES: usize = 8192;
+    /// What Redis adds to its estimate of a quicklist node before appending.
+    pub(super) const LIST_NODE_SLACK: usize = 8;
+    /// `hash-max-listpack-entries`
+    pub(super) const HASH_LISTPACK_ENTRIES: usize = 512;
+    /// `set-max-intset-entries`
+    pub(super) const SET_INTSET_ENTRIES: usize = 512;
+    /// `set-max-listpack-entries`
+    pub(super) const SET_LISTPACK_ENTRIES: usize = 128;
+    /// `zset-max-listpack-entries`
+    pub(super) const ZSET_LISTPACK_ENTRIES: usize = 128;
+    /// `hash-max-listpack-value`, `set-max-listpack-value` and
+    /// `zset-max-listpack-value`: the longest element a listpack takes.
+    pub(super) const LISTPACK_VALUE: usize = 64;
+}
+
+/// Run `name` (already upper-cased) if it is one of this module's commands;
+/// return `None` if it is not.
+pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> Option<Reply> {
+    let reply = match name {
+        b"DUMP" => dump(store, args, now),
+        b"RESTORE" => restore(store, args, now),
+        _ => return None,
+    };
+    Some(reply)
+}
+
+// ---------------------------------------------------------------------------
+// The commands
+// ---------------------------------------------------------------------------
+
+/// `DUMP key`: the payload for the key's value (its expiry is not part of
+/// it), or null if there is no such key.
+fn dump(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key] = args else {
+        return Err(wrong_arity("dump"));
+    };
+    let mut shard = store.lock(key);
+    Ok(match shard.get(key, now) {
+        None => Resp::Null,
+        Some(value) => match encode(value) {
+            Some(payload) => Resp::Bulk(Bytes::from(payload)),
+            // Not Redis's answer, which is a payload: an error rather than
+            // a payload that `RESTORE` would not read back.
+            None => return Err(Resp::error("ERR DUMP of a stream is not supported yet")),
+        },
+    })
+}
+
+/// `RESTORE key ttl payload [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ
+/// frequency]`: create `key` from a `DUMP` payload, to expire `ttl`
+/// milliseconds from now (at the time `ttl` with `ABSTTL`; 0 for never).
+///
+/// Errors come in Redis's order: the options; then `BUSYKEY` if the key
+/// exists and `REPLACE` was not given; then the TTL; then the payload's
+/// checksum; then its contents. A deadline that has already passed creates
+/// nothing, and with `REPLACE` still deletes the old key.
+///
+/// `IDLETIME` and `FREQ` are checked and then ignored: when a key was last
+/// used is not recorded here (`OBJECT IDLETIME` is always 0).
+///
+/// The journal gets `RESTORE key deadline payload REPLACE ABSTTL` (or the
+/// `DEL` this amounted to), because a TTL counted from now would be counted
+/// again, from a later now, on replay.
+fn restore(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, ttl, payload, options @ ..] = args else {
+        return Err(wrong_arity("restore"));
+    };
+    let (mut replace, mut absolute) = (false, false);
+    let (mut idle, mut frequency) = (false, false);
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let name = c_str(option);
+        let is = |option: &[u8]| name.eq_ignore_ascii_case(option);
+        let number = |arg: &Bytes| parse_i64(arg).ok_or_else(|| Resp::error(NOT_INTEGER));
+        if is(b"REPLACE") {
+            replace = true;
+        } else if is(b"ABSTTL") {
+            absolute = true;
+        } else if is(b"IDLETIME") && !frequency {
+            if number(options.next().ok_or_else(|| Resp::error(SYNTAX))?)? < 0 {
+                return Err(Resp::error("ERR Invalid IDLETIME value, must be >= 0"));
+            }
+            idle = true;
+        } else if is(b"FREQ") && !idle {
+            if !(0..=255).contains(&number(options.next().ok_or_else(|| Resp::error(SYNTAX))?)?) {
+                return Err(Resp::error("ERR Invalid FREQ value, must be >= 0 and <= 255"));
+            }
+            frequency = true;
+        } else {
+            return Err(Resp::error(SYNTAX));
+        }
+    }
+
+    // Everything about the arguments is worked out before the key is locked
+    // (decoding a large payload takes a while), and reported after, in the
+    // order above.
+    let checked = check(ttl, payload, absolute, now);
+
+    let mut shard = store.lock(key);
+    if !replace && shard.contains(key, now) {
+        return Err(Resp::error(BUSY_KEY));
+    }
+    let (deadline, value) = checked?;
+    let expires_at = match deadline {
+        None => None,
+        Some(at) if at > now => Some(at),
+        Some(_) => {
+            // Already past: the key is not created, and what it would have
+            // replaced is gone.
+            if replace && shard.delete(key, now) && crate::journal::recording() {
+                crate::journal::set_effect(vec![vec![Bytes::from_static(b"DEL"), key.clone()]]);
+            }
+            return Ok(Resp::ok());
+        }
+    };
+    shard.set(key, value, expires_at);
+    if crate::journal::recording() {
+        let deadline = expires_at.unwrap_or(0).to_string();
+        crate::journal::set_effect(vec![vec![
+            Bytes::from_static(b"RESTORE"),
+            key.clone(),
+            Bytes::from(deadline),
+            payload.clone(),
+            Bytes::from_static(b"REPLACE"),
+            Bytes::from_static(b"ABSTTL"),
+        ]]);
+    }
+    Ok(Resp::ok())
+}
+
+/// What `RESTORE`'s `ttl` and `payload` arguments say: the absolute deadline
+/// (`None` for no expiry) and the value, or the first error among them.
+fn check(ttl: &[u8], payload: &[u8], absolute: bool, now: u64) -> Result<(Option<u64>, Value), Resp> {
+    let ttl = parse_i64(ttl).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+    if ttl < 0 {
+        return Err(Resp::error("ERR Invalid TTL value, must be >= 0"));
+    }
+    if !verify(payload) {
+        return Err(Resp::error(BAD_PAYLOAD));
+    }
+    let deadline = match ttl {
+        0 => None,
+        at if absolute => Some(at as u64),
+        ttl => {
+            let at = i64::try_from(now).ok().and_then(|now| now.checked_add(ttl));
+            Some(at.ok_or_else(|| invalid_expire("restore"))? as u64)
+        }
+    };
+    let value = decode(payload).map_err(|Malformed| Resp::error(BAD_DATA))?;
+    Ok((deadline, value))
+}
+
+// ---------------------------------------------------------------------------
+// CRC-64
+// ---------------------------------------------------------------------------
+
+/// The table for CRC-64/Jones as Redis computes it: polynomial
+/// `0xad93d23594c935a9`, bits reflected, no initial value or final xor.
+const CRC64_TABLE: [u64; 256] = {
+    // The polynomial, reflected.
+    const POLY: u64 = 0x95ac_9329_ac4b_c9b5;
+    let mut table = [0u64; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut crc = byte as u64;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ POLY } else { crc >> 1 };
+            bit += 1;
+        }
+        table[byte] = crc;
+        byte += 1;
+    }
+    table
+};
+
+fn crc64(data: &[u8]) -> u64 {
+    data.iter().fold(0, |crc, &byte| CRC64_TABLE[usize::from((crc as u8) ^ byte)] ^ (crc >> 8))
+}
+
+/// Append the footer that makes `body` a payload.
+fn seal(mut body: Vec<u8>) -> Vec<u8> {
+    body.extend_from_slice(&RDB_VERSION.to_le_bytes());
+    let crc = crc64(&body);
+    body.extend_from_slice(&crc.to_le_bytes());
+    body
+}
+
+/// Whether `payload` ends in a version this server reads and the checksum of
+/// what precedes it.
+fn verify(payload: &[u8]) -> bool {
+    let Some(body_len) = payload.len().checked_sub(FOOTER_LEN) else {
+        return false;
+    };
+    let (covered, crc) = payload.split_at(body_len + 2);
+    let version = u16::from_le_bytes([covered[body_len], covered[body_len + 1]]);
+    version <= RDB_VERSION && crc == crc64(covered).to_le_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// LZF
+// ---------------------------------------------------------------------------
+
+/// The longest run of literal bytes in one LZF instruction.
+const LZF_MAX_LITERALS: usize = 1 << 5;
+/// How far back a match may reach.
+const LZF_MAX_OFFSET: usize = 1 << 13;
+/// The longest match.
+const LZF_MAX_MATCH: usize = (1 << 8) + (1 << 3);
+/// The compressor's hash table has 2^16 slots.
+const LZF_HASH_BITS: u32 = 16;
+
+/// The payload is not what it should be.
+#[derive(Debug, PartialEq)]
+struct Malformed;
+
+type Decoded<T> = Result<T, Malformed>;
+
+/// Decompress LZF data that must come to exactly `expected` bytes.
+///
+/// The format is a sequence of instructions. A control byte below 32 is
+/// followed by that many literal bytes plus one. Any other control byte
+/// copies bytes already written: its top 3 bits are the length less 2 (7
+/// meaning "add the next byte"), its low 5 bits and the byte after are how
+/// far back the copy starts, less 1. A copy may overlap what it writes.
+///
+/// The output grows as it is decoded, never by more than the instructions
+/// really produce, and decoding stops as soon as it would pass `expected`.
+fn lzf_decompress(input: &[u8], expected: usize) -> Decoded<Vec<u8>> {
+    // No more is set aside up front than a small payload could fill.
+    let mut out: Vec<u8> = Vec::with_capacity(expected.min(input.len().saturating_mul(4)));
+    let mut at = 0;
+    while let Some(&control) = input.get(at) {
+        at += 1;
+        let control = usize::from(control);
+        if control < LZF_MAX_LITERALS {
+            let run = control + 1;
+            let literals = input.get(at..at + run).ok_or(Malformed)?;
+            if out.len() + run > expected {
+                return Err(Malformed);
+            }
+            out.extend_from_slice(literals);
+            at += run;
+            continue;
+        }
+        let mut len = control >> 5;
+        if len == 7 {
+            len += usize::from(*input.get(at).ok_or(Malformed)?);
+            at += 1;
+        }
+        let low = usize::from(*input.get(at).ok_or(Malformed)?);
+        at += 1;
+        let back = ((control & 0x1f) << 8 | low) + 1;
+        let len = len + 2;
+        if back > out.len() || out.len() + len > expected {
+            return Err(Malformed);
+        }
+        let from = out.len() - back;
+        if back >= len {
+            out.extend_from_within(from..from + len);
+        } else {
+            // The copy runs into its own output: byte by byte.
+            for index in from..from + len {
+                out.push(out[index]);
+            }
+        }
+    }
+    if out.len() == expected { Ok(out) } else { Err(Malformed) }
+}
+
+thread_local! {
+    /// The compressor's hash table and the number of the compression that is
+    /// using it. A slot holds that number in its upper half and a position in
+    /// the input in its lower, so slots written by earlier compressions read
+    /// as empty without the table being cleared each time.
+    static LZF_TABLE: RefCell<(Vec<u64>, u32)> = const { RefCell::new((Vec::new(), 0)) };
+}
+
+/// Compress `input` into fewer than `max_len + 1` bytes exactly as Redis's
+/// copy of liblzf does (its `lzf_compress`, built with `HLOG` 16 and
+/// `VERY_FAST`), or `None` if it does not fit. Byte for byte the same output
+/// matters: it is what makes a `DUMP` equal to Redis's.
+///
+/// The compressor walks the input keeping, for a hash of every three bytes
+/// it passes, where it last saw them. Where the same three bytes were seen
+/// less than 8 kilobytes back it writes a reference to them, as long as the
+/// match goes; everything else is written as literal runs.
+fn lzf_compress(input: &[u8], max_len: usize) -> Option<Vec<u8>> {
+    let len = input.len();
+    if len <= 4 || max_len == 0 || u32::try_from(len).is_err() {
+        return None;
+    }
+    LZF_TABLE.with(|table| {
+        let mut table = table.borrow_mut();
+        let (slots, generation) = &mut *table;
+        if slots.is_empty() || *generation == u32::MAX {
+            slots.clear();
+            slots.resize(1 << LZF_HASH_BITS, 0);
+            *generation = 0;
+        }
+        *generation += 1;
+        lzf_compress_with(input, max_len, slots, u64::from(*generation) << 32)
+    })
+}
+
+/// [`lzf_compress`] with the hash table `slots`, in which only slots tagged
+/// `tag` count as filled.
+fn lzf_compress_with(input: &[u8], max_len: usize, slots: &mut [u64], tag: u64) -> Option<Vec<u8>> {
+    let len = input.len();
+    let first = |at: usize| u32::from(input[at]) << 8 | u32::from(input[at + 1]);
+    let next = |hash: u32, at: usize| hash << 8 | u32::from(input[at + 2]);
+    let slot = |hash: u32| ((hash >> 8).wrapping_sub(hash.wrapping_mul(5)) & 0xffff) as usize;
+    // Close the literal run of `literals` bytes that ends at the end of
+    // `out`: fill in its control byte, or take the byte back if it is empty.
+    let end_run = |out: &mut Vec<u8>, literals: usize| {
+        if literals == 0 {
+            out.pop();
+        } else {
+            let control = out.len() - literals - 1;
+            out[control] = (literals - 1) as u8;
+        }
+    };
+
+    let mut out: Vec<u8> = Vec::with_capacity(max_len.min(len));
+    // A run starts with room for its control byte.
+    out.push(0);
+    let mut literals = 0;
+    let mut at = 0;
+    let mut hash = first(0);
+    // The last two bytes cannot start three.
+    let last = len - 2;
+    while at < last {
+        hash = next(hash, at);
+        let entry = &mut slots[slot(hash)];
+        // Position 0 doubles as "empty", as in liblzf: a match never starts
+        // at the first byte.
+        let seen = if *entry & !0xffff_ffff == tag { (*entry & 0xffff_ffff) as usize } else { 0 };
+        *entry = tag | at as u64;
+        let matches = seen > 0
+            && seen < at
+            && at - seen - 1 < LZF_MAX_OFFSET
+            && input[seen..seen + 3] == input[at..at + 3];
+        if !matches {
+            if out.len() >= max_len {
+                return None;
+            }
+            literals += 1;
+            out.push(input[at]);
+            at += 1;
+            if literals == LZF_MAX_LITERALS {
+                end_run(&mut out, literals);
+                literals = 0;
+                out.push(0);
+            }
+            continue;
+        }
+
+        let offset = at - seen - 1;
+        // liblzf's own bound on the match, two short of the input's end; the
+        // loops below overshoot it the way liblzf's do.
+        let longest = (len - at - 2).min(LZF_MAX_MATCH);
+        if out.len() - usize::from(literals == 0) + 3 + 1 >= max_len {
+            return None;
+        }
+        end_run(&mut out, literals);
+        let mut matched = 2;
+        let mut ended = false;
+        if longest > 16 {
+            for _ in 0..16 {
+                matched += 1;
+                if input[seen + matched] != input[at + matched] {
+                    ended = true;
+                    break;
+                }
+            }
+        }
+        if !ended {
+            loop {
+                matched += 1;
+                if !(matched < longest && input[seen + matched] == input[at + matched]) {
+                    break;
+                }
+            }
+        }
+        // Written as the length less 2.
+        let extra = matched - 2;
+        if extra < 7 {
+            out.push(((offset >> 8) + (extra << 5)) as u8);
+        } else {
+            out.push(((offset >> 8) + (7 << 5)) as u8);
+            out.push((extra - 7) as u8);
+        }
+        out.push(offset as u8);
+        literals = 0;
+        out.push(0);
+        at += matched;
+        if at >= last {
+            break;
+        }
+        // Of the bytes matched, only the last two positions are remembered.
+        at -= 2;
+        hash = first(at);
+        for _ in 0..2 {
+            hash = next(hash, at);
+            slots[slot(hash)] = tag | at as u64;
+            at += 1;
+        }
+    }
+    if out.len() + 3 > max_len {
+        return None;
+    }
+    while at < len {
+        literals += 1;
+        out.push(input[at]);
+        at += 1;
+        if literals == LZF_MAX_LITERALS {
+            end_run(&mut out, literals);
+            literals = 0;
+            out.push(0);
+        }
+    }
+    end_run(&mut out, literals);
+    Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
+
+/// The payload for `value`, or `None` for a stream.
+fn encode(value: ValueRef<'_>) -> Option<Vec<u8>> {
+    use limits::*;
+    let short = |element: &[u8]| element.len() <= LISTPACK_VALUE;
+    let mut out = Vec::new();
+    match value {
+        ValueRef::String(text) => {
+            out.push(TYPE_STRING);
+            write_string(&mut out, text);
+        }
+        ValueRef::List(list) => {
+            out.push(TYPE_LIST_QUICKLIST_2);
+            let nodes = list_nodes(list);
+            write_len(&mut out, nodes.len() as u64);
+            for node in nodes {
+                match node {
+                    Node::Plain(element) => {
+                        write_len(&mut out, NODE_PLAIN);
+                        write_string(&mut out, element);
+                    }
+                    Node::Packed(pack) => {
+                        write_len(&mut out, NODE_PACKED);
+                        write_string(&mut out, &pack.finish());
+                    }
+                }
+            }
+        }
+        ValueRef::Set(set) => {
+            let integers = (set.len() <= SET_INTSET_ENTRIES)
+                .then(|| set.iter().map(|member| parse_i64(member)).collect::<Option<Vec<i64>>>())
+                .flatten();
+            if let Some(integers) = integers {
+                out.push(TYPE_SET_INTSET);
+                write_string(&mut out, &intset(integers));
+            } else if set.len() <= SET_LISTPACK_ENTRIES && set.iter().all(|member| short(member)) {
+                out.push(TYPE_SET_LISTPACK);
+                let mut pack = Listpack::new();
+                set.iter().for_each(|member| pack.push(member));
+                write_string(&mut out, &pack.finish());
+            } else {
+                out.push(TYPE_SET);
+                write_len(&mut out, set.len() as u64);
+                set.iter().for_each(|member| write_string(&mut out, member));
+            }
+        }
+        ValueRef::Hash(hash) => {
+            let packed = hash.len() <= HASH_LISTPACK_ENTRIES
+                && hash.iter().all(|(field, value)| short(field) && short(value));
+            if packed {
+                out.push(TYPE_HASH_LISTPACK);
+                let mut pack = Listpack::new();
+                for (field, value) in hash {
+                    pack.push(field);
+                    pack.push(value);
+                }
+                write_string(&mut out, &pack.finish());
+            } else {
+                out.push(TYPE_HASH);
+                write_len(&mut out, hash.len() as u64);
+                for (field, value) in hash {
+                    write_string(&mut out, field);
+                    write_string(&mut out, value);
+                }
+            }
+        }
+        ValueRef::ZSet(zset) => {
+            let packed = zset.len() <= ZSET_LISTPACK_ENTRIES
+                && zset.iter().all(|(member, _)| short(member));
+            if packed {
+                // Ascending, each score as the text Redis keeps it as.
+                out.push(TYPE_ZSET_LISTPACK);
+                let mut pack = Listpack::new();
+                for (member, score) in zset.iter() {
+                    pack.push(member);
+                    pack.push(format_score(score).as_bytes());
+                }
+                write_string(&mut out, &pack.finish());
+            } else {
+                // Descending, so that Redis can append each one at the head.
+                out.push(TYPE_ZSET_2);
+                write_len(&mut out, zset.len() as u64);
+                for (member, score) in zset.iter().rev() {
+                    write_string(&mut out, member);
+                    out.extend_from_slice(&score.to_le_bytes());
+                }
+            }
+        }
+        // Not written yet: see `dump`.
+        ValueRef::Stream(_) => return None,
+    }
+    Some(seal(out))
+}
+
+/// An RDB length: 6, 14, 32 or 64 bits, whichever is the first to hold it.
+fn write_len(out: &mut Vec<u8>, len: u64) {
+    if len < 1 << 6 {
+        out.push(len as u8);
+    } else if len < 1 << 14 {
+        out.extend_from_slice(&[0x40 | (len >> 8) as u8, len as u8]);
+    } else if let Ok(len) = u32::try_from(len) {
+        out.push(0x80);
+        out.extend_from_slice(&len.to_be_bytes());
+    } else {
+        out.push(0x81);
+        out.extend_from_slice(&len.to_be_bytes());
+    }
+}
+
+/// An RDB string, as Redis chooses to write it: a short canonical integer
+/// that fits 32 bits as that integer; anything over 20 bytes compressed, if
+/// that saves at least 4 bytes; everything else as its length and bytes.
+fn write_string(out: &mut Vec<u8>, text: &[u8]) {
+    if text.len() <= 11 {
+        if let Some(number) = parse_i64(text) {
+            if let Ok(number) = i8::try_from(number) {
+                out.push(0xc0);
+                out.extend_from_slice(&number.to_le_bytes());
+                return;
+            } else if let Ok(number) = i16::try_from(number) {
+                out.push(0xc1);
+                out.extend_from_slice(&number.to_le_bytes());
+                return;
+            } else if let Ok(number) = i32::try_from(number) {
+                out.push(0xc2);
+                out.extend_from_slice(&number.to_le_bytes());
+                return;
+            }
+        }
+    }
+    if text.len() > 20 {
+        if let Some(compressed) = lzf_compress(text, text.len() - 4) {
+            out.push(0xc3);
+            write_len(out, compressed.len() as u64);
+            write_len(out, text.len() as u64);
+            out.extend_from_slice(&compressed);
+            return;
+        }
+    }
+    write_len(out, text.len() as u64);
+    out.extend_from_slice(text);
+}
+
+/// A listpack being built: Redis's compact sequence of strings and integers.
+///
+/// ```text
+/// <total bytes: u32 LE> <element count: u16 LE> <element>... <0xff>
+/// ```
+///
+/// Each element is its encoding (an integer in as few bytes as hold it, or a
+/// length and bytes) followed by the length of that encoding, written so
+/// that it can be read backwards.
+struct Listpack {
+    bytes: Vec<u8>,
+    count: usize,
+}
+
+impl Listpack {
+    const HEADER: usize = 6;
+
+    fn new() -> Listpack {
+        Listpack { bytes: vec![0; Listpack::HEADER], count: 0 }
+    }
+
+    /// The size the finished listpack has, end marker included.
+    fn len(&self) -> usize {
+        self.bytes.len() + 1
+    }
+
+    fn push(&mut self, element: &[u8]) {
+        let start = self.bytes.len();
+        let out = &mut self.bytes;
+        match parse_i64(element) {
+            Some(n @ 0..=127) => out.push(n as u8),
+            Some(n @ -4096..=4095) => {
+                let bits = (n as u16) & 0x1fff;
+                out.extend_from_slice(&[0xc0 | (bits >> 8) as u8, bits as u8]);
+            }
+            Some(n @ -32_768..=32_767) => {
+                out.push(0xf1);
+                out.extend_from_slice(&(n as i16).to_le_bytes());
+            }
+            Some(n @ -8_388_608..=8_388_607) => {
+                out.push(0xf2);
+                out.extend_from_slice(&(n as i32).to_le_bytes()[..3]);
+            }
+            Some(n @ -2_147_483_648..=2_147_483_647) => {
+                out.push(0xf3);
+                out.extend_from_slice(&(n as i32).to_le_bytes());
+            }
+            Some(n) => {
+                out.push(0xf4);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            None => {
+                let len = element.len();
+                if len < 64 {
+                    out.push(0x80 | len as u8);
+                } else if len < 4096 {
+                    out.extend_from_slice(&[0xe0 | (len >> 8) as u8, len as u8]);
+                } else {
+                    out.push(0xf0);
+                    out.extend_from_slice(&(len as u32).to_le_bytes());
+                }
+                out.extend_from_slice(element);
+            }
+        }
+        // The length of what was just written, most significant 7 bits
+        // first, every byte but the first flagged: read from the end it is
+        // a little-endian varint.
+        let encoded = out.len() - start;
+        let groups = backlen_size(encoded);
+        for group in (0..groups).rev() {
+            let bits = ((encoded >> (7 * group)) & 0x7f) as u8;
+            out.push(if group == groups - 1 { bits } else { bits | 0x80 });
+        }
+        self.count += 1;
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.bytes.push(0xff);
+        let total = self.bytes.len() as u32;
+        self.bytes[..4].copy_from_slice(&total.to_le_bytes());
+        // A count that does not fit is written as "unknown".
+        let count = u16::try_from(self.count).unwrap_or(u16::MAX);
+        self.bytes[4..6].copy_from_slice(&count.to_le_bytes());
+        self.bytes
+    }
+}
+
+/// How many bytes a listpack spends on the back-length of an element whose
+/// encoding is `encoded` bytes long.
+fn backlen_size(encoded: usize) -> usize {
+    match encoded {
+        0..=127 => 1,
+        128..=16_382 => 2,
+        16_383..=2_097_150 => 3,
+        2_097_151..=268_435_454 => 4,
+        _ => 5,
+    }
+}
+
+/// One node of a quicklist.
+enum Node<'a> {
+    Packed(Listpack),
+    Plain(&'a [u8]),
+}
+
+/// `list` cut into quicklist nodes as Redis has them after pushing the
+/// elements at the tail one at a time: a list is one listpack until a push
+/// would take it past the node limit, and from then on a push goes into the
+/// last node if Redis's (generous) estimate of the result is within the
+/// limit and into a new node if not, an element too long for any listpack
+/// getting a plain node to itself.
+fn list_nodes(list: &VecDeque<Bytes>) -> Vec<Node<'_>> {
+    use limits::*;
+    let mut nodes: Vec<Node<'_>> = Vec::new();
+    let mut single = Some(Listpack::new());
+    for element in list {
+        if let Some(pack) = &mut single {
+            if pack.len() + element.len() <= LIST_NODE_BYTES {
+                pack.push(element);
+                continue;
+            }
+            // No longer one listpack: what there is becomes the first node.
+            nodes.extend(single.take().filter(|pack| pack.count > 0).map(Node::Packed));
+        }
+        if element.len() > LIST_NODE_BYTES {
+            nodes.push(Node::Plain(element));
+            continue;
+        }
+        match nodes.last_mut() {
+            Some(Node::Packed(pack))
+                if pack.len() + element.len() + LIST_NODE_SLACK <= LIST_NODE_BYTES =>
+            {
+                pack.push(element);
+            }
+            _ => {
+                let mut pack = Listpack::new();
+                pack.push(element);
+                nodes.push(Node::Packed(pack));
+            }
+        }
+    }
+    nodes.extend(single.map(Node::Packed));
+    nodes
+}
+
+/// An intset of `members`: sorted, each in as many bytes as the widest needs.
+///
+/// ```text
+/// <bytes per member: u32 LE> <member count: u32 LE> <member LE>...
+/// ```
+fn intset(mut members: Vec<i64>) -> Vec<u8> {
+    members.sort_unstable();
+    let fits = |low: i64, high: i64| members.iter().all(|member| (low..=high).contains(member));
+    let width: u32 = if fits(i64::from(i16::MIN), i64::from(i16::MAX)) {
+        2
+    } else if fits(i64::from(i32::MIN), i64::from(i32::MAX)) {
+        4
+    } else {
+        8
+    };
+    let mut out = Vec::with_capacity(8 + members.len() * width as usize);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&(members.len() as u32).to_le_bytes());
+    for member in members {
+        out.extend_from_slice(&member.to_le_bytes()[..width as usize]);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+/// A copy of `bytes` in an allocation of exactly its size, for the store.
+fn stored(bytes: &[u8]) -> Bytes {
+    Bytes::copy_from_slice(bytes)
+}
+
+/// A cursor over a payload. Every read is checked against what is left.
+struct Reader<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Decoded<&'a [u8]> {
+        if len > self.data.len() {
+            return Err(Malformed);
+        }
+        let (taken, rest) = self.data.split_at(len);
+        self.data = rest;
+        Ok(taken)
+    }
+
+    fn array<const N: usize>(&mut self) -> Decoded<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| Malformed)
+    }
+
+    fn byte(&mut self) -> Decoded<u8> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    /// An RDB length, and whether it is instead the number of a special
+    /// string encoding.
+    fn len_or_encoding(&mut self) -> Decoded<(u64, bool)> {
+        let first = self.byte()?;
+        Ok(match first >> 6 {
+            0 => (u64::from(first & 0x3f), false),
+            1 => (u64::from(first & 0x3f) << 8 | u64::from(self.byte()?), false),
+            2 if first == 0x80 => (u64::from(u32::from_be_bytes(self.array()?)), false),
+            2 if first == 0x81 => (u64::from_be_bytes(self.array()?), false),
+            2 => return Err(Malformed),
+            _ => (u64::from(first & 0x3f), true),
+        })
+    }
+
+    /// An RDB length where only a length makes sense. Redis reads an
+    /// encoding number there as if it were the length, and so does this.
+    fn len(&mut self) -> Decoded<usize> {
+        usize::try_from(self.len_or_encoding()?.0).map_err(|_| Malformed)
+    }
+
+    /// An RDB string: bytes, an integer written in binary (read back as its
+    /// decimal text), or LZF-compressed bytes.
+    fn string(&mut self) -> Decoded<Bytes> {
+        let (len, encoded) = self.len_or_encoding()?;
+        if !encoded {
+            let len = usize::try_from(len).map_err(|_| Malformed)?;
+            return Ok(stored(self.take(len)?));
+        }
+        let number = match len {
+            0 => i64::from(i8::from_le_bytes(self.array()?)),
+            1 => i64::from(i16::from_le_bytes(self.array()?)),
+            2 => i64::from(i32::from_le_bytes(self.array()?)),
+            3 => {
+                let compressed_len = self.len()?;
+                let len = self.len()?;
+                let compressed = self.take(compressed_len)?;
+                // Redis takes "decompresses to nothing" for an empty string
+                // whatever the compressed bytes are.
+                if len == 0 {
+                    return Ok(Bytes::new());
+                }
+                return Ok(Bytes::from(lzf_decompress(compressed, len)?.into_boxed_slice()));
+            }
+            _ => return Err(Malformed),
+        };
+        Ok(stored(number.to_string().as_bytes()))
+    }
+
+    /// A score as RDB wrote it before version 8: a length byte and that many
+    /// characters, or one of three special length bytes.
+    fn text_score(&mut self) -> Decoded<f64> {
+        match self.byte()? {
+            255 => Ok(f64::NEG_INFINITY),
+            254 => Ok(f64::INFINITY),
+            253 => Err(Malformed),
+            len => parse_score(self.take(usize::from(len))?).ok_or(Malformed),
+        }
+    }
+
+    /// A score as eight bytes of a double. NaN is not a score.
+    fn binary_score(&mut self) -> Decoded<f64> {
+        let score = f64::from_le_bytes(self.array()?);
+        if score.is_nan() { Err(Malformed) } else { Ok(score) }
+    }
+}
+
+/// The value in `payload`, whose checksum has been verified. The footer is
+/// part of what is read from, as in Redis (see the module documentation).
+fn decode(payload: &[u8]) -> Decoded<Value> {
+    let mut reader = Reader { data: payload };
+    let value = match reader.byte()? {
+        TYPE_STRING => return Ok(Value::String(reader.string()?)),
+        TYPE_LIST => {
+            let mut list = VecDeque::new();
+            for _ in 0..reader.len()? {
+                list.push_back(reader.string()?);
+            }
+            Value::List(list)
+        }
+        TYPE_LIST_QUICKLIST_2 => {
+            let mut list = VecDeque::new();
+            for _ in 0..reader.len()? {
+                let container = reader.len_or_encoding()?.0;
+                let node = reader.string()?;
+                // Redis refuses an empty node of either kind.
+                if node.is_empty() {
+                    return Err(Malformed);
+                }
+                match container {
+                    NODE_PLAIN => list.push_back(node),
+                    NODE_PACKED => list.extend(listpack(&node)?),
+                    _ => return Err(Malformed),
+                }
+            }
+            Value::List(list)
+        }
+        TYPE_SET => {
+            let mut set = Set::new();
+            for _ in 0..reader.len()? {
+                unique(set.insert(reader.string()?))?;
+            }
+            Value::Set(set)
+        }
+        TYPE_SET_INTSET => {
+            let members = read_intset(&reader.string()?)?;
+            Value::Set(members.into_iter().map(|member| stored(member.to_string().as_bytes())).collect())
+        }
+        TYPE_SET_LISTPACK => {
+            let mut set = Set::new();
+            for member in listpack(&reader.string()?)? {
+                unique(set.insert(member))?;
+            }
+            Value::Set(set)
+        }
+        TYPE_HASH => {
+            let mut hash = HashMap::new();
+            for _ in 0..reader.len()? {
+                let field = reader.string()?;
+                unique(hash.insert(field, reader.string()?).is_none())?;
+            }
+            Value::Hash(hash)
+        }
+        TYPE_HASH_LISTPACK => {
+            let mut hash = HashMap::new();
+            let mut elements = listpack(&reader.string()?)?.into_iter();
+            while let Some(field) = elements.next() {
+                let value = elements.next().ok_or(Malformed)?;
+                unique(hash.insert(field, value).is_none())?;
+            }
+            Value::Hash(hash)
+        }
+        kind @ (TYPE_ZSET | TYPE_ZSET_2) => {
+            let mut zset = ZSet::new();
+            for _ in 0..reader.len()? {
+                let member = reader.string()?;
+                let score = match kind {
+                    TYPE_ZSET => reader.text_score()?,
+                    _ => reader.binary_score()?,
+                };
+                unique(zset.insert(member, score))?;
+            }
+            // Redis packs a small sorted set into a listpack as it loads
+            // it, where a score of -0 is written as the integer 0. Only a
+            // large one keeps its -0.
+            let packed = zset.len() <= limits::ZSET_LISTPACK_ENTRIES
+                && zset.iter().all(|(member, _)| member.len() <= limits::LISTPACK_VALUE);
+            if packed && zset.iter().any(|(_, score)| score == 0.0 && score.is_sign_negative()) {
+                let entries: Vec<(Bytes, f64)> =
+                    zset.iter().map(|(member, score)| (stored(member), score + 0.0)).collect();
+                zset = ZSet::new();
+                for (member, score) in entries {
+                    zset.insert(member, score);
+                }
+            }
+            Value::ZSet(zset)
+        }
+        TYPE_ZSET_LISTPACK => {
+            let mut zset = ZSet::new();
+            let mut elements = listpack(&reader.string()?)?.into_iter();
+            while let Some(member) = elements.next() {
+                let score = elements.next().and_then(|score| parse_score(&score)).ok_or(Malformed)?;
+                unique(zset.insert(member, score))?;
+            }
+            Value::ZSet(zset)
+        }
+        _ => return Err(Malformed),
+    };
+    // No key holds an empty collection.
+    if value.is_empty_collection() { Err(Malformed) } else { Ok(value) }
+}
+
+/// `Err` unless an insertion found its member new: Redis refuses a
+/// collection that names a member twice.
+fn unique(inserted: bool) -> Decoded<()> {
+    if inserted { Ok(()) } else { Err(Malformed) }
+}
+
+/// The elements of the listpack `blob` (see [`Listpack`]), integers as their
+/// decimal text. The whole blob must be one well-formed listpack: its size
+/// field its real size, every element inside it and followed by its own
+/// correct back-length, the end marker last, the count field right.
+fn listpack(blob: &[u8]) -> Decoded<Vec<Bytes>> {
+    let header: [u8; Listpack::HEADER] =
+        blob.get(..Listpack::HEADER).and_then(|header| header.try_into().ok()).ok_or(Malformed)?;
+    let total = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let count = u16::from_le_bytes([header[4], header[5]]);
+    if usize::try_from(total) != Ok(blob.len()) {
+        return Err(Malformed);
+    }
+    let mut reader = Reader { data: &blob[Listpack::HEADER..] };
+    let mut elements = Vec::new();
+    loop {
+        let start = blob.len() - reader.data.len();
+        let first = reader.byte()?;
+        let integer = |bytes: &[u8]| {
+            // Sign-extended from however many bytes there are.
+            let mut wide = [if bytes.last().is_some_and(|&top| top & 0x80 != 0) { 0xff } else { 0 }; 8];
+            wide[..bytes.len()].copy_from_slice(bytes);
+            stored(i64::from_le_bytes(wide).to_string().as_bytes())
+        };
+        let element = match first {
+            0xff => break,
+            0x00..=0x7f => stored(first.to_string().as_bytes()),
+            0x80..=0xbf => stored(reader.take(usize::from(first & 0x3f))?),
+            0xc0..=0xdf => {
+                // 13 bits, two's complement.
+                let bits = u16::from(first & 0x1f) << 8 | u16::from(reader.byte()?);
+                let number = if bits >= 1 << 12 { i32::from(bits) - (1 << 13) } else { i32::from(bits) };
+                stored(number.to_string().as_bytes())
+            }
+            0xe0..=0xef => {
+                let len = usize::from(first & 0x0f) << 8 | usize::from(reader.byte()?);
+                stored(reader.take(len)?)
+            }
+            0xf0 => {
+                let len = usize::try_from(u32::from_le_bytes(reader.array()?)).map_err(|_| Malformed)?;
+                stored(reader.take(len)?)
+            }
+            0xf1 => integer(reader.take(2)?),
+            0xf2 => integer(reader.take(3)?),
+            0xf3 => integer(reader.take(4)?),
+            0xf4 => integer(reader.take(8)?),
+            0xf5..=0xfe => return Err(Malformed),
+        };
+        // The element's length again, which Redis checks by reading it the
+        // way it is meant to be read: backwards from the element's end, 7
+        // bits a byte, for as long as the bytes are flagged. (So a flag set
+        // on its first byte, with zero bits before it, still passes.)
+        let encoded = blob.len() - reader.data.len() - start;
+        reader.take(backlen_size(encoded))?;
+        let end = blob.len() - reader.data.len();
+        let mut backlen = 0u64;
+        for (index, &byte) in blob[..end].iter().rev().enumerate() {
+            if index == 5 {
+                return Err(Malformed);
+            }
+            backlen |= u64::from(byte & 0x7f) << (7 * index);
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        if backlen != encoded as u64 {
+            return Err(Malformed);
+        }
+        elements.push(element);
+    }
+    // The end marker is the last byte, and the count is right unless it is
+    // the "too many to count" marker.
+    if !reader.data.is_empty() || (count != u16::MAX && usize::from(count) != elements.len()) {
+        return Err(Malformed);
+    }
+    Ok(elements)
+}
+
+/// The members of the intset `blob` (see [`intset`]), which must be exactly
+/// as long as its header says and strictly ascending.
+fn read_intset(blob: &[u8]) -> Decoded<Vec<i64>> {
+    let mut reader = Reader { data: blob };
+    let width = u32::from_le_bytes(reader.array()?);
+    let count = u32::from_le_bytes(reader.array()?);
+    let width = match width {
+        2 | 4 | 8 => width as usize,
+        _ => return Err(Malformed),
+    };
+    if u64::from(count) * width as u64 != reader.data.len() as u64 {
+        return Err(Malformed);
+    }
+    let mut members: Vec<i64> = Vec::new();
+    for bytes in reader.data.chunks_exact(width) {
+        let mut wide = [if bytes[width - 1] & 0x80 != 0 { 0xff } else { 0 }; 8];
+        wide[..width].copy_from_slice(bytes);
+        let member = i64::from_le_bytes(wide);
+        if members.last().is_some_and(|&last| last >= member) {
+            return Err(Malformed);
+        }
+        members.push(member);
+    }
+    Ok(members)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::testutil::*;
+    use crate::engine::Engine;
+
+    /// A value, the commands that build it (the key goes after each
+    /// command's name), and what `DUMP` replies for it on the reference
+    /// Redis (redis:8.12.2), as hexadecimal. `identical` says whether this
+    /// server's `DUMP` must come to the same bytes.
+    struct Vector {
+        name: &'static str,
+        identical: bool,
+        build: &'static [&'static [&'static [u8]]],
+        payload: &'static str,
+    }
+
+    const VECTORS: &[Vector] = &[
+        Vector {
+            name: "string (embstr)",
+            identical: true,
+            build: &[
+                &[b"SET", b""],
+            ],
+            payload: "00001100ca214bd4e374e066",
+        },
+        Vector {
+            name: "string (embstr)",
+            identical: true,
+            build: &[
+                &[b"SET", b"a"],
+            ],
+            payload: "00016111002844f80f633d3f08",
+        },
+        Vector {
+            name: "string (embstr)",
+            identical: true,
+            build: &[
+                &[b"SET", b"hello"],
+            ],
+            payload: "000568656c6c6f1100f4c8c8e2893f62b6",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"0"],
+            ],
+            payload: "00c00011000ffab0ec145b41b4",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"-1"],
+            ],
+            payload: "00c0ff11009b2969b06903df79",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"127"],
+            ],
+            payload: "00c07f11009a0ffca5be5f87a8",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"128"],
+            ],
+            payload: "00c1800011007cc0a421fcc409d9",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"-129"],
+            ],
+            payload: "00c17fff110080da95bcb88bc63c",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"32767"],
+            ],
+            payload: "00c1ff7f1100dee0204efbff9797",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"32768"],
+            ],
+            payload: "00c2008000001100d262397939b6ebac",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"-32769"],
+            ],
+            payload: "00c2ff7fffff110039595bd9eacdc78a",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"2147483647"],
+            ],
+            payload: "00c2ffffff7f1100bbcef20a0c25ef1d",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"2147483648"],
+            ],
+            payload: "000a323134373438333634381100700b3e37a0163452",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"-2147483648"],
+            ],
+            payload: "00c200000080110050f590aadf5ec33b",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"-2147483649"],
+            ],
+            payload: "000b2d32313437343833363439110055db20ede4f94030",
+        },
+        Vector {
+            name: "string (int)",
+            identical: true,
+            build: &[
+                &[b"SET", b"9223372036854775807"],
+            ],
+            payload: "0013393232333337323033363835343737353830371100addf69006de31d9e",
+        },
+        Vector {
+            name: "string (embstr)",
+            identical: true,
+            build: &[
+                &[b"SET", b"007"],
+            ],
+            payload: "00033030371100e5e2f5efa062f865",
+        },
+        Vector {
+            name: "string (embstr)",
+            identical: true,
+            build: &[
+                &[b"SET", b"+1"],
+            ],
+            payload: "00022b311100553ce743af91acd3",
+        },
+        Vector {
+            name: "string (embstr)",
+            identical: true,
+            build: &[
+                &[b"SET", b"-0"],
+            ],
+            payload: "00022d30110042fb084d3adb1270",
+        },
+        Vector {
+            name: "string (embstr)",
+            identical: true,
+            build: &[
+                &[b"SET", b"aaaaaaaaaaaaaaaaaaaa"],
+            ],
+            payload: "001461616161616161616161616161616161616161611100140e7ccaf71aee4d",
+        },
+        Vector {
+            name: "string (embstr)",
+            identical: true,
+            build: &[
+                &[b"SET", b"aaaaaaaaaaaaaaaaaaaaa"],
+            ],
+            payload: "00c30615016161e00a0011006ab6a4fceb4a7dd4",
+        },
+        Vector {
+            name: "string (embstr)",
+            identical: true,
+            build: &[
+                &[b"SET", b"aaaaaaaaaaaaaaaaaaaaaa"],
+            ],
+            payload: "00c30816016161e00a000061110019570fb4d73085f9",
+        },
+        Vector {
+            name: "string (raw)",
+            identical: true,
+            build: &[
+                &[b"SET", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            ],
+            payload: "00c3094040016161e03300016161110054df8186221786d0",
+        },
+        Vector {
+            name: "string (embstr)",
+            identical: true,
+            build: &[
+                &[b"SET", b"abcdefghijabcdefghijabcdefghij"],
+            ],
+            payload: "00c30f1e0a6162636465666768696a61e00a091100983e3e49b23a592b",
+        },
+        Vector {
+            name: "string (raw)",
+            identical: true,
+            build: &[
+                &[b"SET", b"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"],
+            ],
+            payload: "00c32241041a6162636465666768696a6b6c6d6e6f707172737475767778797a61e0de1901797a11007319239ecd5b9530",
+        },
+        Vector {
+            name: "string (raw)",
+            identical: true,
+            build: &[
+                &[b"SET", b"the quick brown fox jumps over the lazy dog; the lazy dog sleeps; the quick fox jumps again and again"],
+            ],
+            payload: "00c3404e40651f74686520717569636b2062726f776e20666f78206a756d7073206f7665722074201e086c617a7920646f673be0040d0620736c6565707380148041e0013b08616761696e20616e64400901696e1100079332cd4dee310c",
+        },
+        Vector {
+            name: "list of three (listpack)",
+            identical: true,
+            build: &[
+                &[b"RPUSH", b"a", b"b", b"c"],
+            ],
+            payload: "12010210100000000300816102816202816302ff11005fa2ae9879381022",
+        },
+        Vector {
+            name: "list of every listpack encoding (listpack)",
+            identical: true,
+            build: &[
+                &[b"RPUSH", b"0", b"127", b"128", b"-1", b"-4096", b"4095", b"4096", b"-4097", b"32767", b"-32768", b"32768", b"8388607", b"-8388608", b"8388608", b"2147483647", b"-2147483648", b"2147483648", b"9223372036854775807", b"-9223372036854775808", b"1.0", b"01", b"+1", b"-0", b"", b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", b"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"],
+            ],
+            payload: "120102c3408b41461c460100001b0000017f01c08002dfff02d00002cfff02f1001003f1ffef2003157f03f1008003f200800004f2ffff7f04f200008004f32004030005f3ff20100005200b03008005f440052003020009f420154000017f09401340000c800983312e300482303103822b2003062d30038001bf78e035000240e040e0354005787842e04679e03c000148ff1100e77dce7d7386a269",
+        },
+        Vector {
+            name: "list that compresses (listpack)",
+            identical: true,
+            build: &[
+                &[b"RPUSH", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a", b"a"],
+            ],
+            payload: "120102c310407f087f0000002800816102e06b020102ff11005a10b6a9f50038a5",
+        },
+        Vector {
+            name: "list pushed at both ends (listpack)",
+            identical: true,
+            build: &[
+                &[b"RPUSH", b"b", b"c"],
+                &[b"LPUSH", b"a"],
+            ],
+            payload: "12010210100000000300816102816202816302ff11005fa2ae9879381022",
+        },
+        Vector {
+            name: "intset of 16 bits (intset)",
+            identical: true,
+            build: &[
+                &[b"SADD", b"3", b"1", b"2", b"-32768", b"32767"],
+            ],
+            payload: "0b1202000000050000000080010002000300ff7f1100ea7c0ae02a532942",
+        },
+        Vector {
+            name: "intset of 32 bits (intset)",
+            identical: true,
+            build: &[
+                &[b"SADD", b"1", b"70000", b"-3"],
+            ],
+            payload: "0b140400000003000000fdffffff01000000701101001100ec375a494329c46b",
+        },
+        Vector {
+            name: "intset of 64 bits (intset)",
+            identical: true,
+            build: &[
+                &[b"SADD", b"1", b"9999999999", b"-9223372036854775808"],
+            ],
+            payload: "0bc317200408000000032003a000018001a00804ffe30b5402200b11003a8b8c4b52f67529",
+        },
+        Vector {
+            name: "listpack set (listpack)",
+            identical: true,
+            build: &[
+                &[b"SADD", b"a", b"b", b"c"],
+            ],
+            payload: "1410100000000300816102816202816302ff11009350fe80da9c3202",
+        },
+        Vector {
+            name: "listpack set with integers (listpack)",
+            identical: true,
+            build: &[
+                &[b"SADD", b"a", b"1", b"b", b"-70000"],
+            ],
+            payload: "14141400000004008161020101816202f290eefe04ff1100a7903f3035900d4c",
+        },
+        Vector {
+            name: "table set (hashtable)",
+            identical: false,
+            build: &[
+                &[b"SADD", b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", b"b", b"12"],
+            ],
+            payload: "0203c00cc3094041017878e0340001787801621100aea9642fdb4dc547",
+        },
+        Vector {
+            name: "table set of one (hashtable)",
+            identical: true,
+            build: &[
+                &[b"SADD", b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],
+            ],
+            payload: "0201c3094041017878e03400017878110098be71110a54ed39",
+        },
+        Vector {
+            name: "hash of one field (listpack)",
+            identical: true,
+            build: &[
+                &[b"HSET", b"field", b"value"],
+            ],
+            payload: "1015150000000200856669656c64068576616c756506ff110066fbf3588ab28c0d",
+        },
+        Vector {
+            name: "hash of one long field (hashtable)",
+            identical: true,
+            build: &[
+                &[b"HSET", b"f", b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],
+            ],
+            payload: "04010166c3094041017878e03400017878110066bcc693f72d1ea4",
+        },
+        Vector {
+            name: "listpack hash (listpack)",
+            identical: false,
+            build: &[
+                &[b"HSET", b"f1", b"v1", b"f2", b"2", b"f3", b"-300"],
+            ],
+            payload: "101c1c0000000600826631038276310382663203020182663303ded402ff1100d471a291a70ba20d",
+        },
+        Vector {
+            name: "table hash (hashtable)",
+            identical: false,
+            build: &[
+                &[b"HSET", b"f1", b"v1", b"f2", b"2", b"f3", b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],
+            ],
+            payload: "0403026633c3094041017878e03400017878026632c00202663102763111006a523933158b61f4",
+        },
+        Vector {
+            name: "listpack sorted set (listpack)",
+            identical: true,
+            build: &[
+                &[b"ZADD", b"1", b"a", b"2.5", b"b", b"-3", b"c"],
+            ],
+            payload: "111a1a0000000600816302dffd02816102010181620283322e3504ff110031300d2545f99e7e",
+        },
+        Vector {
+            name: "listpack sorted set of many scores (listpack)",
+            identical: true,
+            build: &[
+                &[b"ZADD", b"inf", b"a", b"-inf", b"b", b"1e20", b"c", b"0.1", b"d", b"3.0000000000000004", b"e", b"4503599627370496", b"f", b"4503599627370495", b"g", b"-4503599627370496", b"h", b"1e-5", b"i", b"1e21", b"j", b"123456789.125", b"k", b"9007199254740993", b"l", b"1e17", b"m", b"1.5e300", b"n", b"-1.25", b"o", b"100", b"p", b"9223372036854775807", b"q", b"4611686018427387904", b"r", b"1e19", b"s", b"0", b"t", b"1e-7", b"u"],
+            ],
+            payload: "11c340e3410313030100002a00816202842d696e6605816802f40060001ff0ff09816f02852d312e32350681740200018175028431652d37058169028730012e3020000e310881640283302e310481650292336013e002001d34138170026401816b028d3132333435363738392e3132350e816702f4ff6000040f00098166c0730010200c006cc00c0020200c006d400c088a5d78456301098172400c6000154009817102933932323333373230333638353437373620780c148173028531652b3139068163600904323006816a8009123106816e0288312e35652b333030098161028320f20104ff1100675701a68665f96f",
+        },
+        Vector {
+            name: "sorted set with a long member (btree)",
+            identical: true,
+            build: &[
+                &[b"ZADD", b"1", b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", b"2", b"b"],
+            ],
+            payload: "050201620000000000000040c3094041017878e03400017878000000000000f03f1100d3ad0a6bf8e58431",
+        },
+        Vector {
+            name: "sorted set with binary scores (btree)",
+            identical: true,
+            build: &[
+                &[b"ZADD", b"1.5", b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", b"-inf", b"b", b"inf", b"c", b"2", b"a2", b"2", b"a1", b"0.1", b"d"],
+            ],
+            payload: "05060163000000000000f07f02613200000000000000400261310000000000000040c3094041017878e03400017878000000000000f83f01649a9999999999b93f0162000000000000f0ff11002f83f90a602b960d",
+        },
+    ];
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap()).collect()
+    }
+
+    fn raw_at(e: &Engine, now: u64, args: &[&[u8]]) -> Resp {
+        let args: Vec<Bytes> = args.iter().map(|arg| Bytes::copy_from_slice(arg)).collect();
+        e.execute_at(&args, now)
+    }
+
+    fn raw(e: &Engine, args: &[&[u8]]) -> Resp {
+        raw_at(e, NOW, args)
+    }
+
+    fn build(e: &Engine, key: &[u8], vector: &Vector) {
+        for command in vector.build {
+            let mut args = vec![command[0], key];
+            args.extend_from_slice(&command[1..]);
+            assert!(!matches!(raw(e, &args), Resp::Error(_)), "{}", vector.name);
+        }
+    }
+
+    /// The value under `key` as commands show it, whatever order it is held in.
+    fn contents(e: &Engine, key: &[u8]) -> String {
+        let kind = match raw(e, &[b"TYPE", key]) {
+            Resp::Simple(kind) => String::from_utf8(kind.to_vec()).unwrap(),
+            other => panic!("unexpected {other:?}"),
+        };
+        let sorted = |reply: Resp, width: usize| match reply {
+            Resp::Array(items) => {
+                let mut rows: Vec<Vec<Resp>> = items.chunks(width).map(<[Resp]>::to_vec).collect();
+                rows.sort_by_key(|row| row.iter().map(Resp::to_bytes).collect::<Vec<_>>());
+                format!("{rows:?}")
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        let value = match kind.as_str() {
+            "none" => String::new(),
+            "string" => format!("{:?}", raw(e, &[b"GET", key])),
+            "list" => format!("{:?}", raw(e, &[b"LRANGE", key, b"0", b"-1"])),
+            "set" => sorted(raw(e, &[b"SMEMBERS", key]), 1),
+            "hash" => sorted(raw(e, &[b"HGETALL", key]), 2),
+            "zset" => format!("{:?}", raw(e, &[b"ZRANGE", key, b"0", b"-1", b"WITHSCORES"])),
+            other => panic!("unexpected type {other}"),
+        };
+        format!("{kind} {value}")
+    }
+
+    fn dump_of(e: &Engine, key: &[u8]) -> Vec<u8> {
+        match raw(e, &[b"DUMP", key]) {
+            Resp::Bulk(payload) => payload.to_vec(),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// `body` with a current footer.
+    fn sealed(body: &[u8]) -> Vec<u8> {
+        seal(body.to_vec())
+    }
+
+    /// `body` with a footer of the given version.
+    fn sealed_as(body: &[u8], version: u16) -> Vec<u8> {
+        let mut payload = body.to_vec();
+        payload.extend_from_slice(&version.to_le_bytes());
+        let crc = crc64(&payload);
+        payload.extend_from_slice(&crc.to_le_bytes());
+        payload
+    }
+
+    fn bad_data(reply: &Resp) -> bool {
+        *reply == Resp::error(BAD_DATA)
+    }
+
+    /// RESTORE `body` (sealed) as the key `k` of a fresh engine: the reply,
+    /// and what the key then holds.
+    fn restored(body: &[u8]) -> (Resp, String) {
+        let e = engine();
+        let reply = raw(&e, &[b"RESTORE", b"k", b"0", &sealed(body)]);
+        (reply, contents(&e, b"k"))
+    }
+
+    #[test]
+    fn crc64_is_the_jones_checksum_redis_uses() {
+        assert_eq!(crc64(b"123456789"), 0xe9c6_d914_c4b8_d9ca);
+        assert_eq!(crc64(b""), 0);
+        // DUMP of the string "hello" on the reference.
+        let payload = hex("000568656c6c6f1100f4c8c8e2893f62b6");
+        assert!(verify(&payload));
+        assert_eq!(sealed(&payload[..payload.len() - FOOTER_LEN]), payload);
+        let mut wrong = payload.clone();
+        wrong[3] ^= 1;
+        assert!(!verify(&wrong));
+        assert!(!verify(&payload[..9]));
+        assert!(!verify(b""));
+        // Ten zero bytes are a payload: version 0, and the checksum of two
+        // zero bytes is zero.
+        assert!(verify(&[0; 10]));
+    }
+
+    #[test]
+    fn lzf_compresses_exactly_as_redis_does() {
+        // The compressed bytes inside the reference's DUMPs of these.
+        for (input, expected) in [
+            (b"a".repeat(21), "016161e00a00"),
+            (b"a".repeat(22), "016161e00a000061"),
+            (b"a".repeat(24), "016161e00b00016161"),
+            (b"a".repeat(64), "016161e03300016161"),
+            (b"abcdefghij".repeat(3), "0a6162636465666768696a61e00a09"),
+            (b"abcdefghijklmnopqrstuvwxyz".repeat(10), "1a6162636465666768696a6b6c6d6e6f707172737475767778797a61e0de1901797a"),
+        ] {
+            let compressed = lzf_compress(&input, input.len() - 4).unwrap();
+            assert_eq!(compressed, hex(expected), "{}", input.len());
+            assert_eq!(lzf_decompress(&compressed, input.len()), Ok(input));
+        }
+        // What does not shrink by 4 bytes is not compressed.
+        assert_eq!(lzf_compress(b"kemubcrdlsbqgbcnnchcx", 17), None);
+        assert_eq!(lzf_compress(b"mbhbrejnerdsxabcdabcd", 17), None);
+        assert_eq!(lzf_compress(b"abcd", 4), None);
+        assert_eq!(lzf_compress(b"", 4), None);
+        // liblzf wants room for three bytes more than it ends up writing.
+        assert_eq!(lzf_compress(&b"a".repeat(21), 9), None);
+        assert!(lzf_compress(&b"a".repeat(21), 10).is_some());
+    }
+
+    /// A deterministic stream of bytes that compresses somewhat.
+    fn noise(seed: u64, len: usize, alphabet: u8) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b'a' + (state % u64::from(alphabet)) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lzf_round_trips() {
+        for (seed, len) in [5usize, 21, 22, 33, 64, 100, 263, 264, 265, 300, 1_000, 8_191, 8_192, 8_193, 70_000]
+            .into_iter()
+            .enumerate()
+        {
+            for alphabet in [1, 2, 3, 5, 26] {
+                let mut input = noise(seed as u64 * 31 + u64::from(alphabet), len, alphabet);
+                // Long repeats, near and too far back to reach.
+                let copy = input[..len / 3].to_vec();
+                input.extend_from_slice(&copy);
+                if let Some(compressed) = lzf_compress(&input, input.len() - 4) {
+                    assert!(compressed.len() <= input.len() - 4);
+                    assert_eq!(lzf_decompress(&compressed, input.len()), Ok(input), "{len} {alphabet}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lzf_decompress_refuses_malformed_input() {
+        let good = hex("016161e00a00");
+        assert_eq!(lzf_decompress(&good, 21), Ok(b"a".repeat(21)));
+        // The wrong length, either way.
+        assert_eq!(lzf_decompress(&good, 20), Err(Malformed));
+        assert_eq!(lzf_decompress(&good, 22), Err(Malformed));
+        assert_eq!(lzf_decompress(&good, usize::MAX), Err(Malformed));
+        assert_eq!(lzf_decompress(b"", 1), Err(Malformed));
+        // Cut anywhere.
+        for len in 0..good.len() {
+            assert_eq!(lzf_decompress(&good[..len], 21), Err(Malformed), "{len}");
+        }
+        // A reference to before the start, and literals that are not there.
+        assert_eq!(lzf_decompress(&hex("0061200100"), 4), Err(Malformed));
+        assert_eq!(lzf_decompress(&hex("2000"), 2), Err(Malformed));
+        assert_eq!(lzf_decompress(&hex("05616161"), 6), Err(Malformed));
+        // A reference that overlaps what it writes repeats it.
+        assert_eq!(lzf_decompress(&hex("016162e00101"), 12), Ok(b"abababababab".to_vec()));
+    }
+
+    #[test]
+    fn restore_reads_what_redis_dumps() {
+        for vector in VECTORS {
+            let e = engine();
+            build(&e, b"built", vector);
+            let payload = hex(vector.payload);
+            assert_eq!(raw(&e, &[b"RESTORE", b"restored", b"0", &payload]), Resp::ok(), "{}", vector.name);
+            assert_eq!(contents(&e, b"restored"), contents(&e, b"built"), "{}", vector.name);
+            assert_eq!(raw(&e, &[b"PTTL", b"restored"]), Resp::Integer(-1));
+        }
+    }
+
+    #[test]
+    fn dump_writes_what_redis_writes() {
+        for vector in VECTORS {
+            let e = engine();
+            build(&e, b"built", vector);
+            let payload = dump_of(&e, b"built");
+            let reference = hex(vector.payload);
+            // The same encoding in any case.
+            assert_eq!(payload[0], reference[0], "{}", vector.name);
+            assert_eq!(payload.len(), reference.len(), "{}", vector.name);
+            if vector.identical {
+                assert_eq!(payload, reference, "{}", vector.name);
+            }
+            // And it reads back as the same value, also from a second dump.
+            assert_eq!(raw(&e, &[b"RESTORE", b"copy", b"0", &payload]), Resp::ok(), "{}", vector.name);
+            assert_eq!(contents(&e, b"copy"), contents(&e, b"built"), "{}", vector.name);
+            let again = dump_of(&e, b"copy");
+            assert_eq!(raw(&e, &[b"RESTORE", b"copy2", b"0", &again]), Resp::ok(), "{}", vector.name);
+            assert_eq!(contents(&e, b"copy2"), contents(&e, b"built"), "{}", vector.name);
+        }
+    }
+
+    #[test]
+    fn dump_of_a_missing_key_and_arity() {
+        let e = engine();
+        assert_eq!(run(&e, "DUMP missing"), Resp::Null);
+        let arity = "ERR wrong number of arguments for 'dump' command";
+        assert!(is_error(&run(&e, "DUMP"), arity));
+        assert!(is_error(&run(&e, "DUMP a b"), arity));
+        // The expiry is not part of the payload.
+        run(&e, "SET s hello PX 100000");
+        assert_eq!(dump_of(&e, b"s"), hex("000568656c6c6f1100f4c8c8e2893f62b6"));
+        run_at(&e, NOW + 200_000, "GET s");
+        assert_eq!(run_at(&e, NOW + 200_000, "DUMP s"), Resp::Null);
+    }
+
+    /// The sizes of a list's quicklist nodes: `Ok(bytes)` for a listpack of
+    /// that size, `Err(len)` for a plain node.
+    fn layout(sizes: &[usize]) -> Vec<(Result<usize, usize>, usize)> {
+        let list: VecDeque<Bytes> = sizes.iter().map(|&size| Bytes::from(vec![b'x'; size])).collect();
+        list_nodes(&list)
+            .into_iter()
+            .map(|node| match node {
+                Node::Packed(pack) => (Ok(pack.len()), pack.count),
+                Node::Plain(element) => (Err(element.len()), 1),
+            })
+            .collect()
+    }
+
+    /// Node layouts read out of the reference's dumps of lists pushed at the
+    /// tail one element at a time.
+    #[test]
+    fn lists_are_cut_into_nodes_where_tail_pushes_cut_them() {
+        assert_eq!(layout(&[1, 1, 1]), [(Ok(16), 3)]);
+        // One listpack up to 8192 bytes, then one node, then a plain node.
+        assert_eq!(layout(&[8185]), [(Ok(8199), 1)]);
+        assert_eq!(layout(&[8186]), [(Ok(8200), 1)]);
+        assert_eq!(layout(&[8192]), [(Ok(8206), 1)]);
+        assert_eq!(layout(&[8193]), [(Err(8193), 1)]);
+        assert_eq!(layout(&[4090, 4091]), [(Ok(8196), 2)]);
+        assert_eq!(layout(&[4090, 4092]), [(Ok(4101), 1), (Ok(4103), 1)]);
+        assert_eq!(layout(&[4090, 4096]), [(Ok(4101), 1), (Ok(4110), 1)]);
+        assert_eq!(layout(&[9000, 1, 1]), [(Err(9000), 1), (Ok(13), 2)]);
+        assert_eq!(layout(&[1, 9000]), [(Ok(10), 1), (Err(9000), 1)]);
+        assert_eq!(layout(&[1, 8190, 1]), [(Ok(10), 1), (Ok(8204), 1), (Ok(10), 1)]);
+        assert_eq!(layout(&[1, 8100, 1]), [(Ok(8120), 3)]);
+        // The first node is filled as a listpack is, the rest by Redis's
+        // estimate, which leaves a little room.
+        assert_eq!(
+            layout(&[9; 3000]),
+            [(Ok(8191), 744), (Ok(8180), 743), (Ok(8180), 743), (Ok(8180), 743), (Ok(304), 27)]
+        );
+        assert_eq!(layout(&[102; 200]), [(Ok(8092), 77), (Ok(8092), 77), (Ok(4837), 46)]);
+        assert_eq!(layout(&[102; 79]), [(Ok(8092), 77), (Ok(217), 2)]);
+    }
+
+    /// Values past every limit of the compact encodings go out in the large
+    /// ones and come back whole.
+    #[test]
+    fn large_values_round_trip() {
+        let e = engine();
+        let numbered = |prefix: &str, count: usize| -> Vec<String> {
+            (0..count).map(|i| format!("{prefix}{i}")).collect()
+        };
+        let fill = |command: &str, key: &str, items: &[String]| {
+            for chunk in items.chunks(200) {
+                run(&e, &format!("{command} {key} {}", chunk.join(" ")));
+            }
+        };
+        fill("RPUSH", "list", &numbered("element-", 3000));
+        fill("RPUSH", "numbers", &numbered("", 5000));
+        fill("SADD", "intset", &numbered("", 512));
+        fill("SADD", "inttable", &numbered("", 513));
+        fill("SADD", "packset", &numbered("m", 128));
+        fill("SADD", "tableset", &numbered("m", 129));
+        let pairs = |count: usize| -> Vec<String> { (0..count).map(|i| format!("f{i} {i}")).collect() };
+        fill("HSET", "packhash", &pairs(512));
+        fill("HSET", "tablehash", &pairs(513));
+        let scored = |count: usize| -> Vec<String> { (0..count).map(|i| format!("{i}.5 m{i}")).collect() };
+        fill("ZADD", "packzset", &scored(128));
+        fill("ZADD", "tablezset", &scored(129));
+        for (key, kind) in [
+            ("list", TYPE_LIST_QUICKLIST_2),
+            ("numbers", TYPE_LIST_QUICKLIST_2),
+            ("intset", TYPE_SET_INTSET),
+            ("inttable", TYPE_SET),
+            ("packset", TYPE_SET_LISTPACK),
+            ("tableset", TYPE_SET),
+            ("packhash", TYPE_HASH_LISTPACK),
+            ("tablehash", TYPE_HASH),
+            ("packzset", TYPE_ZSET_LISTPACK),
+            ("tablezset", TYPE_ZSET_2),
+        ] {
+            let payload = dump_of(&e, key.as_bytes());
+            assert_eq!(payload[0], kind, "{key}");
+            let copy = format!("{key}-copy");
+            assert_eq!(raw(&e, &[b"RESTORE", copy.as_bytes(), b"0", &payload]), Resp::ok(), "{key}");
+            assert_eq!(contents(&e, copy.as_bytes()), contents(&e, key.as_bytes()), "{key}");
+            // Lists and sorted sets are in a fixed order, so a copy dumps the same.
+            if matches!(kind, TYPE_LIST_QUICKLIST_2 | TYPE_ZSET_LISTPACK | TYPE_ZSET_2 | TYPE_SET_INTSET) {
+                assert_eq!(dump_of(&e, copy.as_bytes()), payload, "{key}");
+            }
+        }
+        // A sorted set with binary scores is written from the highest down.
+        run(&e, "ZADD z 1 a 2 b");
+        raw(&e, &[b"ZADD", b"z", b"3", &[b'x'; 65]]);
+        let payload = dump_of(&e, b"z");
+        assert_eq!(&payload[..3], [TYPE_ZSET_2, 3, 0xc3]);
+        let body = &payload[..payload.len() - FOOTER_LEN];
+        assert!(body.ends_with(&hex("0161000000000000f03f")));
+    }
+
+    #[test]
+    fn restore_options_and_their_errors() {
+        let e = engine();
+        let hello = sealed(b"\x00\x05hello");
+        let arity = "ERR wrong number of arguments for 'restore' command";
+        assert!(is_error(&run(&e, "RESTORE"), arity));
+        assert!(is_error(&run(&e, "RESTORE k"), arity));
+        assert!(is_error(&run(&e, "RESTORE k 0"), arity));
+        let with = |options: &[&[u8]]| {
+            let mut args: Vec<&[u8]> = vec![b"RESTORE", b"k", b"0", &hello];
+            args.extend_from_slice(options);
+            raw(&e, &args)
+        };
+        assert_eq!(with(&[]), Resp::ok());
+        assert_eq!(run(&e, "GET k"), bulk("hello"));
+        assert_eq!(with(&[]), Resp::error(BUSY_KEY));
+        for options in [
+            &[&b"REPLACE"[..]][..],
+            &[b"replace", b"REPLACE"],
+            &[b"REPLACE", b"ABSTTL", b"absttl"],
+            &[b"REPLACE\0x"],
+            &[b"REPLACE", b"IDLETIME", b"5"],
+            &[b"REPLACE", b"IDLETIME", b"5", b"idletime", b"7"],
+            &[b"REPLACE", b"IDLETIME", b"9223372036854775807"],
+            &[b"REPLACE", b"FREQ", b"0"],
+            &[b"REPLACE", b"FREQ", b"255", b"freq", b"7"],
+        ] {
+            assert_eq!(with(options), Resp::ok(), "{options:?}");
+        }
+        // The options are checked first, even when the key is in the way.
+        for options in [
+            &[&b"BOGUS"[..]][..],
+            &[b"REPLACE", b"BOGUS"],
+            &[b"IDLETIME"],
+            &[b"FREQ"],
+            &[b"IDLETIME", b"5", b"FREQ", b"7"],
+            &[b"FREQ", b"5", b"IDLETIME", b"7"],
+            &[b"REPLACE", b"FREQ", b"5", b"IDLETIME", b"x"],
+        ] {
+            assert!(is_error(&with(options), "ERR syntax error"), "{options:?}");
+        }
+        for options in [&[&b"IDLETIME"[..], b"x"][..], &[b"FREQ", b"x"], &[b"IDLETIME", b"99999999999999999999"]] {
+            assert!(is_error(&with(options), NOT_INTEGER), "{options:?}");
+        }
+        assert!(is_error(&with(&[b"IDLETIME", b"-1"]), "ERR Invalid IDLETIME value, must be >= 0"));
+        for frequency in [&b"256"[..], b"-1", b"300"] {
+            let message = "ERR Invalid FREQ value, must be >= 0 and <= 255";
+            assert!(is_error(&with(&[b"FREQ", frequency]), message));
+        }
+        assert_eq!(run(&e, "GET k"), bulk("hello"));
+    }
+
+    /// Redis's order: options, BUSYKEY, the TTL, the checksum, a TTL too far
+    /// off, the contents.
+    #[test]
+    fn restore_errors_come_in_order() {
+        let e = engine();
+        run(&e, "SET busy v");
+        let garbage: &[u8] = b"garbagegarbage";
+        let bad_data = sealed(b"\x02\x05");
+        let hello = sealed(b"\x00\x05hello");
+        let max = b"9223372036854775807";
+        for (args, error) in [
+            (&[&b"busy"[..], b"x", garbage, b"BOGUS"][..], "ERR syntax error"),
+            (&[b"busy", b"x", garbage], BUSY_KEY),
+            (&[b"busy", b"-1", garbage], BUSY_KEY),
+            (&[b"busy", max, &hello], BUSY_KEY),
+            (&[b"busy", b"x", garbage, b"REPLACE"], NOT_INTEGER),
+            (&[b"busy", b"-1", garbage, b"REPLACE"], "ERR Invalid TTL value, must be >= 0"),
+            (&[b"busy", b"-1", &hello, b"REPLACE", b"ABSTTL"], "ERR Invalid TTL value, must be >= 0"),
+            (&[b"busy", b"0", garbage, b"REPLACE"], BAD_PAYLOAD),
+            (&[b"busy", max, garbage, b"REPLACE"], BAD_PAYLOAD),
+            (&[b"busy", max, &bad_data, b"REPLACE"], "ERR invalid expire time in 'restore' command"),
+            (&[b"busy", max, &hello, b"REPLACE"], "ERR invalid expire time in 'restore' command"),
+            (&[b"busy", b"1", &bad_data, b"REPLACE", b"ABSTTL"], BAD_DATA),
+            (&[b"busy", b"0", &bad_data, b"REPLACE"], BAD_DATA),
+            (&[b"new", b"x", garbage], NOT_INTEGER),
+            (&[b"new", b"1.5", &hello], NOT_INTEGER),
+            (&[b"new", b"99999999999999999999", &hello], NOT_INTEGER),
+            (&[b"new", b"-1", garbage], "ERR Invalid TTL value, must be >= 0"),
+            (&[b"new", b"0", garbage], BAD_PAYLOAD),
+            (&[b"new", b"0", b""], BAD_PAYLOAD),
+            (&[b"new", b"0", &[0; 9]], BAD_PAYLOAD),
+            (&[b"new", b"1", garbage, b"ABSTTL"], BAD_PAYLOAD),
+            (&[b"new", b"9223372036854775806", &hello], "ERR invalid expire time in 'restore' command"),
+            (&[b"new", b"0", &bad_data], BAD_DATA),
+        ] {
+            let mut command: Vec<&[u8]> = vec![b"RESTORE"];
+            command.extend_from_slice(args);
+            assert_eq!(raw(&e, &command), Resp::error(error), "{args:?}");
+        }
+        // Nothing was touched.
+        assert_eq!(run(&e, "GET busy"), bulk("v"));
+        assert_eq!(run(&e, "EXISTS new"), Resp::Integer(0));
+    }
+
+    #[test]
+    fn restore_versions_and_checksums() {
+        let e = engine();
+        let body = b"\x00\x05hello";
+        for version in [0, 1, 6, 9, 12, 16, 17] {
+            raw(&e, &[b"DEL", b"k"]);
+            assert_eq!(raw(&e, &[b"RESTORE", b"k", b"0", &sealed_as(body, version)]), Resp::ok());
+        }
+        for version in [18, 255, 256, 65535] {
+            let reply = raw(&e, &[b"RESTORE", b"new", b"0", &sealed_as(body, version)]);
+            assert_eq!(reply, Resp::error(BAD_PAYLOAD), "{version}");
+        }
+        // Any one bit of the payload flipped is caught.
+        let payload = sealed(body);
+        for at in 0..payload.len() {
+            let mut wrong = payload.clone();
+            wrong[at] ^= 0x10;
+            let reply = raw(&e, &[b"RESTORE", b"new", b"0", &wrong]);
+            assert_eq!(reply, Resp::error(BAD_PAYLOAD), "{at}");
+        }
+        assert_eq!(run(&e, "EXISTS new"), Resp::Integer(0));
+    }
+
+    #[test]
+    fn restore_ttl() {
+        let e = engine();
+        let hello = sealed(b"\x00\x05hello");
+        let restore = |key: &str, ttl: u64, options: &[&[u8]]| {
+            let ttl = ttl.to_string();
+            let mut args: Vec<&[u8]> = vec![b"RESTORE", key.as_bytes(), ttl.as_bytes(), &hello];
+            args.extend_from_slice(options);
+            raw(&e, &args)
+        };
+        assert_eq!(restore("rel", 5_000, &[]), Resp::ok());
+        assert_eq!(run(&e, "PEXPIRETIME rel"), Resp::Integer((NOW + 5_000) as i64));
+        assert_eq!(run_at(&e, NOW + 5_000, "GET rel"), Resp::Null);
+        assert_eq!(restore("abs", NOW + 7_000, &[b"ABSTTL"]), Resp::ok());
+        assert_eq!(run(&e, "PEXPIRETIME abs"), Resp::Integer((NOW + 7_000) as i64));
+        // 0 is "never", with ABSTTL too.
+        assert_eq!(restore("never", 0, &[b"ABSTTL"]), Resp::ok());
+        assert_eq!(run(&e, "PTTL never"), Resp::Integer(-1));
+        // A deadline already reached creates nothing...
+        assert_eq!(restore("past", 1, &[b"ABSTTL"]), Resp::ok());
+        assert_eq!(restore("past", NOW, &[b"ABSTTL"]), Resp::ok());
+        assert_eq!(run(&e, "EXISTS past"), Resp::Integer(0));
+        // ...is still refused over a key without REPLACE, and with it
+        // deletes the key.
+        assert_eq!(restore("never", 1, &[b"ABSTTL"]), Resp::error(BUSY_KEY));
+        assert_eq!(run(&e, "EXISTS never"), Resp::Integer(1));
+        assert_eq!(restore("never", 1, &[b"ABSTTL", b"REPLACE"]), Resp::ok());
+        assert_eq!(run(&e, "EXISTS never"), Resp::Integer(0));
+        // The furthest deadlines there are.
+        let max = i64::MAX as u64;
+        assert_eq!(restore("far", max, &[b"ABSTTL"]), Resp::ok());
+        assert_eq!(run(&e, "PEXPIRETIME far"), Resp::Integer(i64::MAX));
+        assert_eq!(restore("far2", max - NOW, &[]), Resp::ok());
+        assert_eq!(run(&e, "PEXPIRETIME far2"), Resp::Integer(i64::MAX));
+        assert!(is_error(&restore("far3", max - NOW + 1, &[]), "ERR invalid expire time"));
+        // REPLACE takes the old value's type and expiry away.
+        run(&e, "RPUSH l a");
+        run(&e, "PEXPIRE l 100000");
+        assert_eq!(restore("l", 0, &[b"REPLACE"]), Resp::ok());
+        assert_eq!(run(&e, "TYPE l"), Resp::simple("string"));
+        assert_eq!(run(&e, "PTTL l"), Resp::Integer(-1));
+        // A key that has expired is not in the way.
+        run(&e, "SET gone v PX 10");
+        let hello_args: [&[u8]; 4] = [b"RESTORE", b"gone", b"0", &hello];
+        assert_eq!(raw_at(&e, NOW + 10, &hello_args), Resp::ok());
+        // The empty key is a key.
+        assert_eq!(restore("", 0, &[]), Resp::ok());
+        assert_eq!(raw(&e, &[b"GET", b""]), bulk("hello"));
+    }
+
+    /// The decoder reads from the whole payload, footer included, and stops
+    /// when the value is complete, as Redis's does.
+    #[test]
+    fn restore_reads_into_the_footer_and_ignores_what_follows() {
+        let e = engine();
+        // A string cut short by two bytes takes them from the version.
+        let payload = sealed(b"\x00\x05hel");
+        assert_eq!(raw(&e, &[b"RESTORE", b"cut", b"0", &payload]), Resp::ok());
+        assert_eq!(raw(&e, &[b"GET", b"cut"]), Resp::Bulk(Bytes::from_static(b"hel\x11\x00")));
+        // ...and one that asks for more than the footer has is refused.
+        assert!(bad_data(&restored(b"\x00\x0ehel").0));
+        assert!(bad_data(&restored(b"").0));
+        assert!(bad_data(&restored(b"\x00").0));
+        // Ten zero bytes: an empty string, read out of the footer.
+        assert_eq!(raw(&e, &[b"RESTORE", b"zeros", b"0", &[0; 10]]), Resp::ok());
+        assert_eq!(run(&e, "GET zeros"), bulk(""));
+        assert_eq!(restored(b"\x00\x05hellojunkjunk"), (Resp::ok(), "string Bulk(b\"hello\")".into()));
+    }
+
+    #[test]
+    fn restore_reads_every_way_rdb_writes_a_string() {
+        let string = |text: &str| (Resp::ok(), format!("string {:?}", bulk(text)));
+        assert_eq!(restored(b"\x00\x00"), string(""));
+        assert_eq!(restored(b"\x00\x40\x03abc"), string("abc"));
+        assert_eq!(restored(b"\x00\x80\x00\x00\x00\x03abc"), string("abc"));
+        assert_eq!(restored(b"\x00\x81\x00\x00\x00\x00\x00\x00\x00\x03abc"), string("abc"));
+        assert_eq!(restored(b"\x00\xc0\xff"), string("-1"));
+        assert_eq!(restored(b"\x00\xc1\x05\x00"), string("5"));
+        assert_eq!(restored(b"\x00\xc2\x00\x00\x00\x80"), string("-2147483648"));
+        assert_eq!(restored(b"\x00\xc3\x04\x03\x02abc"), string("abc"));
+        assert_eq!(restored(b"\x00\xc3\x06\x15\x01aa\xe0\x0a\x00"), string(&"a".repeat(21)));
+        // "Compressed" to nothing is the empty string, whatever the bytes.
+        assert_eq!(restored(b"\x00\xc3\x00\x00"), string(""));
+        assert_eq!(restored(b"\x00\xc3\x02\x00\xff\xff"), string(""));
+        for bad in [
+            &b"\x00\x80\xff\xff\xff\xff"[..],
+            b"\x00\x81\x00\x00\x00\xff\xff\xff\xff\xff",
+            b"\x00\x81\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"\x00\x82\x00\x00\x00\x03abc",
+            b"\x00\xc3\x02\x05\x00\x00",
+            b"\x00\xc3\x04\x09\x02abc",
+            b"\x00\xc3\x04\x02\x02abc",
+            b"\x00\xc3\x80\xff\xff\xff\xff\x03\x02abc",
+            b"\x00\xc3\x04\x81\xff\xff\xff\xff\xff\xff\xff\xff\x02abc",
+            b"\x00\xc4\x02\x05\x00\x00",
+            b"\x00\xff",
+        ] {
+            assert!(bad_data(&restored(bad).0), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn restore_refuses_types_this_server_does_not_have() {
+        // Modules, streams, hashes with expiring fields, ziplists, zipmaps,
+        // and numbers that are no type at all.
+        for kind in (6..=10).chain(12..=15).chain([19]).chain(21..=40).chain([255]) {
+            assert!(bad_data(&restored(&[&[kind][..], b"\x05hello"].concat()).0), "{kind}");
+        }
+        // A stream and a hash with an expiring field, as the reference dumps them.
+        let stream = hex("1b0110000000000000000100000000000000011d1d0000000a0001010001010181610200010201000100018162020401ff010101010100000100406440640000001100de9e2ae45701b460");
+        let expiring = hex("1924e9d99da201000017170000000300816602817602f424e9d99da201000009ff110012ea0b193bceb5a0");
+        for payload in [stream, expiring] {
+            assert!(verify(&payload));
+            let e = engine();
+            assert!(bad_data(&raw(&e, &[b"RESTORE", b"k", b"0", &payload])));
+        }
+        // Every type takes more than a string.
+        for kind in 1..=40 {
+            assert!(bad_data(&restored(&[&[kind][..], b"\x05hello"].concat()).0), "{kind}");
+        }
+    }
+
+    #[test]
+    fn restore_reads_the_old_list_and_sorted_set_types() {
+        let (reply, value) = restored(b"\x01\x02\x01a\xc0\x07");
+        assert_eq!(reply, Resp::ok());
+        assert_eq!(value, format!("list {:?}", bulks(&["a", "7"])));
+        let (reply, value) = restored(b"\x03\x03\x01a\x031.5\x01b\xff\x01c\xfe");
+        assert_eq!(reply, Resp::ok());
+        assert_eq!(value, format!("zset {:?}", bulks(&["b", "-inf", "a", "1.5", "c", "inf"])));
+        assert!(bad_data(&restored(b"\x03\x01\x01a\xfd").0));
+        assert!(bad_data(&restored(b"\x03\x01\x01a\x01x").0));
+        assert!(bad_data(&restored(b"\x01\x00").0));
+    }
+
+    /// What the reference refuses (with `sanitize-dump-payload yes` where it
+    /// takes a deeper look to notice), and the odd things it accepts.
+    #[test]
+    fn restore_refuses_malformed_collections() {
+        let one = |text: &[u8]| [&[0x80 | text.len() as u8][..], text, &[text.len() as u8 + 1]].concat();
+        let pack = |entries: &[Vec<u8>]| {
+            let body = entries.concat();
+            let mut blob = ((body.len() + 7) as u32).to_le_bytes().to_vec();
+            blob.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            blob.extend_from_slice(&body);
+            blob.push(0xff);
+            blob
+        };
+        let blob = |kind: u8, blob: &[u8]| [&[kind, blob.len() as u8][..], blob].concat();
+        let a = || one(b"a");
+        let nan = f64::NAN.to_le_bytes();
+        let ok = |body: &[u8]| restored(body).0 == Resp::ok();
+
+        // Empty collections of every kind.
+        for body in [
+            &b"\x12\x00"[..],
+            b"\x02\x00",
+            b"\x04\x00",
+            b"\x05\x00",
+            b"\x03\x00",
+            b"\x0b\x08\x02\x00\x00\x00\x00\x00\x00\x00",
+            b"\x12\x01\x01\x00",
+        ] {
+            assert!(bad_data(&restored(body).0), "{body:?}");
+        }
+        for kind in [TYPE_SET_LISTPACK, TYPE_HASH_LISTPACK, TYPE_ZSET_LISTPACK] {
+            assert!(bad_data(&restored(&blob(kind, &pack(&[]))).0));
+        }
+        assert!(bad_data(&restored(&[&b"\x12\x01\x02\x07"[..], &pack(&[])].concat()).0));
+        // An empty listpack among the nodes of a list is skipped.
+        let nodes = [&b"\x12\x02\x02\x07"[..], &pack(&[]), b"\x02\x0a", &pack(&[a()])].concat();
+        assert_eq!(restored(&nodes), (Resp::ok(), format!("list {:?}", bulks(&["a"]))));
+        // Plain nodes hold any string; other containers do not exist.
+        assert_eq!(restored(b"\x12\x01\x01\x03abc").1, format!("list {:?}", bulks(&["abc"])));
+        assert_eq!(restored(b"\x12\x01\x01\xc0\x05").1, format!("list {:?}", bulks(&["5"])));
+        for body in [&b"\x12\x01\x00\x03abc"[..], b"\x12\x01\x03\x03abc", b"\x12\x01\x02\xc0\x05", b"\x12\x02\x01\x03abc"] {
+            assert!(bad_data(&restored(body).0), "{body:?}");
+        }
+
+        // Members named twice, scores that are no number.
+        assert!(bad_data(&restored(b"\x02\x02\x01a\x01a").0));
+        assert!(bad_data(&restored(b"\x04\x02\x01a\x01b\x01a\x01c").0));
+        assert!(bad_data(&restored(&[&b"\x05\x02\x01a"[..], &[0; 8], b"\x01a", &[0; 8]].concat()).0));
+        assert!(bad_data(&restored(&[&b"\x05\x01\x01a"[..], &nan].concat()).0));
+        assert!(bad_data(&restored(&blob(TYPE_SET_LISTPACK, &pack(&[a(), a()]))).0));
+        assert!(bad_data(&restored(&blob(TYPE_HASH_LISTPACK, &pack(&[a(), one(b"b"), a(), one(b"c")]))).0));
+        assert!(bad_data(&restored(&blob(TYPE_HASH_LISTPACK, &pack(&[a(), one(b"b"), one(b"c")]))).0));
+        assert!(bad_data(&restored(&blob(TYPE_ZSET_LISTPACK, &pack(&[a(), one(b"1"), one(b"b")]))).0));
+        assert!(bad_data(&restored(&blob(TYPE_ZSET_LISTPACK, &pack(&[a(), one(b"x")]))).0));
+        assert!(bad_data(&restored(&blob(TYPE_ZSET_LISTPACK, &pack(&[a(), one(b"nan")]))).0));
+        assert!(bad_data(&restored(&blob(TYPE_ZSET_LISTPACK, &pack(&[a(), one(b"1"), a(), one(b"2")]))).0));
+        // Counts far beyond the bytes there are.
+        assert!(bad_data(&restored(b"\x02\x80\xff\xff\xff\xff\x01a").0));
+        assert!(bad_data(&restored(b"\x02\x81\xff\xff\xff\xff\xff\xff\xff\xff\x01a").0));
+        assert!(bad_data(&restored(b"\x12\x81\xff\xff\xff\xff\xff\xff\xff\xff\x02").0));
+        // Scores in any order are fine; integers may be written in binary.
+        let negative_zero = (-0f64).to_le_bytes();
+        let scores = [&b"\x05\x02\x01a"[..], &1f64.to_le_bytes(), b"\x01b", &negative_zero].concat();
+        assert_eq!(restored(&scores).1, format!("zset {:?}", bulks(&["b", "0", "a", "1"])));
+        // -0 stays -0 where Redis would not pack the set into a listpack
+        // (here: a member of 65 bytes), and in a listpack that says "-0".
+        let long = "x".repeat(65);
+        let scores = [&b"\x05\x02\x40\x41"[..], long.as_bytes(), &negative_zero, b"\x01b", &negative_zero].concat();
+        assert_eq!(restored(&scores).1, format!("zset {:?}", bulks(&["b", "-0", &long, "-0"])));
+        let old = [&b"\x03\x02\x40\x41"[..], long.as_bytes(), b"\x02-0\x01b\x02-0"].concat();
+        assert_eq!(restored(&old).1, format!("zset {:?}", bulks(&["b", "-0", &long, "-0"])));
+        assert_eq!(restored(b"\x03\x02\x01a\x02-0\x01b\x02-0").1, format!("zset {:?}", bulks(&["a", "0", "b", "0"])));
+        let text = pack(&[a(), one(b"-0"), one(b"b"), one(b"0")]);
+        let (reply, value) = restored(&blob(TYPE_ZSET_LISTPACK, &text));
+        assert_eq!((reply, value), (Resp::ok(), format!("zset {:?}", bulks(&["a", "-0", "b", "0"]))));
+        let unordered = pack(&[a(), one(b"5"), one(b"b"), one(b"1")]);
+        assert_eq!(
+            restored(&blob(TYPE_ZSET_LISTPACK, &unordered)).1,
+            format!("zset {:?}", bulks(&["b", "1", "a", "5"]))
+        );
+        assert!(ok(b"\x02\x02\xc0\x01\x01a"));
+
+        // Listpacks: a size, a count or a back-length that is wrong, an
+        // element past the end, no end marker, an unknown encoding.
+        let good = pack(&[a(), one(b"bc")]);
+        assert!(ok(&blob(TYPE_SET_LISTPACK, &good)));
+        let altered = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut bytes = good.clone();
+            change(&mut bytes);
+            restored(&blob(TYPE_SET_LISTPACK, &bytes)).0
+        };
+        assert!(bad_data(&altered(&|bytes| bytes[0] += 1)));
+        assert!(bad_data(&altered(&|bytes| bytes[0] -= 1)));
+        assert!(bad_data(&altered(&|bytes| bytes[4] = 3)));
+        assert!(bad_data(&altered(&|bytes| bytes[4] = 1)));
+        assert!(bad_data(&altered(&|bytes| bytes[8] = 3)));
+        assert!(bad_data(&altered(&|bytes| bytes[9] = 0x85)));
+        assert!(bad_data(&altered(&|bytes| bytes[9] = 0xf7)));
+        assert!(bad_data(&altered(&|bytes| *bytes.last_mut().unwrap() = 0)));
+        assert!(bad_data(&altered(&|bytes| bytes[9] = 0xff)));
+        assert!(bad_data(&altered(&|bytes| bytes.truncate(6))));
+        assert!(bad_data(&altered(&|bytes| bytes.clear())));
+        // A count of 65535 means "not counted".
+        assert_eq!(altered(&|bytes| bytes[4..6].copy_from_slice(&[0xff, 0xff])), Resp::ok());
+        // Redis reads a back-length backwards while its bytes are flagged,
+        // so a flag on a one-byte length passes if the byte before adds
+        // nothing: after the 64-bit integer 1 (whose last byte is 0) it
+        // does, after "a" it does not.
+        let wide = [&b"\xf4\x01\x00\x00\x00\x00\x00\x00\x00"[..], &[0x89]].concat();
+        assert!(ok(&blob(TYPE_SET_LISTPACK, &pack(&[wide, a()]))));
+        assert!(bad_data(&altered(&|bytes| bytes[8] = 0x82)));
+
+        // Intsets: a width that does not exist, a length that does not
+        // match, members out of order or repeated.
+        let intset = |width: u32, count: u32, members: &[u8]| {
+            let blob = [&width.to_le_bytes()[..], &count.to_le_bytes(), members].concat();
+            restored(&[&[TYPE_SET_INTSET, blob.len() as u8][..], &blob].concat())
+        };
+        let set = |members: &[&str]| format!("set {:?}", members.iter().map(|m| vec![bulk(m)]).collect::<Vec<_>>());
+        assert_eq!(intset(2, 2, b"\xff\xff\x05\x00"), (Resp::ok(), set(&["5", "-1"])));
+        // A wider intset than its members need is what a removal leaves.
+        assert_eq!(intset(4, 1, b"\x05\x00\x00\x00"), (Resp::ok(), set(&["5"])));
+        assert_eq!(intset(8, 1, b"\x00\x00\x00\x00\x00\x00\x00\x80"), (Resp::ok(), set(&["-9223372036854775808"])));
+        assert!(bad_data(&intset(3, 2, b"\x05\x00\x01\x00\x02\x00").0));
+        assert!(bad_data(&intset(2, 3, b"\x05\x00\x06\x00").0));
+        assert!(bad_data(&intset(2, 1, b"\x05\x00\x06\x00").0));
+        assert!(bad_data(&intset(2, u32::MAX, b"\x05\x00").0));
+        assert!(bad_data(&intset(2, 2, b"\x05\x00\x01\x00").0));
+        assert!(bad_data(&intset(2, 2, b"\x05\x00\x05\x00").0));
+        assert!(bad_data(&restored(b"\x0b\x04\x02\x00\x00\x00").0));
+    }
+
+    /// Every truncation and many single-byte corruptions of every reference
+    /// payload, with the checksum made right again so that the decoder is
+    /// really reached: the reply is `OK` or `ERR Bad data format`, never a
+    /// panic, and what was accepted is a value that dumps and reads back.
+    #[test]
+    fn corrupt_payloads_are_refused_or_read_but_never_crash() {
+        let e = engine();
+        let mut accepted = 0;
+        let mut refused = 0;
+        let mut feed = |body: &[u8], what: &str| {
+            raw(&e, &[b"DEL", b"k", b"k2"]);
+            let reply = raw(&e, &[b"RESTORE", b"k", b"0", &sealed(body)]);
+            if reply == Resp::ok() {
+                accepted += 1;
+                let value = contents(&e, b"k");
+                let again = dump_of(&e, b"k");
+                assert_eq!(raw(&e, &[b"RESTORE", b"k2", b"0", &again]), Resp::ok(), "{what}");
+                assert_eq!(contents(&e, b"k2"), value, "{what}");
+            } else {
+                refused += 1;
+                assert!(bad_data(&reply), "{what}: {reply:?}");
+                assert_eq!(raw(&e, &[b"EXISTS", b"k"]), Resp::Integer(0), "{what}");
+            }
+        };
+        for vector in VECTORS {
+            let payload = hex(vector.payload);
+            let body = &payload[..payload.len() - FOOTER_LEN];
+            for len in 0..body.len() {
+                feed(&body[..len], &format!("{} cut to {len}", vector.name));
+            }
+            for at in 0..body.len() {
+                let old = body[at];
+                let mut values = vec![0, 1, 2, 0x3f, 0x40, 0x7f, 0x80, 0x81, 0xc0, 0xc3, 0xf0, 0xf4, 0xfe, 0xff];
+                values.extend([old ^ 1, old ^ 0x80, old.wrapping_add(1), old.wrapping_sub(1)]);
+                if body.len() < 48 {
+                    values = (0..=255).collect();
+                }
+                for value in values {
+                    let mut corrupt = body.to_vec();
+                    corrupt[at] = value;
+                    feed(&corrupt, &format!("{} with byte {at} = {value:#04x}", vector.name));
+                }
+            }
+            // Bytes put in and taken out.
+            for at in 0..body.len() {
+                let mut longer = body.to_vec();
+                longer.insert(at, 0xff);
+                feed(&longer, &format!("{} with 0xff put in at {at}", vector.name));
+                let mut shorter = body.to_vec();
+                shorter.remove(at);
+                feed(&shorter, &format!("{} without byte {at}", vector.name));
+            }
+        }
+        // Both happen: the test is not vacuous either way.
+        assert!(accepted > 1_000 && refused > 10_000, "{accepted} accepted, {refused} refused");
+    }
+
+    /// A journaled engine on a fresh directory, which is removed on drop.
+    struct Journaled {
+        dir: std::path::PathBuf,
+    }
+
+    impl Journaled {
+        fn new(tag: &str) -> Journaled {
+            let name = format!("cachyon-dump-{tag}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            Journaled { dir }
+        }
+
+        fn open(&self) -> (Engine, std::sync::Arc<crate::journal::Journal>) {
+            let mut engine = Engine::new(Store::new(4));
+            let policy = crate::persist::FsyncPolicy::EverySec;
+            let (journal, _) = crate::journal::Journal::open(&engine, &self.dir, policy, 0).unwrap();
+            engine.set_journal(std::sync::Arc::clone(&journal));
+            (engine, journal)
+        }
+    }
+
+    impl Drop for Journaled {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// RESTORE is logged with its deadline made absolute (or as the DEL it
+    /// amounted to): replayed later, with the clock at zero, every key must
+    /// come back with the value and the expiry it had. A RESTORE that fails
+    /// or creates nothing is not logged.
+    #[test]
+    fn restore_replays_from_the_journal() {
+        let dir = Journaled::new("replay");
+        let (e, journal) = dir.open();
+        let records = || journal.dir().wal().stats().records;
+        let hello = sealed(b"\x00\x05hello");
+        let list = hex("12010210100000000300816102816202816302ff11005fa2ae9879381022");
+        let deadline = (NOW + 60_000).to_string();
+        for line in ["SET old v", "RPUSH typed a", "SET doomed v", "SET dying v PX 10"] {
+            assert_eq!(run_at(&e, NOW, line).to_bytes()[0], if line.starts_with('R') { b':' } else { b'+' });
+        }
+        for args in [
+            &[&b"plain"[..], b"0", &hello][..],
+            &[b"relative", b"5000", &hello],
+            &[b"absolute", deadline.as_bytes(), &list, b"ABSTTL"],
+            &[b"old", b"7000", &list, b"REPLACE", b"IDLETIME", b"9"],
+            &[b"typed", b"0", &hello, b"REPLACE", b"FREQ", b"3"],
+            // Deletes the key it would have replaced.
+            &[b"doomed", b"1", &hello, b"REPLACE", b"ABSTTL"],
+        ] {
+            let mut command: Vec<&[u8]> = vec![b"RESTORE"];
+            command.extend_from_slice(args);
+            assert_eq!(raw_at(&e, NOW, &command), Resp::ok(), "{args:?}");
+        }
+        // Over a key that has expired but is still there.
+        let later = NOW + 1_000;
+        assert_eq!(raw_at(&e, later, &[b"RESTORE", b"dying", b"2000", &hello]), Resp::ok());
+        let logged = records();
+        for args in [
+            &[&b"plain"[..], b"0", &hello][..],
+            &[b"fresh", b"0", b"garbagegarbage"],
+            &[b"fresh", b"0", &sealed(b"\x02\x05")],
+            &[b"fresh", b"-1", &hello],
+            &[b"fresh", b"1", &hello, b"ABSTTL"],
+            &[b"fresh", b"1", &hello, b"ABSTTL", b"REPLACE"],
+            &[b"fresh", b"0", &hello, b"BOGUS"],
+        ] {
+            let mut command: Vec<&[u8]> = vec![b"RESTORE"];
+            command.extend_from_slice(args);
+            raw_at(&e, later, &command);
+            assert_eq!(records(), logged, "{args:?}");
+        }
+        raw_at(&e, later, &[b"DUMP", b"plain"]);
+        assert_eq!(records(), logged);
+
+        // Read back well after the replay would have counted the TTLs anew.
+        let now = later + 500;
+        let everything = |e: &Engine| -> Vec<String> {
+            ["plain", "relative", "absolute", "old", "typed", "doomed", "dying", "fresh"]
+                .iter()
+                .map(|key| {
+                    let args: Vec<Bytes> = vec![Bytes::from_static(b"PEXPIRETIME"), Bytes::from(*key)];
+                    let expiry = e.execute_at(&args, now);
+                    let value = match run_at(e, now, &format!("TYPE {key}")) {
+                        Resp::Simple(kind) if kind.as_ref() == b"list" => run_at(e, now, &format!("LRANGE {key} 0 -1")),
+                        Resp::Simple(kind) if kind.as_ref() == b"string" => run_at(e, now, &format!("GET {key}")),
+                        other => other,
+                    };
+                    format!("{key} = {value:?} until {expiry:?}")
+                })
+                .collect()
+        };
+        let before = everything(&e);
+        assert_eq!(before[1], format!("relative = {:?} until {:?}", bulk("hello"), Resp::Integer((NOW + 5_000) as i64)));
+        assert_eq!(before[3], format!("old = {:?} until {:?}", bulks(&["a", "b", "c"]), Resp::Integer((NOW + 7_000) as i64)));
+        assert_eq!(before[5], format!("doomed = {:?} until {:?}", Resp::simple("none"), Resp::Integer(-2)));
+        assert_eq!(before[6], format!("dying = {:?} until {:?}", bulk("hello"), Resp::Integer((later + 2_000) as i64)));
+        journal.close().unwrap();
+        drop((e, journal));
+        let (recovered, journal) = dir.open();
+        journal.close().unwrap();
+        assert_eq!(everything(&recovered), before);
+    }
+
+    #[test]
+    fn commands_of_other_modules_are_not_claimed() {
+        let store = Store::new(1);
+        assert!(dispatch(&store, b"DUMPS", &[], NOW).is_none());
+        assert!(dispatch(&store, b"RESTORE-ASKING", &[], NOW).is_none());
+    }
+}

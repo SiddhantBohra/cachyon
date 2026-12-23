@@ -1,0 +1,196 @@
+# COMMAND: COUNT, LIST, INFO, DOCS, GETKEYS, GETKEYSANDFLAGS and HELP.
+#
+# Cachyon reports the commands it implements, so anything that depends on
+# how many commands there are is compared by shape only (@type), and every
+# command named here is one Cachyon has. Redis keeps commands in a hash
+# table, so wherever an array's order is the table's the comparison is
+# @unordered (the order inside an entry is fixed, and still compared, because
+# an entry's elements are all of different kinds or values).
+
+# --- shape of the whole table
+@type COMMAND
+@type COMMAND COUNT
+@type COMMAND INFO
+@type COMMAND LIST
+@type COMMAND DOCS
+@type command count
+
+# --- one entry, byte for byte
+COMMAND INFO get
+COMMAND INFO GET
+COMMAND INFO set
+COMMAND INFO del
+COMMAND INFO mset
+COMMAND INFO append
+COMMAND INFO incrbyfloat
+COMMAND INFO expire
+COMMAND INFO rename
+COMMAND INFO lpush
+COMMAND INFO lmove
+COMMAND INFO hset
+COMMAND INFO hgetdel
+COMMAND INFO sadd
+COMMAND INFO spop
+COMMAND INFO sintercard
+COMMAND INFO sunionstore
+COMMAND INFO zadd
+COMMAND INFO zrangebyscore
+COMMAND INFO ping
+COMMAND INFO dbsize
+COMMAND INFO flushall
+COMMAND INFO keys
+COMMAND INFO scan
+COMMAND INFO multi
+COMMAND INFO exec
+COMMAND INFO discard
+COMMAND INFO watch
+COMMAND INFO unwatch
+COMMAND INFO hello
+COMMAND INFO auth
+COMMAND INFO reset
+COMMAND INFO quit
+COMMAND INFO select
+COMMAND INFO time
+COMMAND INFO info
+COMMAND INFO echo
+
+# --- several, in the order asked; a name that is no command is a null
+COMMAND INFO get set
+COMMAND INFO set nosuchcommand get
+COMMAND INFO nosuchcommand
+COMMAND INFO ""
+COMMAND INFO get get
+
+# --- subcommands, by their full name
+COMMAND INFO client|id
+COMMAND INFO CLIENT|SETNAME
+COMMAND INFO client|getname client|setinfo
+COMMAND INFO command|count command|info command|getkeys
+COMMAND INFO config|get config|set
+COMMAND INFO get|x
+COMMAND INFO nosuch|id
+COMMAND INFO client|nosuch
+COMMAND INFO client|
+COMMAND INFO |id
+
+# --- a command with subcommands lists them, in the table's order
+@unordered COMMAND INFO client
+@unordered COMMAND INFO command
+@unordered COMMAND INFO config
+
+# --- COUNT, and what is not a subcommand
+COMMAND COUNT extra
+COMMAND NOSUCH
+COMMAND nosuch a b
+COMMAND INFOS get
+
+# --- LIST with a filter
+@unordered COMMAND LIST FILTERBY ACLCAT transaction
+@unordered COMMAND LIST FILTERBY aclcat TRANSACTION
+COMMAND LIST FILTERBY ACLCAT nosuchcategory
+@unordered COMMAND LIST FILTERBY PATTERN zscor?
+@unordered COMMAND LIST FILTERBY PATTERN MULTI
+@unordered COMMAND LIST FILTERBY PATTERN "client|i?"
+@unordered COMMAND LIST FILTERBY pattern "command|get*"
+@unordered COMMAND LIST FILTERBY PATTERN "[dw]*watch"
+COMMAND LIST FILTERBY PATTERN nosuch*
+COMMAND LIST FILTERBY PATTERN ""
+COMMAND LIST FILTERBY MODULE nosuchmodule
+COMMAND LIST FILTERBY
+COMMAND LIST FILTERBY ACLCAT
+COMMAND LIST FILTERBY PATTERN
+COMMAND LIST FILTERBY NOSUCH x
+COMMAND LIST FILTERBY ACLCAT transaction extra
+COMMAND LIST NOSUCH
+COMMAND LIST extra more
+
+# --- DOCS for names that are not commands
+COMMAND DOCS nosuchcommand
+COMMAND DOCS nosuch1 nosuch2
+
+# --- GETKEYS
+COMMAND GETKEYS get k
+COMMAND GETKEYS GET k
+COMMAND GETKEYS set k v
+COMMAND GETKEYS set k v EX 100 NX
+COMMAND GETKEYS mset a 1 b 2 c 3
+COMMAND GETKEYS mget a b c
+COMMAND GETKEYS del a b c
+COMMAND GETKEYS rename a b
+COMMAND GETKEYS lmove src dst LEFT RIGHT
+COMMAND GETKEYS rpoplpush src dst
+COMMAND GETKEYS smove src dst member
+COMMAND GETKEYS sunionstore dst a b c
+COMMAND GETKEYS sintercard 2 a b LIMIT 1
+COMMAND GETKEYS sintercard 1 a
+COMMAND GETKEYS hset h f v
+COMMAND GETKEYS hgetdel h FIELDS 1 f
+COMMAND GETKEYS zadd z 1 m
+COMMAND GETKEYS expire k 100
+COMMAND GETKEYS watch a b c
+COMMAND GETKEYS exists a a a
+COMMAND GETKEYS getex k PERSIST
+# the arguments are not checked beyond where the keys are
+COMMAND GETKEYS set k v nonsense more
+COMMAND GETKEYS mset a 1 b
+COMMAND GETKEYS incr k extra
+# --- GETKEYS: what it refuses
+COMMAND GETKEYS
+COMMAND GETKEYS nosuchcommand a b
+COMMAND GETKEYS get
+COMMAND GETKEYS set k
+COMMAND GETKEYS mset
+COMMAND GETKEYS ping
+COMMAND GETKEYS ping x
+COMMAND GETKEYS multi
+COMMAND GETKEYS dbsize
+COMMAND GETKEYS flushall
+COMMAND GETKEYS keys *
+COMMAND GETKEYS scan 0
+COMMAND GETKEYS echo k
+COMMAND GETKEYS client
+COMMAND GETKEYS client id
+COMMAND GETKEYS client nosuch
+COMMAND GETKEYS client|id
+COMMAND GETKEYS command|count
+COMMAND GETKEYS config get x
+COMMAND GETKEYS sintercard 0 a
+COMMAND GETKEYS sintercard x a
+COMMAND GETKEYS sintercard 5 a b
+COMMAND GETKEYS sintercard -1 a
+COMMAND GETKEYS sintercard 2 a
+
+# --- GETKEYSANDFLAGS
+COMMAND GETKEYSANDFLAGS get k
+COMMAND GETKEYSANDFLAGS set k v
+# what SET and DELEX do to the key depends on their arguments
+COMMAND GETKEYSANDFLAGS set k v GET
+COMMAND GETKEYSANDFLAGS set k v EX 10 gEt
+COMMAND GETKEYSANDFLAGS set k GET
+COMMAND GETKEYSANDFLAGS set k v GETX
+COMMAND GETKEYSANDFLAGS set k v nonsense get
+COMMAND GETKEYSANDFLAGS delex k
+COMMAND GETKEYSANDFLAGS delex k IFEQ v
+COMMAND GETKEYSANDFLAGS delex k ifdne v
+COMMAND GETKEYSANDFLAGS delex k nonsense
+COMMAND GETKEYSANDFLAGS delex k ifeq
+COMMAND GETKEYSANDFLAGS delex k a b c
+COMMAND GETKEYSANDFLAGS getex k PERSIST
+COMMAND GETKEYSANDFLAGS mset a 1 b 2
+COMMAND GETKEYSANDFLAGS rename a b
+COMMAND GETKEYSANDFLAGS lmove src dst LEFT RIGHT
+COMMAND GETKEYSANDFLAGS sunionstore dst a b
+COMMAND GETKEYSANDFLAGS sintercard 2 a b
+COMMAND GETKEYSANDFLAGS del a b
+COMMAND GETKEYSANDFLAGS getdel k
+COMMAND GETKEYSANDFLAGS append k v
+COMMAND GETKEYSANDFLAGS
+COMMAND GETKEYSANDFLAGS nosuchcommand
+COMMAND GETKEYSANDFLAGS ping
+COMMAND GETKEYSANDFLAGS get
+COMMAND GETKEYSANDFLAGS sintercard 0 a
+
+# --- HELP
+COMMAND HELP
+command help
+COMMAND HELP extra
