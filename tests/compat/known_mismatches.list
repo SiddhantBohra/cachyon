@@ -23,9 +23,3 @@ server.txt:93 GET in1
 server.txt:95 DBSIZE
 server.txt:96 SELECT 15
 server.txt:109 DBSIZE
-
-# RESP3 only: XREAD's MAXSIZE counts the bytes of the reply, and a RESP3 reply
-# has no array header for each stream. Commands are not told the protocol.
-streams.txt:519 XREAD MAXSIZE 40 STREAMS s t 0 0
-streams.txt:1101 XREAD MAXSIZE 105 STREAMS s t 0 0
-streams.txt:1102 XREAD MAXSIZE 116 STREAMS s t 0 0

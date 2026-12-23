@@ -1018,7 +1018,7 @@ fn xsetid(store: &Store, args: &[Bytes], now: u64) -> Reply {
         }
     }
     if changed {
-        shard.mark_changed();
+        shard.mark_changed_unwatched();
     }
     Ok(Resp::ok())
 }
@@ -1189,6 +1189,9 @@ struct Budget {
     /// Bytes of reply written so far, as Redis counts them: without the
     /// lengths of the arrays still open.
     used: u64,
+    /// Whether the reply is for a RESP3 connection, where a stream is an
+    /// entry of a map and not an array of two: four bytes less each.
+    resp3: bool,
 }
 
 impl Budget {
@@ -1204,7 +1207,8 @@ impl Budget {
     }
 
     fn start_stream(&mut self, key: &[u8]) {
-        self.used += (header_len(2) + header_len(key.len()) + key.len() + 2) as u64;
+        let pair = if self.resp3 { 0 } else { header_len(2) };
+        self.used += (pair + header_len(key.len()) + key.len() + 2) as u64;
     }
 
     fn add(&mut self, item: &Resp) {
@@ -1276,6 +1280,7 @@ pub(crate) fn serve_read(
         max_size: request.max_size,
         total: 0,
         used: 0,
+        resp3: crate::resp::for_resp3(),
     };
     let mut replies = Vec::new();
     let mut records = Vec::new();
@@ -1329,7 +1334,7 @@ pub(crate) fn serve_read(
             };
             replies.extend(reply);
             if changed {
-                shard.mark_changed();
+                shard.mark_changed_unwatched();
             }
         }
     }
@@ -1602,7 +1607,7 @@ fn xgroup(store: &Store, args: &[Bytes], now: u64) -> Reply {
         };
         let read = read.map(|read| read.min(stream.entries_added));
         stream.groups.insert(owned(name), Group::new(id, read));
-        shard.mark_changed();
+        shard.mark_changed_unwatched();
         return Ok(Resp::ok());
     }
     if is(sub, "SETID") {
@@ -1639,7 +1644,7 @@ fn xgroup(store: &Store, args: &[Bytes], now: u64) -> Reply {
         if (group.last_id, group.entries_read) != (id, read) {
             group.last_id = id;
             group.entries_read = read;
-            shard.mark_changed();
+            shard.mark_changed_unwatched();
         }
         return Ok(Resp::ok());
     }
@@ -1661,7 +1666,7 @@ fn xgroup(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if name == "destroy" {
         let destroyed = stream.groups.remove(group_name.as_ref()).is_some();
         if destroyed {
-            shard.mark_changed();
+            shard.mark_changed_unwatched();
         }
         return Ok(Resp::Integer(i64::from(destroyed)));
     }
@@ -1672,14 +1677,14 @@ fn xgroup(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if name == "createconsumer" {
         let (_, created) = group.consumer(consumer, now);
         if created {
-            shard.mark_changed();
+            shard.mark_changed_unwatched();
             log(vec![consumer_record(key, group_name, consumer, now, None)]);
         }
         return Ok(Resp::Integer(i64::from(created)));
     }
     let pending = group.remove_consumer(consumer);
     if pending.is_some() {
-        shard.mark_changed();
+        shard.mark_changed_unwatched();
     }
     Ok(Resp::Integer(pending.unwrap_or(0) as i64))
 }
@@ -1895,7 +1900,7 @@ fn xack(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let ids = ids.iter().map(|id| strict_id(id)).collect::<Result<Vec<_>, _>>()?;
     let acked = ids.into_iter().filter(|id| group.remove_pending(*id).is_some()).count();
     if acked > 0 {
-        shard.mark_changed();
+        shard.mark_changed_unwatched();
     }
     Ok(Resp::Integer(acked as i64))
 }
@@ -1915,6 +1920,7 @@ fn xackdel(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let ids = ids.iter().map(|id| strict_id(id)).collect::<Result<Vec<_>, _>>()?;
     let mut changed = false;
+    let mut deleted = false;
     let mut results = Vec::with_capacity(ids.len());
     for id in ids {
         let acked = stream.groups.get_mut(name.as_ref()).and_then(|group| group.remove_pending(id));
@@ -1930,11 +1936,15 @@ fn xackdel(store: &Store, args: &[Bytes], now: u64) -> Reply {
                 stream.drop_references(id);
             }
             stream.delete(id);
+            deleted = true;
         }
         results.push(Resp::Integer(if kept { 2 } else { 1 }));
     }
-    if changed {
+    // An acknowledgement alone is not a write a watcher hears of.
+    if deleted {
         shard.mark_changed();
+    } else if changed {
+        shard.mark_changed_unwatched();
     }
     Ok(Resp::Array(results))
 }
@@ -2004,7 +2014,7 @@ fn xnack(store: &Store, args: &[Bytes], now: u64) -> Reply {
     });
     let nacked = nacked.unwrap_or(0);
     if nacked > 0 {
-        shard.mark_changed();
+        shard.mark_changed_unwatched();
     }
     Ok(Resp::Integer(nacked))
 }
@@ -2223,7 +2233,7 @@ fn xclaim(store: &Store, args: &[Bytes], now: u64) -> Reply {
         None => false,
     };
     if changed {
-        shard.mark_changed();
+        shard.mark_changed_unwatched();
     }
     Ok(Resp::Array(replies))
 }
@@ -2319,7 +2329,7 @@ fn xautoclaim(store: &Store, args: &[Bytes], now: u64) -> Reply {
         None => false,
     };
     if changed {
-        shard.mark_changed();
+        shard.mark_changed_unwatched();
     }
     Ok(Resp::Array(vec![id_bulk(next), Resp::Array(replies), Resp::Array(deleted)]))
 }
@@ -2366,7 +2376,7 @@ fn xcfgset(store: &Store, args: &[Bytes], now: u64) -> Reply {
         // What was remembered under the old settings is forgotten.
         (stream.idmp.duration, stream.idmp.maxsize) = wanted;
         stream.idmp.clear();
-        shard.mark_changed();
+        shard.mark_changed_unwatched();
     }
     Ok(Resp::ok())
 }
@@ -2399,7 +2409,7 @@ fn xidmprecord(store: &Store, args: &[Bytes], now: u64) -> Reply {
         records.push(args_record("XIDMPRECORD", args));
     }
     if swept || known.is_none() {
-        shard.mark_changed();
+        shard.mark_changed_unwatched();
         log(records);
     }
     match known {

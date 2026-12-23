@@ -505,6 +505,18 @@ impl Shard {
     }
 
     /// Note that a value lent by [`Shard::get_mut`] or
+    /// [`Shard::get_or_insert_with`] was changed in a way persistence must
+    /// log but Redis does not count as a write to the key: what a stream
+    /// keeps about its consumer groups, its counters and its settings. A
+    /// connection watching the key hears nothing.
+    pub fn mark_changed_unwatched(&mut self) {
+        self.changed = true;
+        if !self.lent.is_empty() {
+            self.lent.clear();
+        }
+    }
+
+    /// Note that a value lent by [`Shard::get_mut`] or
     /// [`Shard::get_or_insert_with`] was written without being changed:
     /// `APPEND key ""`, or an `LTRIM` that keeps the whole list. There is
     /// nothing for persistence to log, but Redis counts such a command as a

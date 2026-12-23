@@ -4448,3 +4448,755 @@ XINFO STREAM f
 XTRIM f MAXLEN 0
 XINFO STREAM f
 XIDMPRECORD f q i3 9000000000004-1
+
+# ============ streams with WATCH and inside MULTI (connection 2 is the other client)
+# Only a change to the entries is a write a watcher hears of: what a stream
+# keeps about its groups, its counters and its settings is not.
+# --- watcher, then: XADD wp 9-1 a 9
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XADD wp 9-1 a 9
+MULTI
+PING
+EXEC
+# --- watcher, then: XADD wp NOMKSTREAM 9-1 a 9
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XADD wp NOMKSTREAM 9-1 a 9
+MULTI
+PING
+EXEC
+# --- watcher, then: XADD wq NOMKSTREAM 9-1 a 9
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XADD wq NOMKSTREAM 9-1 a 9
+MULTI
+PING
+EXEC
+# --- watcher, then: XDEL wp 3-1
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XDEL wp 3-1
+MULTI
+PING
+EXEC
+# --- watcher, then: XDEL wp 8-8
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XDEL wp 8-8
+MULTI
+PING
+EXEC
+# --- watcher, then: XDELEX wp KEEPREF IDS 1 3-1
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XDELEX wp KEEPREF IDS 1 3-1
+MULTI
+PING
+EXEC
+# --- watcher, then: XDELEX wp ACKED IDS 1 1-1
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XDELEX wp ACKED IDS 1 1-1
+MULTI
+PING
+EXEC
+# --- watcher, then: XTRIM wp MAXLEN 2
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XTRIM wp MAXLEN 2
+MULTI
+PING
+EXEC
+# --- watcher, then: XTRIM wp MAXLEN 99
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XTRIM wp MAXLEN 99
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP CREATE wp h 0
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP CREATE wp h 0
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP CREATE wp g 0
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP CREATE wp g 0
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP CREATE wq h 0 MKSTREAM
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP CREATE wq h 0 MKSTREAM
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP CREATE wp h $ MKSTREAM
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP CREATE wp h $ MKSTREAM
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP CREATECONSUMER wp g new
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP CREATECONSUMER wp g new
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP CREATECONSUMER wp g c
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP CREATECONSUMER wp g c
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP DELCONSUMER wp g c
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP DELCONSUMER wp g c
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP DELCONSUMER wp g idle
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP DELCONSUMER wp g idle
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP DELCONSUMER wp g nobody
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP DELCONSUMER wp g nobody
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP DESTROY wp g
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP DESTROY wp g
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP DESTROY wp nogroup
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP DESTROY wp nogroup
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP SETID wp g 2-1
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP SETID wp g 2-1
+MULTI
+PING
+EXEC
+# --- watcher, then: XGROUP SETID wp g $
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XGROUP SETID wp g $
+MULTI
+PING
+EXEC
+# --- watcher, then: XREADGROUP GROUP g c STREAMS wp >
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XREADGROUP GROUP g c STREAMS wp >
+MULTI
+PING
+EXEC
+# --- watcher, then: XREADGROUP GROUP g c NOACK STREAMS wp >
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XREADGROUP GROUP g c NOACK STREAMS wp >
+MULTI
+PING
+EXEC
+# --- watcher, then: XREADGROUP GROUP g fresh STREAMS wp >
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XREADGROUP GROUP g fresh STREAMS wp >
+MULTI
+PING
+EXEC
+# --- watcher, then: XREADGROUP GROUP g c STREAMS wp 0
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XREADGROUP GROUP g c STREAMS wp 0
+MULTI
+PING
+EXEC
+# --- watcher, then: XREADGROUP GROUP g fresh STREAMS wp 0
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XREADGROUP GROUP g fresh STREAMS wp 0
+MULTI
+PING
+EXEC
+# --- watcher, then: XACK wp g 1-1
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XACK wp g 1-1
+MULTI
+PING
+EXEC
+# --- watcher, then: XACK wp g 8-8
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XACK wp g 8-8
+MULTI
+PING
+EXEC
+# --- watcher, then: XACKDEL wp g KEEPREF IDS 1 1-1
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XACKDEL wp g KEEPREF IDS 1 1-1
+MULTI
+PING
+EXEC
+# --- watcher, then: XACKDEL wp g ACKED IDS 1 1-1
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XACKDEL wp g ACKED IDS 1 1-1
+MULTI
+PING
+EXEC
+# --- watcher, then: XACKDEL wp g KEEPREF IDS 1 8-8
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XACKDEL wp g KEEPREF IDS 1 8-8
+MULTI
+PING
+EXEC
+# --- watcher, then: XNACK wp g SILENT IDS 1 1-1
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XNACK wp g SILENT IDS 1 1-1
+MULTI
+PING
+EXEC
+# --- watcher, then: XNACK wp g SILENT IDS 1 8-8
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XNACK wp g SILENT IDS 1 8-8
+MULTI
+PING
+EXEC
+# --- watcher, then: XCLAIM wp g d 0 1-1
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XCLAIM wp g d 0 1-1
+MULTI
+PING
+EXEC
+# --- watcher, then: XCLAIM wp g d 0 8-8
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XCLAIM wp g d 0 8-8
+MULTI
+PING
+EXEC
+# --- watcher, then: XCLAIM wp g d 0 4-1 FORCE
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XCLAIM wp g d 0 4-1 FORCE
+MULTI
+PING
+EXEC
+# --- watcher, then: XCLAIM wp g c 0 1-1 JUSTID
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XCLAIM wp g c 0 1-1 JUSTID
+MULTI
+PING
+EXEC
+# --- watcher, then: XAUTOCLAIM wp g e 0 0
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XAUTOCLAIM wp g e 0 0
+MULTI
+PING
+EXEC
+# --- watcher, then: XAUTOCLAIM wp g e 99999999 0
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XAUTOCLAIM wp g e 99999999 0
+MULTI
+PING
+EXEC
+# --- watcher, then: XSETID wp 50-0
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XSETID wp 50-0
+MULTI
+PING
+EXEC
+# --- watcher, then: XSETID wp 4-1
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XSETID wp 4-1
+MULTI
+PING
+EXEC
+# --- watcher, then: XSETID wp 50-0 ENTRIESADDED 9 MAXDELETEDID 0-0
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XSETID wp 50-0 ENTRIESADDED 9 MAXDELETEDID 0-0
+MULTI
+PING
+EXEC
+# --- watcher, then: XCFGSET wp IDMP-DURATION 7
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XCFGSET wp IDMP-DURATION 7
+MULTI
+PING
+EXEC
+# --- watcher, then: XCFGSET wp IDMP-DURATION 100
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XCFGSET wp IDMP-DURATION 100
+MULTI
+PING
+EXEC
+# --- watcher, then: XCFGSET wp IDMP-MAXSIZE 7
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XCFGSET wp IDMP-MAXSIZE 7
+MULTI
+PING
+EXEC
+# --- watcher, then: XIDMPRECORD wp p i 4-1
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XIDMPRECORD wp p i 4-1
+MULTI
+PING
+EXEC
+# --- watcher, then: XRANGE wp - +
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XRANGE wp - +
+MULTI
+PING
+EXEC
+# --- watcher, then: XREAD STREAMS wp 0
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XREAD STREAMS wp 0
+MULTI
+PING
+EXEC
+# --- watcher, then: XINFO STREAM wp
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XINFO STREAM wp
+MULTI
+PING
+EXEC
+# --- watcher, then: XPENDING wp g
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XPENDING wp g
+MULTI
+PING
+EXEC
+# --- watcher, then: XLEN wp
+DEL wp wq
+XADD wp 1-1 a 1
+XADD wp 2-1 a 2
+XADD wp 3-1 a 3
+XADD wp 4-1 a 4
+XGROUP CREATE wp g 0
+XGROUP CREATECONSUMER wp g idle
+@type XREADGROUP GROUP g c COUNT 2 STREAMS wp >
+WATCH wp wq
+@type @conn=2 XLEN wp
+MULTI
+PING
+EXEC
+# --- reads inside a transaction
+DEL ms mt
+XADD ms 1-1 a 1
+XADD mt 1-1 b 1
+XGROUP CREATE ms g 0
+MULTI
+XREAD STREAMS ms mt 0 0
+XREAD STREAMS ms $
+XREADGROUP GROUP g c STREAMS ms >
+XRANGE ms - +
+XLEN ms
+XPENDING ms g
+XINFO GROUPS ms
+XADD ms 0-1 a 0
+EXEC
+# --- the journal's own command is not one a client can send
+XJOURNAL CONSUMER ms g c 5 7
+MULTI
+XJOURNAL CONSUMER ms g c 5 7
+EXEC

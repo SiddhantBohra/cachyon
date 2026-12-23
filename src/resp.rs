@@ -1001,6 +1001,37 @@ pub(crate) mod alloc_probe {
     }
 }
 
+thread_local! {
+    /// Whether the command this thread is running is for a RESP3 connection.
+    static FOR_RESP3: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the command being run on this thread will be answered in RESP3.
+///
+/// A reply is written in its connection's protocol when it is sent, so a
+/// command need not know; this is for the rare one whose work depends on
+/// the bytes its reply will take (`XREAD ... MAXSIZE`). It is `false`
+/// outside a [`Resp3Scope`], and so for everything a plain connection runs.
+pub(crate) fn for_resp3() -> bool {
+    FOR_RESP3.with(|flag| flag.get())
+}
+
+/// While one of these lives, [`for_resp3`] is `true` on its thread.
+pub(crate) struct Resp3Scope(());
+
+impl Resp3Scope {
+    pub(crate) fn enter() -> Resp3Scope {
+        FOR_RESP3.with(|flag| flag.set(true));
+        Resp3Scope(())
+    }
+}
+
+impl Drop for Resp3Scope {
+    fn drop(&mut self) {
+        FOR_RESP3.with(|flag| flag.set(false));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

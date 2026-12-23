@@ -522,6 +522,9 @@ fn answer_special(
             return (None, client.reply(&reply, output));
         }
     }
+    // The few commands whose work depends on the protocol are told it here;
+    // a plain connection never comes this way.
+    let _protocol = (client.mode & RESP3 != 0).then(crate::resp::Resp3Scope::enter);
     let (reply, ticket) = run_command(engine, client, args);
     (ticket, client.reply(&reply, output))
 }
