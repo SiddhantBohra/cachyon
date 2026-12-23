@@ -858,6 +858,11 @@ impl<'a> Vm<'a> {
                 if self.l.tables[h.0 as usize].readonly {
                     return Err(self.rt_error(b"Attempt to modify a readonly table"));
                 }
+                if self.l.tables[h.0 as usize].order.is_some() {
+                    // A recorded walk order holds only while a table is
+                    // as it was built.
+                    self.l.tables[h.0 as usize].order = None;
+                }
                 let slot = match self.l.tables[h.0 as usize].slot(key) {
                     Ok(s) => s,
                     Err(e) => return Err(self.rt_error(e.message().as_bytes())),
@@ -894,6 +899,7 @@ impl<'a> Vm<'a> {
         if self.l.tables[t.0 as usize].readonly {
             return Err(self.rt_error(b"Attempt to modify a readonly table"));
         }
+        self.l.tables[t.0 as usize].order = None;
         if let Err(e) = self.l.tables[t.0 as usize].set(key, val) {
             return Err(self.rt_error(e.message().as_bytes()));
         }
@@ -905,6 +911,7 @@ impl<'a> Vm<'a> {
         if self.l.tables[t.0 as usize].readonly {
             return Err(self.rt_error(b"Attempt to modify a readonly table"));
         }
+        self.l.tables[t.0 as usize].order = None;
         self.l.tables[t.0 as usize].set_int(key, val);
         self.l.account_table(t);
         Ok(())

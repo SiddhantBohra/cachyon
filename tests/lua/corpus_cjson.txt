@@ -1,0 +1,595 @@
+# ---- cjson (probe-derived) ----
+local c = cjson.new() return {tostring(c.decode_array_with_array_mt()), tostring(c.decode_array_with_array_mt(true)), type(getmetatable(c.decode('[]'))), type(getmetatable(c.decode('{}'))), c.encode(c.decode('[]')), c.encode(c.decode('{"a":[]}')), c.encode(setmetatable({}, getmetatable(c.decode('[]'))))}
+=> [$false, $true, $table, $nil, $[], ${"a":[]}, $[]]
+local c = cjson.new() c.decode_array_with_array_mt(true) local m = getmetatable(c.decode('[1]')) local r = {} for k, v in pairs(m) do r[#r+1] = tostring(k) .. '=' .. tostring(v) end return {#r, r[1], r[2], tostring(m == getmetatable(c.decode('[]'))), tostring(m == getmetatable(cjson.new().decode('[]'))), cjson.encode(c.decode('[]')), c.encode(c.decode('[[],{}]'))}
+=> [:1, $__is_cjson_array=true]
+local c = cjson.new() return {pcall(c.decode_array_with_array_mt, 'on')}
+=> [:1, :1]
+local c = cjson.new() return {pcall(c.decode_array_with_array_mt, 1)}
+=> [_, $bad argument #1 to '?' (invalid option '1')]
+local c = cjson.new() return {c.encode_invalid_numbers('on'), c.encode({1/0, -1/0, 0/0}), c.encode_invalid_numbers('null'), c.encode({1/0, -1/0, 0/0}), tostring(c.encode_invalid_numbers(false))}
+=> [:1, $[inf,-inf,nan], $null, $[null,null,null], $false]
+local c = cjson.new() return {pcall(c.encode_number_precision, 15)}
+=> [_, $bad argument #1 to '?' (expected integer between 1 and 14)]
+local c = cjson.new() return {pcall(c.encode_number_precision, 0)}
+=> [_, $bad argument #1 to '?' (expected integer between 1 and 14)]
+local c = cjson.new() return {c.encode_number_precision(3), c.encode(1/3), c.encode(123456)}
+=> [:3, $0.333, $1.23e+05]
+local c = cjson.new() return {c.encode_sparse_array()}
+=> [_, :2, :10]
+local c = cjson.new() return {tostring(c.encode_keep_buffer()), c.encode_max_depth(), c.decode_max_depth(), tostring(c.decode_invalid_numbers()), tostring(c.encode_invalid_numbers()), c.encode_number_precision()}
+=> [$true, :1000, :1000, $true, $false, :14]
+return {cjson.encode({}), cjson.encode({[1]=1,[2]=2,[4]=4}), cjson.encode({[10]=1}), pcall(cjson.encode, {[11]=1})}
+=> [${}, $[1,2,null,4], $[null,null,null,null,null,null,null,null,null,1], _, $Cannot serialise table: excessively sparse array]
+return {pcall(function() cjson.x = 1 end)}
+=> [_, $user_script:1: Attempt to modify a readonly table]
+local c = cjson.new() c.x = 1 return {c.x, tostring(c.null == cjson.null), tostring(c.encode == cjson.encode), c._NAME, c._VERSION}
+=> [:1, $true, $false, $cjson, $2.1.0]
+local r = {} for k in pairs(cjson.new()) do r[#r+1] = k end return r
+=> [$decode_array_with_array_mt, $_NAME, $encode, $decode_max_depth, $_VERSION, $decode_invalid_numbers, $encode_keep_buffer, $null, $encode_number_precision, $new, $encode_max_depth, $encode_invalid_numbers, $decode, $encode_sparse_array]
+return {cjson.encode('a/b\127\1\31"\\\b\f\n\r\t é'), cjson.encode(1e100), cjson.encode(-0.0), cjson.encode(2^53), cjson.encode(0.1), cjson.encode(true), cjson.encode(nil), cjson.encode(cjson.null)}
+=> [$"a\\/b\\u007f\\u0001\\u001f\\"\\\\\\b\\f\\n\\r\\t \xc3\xa9", $1e+100, $-0, $9.007199254741e+15, $0.1, $true, $null, $null]
+return {pcall(cjson.encode)}
+=> [_, $bad argument #1 to '?' (expected 1 argument)]
+return {pcall(cjson.encode, 1, 2)}
+=> [_, $bad argument #1 to '?' (expected 1 argument)]
+return {pcall(cjson.encode, pcall)}
+=> [_, $Cannot serialise function: type not supported]
+return {pcall(cjson.encode, {[true]=1})}
+=> [_, $Cannot serialise boolean: table key must be a number or string]
+return {pcall(cjson.encode, {[{}]=1})}
+=> [_, $Cannot serialise table: table key must be a number or string]
+return {pcall(cjson.encode, coroutine.create(function() end))}
+=> [_, $Cannot serialise thread: type not supported]
+return {pcall(cjson.decode)}
+=> [_, $bad argument #1 to '?' (expected 1 argument)]
+return {pcall(cjson.decode, {})}
+=> [_, $bad argument #1 to '?' (string expected, got table)]
+return {pcall(cjson.decode, 5)}
+=> [:1, :5]
+return {pcall(cjson.decode, '')}
+=> [_, $Expected value but found T_END at character 1]
+return {pcall(cjson.decode, '[1,2')}
+=> [_, $Expected comma or array end but found T_END at character 5]
+return {pcall(cjson.decode, '{"a" 1}')}
+=> [_, $Expected colon but found T_NUMBER at character 6]
+return {pcall(cjson.decode, '"abc')}
+=> [_, $Expected value but found unexpected end of string at character 5]
+return {pcall(cjson.decode, '"a\\qb"')}
+=> [_, $Expected value but found invalid escape code at character 3]
+return {pcall(cjson.decode, '"\\ud800"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {pcall(cjson.decode, '[1] x')}
+=> [_, $Expected the end but found invalid token at character 5]
+return {pcall(cjson.decode, '\0\0')}
+=> [_, $JSON parser does not support UTF-16 or UTF-32]
+return {pcall(cjson.decode, '[1]\0garbage')}
+=> [:1, [:1]]
+return {pcall(cjson.decode, '-')}
+=> [_, $Expected value but found invalid number at character 1]
+return {pcall(cjson.decode, '+1')}
+=> [:1, :1]
+return {pcall(cjson.decode, '01')}
+=> [:1, :1]
+local c = cjson.new() c.decode_invalid_numbers(false) return {pcall(c.decode, '0x10')}
+=> [_, $Expected value but found invalid number at character 1]
+local c = cjson.new() c.decode_invalid_numbers(false) return {pcall(c.decode, 'nan')}
+=> [_, $Expected value but found invalid token at character 1]
+local c = cjson.new() c.decode_invalid_numbers(false) return {pcall(c.decode, '-inf')}
+=> [_, $Expected value but found invalid number at character 1]
+return {tostring(cjson.decode('0x10')), tostring(cjson.decode('Infinity')), tostring(cjson.decode('-inf')), tostring(cjson.decode('nan')), tostring(cjson.decode('1e2')), tostring(cjson.decode('.5')), tostring(cjson.decode('-.5e1'))}
+=> -ERR user_script:1: Expected value but found invalid token at character 1 script: SHA, on @user_script:1.
+local c = cjson.new() c.decode_max_depth(3) return {pcall(c.decode, '[[[[1]]]]')}
+=> [_, $Found too many nested data structures (4) at character 4]
+local c = cjson.new() c.encode_max_depth(3) return {pcall(c.encode, {{{{1}}}})}
+=> [_, $Cannot serialise, excessive nesting (4)]
+local t = {} t[1] = t return {pcall(cjson.encode, t)}
+=> [_, $Cannot serialise, excessive nesting (1001)]
+return {pcall(cjson.encode_sparse_array, 1, 2, 3, 4)}
+=> [_, $bad argument #4 to '?' (found too many arguments)]
+return {pcall(cjson.new().encode_sparse_array, 'x')}
+=> [_, $bad argument #1 to '?' (invalid option 'x')]
+return {pcall(cjson.new().encode_sparse_array, true, -1)}
+=> [_, $bad argument #1 to '?' (expected integer between 0 and 2147483647)]
+return {pcall(cjson.new().encode_sparse_array, true, 'x')}
+=> [_, $bad argument #2 to '?' (number expected, got string)]
+return {pcall(cjson.new().encode_invalid_numbers, 'x')}
+=> [_, $bad argument #1 to '?' (invalid option 'x')]
+return {pcall(cjson.new().encode_invalid_numbers, {})}
+=> [_, $bad argument #1 to '?' (string expected, got table)]
+return {pcall(cjson.new().encode_invalid_numbers, 5)}
+=> [_, $bad argument #1 to '?' (invalid option '5')]
+local c = cjson.new() return {tostring(c.encode_sparse_array(true, 1, 0)), c.encode({[5]=1}), c.encode({[1]=1,[3]=3})}
+=> [$true, ${"5":1}, ${"1":1,"3":3}]
+local c = cjson.new() return {tostring(c.encode_sparse_array('on', 0, 0)), c.encode({[5]=1}), tostring(c.encode_sparse_array('off'))}
+=> [$true, $[null,null,null,null,1], $false]
+return {cjson.encode({[1.5]=1}), cjson.encode({[0]=1}), cjson.encode({[-1]=1}), cjson.encode({1, 2, x=3}), cjson.encode({[1]=1, [1.5]=2})}
+=> [${"1.5":1}, ${"0":1}, ${"-1":1}, ${"1":1,"2":2,"x":3}, ${"1":1,"1.5":2}]
+return {tostring(cjson.null), type(cjson.null), cjson.decode('null') == cjson.null, cjson.encode({a=cjson.null})}
+=> [$userdata: <opaque>, $userdata, :1, ${"a":null}]
+return {pcall(cjson.decode, '[1,]')}
+=> [_, $Expected value but found T_ARR_END at character 4]
+return {pcall(cjson.decode, '{,}')}
+=> [_, $Expected object key string but found T_COMMA at character 2]
+return {pcall(cjson.decode, '{"a":1,}')}
+=> [_, $Expected object key string but found T_OBJ_END at character 8]
+return {pcall(cjson.decode, '[1 2]')}
+=> [_, $Expected comma or array end but found T_NUMBER at character 4]
+return {pcall(cjson.decode, 'tru')}
+=> [_, $Expected value but found invalid token at character 1]
+return {pcall(cjson.decode, 'nul')}
+=> [_, $Expected value but found invalid token at character 1]
+return {pcall(cjson.decode, '"\\u12"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {pcall(cjson.decode, '"\\ud800\\u0041"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {pcall(cjson.decode, '"\\udc00"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {cjson.decode('"\\u0041\\u00e9\\u20ac\\ud83d\\ude00\\u0000x"'), cjson.decode('"\\/\\b\\f\\n\\r\\t\\"\\\\"')}
+=> [$A\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\x00x, $/\x08\x0c\x0a\x0d\x09"\\]
+return {pcall(cjson.decode, '"a\0b"')}
+=> [_, $Expected value but found unexpected end of string at character 3]
+return {pcall(cjson.decode, '"a\nb"')}
+=> [:1, $a\x0ab]
+return {pcall(cjson.decode, '1e')}
+=> [_, $Expected the end but found invalid token at character 2]
+return {tostring(cjson.decode(' \t\n\r 1 \n')), pcall(cjson.decode, '\v1')}
+=> [$1, _, $Expected value but found invalid token at character 1]
+return {pcall(function() return cjson.decode('x') end)}
+=> [_, $user_script:1: Expected value but found invalid token at character 1]
+return {pcall(function() return cjson.encode(pcall) end)}
+=> [_, $user_script:1: Cannot serialise function: type not supported]
+return {pcall(function() return cjson.encode() end)}
+=> [_, $user_script:1: bad argument #1 to 'encode' (expected 1 argument)]
+return {pcall(cjson.decode, 'a', 'b')}
+=> [_, $bad argument #1 to '?' (expected 1 argument)]
+return {tostring(cjson.decode('1E400')), tostring(cjson.decode('-1e400')), tostring(cjson.decode('1e-400')), tostring(cjson.decode('123456789012345678901234567890')), tostring(cjson.decode('-0'))}
+=> [$inf, $-inf, $0, $1.2345678901235e+29, $-0]
+return {pcall(cjson.decode, 'nan(abc)')}
+=> [:1, :0]
+return {pcall(cjson.decode, 'infinit')}
+=> [_, $Expected the end but found invalid token at character 4]
+return {pcall(cjson.decode, 'NULL')}
+=> [_, $Expected value but found invalid token at character 1]
+return {pcall(cjson.decode, 'True')}
+=> [_, $Expected value but found invalid token at character 1]
+return {pcall(cjson.decode, '0x')}
+=> [_, $Expected the end but found invalid token at character 2]
+return {pcall(cjson.decode, '1.2.3')}
+=> [_, $Expected the end but found invalid token at character 4]
+return {pcall(cjson.decode, '--1')}
+=> [_, $Expected value but found invalid number at character 1]
+return {pcall(cjson.decode, '[1,2]]')}
+=> [_, $Expected the end but found T_ARR_END at character 6]
+return {pcall(cjson.decode, "'a'")}
+=> [_, $Expected value but found invalid token at character 1]
+return {pcall(cjson.decode, '{1:2}')}
+=> [_, $Expected object key string but found T_NUMBER at character 2]
+return {pcall(cjson.decode, '{"a":}')}
+=> [_, $Expected value but found T_OBJ_END at character 6]
+return {pcall(cjson.decode, '"\\u00zz"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {pcall(cjson.decode, '"\\')}
+=> [_, $Expected value but found invalid escape code at character 2]
+return {pcall(cjson.decode, '"\\u')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+local c = cjson.new() return {tostring(c.encode_keep_buffer(false)), tostring(c.encode_keep_buffer()), tostring(c.encode_keep_buffer('on')), c.encode({1})}
+=> [$false, $false, $true, $[1]]
+local c = cjson.new() return {c.encode_max_depth(5), c.encode_max_depth(), cjson.encode_max_depth(), pcall(c.encode_max_depth, 0)}
+=> [:5, :5, :1000, _, $bad argument #1 to '?' (expected integer between 1 and 2147483647)]
+local c = cjson.new() local a, b, d = c.encode_sparse_array() return {tostring(a), b, d}
+=> [$false, :2, :10]
+local c = cjson.new() c.decode_array_with_array_mt(true) local m = getmetatable(c.decode('[1]')) local r = {} for k, v in pairs(m) do r[#r+1] = tostring(k) .. '=' .. tostring(v) end return {#r, r[1], tostring(m == getmetatable(c.decode('[]'))), tostring(m == getmetatable(cjson.new().decode_array_with_array_mt(true) and cjson.decode('[]'))), cjson.encode(c.decode('[]')), c.encode(c.decode('[[],{}]'))}
+=> [:1, $__is_cjson_array=true, $false, $false, $[], $[[],{}]]
+local c = cjson.new() c.decode_array_with_array_mt(true) local m = getmetatable(c.decode('[1]')) return {cjson.encode(setmetatable({}, m)), cjson.encode(setmetatable({a = 1}, m)), cjson.encode(setmetatable({1, 2}, m)), cjson.encode(setmetatable({}, {__is_cjson_array = true})), pcall(function() m.x = 1 end)}
+=> [$[], $[], $[1,2], $[], _, $user_script:1: Attempt to modify a readonly table]
+local c = cjson.new() return {tostring(c.decode_array_with_array_mt('on')), tostring(c.decode_array_with_array_mt('off')), tostring(getmetatable(c.decode('[]')))}
+=> [$true, $false, $nil]
+return cjson.encode({1, 2, 3})
+=> $[1,2,3]
+return cjson.encode({a = 1})
+=> ${"a":1}
+return cjson.encode({a = 1, b = 'x', c = true, d = {1, 2}, e = {f = false}})
+=> ${"a":1,"c":true,"b":"x","e":{"f":false},"d":[1,2]}
+return cjson.encode({name = 'n', id = 5, tags = {'a', 'b'}, nested = {deep = {deeper = {1}}}})
+=> ${"id":5,"nested":{"deep":{"deeper":[1]}},"name":"n","tags":["a","b"]}
+return cjson.encode({'a', 'b', nil, 'd'})
+=> $["a","b",null,"d"]
+return cjson.encode({{}, {{}}, {a = {}}})
+=> $[{},[{}],{"a":{}}]
+return cjson.encode('')
+=> $""
+return cjson.encode('\0\1\2\3\4\5\6\7\8\9\10\11\12\13\14\15\16\17\18\19\20\21\22\23\24\25\26\27\28\29\30\31 \127\128\255')
+=> $"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f \\u007f\x80\xff"
+return cjson.encode(12345678901234567890)
+=> $1.2345678901235e+19
+return {cjson.encode(1), cjson.encode(-1), cjson.encode(1.5), cjson.encode(1e15), cjson.encode(1e14), cjson.encode(123456789012345), cjson.encode(0.1 + 0.2), cjson.encode(1/3), cjson.encode(5e-324), cjson.encode(1.7976931348623157e308), cjson.encode(100), cjson.encode(1e-5)}
+=> [$1, $-1, $1.5, $1e+15, $1e+14, $1.2345678901234e+14, $0.3, $0.33333333333333, $4.9406564584125e-324, $1.7976931348623e+308, $100, $1e-05]
+return {pcall(cjson.encode, 1/0)}
+=> [_, $Cannot serialise number: must not be NaN or Inf]
+return {pcall(cjson.encode, {0/0})}
+=> [_, $Cannot serialise number: must not be NaN or Inf]
+return {pcall(cjson.encode, {a = -1/0})}
+=> [_, $Cannot serialise number: must not be NaN or Inf]
+return {pcall(cjson.encode, {[1/0] = 1})}
+=> [_, $Cannot serialise table: excessively sparse array]
+return {pcall(cjson.encode, function() end)}
+=> [_, $Cannot serialise function: type not supported]
+return {pcall(cjson.encode, {function() end})}
+=> [_, $Cannot serialise function: type not supported]
+return {pcall(cjson.encode, {a = pcall})}
+=> [_, $Cannot serialise function: type not supported]
+return {pcall(cjson.encode, {[1] = 1, [2] = 2, [100] = 3})}
+=> [_, $Cannot serialise table: excessively sparse array]
+return cjson.encode({[1] = 1, [2] = 2, [3] = 3, [4] = 4, [5] = 5, [20] = 6})
+=> -ERR user_script:1: Cannot serialise table: excessively sparse array script: SHA, on @user_script:1.
+return {pcall(cjson.encode, {[1] = 1, [2] = 2, [3] = 3, [4] = 4, [5] = 5, [21] = 6})}
+=> [_, $Cannot serialise table: excessively sparse array]
+return cjson.encode({[3] = 'c'})
+=> $[null,null,"c"]
+return cjson.encode({[2^31] = 1})
+=> -ERR user_script:1: Cannot serialise table: excessively sparse array script: SHA, on @user_script:1.
+return {pcall(cjson.encode, {[2^40] = 1})}
+=> [_, $Cannot serialise table: excessively sparse array]
+return cjson.encode({[1] = 'a', [2] = 'b', n = 2})
+=> ${"1":"a","2":"b","n":2}
+return cjson.encode({10, 20, [4] = 40})
+=> $[10,20,null,40]
+local t = {} for i = 1, 30 do t[i] = i end return cjson.encode(t)
+=> $[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30]
+local t = {} for i = 1, 20 do t['k' .. i] = i end return cjson.encode(t)
+=> ${"k16":16,"k19":19,"k11":11,"k17":17,"k15":15,"k20":20,"k10":10,"k8":8,"k1":1,"k12":12,"k3":3,"k2":2,"k9":9,"k13":13,"k18":18,"k14":14,"k6":6,"k7":7,"k4":4,"k5":5}
+local t = {} for i = 1, 12 do t[i * 1.5] = i end return cjson.encode(t)
+=> ${"16.5":11,"13.5":9,"7.5":5,"15":10,"4.5":3,"9":6,"18":12,"1.5":1,"3":2,"6":4,"12":8,"10.5":7}
+local t = {} for i = 20, 1, -1 do t['key' .. i] = {i} end return cjson.encode(t)
+=> ${"key16":[16],"key9":[9],"key15":[15],"key1":[1],"key7":[7],"key14":[14],"key8":[8],"key12":[12],"key11":[11],"key10":[10],"key19":[19],"key17":[17],"key2":[2],"key3":[3],"key20":[20],"key6":[6],"key18":[18],"key5":[5],"key4":[4],"key13":[13]}
+local t = {x = 1, y = 2, z = 3} t.y = nil t.w = 4 return cjson.encode(t)
+=> ${"x":1,"w":4,"z":3}
+local t = {1} for i = 1, 200 do t = {t} end return #cjson.encode(t)
+=> :403
+local t = {1} for i = 1, 999 do t = {t} end return #cjson.encode(t)
+=> :2001
+local t = {1} for i = 1, 1000 do t = {t} end return {pcall(cjson.encode, t)}
+=> [_, $Cannot serialise, excessive nesting (1001)]
+local t = {a = 1} for i = 1, 999 do t = {k = t} end return #cjson.encode(t)
+=> :6001
+local t = {} t.self = t return {pcall(cjson.encode, t)}
+=> [_, $Cannot serialise, excessive nesting (1001)]
+local s = string.rep('[', 1000) .. string.rep(']', 1000) local t = cjson.decode(s) local d = 0 while type(t) == 'table' and t[1] do t = t[1] d = d + 1 end return d
+=> :999
+local s = string.rep('[', 1001) .. string.rep(']', 1001) return {pcall(cjson.decode, s)}
+=> [_, $Found too many nested data structures (1001) at character 1001]
+local s = string.rep('{"a":', 1000) .. '1' .. string.rep('}', 1000) local t = cjson.decode(s) local d = 0 while type(t) == 'table' do t = t.a d = d + 1 end return d
+=> :1000
+local s = string.rep('{"a":', 1001) .. '1' .. string.rep('}', 1001) return {pcall(cjson.decode, s)}
+=> [_, $Found too many nested data structures (1001) at character 5001]
+local t = cjson.decode('{"a":1,"b":[1,2,{"c":null}],"d":"x","e":true,"f":false,"g":1.5}') return {t.a, #t.b, t.b[3].c == cjson.null, t.d, tostring(t.e), tostring(t.f), tostring(t.g)}
+=> [:1, :3, :1, $x, $true, $false, $1.5]
+local t = cjson.decode('[1,"two",[3],{"four":4},null,true]') return {t[1], t[2], t[3][1], t[4].four, t[5] == cjson.null, t[6], #t}
+=> [:1, $two, :3, :4, :1, :1, :6]
+local t = cjson.decode('{"z":1,"y":2,"x":3,"w":4,"v":5,"u":6,"t":7,"s":8,"r":9}') local r = {} for k, v in pairs(t) do r[#r + 1] = k .. v end return r
+=> [$s8, $r9, $u6, $t7, $w4, $v5, $y2, $x3, $z1]
+local t = cjson.decode('{"a":1,"a":2}') return t.a
+=> :2
+local t = cjson.decode('[10,20,30,40,50,60,70,80,90,100,110,120,130,140,150,160,170]') local r = {} for k, v in pairs(t) do r[#r + 1] = k end return r
+=> [:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12, :13, :14, :15, :16, :17]
+local t = cjson.decode('{"1":"a","2":"b"}') return {t[1] == nil, t['1'], #t}
+=> [:1, $a, :0]
+return cjson.encode(cjson.decode('{"a":[1,2,3],"b":{"c":"d"}}'))
+=> ${"a":[1,2,3],"b":{"c":"d"}}
+return cjson.encode(cjson.decode('[]'))
+=> ${}
+return cjson.encode(cjson.decode('{}'))
+=> ${}
+return cjson.encode(cjson.decode('[[],[[]]]'))
+=> $[{},[{}]]
+return cjson.encode(cjson.decode('  [ 1 , 2 ,\n3 ]  '))
+=> $[1,2,3]
+return cjson.encode(cjson.decode('"\\u00e9\\u4e2d\\ud83d\\ude00"'))
+=> $"\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80"
+return {cjson.decode('"\\u0000"') == '\0', #cjson.decode('"a\\u0000b"')}
+=> [:1, :3]
+return cjson.decode('"é direct utf8 ✓"')
+=> $\xc3\xa9 direct utf8 \xe2\x9c\x93
+return {cjson.decode('1'), cjson.decode('-1'), tostring(cjson.decode('1.5')), cjson.decode('1e3'), cjson.decode('1E3'), cjson.decode('1e+3'), tostring(cjson.decode('1e-3')), cjson.decode('0'), tostring(cjson.decode('-0.0')), cjson.decode('0.0e5')}
+=> [:1, :-1, $1.5, :1000, :1000, :1000, $0.001, :0, $-0, :0]
+return {cjson.decode('true'), cjson.decode('false') == false, cjson.decode('null') == cjson.null, cjson.decode('"s"')}
+=> [:1, :1, :1, $s]
+return {tostring(cjson.decode('0x1F')), tostring(cjson.decode('0X1f')), tostring(cjson.decode('-0x10')), tostring(cjson.decode('007')), tostring(cjson.decode('+5')), tostring(cjson.decode('inf')), tostring(cjson.decode('INF')), tostring(cjson.decode('+inf')), tostring(cjson.decode('NaN')), tostring(cjson.decode('-nan')), tostring(cjson.decode('Infinity')), tostring(cjson.decode('-Infinity'))}
+=> [$31, $31, $-16, $7, $5, $inf, $inf, $inf, $nan, $-nan, $inf, $-inf]
+return {pcall(cjson.decode, 'infinityx')}
+=> [_, $Expected the end but found invalid token at character 9]
+return {pcall(cjson.decode, 'Infinit')}
+=> [_, $Expected the end but found invalid token at character 4]
+return {pcall(cjson.decode, 'nan(1)')}
+=> [:1, :0]
+return {pcall(cjson.decode, '0x1p4')}
+=> [:1, :16]
+return {pcall(cjson.decode, '1.')}
+=> [:1, :1]
+return {pcall(cjson.decode, '1.e5')}
+=> [:1, :100000]
+return {pcall(cjson.decode, '-.5')}
+=> [:1, :0]
+return {pcall(cjson.decode, '5.e')}
+=> [_, $Expected the end but found invalid token at character 3]
+return {pcall(cjson.decode, '1e5x')}
+=> [_, $Expected the end but found invalid token at character 4]
+return {pcall(cjson.decode, '1 1')}
+=> [_, $Expected the end but found T_NUMBER at character 3]
+return {pcall(cjson.decode, 'truex')}
+=> [_, $Expected the end but found invalid token at character 5]
+return {pcall(cjson.decode, 'truefalse')}
+=> [_, $Expected the end but found T_BOOLEAN at character 5]
+return {pcall(cjson.decode, 'nullnull')}
+=> [_, $Expected the end but found T_NULL at character 5]
+return {pcall(cjson.decode, 'false1')}
+=> [_, $Expected the end but found T_NUMBER at character 6]
+return {pcall(cjson.decode, 'f')}
+=> [_, $Expected value but found invalid token at character 1]
+return {pcall(cjson.decode, 'i')}
+=> [_, $Expected value but found invalid token at character 1]
+return {pcall(cjson.decode, 'N')}
+=> [_, $Expected value but found invalid token at character 1]
+return {pcall(cjson.decode, 'I')}
+=> [_, $Expected value but found invalid token at character 1]
+return {pcall(cjson.decode, 'nope')}
+=> [_, $Expected value but found invalid token at character 1]
+return {pcall(cjson.decode, '+')}
+=> [_, $Expected value but found invalid number at character 1]
+return {pcall(cjson.decode, '-x')}
+=> [_, $Expected value but found invalid number at character 1]
+return {pcall(cjson.decode, '[')}
+=> [_, $Expected value but found T_END at character 2]
+return {pcall(cjson.decode, ']')}
+=> [_, $Expected value but found T_ARR_END at character 1]
+return {pcall(cjson.decode, '{')}
+=> [_, $Expected object key string but found T_END at character 2]
+return {pcall(cjson.decode, '}')}
+=> [_, $Expected value but found T_OBJ_END at character 1]
+return {pcall(cjson.decode, ':')}
+=> [_, $Expected value but found T_COLON at character 1]
+return {pcall(cjson.decode, ',')}
+=> [_, $Expected value but found T_COMMA at character 1]
+return {pcall(cjson.decode, '[,1]')}
+=> [_, $Expected value but found T_COMMA at character 2]
+return {pcall(cjson.decode, '[1,,2]')}
+=> [_, $Expected value but found T_COMMA at character 4]
+return {pcall(cjson.decode, '{"a"}')}
+=> [_, $Expected colon but found T_OBJ_END at character 5]
+return {pcall(cjson.decode, '{"a":1 "b":2}')}
+=> [_, $Expected comma or object end but found T_STRING at character 8]
+return {pcall(cjson.decode, '{"a":1,"b"}')}
+=> [_, $Expected colon but found T_OBJ_END at character 11]
+return {pcall(cjson.decode, '{"a":1,2:3}')}
+=> [_, $Expected object key string but found T_NUMBER at character 8]
+return {pcall(cjson.decode, '{true:1}')}
+=> [_, $Expected object key string but found T_BOOLEAN at character 2]
+return {pcall(cjson.decode, '{"a":1}}')}
+=> [_, $Expected the end but found T_OBJ_END at character 8]
+return {pcall(cjson.decode, '[1}')}
+=> [_, $Expected comma or array end but found T_OBJ_END at character 3]
+return {pcall(cjson.decode, '{"a":1]')}
+=> [_, $Expected comma or object end but found T_ARR_END at character 7]
+return {pcall(cjson.decode, '[[1,2],[3,4')}
+=> [_, $Expected comma or array end but found T_END at character 12]
+return {pcall(cjson.decode, '   ')}
+=> [_, $Expected value but found T_END at character 4]
+return {pcall(cjson.decode, '\n\n[1,\n2,\n x]')}
+=> [_, $Expected value but found invalid token at character 11]
+return {pcall(cjson.decode, '@')}
+=> [_, $Expected value but found invalid token at character 1]
+return {pcall(cjson.decode, '[1, @]')}
+=> [_, $Expected value but found invalid token at character 5]
+return {pcall(cjson.decode, '/* c */ 1')}
+=> [_, $Expected value but found invalid token at character 1]
+return {pcall(cjson.decode, '"tab\there"')}
+=> [:1, $tab\x09here]
+return {pcall(cjson.decode, '"\\x41"')}
+=> [_, $Expected value but found invalid escape code at character 2]
+return {pcall(cjson.decode, '"\\a"')}
+=> [_, $Expected value but found invalid escape code at character 2]
+return {pcall(cjson.decode, '"\\0"')}
+=> [_, $Expected value but found invalid escape code at character 2]
+return {pcall(cjson.decode, '"\\U0041"')}
+=> [_, $Expected value but found invalid escape code at character 2]
+return {pcall(cjson.decode, '"\\u004"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {pcall(cjson.decode, '"\\u004g"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {pcall(cjson.decode, '"\\uD83D"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {pcall(cjson.decode, '"\\uD83Dx"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {pcall(cjson.decode, '"\\uD83D\\n"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {pcall(cjson.decode, '"\\uD83D\\uD83D"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {pcall(cjson.decode, '"\\uD83D\\u00"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {pcall(cjson.decode, '"\\uDE00\\uD83D"')}
+=> [_, $Expected value but found invalid unicode escape code at character 2]
+return {pcall(cjson.decode, '"abc\\uD83D\\uDE00def\\')}
+=> [_, $Expected value but found invalid escape code at character 20]
+return {pcall(cjson.decode, '["a", "b\\q"]')}
+=> [_, $Expected value but found invalid escape code at character 9]
+return {pcall(cjson.decode, '{"a":"b')}
+=> [_, $Expected value but found unexpected end of string at character 8]
+return {pcall(cjson.decode, '{"a')}
+=> [_, $Expected object key string but found unexpected end of string at character 4]
+return {cjson.decode('"\\ud800\\udc00"'), cjson.decode('"\\udbff\\udfff"'), cjson.decode('"\\uffff"'), cjson.decode('"\\u007f\\u0080\\u07ff\\u0800"'), cjson.decode('"\\uABCD\\uabcd"')}
+=> [$\xf0\x90\x80\x80, $\xf4\x8f\xbf\xbf, $\xef\xbf\xbf, $\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80, $\xea\xaf\x8d\xea\xaf\x8d]
+return {pcall(cjson.decode, '1\0002')}
+=> [_, $JSON parser does not support UTF-16 or UTF-32]
+return {cjson.decode('[1,2]\0[3'), #cjson.decode('"ab"\0"cd"')}
+=> [[:1, :2], :2]
+return {pcall(cjson.decode, 'a\0')}
+=> [_, $JSON parser does not support UTF-16 or UTF-32]
+return {pcall(cjson.decode, '\0')}
+=> [_, $Expected value but found T_END at character 1]
+return {pcall(cjson.decode, '1\0')}
+=> [_, $JSON parser does not support UTF-16 or UTF-32]
+return {pcall(cjson.decode, ' \0')}
+=> [_, $JSON parser does not support UTF-16 or UTF-32]
+return {pcall(cjson.decode, '[\0]')}
+=> [_, $JSON parser does not support UTF-16 or UTF-32]
+return {pcall(cjson.decode, true)}
+=> [_, $bad argument #1 to '?' (string expected, got boolean)]
+return {pcall(cjson.decode, nil)}
+=> [_, $bad argument #1 to '?' (string expected, got nil)]
+return {cjson.decode(123), tostring(cjson.decode(1.5))}
+=> [:123, $1.5]
+return {pcall(function() return cjson.decode('[1,') end)}
+=> [_, $user_script:1: Expected value but found T_END at character 4]
+return {pcall(function() return cjson.encode({[true] = 1}) end)}
+=> [_, $user_script:1: Cannot serialise boolean: table key must be a number or string]
+return {pcall(function() return cjson.new().encode_max_depth(0) end)}
+=> [_, $user_script:1: bad argument #1 to 'encode_max_depth' (expected integer between 1 and 2147483647)]
+return {pcall(function() return cjson.new().encode_sparse_array('bad') end)}
+=> [_, $user_script:1: bad argument #1 to 'encode_sparse_array' (invalid option 'bad')]
+return {pcall(function() return cjson.decode() end)}
+=> [_, $user_script:1: bad argument #1 to 'decode' (expected 1 argument)]
+return cjson.decode('[1,')
+=> -ERR user_script:1: Expected value but found T_END at character 4 script: SHA, on @user_script:1.
+return cjson.encode(function() end)
+=> -ERR user_script:1: Cannot serialise function: type not supported script: SHA, on @user_script:1.
+local c = cjson.new() c.encode_number_precision(1) return {c.encode(1234.5678), c.encode(0.5), c.encode(1/3), c.encode(99)}
+=> [$1e+03, $0.5, $0.3, $1e+02]
+local c = cjson.new() c.encode_number_precision(10) return {c.encode(1234.5678), c.encode(2^53), c.encode(1/3), c.encode(12345678901)}
+=> [$1234.5678, $9.007199255e+15, $0.3333333333, $1.23456789e+10]
+local c = cjson.new() return {pcall(c.encode_number_precision, 'x')}
+=> [_, $bad argument #1 to '?' (number expected, got string)]
+local c = cjson.new() return {pcall(c.encode_number_precision, 1, 2)}
+=> [_, $bad argument #2 to '?' (found too many arguments)]
+local c = cjson.new() return {c.encode_number_precision('5'), c.encode_number_precision(7.9), c.encode_number_precision(nil)}
+=> [:5, :7, :7]
+local c = cjson.new() return {pcall(c.decode_max_depth, 0)}
+=> [_, $bad argument #1 to '?' (expected integer between 1 and 2147483647)]
+local c = cjson.new() return {pcall(c.decode_max_depth, 2^31)}
+=> [_, $bad argument #1 to '?' (expected integer between 1 and 2147483647)]
+local c = cjson.new() return {c.decode_max_depth(2^31 - 1), c.decode_max_depth(1), pcall(c.decode, '[[1]]')}
+=> [:2147483647, :1, _, $Found too many nested data structures (2) at character 2]
+local c = cjson.new() c.decode_max_depth(1) return {c.decode('[1]')[1], c.decode('{"a":2}').a, pcall(c.decode, '{"a":[]}')}
+=> [:1, :2, _, $Found too many nested data structures (2) at character 6]
+local c = cjson.new() c.encode_max_depth(1) return {c.encode({1}), c.encode({a = 2}), pcall(c.encode, {{}})}
+=> [$[1], ${"a":2}, _, $Cannot serialise, excessive nesting (2)]
+local c = cjson.new() return {tostring(c.decode_invalid_numbers(false)), tostring(c.decode_invalid_numbers()), tostring(c.decode_invalid_numbers('on')), tostring(c.decode_invalid_numbers('off')), pcall(c.decode_invalid_numbers, 'null')}
+=> [$false, $false, $true, $false, _, $bad argument #1 to '?' (invalid option 'null')]
+local c = cjson.new() c.decode_invalid_numbers(false) return {pcall(c.decode, '+1')}
+=> [_, $Expected value but found invalid token at character 1]
+local c = cjson.new() c.decode_invalid_numbers(false) return {pcall(c.decode, '01')}
+=> [_, $Expected value but found invalid number at character 1]
+local c = cjson.new() c.decode_invalid_numbers(false) return {pcall(c.decode, '-01')}
+=> [_, $Expected value but found invalid number at character 1]
+local c = cjson.new() c.decode_invalid_numbers(false) return {pcall(c.decode, 'Infinity')}
+=> [_, $Expected value but found invalid token at character 1]
+local c = cjson.new() c.decode_invalid_numbers(false) return {pcall(c.decode, '-nan')}
+=> [_, $Expected value but found invalid number at character 1]
+local c = cjson.new() c.decode_invalid_numbers(false) return {pcall(c.decode, '-')}
+=> [_, $Expected value but found invalid number at character 1]
+local c = cjson.new() c.decode_invalid_numbers(false) return {c.decode('0'), c.decode('-0'), c.decode('10'), tostring(c.decode('0.5')), c.decode('0e1'), tostring(c.decode('1e400'))}
+=> [:0, :0, :10, $0.5, :0, $inf]
+local c = cjson.new() return {tostring(c.encode_invalid_numbers(true)), c.encode(0/0), c.encode(1/0), c.encode(-1/0), c.encode({[1/0] = 0/0})}
+=> -ERR user_script:1: Cannot serialise table: excessively sparse array script: SHA, on @user_script:1.
+local c = cjson.new() return {tostring(c.encode_invalid_numbers('null')), tostring(c.encode_invalid_numbers()), c.encode(0/0), c.encode(-1/0), c.encode({[1/0] = 1})}
+=> -ERR user_script:1: Cannot serialise table: excessively sparse array script: SHA, on @user_script:1.
+local c = cjson.new() return {tostring(c.encode_invalid_numbers('off')), tostring(c.encode_invalid_numbers('on')), tostring(c.encode_invalid_numbers(nil))}
+=> [$false, $true, $true]
+local c = cjson.new() return {pcall(c.encode_invalid_numbers, 'on', 'x')}
+=> [_, $bad argument #2 to '?' (found too many arguments)]
+local c = cjson.new() return {pcall(c.encode_keep_buffer, 'maybe')}
+=> [_, $bad argument #1 to '?' (invalid option 'maybe')]
+local c = cjson.new() return {pcall(c.encode_keep_buffer, 2)}
+=> [_, $bad argument #1 to '?' (invalid option '2')]
+local c = cjson.new() local a, b, d = c.encode_sparse_array(true, 5, 3) local e, f, g = c.encode_sparse_array() return {tostring(a), b, d, tostring(e), f, g}
+=> [$true, :5, :3, $true, :5, :3]
+local c = cjson.new() local a, b, d = c.encode_sparse_array(nil, nil, 7) return {tostring(a), b, d}
+=> [$false, :2, :7]
+local c = cjson.new() local a, b, d = c.encode_sparse_array(nil, 3) return {tostring(a), b, d}
+=> [$false, :3, :10]
+local c = cjson.new() return {pcall(c.encode_sparse_array, false, 1, -1)}
+=> [_, $bad argument #1 to '?' (expected integer between 0 and 2147483647)]
+local c = cjson.new() return {pcall(c.encode_sparse_array, false, 2^31)}
+=> [_, $bad argument #1 to '?' (expected integer between 0 and 2147483647)]
+local c = cjson.new() return {pcall(c.encode_sparse_array, false, 1, 'x')}
+=> [_, $bad argument #3 to '?' (number expected, got string)]
+local c = cjson.new() c.encode_sparse_array(false, 0) return c.encode({[1000] = 1}):len()
+=> :4998
+local c = cjson.new() c.encode_sparse_array(false, 2, 3) return {c.encode({[3] = 1}), pcall(c.encode, {[4] = 1}), c.encode({1, [4] = 1}), c.encode({1, 2, [4] = 1})}
+=> [$[null,null,1], _, $[1,null,null,1], $[1,2,null,1]]
+local c = cjson.new() c.encode_sparse_array(true) return {c.encode({[11] = 1}), c.encode({[10] = 1}), c.encode({1, 2, 3, [50] = 4})}
+=> [${"11":1}, $[null,null,null,null,null,null,null,null,null,1], ${"1":1,"2":2,"3":3,"50":4}]
+local c = cjson.new() c.encode_sparse_array(true, 1, 0) return {c.encode({1}), c.encode({1, 2, 3}), c.encode({[2] = 1}), c.encode({1, nil, 3})}
+=> [$[1], $[1,2,3], ${"2":1}, ${"1":1,"3":3}]
+local c1, c2 = cjson.new(), cjson.new() c1.encode_number_precision(3) return {c1.encode(1/3), c2.encode(1/3), cjson.encode(1/3)}
+=> [$0.333, $0.33333333333333, $0.33333333333333]
+local c = cjson.new() return {type(c.new), type(c.new().new().encode), c.new().encode({1})}
+=> [$function, $function, $[1]]
+local c = cjson.new() c.encode = nil c.extra = 5 local r = {} for k in pairs(c) do r[#r + 1] = k end return #r
+=> :14
+return {pcall(cjson.new, 1, 2)}
+=> [:1, []]
+return {type(cjson.null), cjson.null == cjson.null, cjson.null == nil, cjson.null == false, tostring(cjson.null), pcall(function() return cjson.null.x end)}
+=> [$userdata, :1, _, _, $userdata: <opaque>, _, $user_script:1: attempt to index field 'null' (a userdata value)]
+return {pcall(function() return #cjson.null end)}
+=> [_, $user_script:1: attempt to get length of field 'null' (a userdata value)]
+return {pcall(function() return cjson.null + 1 end)}
+=> [_, $user_script:1: attempt to perform arithmetic on field 'null' (a userdata value)]
+return {pcall(function() return cjson.null .. 'x' end)}
+=> [_, $user_script:1: attempt to concatenate field 'null' (a userdata value)]
+return {pcall(function() return cjson.null < cjson.null end)}
+=> [_, $user_script:1: attempt to compare two userdata values]
+return {pcall(function() cjson.null.x = 1 end)}
+=> [_, $user_script:1: attempt to index field 'null' (a userdata value)]
+return {pcall(function() return cjson.null() end)}
+=> [_, $user_script:1: attempt to call field 'null' (a userdata value)]
+return {pcall(setmetatable, cjson.null, {})}
+=> [_, $bad argument #1 to '?' (table expected, got userdata)]
+return {getmetatable(cjson.null) == nil, type(cjson.null) == 'userdata', pcall(next, cjson.null)}
+=> [:1, :1, _, $bad argument #1 to '?' (table expected, got userdata)]
+local t = {} t[cjson.null] = 1 return {t[cjson.null], pcall(cjson.encode, t)}
+=> [:1, _, $Cannot serialise userdata: table key must be a number or string]
+return {cjson.null}
+=> [_]
+return cjson.null
+=> _
+return {pcall(function() cjson.encode = 1 end)}
+=> [_, $user_script:1: Attempt to modify a readonly table]
+return {pcall(function() cjson.null = 1 end)}
+=> [_, $user_script:1: Attempt to modify a readonly table]
+return {pcall(rawset, cjson, 'x', 1)}
+=> [_, $Attempt to modify a readonly table]
+return {pcall(setmetatable, cjson, {})}
+=> [_, $Attempt to modify a readonly table]
+return {getmetatable(cjson), getmetatable(cjson.new())}
+=> []
+return cjson.encode({ARGV, KEYS})
+=> $[{},{}]
+return cjson.encode({a = {b = {c = {d = {e = 'deep'}}}}})
+=> ${"a":{"b":{"c":{"d":{"e":"deep"}}}}}
+return cjson.encode({1.0, 2.50, -3.25, 1e3, 1e-3, 255, 0xff})
+=> $[1,2.5,-3.25,1000,0.001,255,255]
+return cjson.encode({'1', 1, '1.0', true, 'true', 'null'})
+=> $["1",1,"1.0",true,"true","null"]
+return cjson.encode({['a"b'] = 1})
+=> ${"a\\"b":1}
+return cjson.encode({['a/b\n'] = '\\'})
+=> ${"a\\/b\\n":"\\\\"}
+return cjson.encode({[1] = {[1] = {[1] = {}}}})
+=> $[[[{}]]]
+return cjson.encode({[''] = ''})
+=> ${"":""}
+return cjson.encode({[0.5] = 1, [1e100] = 2})
+=> ${"0.5":1,"1e+100":2}
+return cjson.encode({[-0.0] = 1})
+=> ${"-0":1}
+local t = setmetatable({}, {__index = function() return 1 end}) return cjson.encode(t)
+=> ${}
+local t = setmetatable({1, 2}, {__len = function() return 10 end, __tostring = function() return 'x' end}) return cjson.encode(t)
+=> $[1,2]
+local t = setmetatable({}, {__pairs = function() return next, {a = 1} end}) return cjson.encode(t)
+=> ${}
+local big = {} for i = 1, 500 do big[i] = {id = i, name = 'item' .. i} end local s = cjson.encode(big) local back = cjson.decode(s) return {#s, #back, back[500].id, back[250].name}
+=> [:13785, :500, :500, $item250]
+local s = cjson.encode(string.rep('a"b', 100)) return {#s, #cjson.decode(s)}
+=> [:402, :300]
