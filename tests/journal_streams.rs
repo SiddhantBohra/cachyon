@@ -679,3 +679,51 @@ fn reads_do_not_depend_on_where_in_a_million_entries_they_start() {
     }
     assert!(matches!(words(&engine, &["XLEN", "s"]), Resp::Integer(n) if n > 900_000));
 }
+
+/// Stream commands inside a transaction: IDs made by the clock, deliveries
+/// and claims are logged in the transaction's one record as what they came
+/// to, and the reopened store is identical.
+#[test]
+fn a_transaction_of_stream_commands_is_one_record_and_replays_exactly() {
+    let dir = TempDir::new("transaction");
+    let (engine, journal) = open(dir.path());
+    run(&engine, T, "XADD s 1-1 a 1");
+    run(&engine, T, "XADD s 1-2 a 2");
+    run(&engine, T, "XGROUP CREATE s g 0");
+    run(&engine, T + 1, "XREADGROUP GROUP g old COUNT 1 STREAMS s >");
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    let queue: Vec<Vec<Bytes>> = [
+        "XADD s * a 3",
+        "XADD t * b 1",
+        "XADD s MAXLEN ~ 1000 * a 4",
+        "XREADGROUP GROUP g c COUNT 2 STREAMS s >",
+        "XCLAIM s g c 0 1-1",
+        "XAUTOCLAIM s g d 0 0 COUNT 1",
+        "XGROUP CREATE t h $",
+        "XADD t * b 2",
+        "XREADGROUP GROUP h c STREAMS t >",
+        "XACK s g 1-2",
+        "XDEL s 1-1",
+        "XLEN s",
+        // Fails, and changes nothing.
+        "XADD s 0-1 a 0",
+    ]
+    .iter()
+    .map(|line| line.split_whitespace().map(|part| Bytes::copy_from_slice(part.as_bytes())).collect())
+    .collect();
+    let (reply, ticket) = engine.exec_at(&queue, &mut Vec::new(), |_| None, T + 50);
+    if let Some(ticket) = ticket {
+        journal.wait_blocking(ticket);
+    }
+    let Resp::Array(replies) = reply else { panic!("{reply:?}") };
+    assert_eq!(replies.len(), 13);
+    assert_eq!(replies[0], Resp::bulk(format!("{}-0", T + 50)));
+    assert_eq!(replies[11], Resp::Integer(3));
+    assert!(matches!(replies[12], Resp::Error(_)));
+    assert_eq!(records(), before + 1, "a transaction is one record");
+    let keys = ["s", "t"];
+    let read = readings(&engine, T + 60, &keys);
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_same_readings(&readings(&recovered, T + 60, &keys), &read);
+}

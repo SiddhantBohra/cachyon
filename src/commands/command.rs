@@ -190,6 +190,36 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "UNLINK",
     "UNWATCH",
     "WATCH",
+    "XACK",
+    "XACKDEL",
+    "XADD",
+    "XAUTOCLAIM",
+    "XCFGSET",
+    "XCLAIM",
+    "XDEL",
+    "XDELEX",
+    "XGROUP",
+    "XGROUP|CREATE",
+    "XGROUP|CREATECONSUMER",
+    "XGROUP|DELCONSUMER",
+    "XGROUP|DESTROY",
+    "XGROUP|HELP",
+    "XGROUP|SETID",
+    "XIDMPRECORD",
+    "XINFO",
+    "XINFO|CONSUMERS",
+    "XINFO|GROUPS",
+    "XINFO|HELP",
+    "XINFO|STREAM",
+    "XLEN",
+    "XNACK",
+    "XPENDING",
+    "XRANGE",
+    "XREAD",
+    "XREADGROUP",
+    "XREVRANGE",
+    "XSETID",
+    "XTRIM",
     "ZADD",
     "ZCARD",
     "ZCOUNT",
@@ -440,7 +470,7 @@ pub(crate) enum Shards<'a> {
 /// TIME reads the clock, CONFIG reads or refuses constant settings, OBJECT
 /// HELP prints a fixed text and PFSELFTEST works on values of its own.
 const KEYLESS_AND_STORELESS: &[&str] =
-    &["CONFIG|GET", "CONFIG|SET", "OBJECT|HELP", "PFSELFTEST", "TIME"];
+    &["CONFIG|GET", "CONFIG|SET", "OBJECT|HELP", "PFSELFTEST", "TIME", "XGROUP|HELP", "XINFO|HELP"];
 
 /// Which shards `args` (a whole command, already accepted by [`check`])
 /// must find locked when it runs inside `EXEC`.
@@ -849,7 +879,7 @@ mod tests {
         let Resp::Array(names) = run(&e, "COMMAND LIST") else { panic!("not an array") };
         assert_eq!(names.len(), IMPLEMENTED.len());
         assert!(names.contains(&bulk("get")) && names.contains(&bulk("client|id")));
-        assert!(!names.contains(&bulk("client|kill")) && !names.contains(&bulk("xadd")));
+        assert!(!names.contains(&bulk("client|kill")) && !names.contains(&bulk("eval")));
         assert_eq!(
             run(&e, "COMMAND LIST FILTERBY ACLCAT transaction"),
             bulks(&["discard", "exec", "multi", "unwatch", "watch"])
@@ -888,7 +918,7 @@ mod tests {
                    $4\r\nspec\r\n*2\r\n$5\r\nindex\r\n:1\r\n$9\r\nfind_keys\r\n*4\r\n$4\r\ntype\r\n\
                    $5\r\nrange\r\n$4\r\nspec\r\n*6\r\n$7\r\nlastkey\r\n:0\r\n$7\r\nkeystep\r\n:1\r\n\
                    $5\r\nlimit\r\n:0\r\n*0\r\n";
-        let reply = run(&e, "COMMAND INFO GET nosuch xadd client|kill");
+        let reply = run(&e, "COMMAND INFO GET nosuch eval client|kill");
         let expected = format!("*4\r\n{get}$-1\r\n$-1\r\n$-1\r\n");
         assert_eq!(reply.to_bytes(), expected.as_bytes());
         // A subcommand by its full name, and a container with all of the
@@ -922,7 +952,7 @@ mod tests {
         }
         for (line, error) in [
             ("COMMAND GETKEYS nosuch", "ERR Invalid command specified"),
-            ("COMMAND GETKEYS xadd s * a b", "ERR Invalid command specified"),
+            ("COMMAND GETKEYS eval s 0 a b", "ERR Invalid command specified"),
             ("COMMAND GETKEYS client bogus", "ERR Invalid command specified"),
             ("COMMAND GETKEYS command|count", "ERR Invalid command specified"),
             ("COMMAND GETKEYS ping", "ERR The command has no key arguments"),
@@ -1023,8 +1053,8 @@ mod tests {
         );
         // In the reference's table, but not implemented here.
         assert_eq!(
-            error("XADD s * a b"),
-            Resp::error("ERR unknown command 'XADD', with args beginning with: 's' '*' 'a' 'b' ")
+            error("EVAL s 0 a b"),
+            Resp::error("ERR unknown command 'EVAL', with args beginning with: 's' '0' 'a' 'b' ")
         );
         assert_eq!(error("GET"), Resp::error("ERR wrong number of arguments for 'get' command"));
         assert_eq!(error("get a b"), Resp::error("ERR wrong number of arguments for 'get' command"));

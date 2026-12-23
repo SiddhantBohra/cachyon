@@ -170,7 +170,12 @@ fn dump(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let mut shard = store.lock(key);
     Ok(match shard.get(key, now) {
         None => Resp::Null,
-        Some(value) => Resp::Bulk(Bytes::from(encode(value))),
+        Some(value) => match encode(value) {
+            Some(payload) => Resp::Bulk(Bytes::from(payload)),
+            // Not Redis's answer, which is a payload: an error rather than
+            // a payload that `RESTORE` would not read back.
+            None => return Err(Resp::error("ERR DUMP of a stream is not supported yet")),
+        },
     })
 }
 
@@ -555,8 +560,8 @@ fn lzf_compress_with(input: &[u8], max_len: usize, slots: &mut [u64], tag: u64) 
 // Writing
 // ---------------------------------------------------------------------------
 
-/// The payload for `value`.
-fn encode(value: ValueRef<'_>) -> Vec<u8> {
+/// The payload for `value`, or `None` for a stream.
+fn encode(value: ValueRef<'_>) -> Option<Vec<u8>> {
     use limits::*;
     let short = |element: &[u8]| element.len() <= LISTPACK_VALUE;
     let mut out = Vec::new();
@@ -642,8 +647,10 @@ fn encode(value: ValueRef<'_>) -> Vec<u8> {
                 }
             }
         }
+        // Not written yet: see `dump`.
+        ValueRef::Stream(_) => return None,
     }
-    seal(out)
+    Some(seal(out))
 }
 
 /// An RDB length: 6, 14, 32 or 64 bits, whichever is the first to hold it.

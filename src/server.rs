@@ -1542,7 +1542,7 @@ mod tests {
         for (refused, error) in [
             ("GET", "ERR wrong number of arguments for 'get' command"),
             ("NOSUCH a b", "ERR unknown command 'NOSUCH', with args beginning with: 'a' 'b' "),
-            ("XADD s * a b", "ERR unknown command 'XADD', with args beginning with: 's' '*' 'a' 'b' "),
+            ("EVAL s 0 a b", "ERR unknown command 'EVAL', with args beginning with: 's' '0' 'a' 'b' "),
             ("CLIENT SETNAME", "ERR wrong number of arguments for 'client|setname' command"),
             ("CLIENT BOGUS", "ERR unknown subcommand 'BOGUS'. Try CLIENT HELP."),
             ("CONFIG", "ERR wrong number of arguments for 'config' command"),
@@ -1948,12 +1948,44 @@ mod tests {
         ("RESTORE", &["SET A 1"], "RESTORE A 0 nonsense"),
         ("SORT", &["RPUSH A 3 1 2", "SET B 9"], "SORT A BY nosort GET B STORE C"),
         ("SORT_RO", &["RPUSH A 3 1 2"], "SORT_RO A DESC"),
+        ("XACK", &["XADD A 1-1 f v", "XGROUP CREATE A g 0"], "XACK A g 1-1"),
+        ("XACKDEL", &["XADD A 1-1 f v", "XGROUP CREATE A g 0"], "XACKDEL A g KEEPREF IDS 1 1-1"),
+        ("XADD", &[], "XADD A 1-1 f v"),
+        ("XAUTOCLAIM", &["XADD A 1-1 f v", "XGROUP CREATE A g 0"], "XAUTOCLAIM A g c 0 0"),
+        ("XCFGSET", &["XADD A 1-1 f v"], "XCFGSET A IDMP-DURATION 5"),
+        ("XCLAIM", &["XADD A 1-1 f v", "XGROUP CREATE A g 0"], "XCLAIM A g c 0 1-1"),
+        ("XDEL", &["XADD A 1-1 f v"], "XDEL A 1-1"),
+        ("XDELEX", &["XADD A 1-1 f v"], "XDELEX A KEEPREF IDS 1 1-1"),
+        ("XGROUP|CREATE", &[], "XGROUP CREATE A g 0 MKSTREAM"),
+        ("XGROUP|CREATECONSUMER", &["XGROUP CREATE A g 0 MKSTREAM"], "XGROUP CREATECONSUMER A g c"),
+        ("XGROUP|DELCONSUMER", &["XGROUP CREATE A g 0 MKSTREAM"], "XGROUP DELCONSUMER A g c"),
+        ("XGROUP|DESTROY", &["XGROUP CREATE A g 0 MKSTREAM"], "XGROUP DESTROY A g"),
+        ("XGROUP|HELP", &[], "XGROUP HELP"),
+        ("XGROUP|SETID", &["XGROUP CREATE A g 0 MKSTREAM"], "XGROUP SETID A g 0"),
+        ("XIDMPRECORD", &["XADD A 9000000000001-1 f v"], "XIDMPRECORD A p i 9000000000001-1"),
+        ("XINFO|CONSUMERS", &["XGROUP CREATE A g 0 MKSTREAM"], "XINFO CONSUMERS A g"),
+        ("XINFO|GROUPS", &["XADD A 1-1 f v"], "XINFO GROUPS A"),
+        ("XINFO|HELP", &[], "XINFO HELP"),
+        ("XINFO|STREAM", &["XADD A 1-1 f v"], "XINFO STREAM A"),
+        ("XLEN", &["XADD A 1-1 f v"], "XLEN A"),
+        ("XNACK", &["XADD A 1-1 f v", "XGROUP CREATE A g 0"], "XNACK A g SILENT IDS 1 1-1"),
+        ("XPENDING", &["XADD A 1-1 f v", "XGROUP CREATE A g 0"], "XPENDING A g"),
+        ("XRANGE", &["XADD A 1-1 f v"], "XRANGE A - +"),
+        ("XREAD", &["XADD A 1-1 f v", "XADD B 1-1 f v"], "XREAD STREAMS A B 0 0"),
+        (
+            "XREADGROUP",
+            &["XADD A 1-1 f v", "XGROUP CREATE A g 0", "XGROUP CREATE B g 0 MKSTREAM"],
+            "XREADGROUP GROUP g c STREAMS A B > >",
+        ),
+        ("XREVRANGE", &["XADD A 1-1 f v"], "XREVRANGE A + -"),
+        ("XSETID", &["XADD A 1-1 f v"], "XSETID A 2-0"),
+        ("XTRIM", &["XADD A 1-1 f v"], "XTRIM A MAXLEN 0"),
     ];
 
     /// Implemented commands with no sample: a container is run through its
     /// subcommands, and these a transaction never queues.
     const NEVER_QUEUED: &[&str] =
-        &["CLIENT", "CONFIG", "DISCARD", "EXEC", "MULTI", "OBJECT", "QUIT", "RESET", "WATCH"];
+        &["CLIENT", "CONFIG", "DISCARD", "EXEC", "MULTI", "OBJECT", "QUIT", "RESET", "WATCH", "XGROUP", "XINFO"];
 
     /// Samples allowed to reply with an error (CONFIG SET refuses every
     /// setting, and OBJECT FREQ needs an LFU policy, as it does in Redis at
