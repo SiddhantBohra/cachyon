@@ -1281,6 +1281,7 @@ impl<'a> Vm<'a> {
                         let g = self.l.globals;
                         let v = reg!(a(i));
                         self.settable(Value::Table(g), k[bx(i)], v, None)?;
+                        self.check_gc()?;
                     }
                     OP_SETUPVAL => {
                         let id = match &self.l.funcs[fid.0 as usize].c {
@@ -1296,6 +1297,9 @@ impl<'a> Vm<'a> {
                         let val = rk!(c(i));
                         save_pc!();
                         self.settable(t, key, val, Some(a(i)))?;
+                        // A store can grow its table, and a loop may hold
+                        // nothing else that allocates.
+                        self.check_gc()?;
                     }
                     OP_NEWTABLE => {
                         let t = Table::with_sizes(fb2int(b(i) as u32) as usize, fb2int(c(i) as u32) as usize);

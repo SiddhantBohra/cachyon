@@ -139,6 +139,16 @@ fn memory_limit_stops_a_script() {
         "local t = {} pcall(function() for i = 1, 10000000 do t[i] = tostring(i) end end) for i = 1, 10000000 do t[#t + 1] = {} end",
         "return #string.rep('x', 100000000)",
         "local t = {} for i = 1, 10000000 do t[i] = i end return #t",
+        "local t = {} for i = 1, 10000000 do t[i + 0.5] = i end return 1",
+        "local t = {} for i = 1, 10000000 do t[-i] = true end return 1",
+        "local t = {} for i = 1, 10000000 do table.insert(t, i) end return #t",
+        "local t = {} for i = 1, 10000000 do rawset(t, i, i) end return #t",
+        "local t = {} for i = 1, 10000000 do t[i] = {i, i, i, i} end return #t",
+        "local t = {} local function f(...) return ... end for i = 1, 10000000 do t[i] = {f(i, i, i, i)} end return #t",
+        "local t = {} for i = 1, 10000000 do t[i] = function() return i end end return #t",
+        "local t = {} for i = 1, 10000000 do t[i] = coroutine.create(function() end) end return #t",
+        "local s = string.rep('x', 1000) local t = {} for i = 1, 10000000 do t[i] = s .. i end return #t",
+        "local t = setmetatable({}, {__newindex = function(t, k, v) rawset(t, k, v) end}) for i = 1, 10000000 do t[i] = i end return 1",
     ] {
         let reply = run(&mut env, script);
         assert!(reply.starts_with("-ERR") && reply.contains("not enough memory"), "{script}: {reply}");
