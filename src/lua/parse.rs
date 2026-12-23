@@ -961,7 +961,7 @@ impl<'a> Parser<'a> {
                 if v2 == 0.0 {
                     return false;
                 }
-                v1 - (v1 / v2).floor() * v2
+                super::number::nummod(v1, v2)
             }
             OP_POW => v1.powf(v2),
             OP_UNM => -v1,

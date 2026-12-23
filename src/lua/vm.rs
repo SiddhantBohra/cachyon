@@ -931,7 +931,7 @@ impl<'a> Vm<'a> {
             Tm::Sub => x - y,
             Tm::Mul => x * y,
             Tm::Div => x / y,
-            Tm::Mod => x - (x / y).floor() * y,
+            Tm::Mod => super::number::nummod(x, y),
             Tm::Pow => x.powf(y),
             _ => -x,
         }
@@ -1320,7 +1320,7 @@ impl<'a> Vm<'a> {
                     OP_SUB => arith!(i, Tm::Sub, |x, y| x - y),
                     OP_MUL => arith!(i, Tm::Mul, |x, y| x * y),
                     OP_DIV => arith!(i, Tm::Div, |x, y| x / y),
-                    OP_MOD => arith!(i, Tm::Mod, |x, y| x - (x / y).floor() * y),
+                    OP_MOD => arith!(i, Tm::Mod, super::number::nummod),
                     OP_POW => arith!(i, Tm::Pow, |x, y| x.powf(y)),
                     OP_UNM => {
                         let x = reg!(b(i));

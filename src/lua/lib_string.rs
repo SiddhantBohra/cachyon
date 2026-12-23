@@ -600,7 +600,11 @@ fn str_format(vm: &mut Vm) -> R<usize> {
             }
             other => {
                 let mut m = b"invalid option '%".to_vec();
-                m.push(other);
+                // At the end of the format the option is the C string's
+                // NUL, which the reference's message cannot show.
+                if other != 0 {
+                    m.push(other);
+                }
                 m.extend_from_slice(b"' to 'format'");
                 return Err(vm.lib_error(&m));
             }

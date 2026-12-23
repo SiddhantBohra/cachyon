@@ -72,16 +72,14 @@ impl Value {
     }
 }
 
-/// The hash Lua 5.1 gives a string: seeded with the length, and for long
-/// strings sampling at most 32 bytes from the end backwards.
+/// The hash the reference gives a string: seeded with the length, then
+/// every byte from the last to the first. (Stock Lua 5.1 samples at most 32
+/// bytes of a long string; the Lua inside Redis hashes them all, and the
+/// order `pairs` walks long keys in shows it.)
 pub(crate) fn hash_bytes(s: &[u8]) -> u32 {
-    let l = s.len();
-    let mut h = l as u32;
-    let step = (l >> 5) + 1;
-    let mut l1 = l;
-    while l1 >= step {
-        h ^= (h << 5).wrapping_add(h >> 2).wrapping_add(s[l1 - 1] as u32);
-        l1 -= step;
+    let mut h = s.len() as u32;
+    for &b in s.iter().rev() {
+        h ^= (h << 5).wrapping_add(h >> 2).wrapping_add(b as u32);
     }
     h
 }

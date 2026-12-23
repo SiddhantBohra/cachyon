@@ -143,6 +143,25 @@ pub(crate) fn strtod(s: &[u8]) -> (f64, usize) {
     (sign(v), i + j)
 }
 
+/// `x % y`, which Lua defines as `x - floor(x / y) * y`.
+///
+/// What that gives for large operands depends on how the reference was
+/// compiled. On AArch64 the C compiler fuses the multiplication and the
+/// subtraction into one instruction that rounds once, so the references
+/// this is checked against answer `133512382121586334 % 7` with 8. On
+/// x86-64, where the baseline has no such instruction, the product is
+/// rounded first and the same expression gives 0. Each build follows the
+/// reference of its own architecture.
+#[inline(always)]
+pub(crate) fn nummod(x: f64, y: f64) -> f64 {
+    let q = (x / y).floor();
+    if cfg!(target_arch = "aarch64") {
+        (-q).mul_add(y, x)
+    } else {
+        x - q * y
+    }
+}
+
 /// `x * 2^e`, exact unless the result is subnormal.
 pub(crate) fn ldexp(x: f64, e: i32) -> f64 {
     if x == 0.0 || !x.is_finite() {

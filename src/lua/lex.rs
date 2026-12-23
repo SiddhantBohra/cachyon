@@ -102,9 +102,10 @@ pub(crate) struct SyntaxError(pub(crate) Vec<u8>);
 
 /// What a chunk is called in messages: `@name` is a file name and shows as
 /// `name`, `=name` shows as `name`, anything else is source text and shows
-/// as `[string "first line..."]`. All are cut to fit 60 bytes.
+/// as `[string "first line..."]`. All are cut to fit 80 bytes (the Lua
+/// inside Redis is built with that, not stock Lua's 60).
 pub(crate) fn chunkid(source: &[u8]) -> Vec<u8> {
-    const IDSIZE: usize = 60;
+    const IDSIZE: usize = 80;
     let mut out = Vec::new();
     if source.first() == Some(&b'=') {
         let s = &source[1..];
