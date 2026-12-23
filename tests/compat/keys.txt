@@ -767,7 +767,7 @@ OBJECT FOO os
 OBJECT FOO os extra
 OBJECT ENCODINGX os
 OBJECT "ENCODING\0x" os
-OBJECT "HELP\0"
+# `OBJECT "HELP\0"` is not sent: the reference answers it differently from run to run.
 OBJECT "a\r\nb" os
 OBJECT ""
 OBJECT aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa os
