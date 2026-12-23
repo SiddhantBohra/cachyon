@@ -85,6 +85,7 @@ fn contents(engine: &Engine) -> BTreeMap<Vec<u8>, (String, Option<u64>)> {
                     let items: Vec<_> = zset.iter().map(|(m, s)| (m, s.to_bits())).collect();
                     format!("zset {items:?}")
                 }
+                ValueRef::Stream(stream) => format!("stream {stream:?}"),
             };
             all.insert(key.to_vec(), (text, expiry));
         }

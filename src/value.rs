@@ -1,5 +1,6 @@
 //! The data types a key can hold.
 
+use crate::stream::Stream;
 use bytes::Bytes;
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
@@ -12,6 +13,7 @@ pub enum Value {
     Hash(HashMap<Bytes, Bytes>),
     Set(Set),
     ZSet(ZSet),
+    Stream(Box<Stream>),
 }
 
 impl Value {
@@ -35,6 +37,7 @@ impl Value {
             Value::Hash(h) => ValueRef::Hash(h),
             Value::Set(s) => ValueRef::Set(s),
             Value::ZSet(z) => ValueRef::ZSet(z),
+            Value::Stream(s) => ValueRef::Stream(s),
         }
     }
 }
@@ -49,6 +52,7 @@ pub enum ValueRef<'a> {
     Hash(&'a HashMap<Bytes, Bytes>),
     Set(&'a Set),
     ZSet(&'a ZSet),
+    Stream(&'a Stream),
 }
 
 impl ValueRef<'_> {
@@ -60,6 +64,7 @@ impl ValueRef<'_> {
             ValueRef::Hash(_) => "hash",
             ValueRef::Set(_) => "set",
             ValueRef::ZSet(_) => "zset",
+            ValueRef::Stream(_) => "stream",
         }
     }
 
@@ -71,6 +76,9 @@ impl ValueRef<'_> {
             ValueRef::Hash(h) => h.is_empty(),
             ValueRef::Set(s) => s.is_empty(),
             ValueRef::ZSet(z) => z.is_empty(),
+            // A stream with no entries still exists: it keeps its last ID
+            // and its groups.
+            ValueRef::Stream(_) => false,
         }
     }
 
@@ -82,6 +90,7 @@ impl ValueRef<'_> {
             ValueRef::Hash(h) => Value::Hash(h.clone()),
             ValueRef::Set(s) => Value::Set(s.clone()),
             ValueRef::ZSet(z) => Value::ZSet(z.clone()),
+            ValueRef::Stream(s) => Value::Stream(Box::new(s.clone())),
         }
     }
 }

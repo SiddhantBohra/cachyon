@@ -1079,6 +1079,7 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
 //   HASH   key expiry field value...
 //   SET    key expiry member...
 //   ZSET   key expiry member score-bits...  (f64::to_bits, in decimal)
+//   STREAM key expiry kind ...           (see `commands::streams::dump`)
 
 /// The records that rebuild everything in `shard`, expired keys included.
 fn dump_shard(shard: &Shard) -> Vec<Vec<Bytes>> {
@@ -1124,6 +1125,11 @@ fn dump_shard(shard: &Shard) -> Vec<Vec<Bytes>> {
                     .iter()
                     .flat_map(|(member, score)| [member.clone(), bytes(&score.to_bits().to_string())]),
             ),
+            ValueRef::Stream(stream) => crate::commands::streams::dump(stream, CHUNK, &mut |data| {
+                let mut record = head(b"STREAM");
+                record.extend(data);
+                records.push(record);
+            }),
         }
     }
     records
@@ -1184,6 +1190,20 @@ fn load_record(store: &Store, record: &[Bytes]) -> io::Result<()> {
             if !fresh.is_empty() {
                 shard.set(key, Value::ZSet(fresh), expiry);
             }
+        }
+        (b"STREAM", existing) => {
+            // The header record makes the stream; the others add to it.
+            let stream = match (existing, data.first().map(|kind| kind.as_ref())) {
+                (None, Some(b"H")) => {
+                    shard.set(key, Value::Stream(Box::default()), expiry);
+                    shard.get_mut(key, REPLAY_NOW)
+                }
+                (existing, _) => existing,
+            };
+            let Some(Value::Stream(stream)) = stream else {
+                return Err(corrupt_record("stream without its header, or after another type"));
+            };
+            crate::commands::streams::load(stream, data).map_err(corrupt_record)?;
         }
         _ => return Err(corrupt_record("unknown type, or a key repeated")),
     }

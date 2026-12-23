@@ -7,5 +7,6 @@ pub mod persist;
 pub mod resp;
 pub mod server;
 pub mod store;
+pub mod stream;
 pub mod transaction;
 pub mod value;

@@ -549,6 +549,7 @@ fn encoding(key: &[u8], value: ValueRef<'_>) -> &'static str {
                 "btree"
             }
         }
+        ValueRef::Stream(_) => "stream",
     }
 }
 
