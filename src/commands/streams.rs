@@ -272,6 +272,8 @@ fn encoded_len(reply: &Resp) -> usize {
         Resp::Bulk(data) => header_len(data.len()) + data.len() + 2,
         Resp::Null | Resp::NullArray => 5,
         Resp::Array(items) => header_len(items.len()) + items.iter().map(encoded_len).sum::<usize>(),
+        // Nothing a stream holds is any of the other kinds.
+        other => other.to_bytes().len(),
     }
 }
 
@@ -1334,7 +1336,13 @@ pub(crate) fn serve_read(
     if !records.is_empty() {
         log(records);
     }
-    Ok(if replies.is_empty() { None } else { Some(Resp::Array(replies)) })
+    // Each stream is its key and its entries: pairs in RESP2, a map in RESP3.
+    let empty = replies.is_empty();
+    let keyed = replies.into_iter().flat_map(|reply| match reply {
+        Resp::Array(pair) => pair,
+        other => vec![other],
+    });
+    Ok(if empty { None } else { Some(Resp::Keyed(keyed.collect())) })
 }
 
 /// One stream's part of an `XREADGROUP`.
@@ -1739,7 +1747,7 @@ fn full_group(stream: &Stream, name: &Bytes, group: &Group, limit: usize) -> Res
                 integer(pending.delivery_count),
             ]))
         });
-        Resp::Array(vec![
+        Resp::Map(vec![
             label("name"),
             Resp::Bulk(name.clone()),
             label("seen-time"),
@@ -1752,7 +1760,7 @@ fn full_group(stream: &Stream, name: &Bytes, group: &Group, limit: usize) -> Res
             Resp::Array(pending.collect()),
         ])
     });
-    Resp::Array(vec![
+    Resp::Map(vec![
         label("name"),
         Resp::Bulk(name.clone()),
         label("last-delivered-id"),
@@ -1807,7 +1815,7 @@ fn xinfo(store: &Store, args: &[Bytes], now: u64) -> Reply {
                 label("last-entry"),
                 entry(stream.last_entry()),
             ]);
-            return Ok(Resp::Array(reply));
+            return Ok(Resp::Map(reply));
         };
         let entries = stream.iter_from(StreamId::MIN).take(limit);
         let groups = stream.groups.iter().map(|(name, group)| full_group(stream, name, group, limit));
@@ -1817,7 +1825,7 @@ fn xinfo(store: &Store, args: &[Bytes], now: u64) -> Reply {
             label("groups"),
             Resp::Array(groups.collect()),
         ]);
-        return Ok(Resp::Array(reply));
+        return Ok(Resp::Map(reply));
     }
     if is(sub, "GROUPS") {
         let [key] = rest else {
@@ -1826,7 +1834,7 @@ fn xinfo(store: &Store, args: &[Bytes], now: u64) -> Reply {
         let mut shard = store.lock(key);
         let stream = read_stream(&mut shard, key, now)?.ok_or_else(missing)?;
         let groups = stream.groups.iter().map(|(name, group)| {
-            Resp::Array(vec![
+            Resp::Map(vec![
                 label("name"),
                 Resp::Bulk(name.clone()),
                 label("consumers"),
@@ -1852,7 +1860,7 @@ fn xinfo(store: &Store, args: &[Bytes], now: u64) -> Reply {
         let group = stream.groups.get(name.as_ref()).ok_or_else(|| no_group_for_key(key, name))?;
         let consumers = group.consumers.iter().map(|(name, consumer)| {
             let since = |time: u64| Resp::Integer(now.saturating_sub(time).min(i64::MAX as u64) as i64);
-            Resp::Array(vec![
+            Resp::Map(vec![
                 label("name"),
                 Resp::Bulk(name.clone()),
                 label("pending"),
@@ -2608,6 +2616,8 @@ mod tests {
             Resp::Array(items) => {
                 format!("[{}]", items.iter().map(show).collect::<Vec<_>>().join(", "))
             }
+            // `run` gives replies in their RESP2 form, which is the above.
+            other => format!("{other:?}"),
         }
     }
 
@@ -2620,6 +2630,7 @@ mod tests {
             Resp::Null => "null",
             Resp::Array(_) => "array",
             Resp::NullArray => "nullarray",
+            _ => "other",
         }
     }
 
@@ -2767,10 +2778,13 @@ mod tests {
         assert_eq!(serve_read(e.store(), &mut request, NOW), Ok(None));
         // `$` was settled by the first call: an entry added since is new.
         run(&e, "XADD s 2-1 a 2");
-        let reply = serve_read(e.store(), &mut request, NOW).unwrap().unwrap();
+        // The reply is shown as RESP2 writes it.
+        let mut reply = serve_read(e.store(), &mut request, NOW).unwrap().unwrap();
+        reply.make_resp2();
         assert_eq!(show(&reply), r#"[["s", [["2-1", ["a", "2"]]]]]"#);
         run(&e, "XADD t 1-1 b 1");
-        let reply = serve_read(e.store(), &mut request, NOW).unwrap().unwrap();
+        let mut reply = serve_read(e.store(), &mut request, NOW).unwrap().unwrap();
+        reply.make_resp2();
         assert_eq!(show(&reply), r#"[["s", [["2-1", ["a", "2"]]]], ["t", [["1-1", ["b", "1"]]]]]"#);
         // Errors come from the same place.
         let args = tokenize("GROUP g c STREAMS s >");
