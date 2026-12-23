@@ -883,7 +883,8 @@ fn info(store: &Store, args: &[Bytes], now: u64) -> Reply {
         let mut section = String::from("# Keyspace\r\n");
         let (keys, expires) = store.key_counts(now);
         if keys > 0 {
-            section.push_str(&format!("db0:keys={keys},expires={expires},avg_ttl=0\r\n"));
+            let subexpiry = store.field_expiring_keys(now);
+            section.push_str(&format!("db0:keys={keys},expires={expires},avg_ttl=0,subexpiry={subexpiry}\r\n"));
         }
         sections.push(section);
     }
@@ -3133,18 +3134,32 @@ mod tests {
         run(&e, "SET e 5 PX 50");
         assert_eq!(
             info_text(&e, NOW, "INFO keyspace"),
-            "# Keyspace\r\ndb0:keys=5,expires=2,avg_ttl=0\r\n"
+            "# Keyspace\r\ndb0:keys=5,expires=2,avg_ttl=0,subexpiry=0\r\n"
         );
         // An expired key counts for neither number, swept or not.
         assert_eq!(
             info_text(&e, NOW + 50, "INFO KEYSPACE"),
-            "# Keyspace\r\ndb0:keys=4,expires=1,avg_ttl=0\r\n"
+            "# Keyspace\r\ndb0:keys=4,expires=1,avg_ttl=0,subexpiry=0\r\n"
         );
         run(&e, "PERSIST d");
         assert_eq!(
             info_text(&e, NOW + 50, "INFO Keyspace"),
-            "# Keyspace\r\ndb0:keys=4,expires=0,avg_ttl=0\r\n"
+            "# Keyspace\r\ndb0:keys=4,expires=0,avg_ttl=0,subexpiry=0\r\n"
         );
+        // Hashes that have a field with an expiry of its own, until the
+        // last such field has expired or lost it.
+        run_at(&e, NOW + 50, "HSET h f 1 g 2");
+        run_at(&e, NOW + 50, "HSET lone f 1");
+        run_at(&e, NOW + 50, "HPEXPIRE h 10 FIELDS 1 f");
+        run_at(&e, NOW + 50, "HPEXPIRE h 20 FIELDS 1 g");
+        run_at(&e, NOW + 50, "HPEXPIRE lone 10 FIELDS 1 f");
+        for (later, line) in [
+            (59, "db0:keys=6,expires=0,avg_ttl=0,subexpiry=2"),
+            (60, "db0:keys=5,expires=0,avg_ttl=0,subexpiry=1"),
+            (70, "db0:keys=4,expires=0,avg_ttl=0,subexpiry=0"),
+        ] {
+            assert_eq!(info_text(&e, NOW + later, "INFO keyspace"), format!("# Keyspace\r\n{line}\r\n"));
+        }
         run_at(&e, NOW + 50, "FLUSHALL");
         assert_eq!(info_text(&e, NOW + 50, "INFO keyspace"), "# Keyspace\r\n");
     }
@@ -3165,7 +3180,7 @@ mod tests {
         assert_eq!(info_text(&e, NOW, "INFO SERVER server"), server);
         assert_eq!(
             info_text(&e, NOW, "INFO keyspace bogus"),
-            "# Keyspace\r\ndb0:keys=1,expires=0,avg_ttl=0\r\n"
+            "# Keyspace\r\ndb0:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n"
         );
         // An unknown section is an empty reply, not an error.
         assert_eq!(info_text(&e, NOW, "INFO bogus"), "");

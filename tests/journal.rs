@@ -313,12 +313,21 @@ fn every_expired_field_removal_is_logged() {
     let before = records();
     exec(&engine, later, &["HSETNX txn a new", "HEXPIRE txn 10 FIELDS 2 a b", "HGETEX txn EX 20 FIELDS 1 b"]);
     assert_eq!(records(), before + 1);
+    // A WATCH takes the field out, so that its going later is no change;
+    // the transaction then runs, and writes where the field was.
+    let before = records();
+    let mut watches = Vec::new();
+    engine.store().watch(&[Bytes::from("watch")], later, &mut watches);
+    assert_eq!(records(), before + 1);
+    let queue = vec![vec![Bytes::from("HSETNX"), Bytes::from("watch"), Bytes::from("a"), Bytes::from("new")]];
+    let (reply, _) = engine.exec_at(&queue, &mut watches, |_| None, later);
+    assert_eq!(reply, Resp::Array(vec![Resp::Integer(1)]));
     // `unmet` is met by nothing: its field is in the log as it was.
     let recovered = reopen_matches(dir.path(), engine, journal);
     let much_later = T + 15_000;
     let ints = |values: &[i64]| Resp::Array(values.iter().map(|&value| Resp::Integer(value)).collect());
     assert_eq!(run(&recovered, later + 1_000, "HPTTL txn FIELDS 2 a b"), ints(&[9_000, 19_000]));
-    for key in ["setnx", "swept"] {
+    for key in ["setnx", "swept", "watch"] {
         assert_eq!(run(&recovered, much_later, &format!("HGET {key} a")), Resp::bulk("new"), "{key}");
         assert_eq!(run(&recovered, much_later, &format!("HTTL {key} FIELDS 1 a")), ints(&[-1]), "{key}");
     }

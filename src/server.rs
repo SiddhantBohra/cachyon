@@ -3761,7 +3761,7 @@ mod tests {
             ("ZRANGE z 0 -1", "*1 $1 m "),
             ("ZSCAN z 0", "*2 $1 0 *2 $1 m $3 1.5 "),
             ("ZPOPMIN z 1", "*1 *2 $1 m ,1.5 "),
-            ("INFO keyspace", "=48 txt:# Keyspace db0:keys=2,expires=0,avg_ttl=0  "),
+            ("INFO keyspace", "=60 txt:# Keyspace db0:keys=2,expires=0,avg_ttl=0,subexpiry=0  "),
             ("CONFIG GET maxmemory", "%1 $9 maxmemory $1 0 "),
             ("CONFIG GET nosuch", "%0 "),
             ("CLIENT TRACKINGINFO", "%3 $5 flags ~1 $3 off $8 redirect :-1 $8 prefixes *0 "),

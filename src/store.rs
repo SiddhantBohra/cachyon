@@ -1189,6 +1189,12 @@ impl Shard {
     pub fn expiring_len(&self, now: u64) -> usize {
         self.expiries.len() - self.expired_len(now) - self.spent_hashes(now).1
     }
+
+    /// Number of hashes that have a field with an expiry (but for those
+    /// whose every field has expired by `now`).
+    pub fn field_expiring_len(&self, now: u64) -> usize {
+        self.fields.filed.len() - self.spent_hashes(now).0
+    }
 }
 
 /// A shard's lock, alone on its cache lines (128 bytes covers the line size
@@ -1664,6 +1670,13 @@ impl Store {
                 expiring + shard.expiring_len(now),
             )
         })
+    }
+
+    /// Number of hashes that have a field with an expiry of its own: what
+    /// `INFO` calls `subexpiry`.
+    pub fn field_expiring_keys(&self, now: u64) -> usize {
+        let mut all = self.lock_all_to_read();
+        all.shards_mut().map(|shard| shard.field_expiring_len(now)).sum()
     }
 
     /// Number of low cursor bits that hold the position within a shard; the
