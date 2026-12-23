@@ -1,7 +1,7 @@
 //! Differential test of the Lua interpreter against real Lua 5.1 inside a
 //! reference Redis.
 //!
-//! The files `tests/lua/corpus*.txt` hold Lua snippets, each followed by the reply
+//! The files `tests/lua/corpus_*.txt` hold Lua snippets, each followed by the reply
 //! `EVAL snippet 0` gets from Redis 8.12.2, in the text form described in
 //! `lua_support`. Every snippet is run in Cachyon's interpreter, its return
 //! value is converted the way Redis converts a script's result, and the two
@@ -174,7 +174,8 @@ fn run_corpus(file: &str, gc_stress: bool) {
     }
 }
 
-/// The corpus files: every `tests/lua/corpus*.txt`, or only the one named
+/// The corpus files: every `tests/lua/corpus_*.txt` (`corpus.txt` is the
+/// shared corpus, in another format, run by `tests/lua_corpus.rs`), or only the one named
 /// by `CACHYON_LUA_FILE`.
 fn corpus_files() -> Vec<String> {
     let dir = format!("{}/tests/lua", env!("CARGO_MANIFEST_DIR"));
@@ -182,7 +183,7 @@ fn corpus_files() -> Vec<String> {
     let mut files: Vec<String> = std::fs::read_dir(dir)
         .expect("tests/lua exists")
         .filter_map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
-        .filter(|n| n.starts_with("corpus") && n.ends_with(".txt"))
+        .filter(|n| n.starts_with("corpus_") && n.ends_with(".txt"))
         .filter(|n| only.as_ref().map(|o| o == n).unwrap_or(true))
         .collect();
     files.sort();

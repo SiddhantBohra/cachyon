@@ -326,7 +326,13 @@ fn ipairs_aux(vm: &mut Vm) -> R<usize> {
 }
 
 fn base_pcall(vm: &mut Vm) -> R<usize> {
-    vm.check_any(1)?;
+    if vm.nargs() == 0 {
+        // The reference's `pcall` does not ask for an argument; without
+        // one it ends up calling a boolean, and says so.
+        vm.push(Value::Bool(false));
+        vm.push_str(b"attempt to call a boolean value");
+        return Ok(2);
+    }
     let base = vm.base();
     match vm.pcall(base, -1) {
         Ok(()) => {
@@ -340,6 +346,21 @@ fn base_pcall(vm: &mut Vm) -> R<usize> {
         Err(Ctl::Error(v)) => {
             vm.push(Value::Bool(false));
             vm.push(v);
+            // The reference's own addition: an error table gives way to its
+            // `err` field when that is a string or a number, which is how a
+            // failed `redis.call` reads as a message here. Any other field
+            // value is left behind as a third result.
+            if let Value::Table(_) = v {
+                let key = Value::Str(vm.l.names.err);
+                let field = vm.gettable(v, key, None)?;
+                if let Value::Str(_) | Value::Num(_) = field {
+                    vm.pop();
+                    vm.push(field);
+                } else {
+                    vm.push(field);
+                    return Ok(3);
+                }
+            }
             Ok(2)
         }
         Err(e) => Err(e),

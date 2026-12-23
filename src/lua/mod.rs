@@ -101,6 +101,7 @@ mod lpattern;
 mod number;
 mod opcode;
 mod parse;
+pub mod script;
 mod state;
 mod table;
 mod value;
@@ -193,6 +194,12 @@ impl Lua {
         self.close_upvals(0);
         self.cur.ci.truncate(1);
         self.cur.top = 1;
+        // The base frame's own slots are never cleared by the collector,
+        // so what the last run left in them is dropped here.
+        let n = self.cur.stack.len().min(2 + state::MIN_STACK);
+        for v in &mut self.cur.stack[1..n] {
+            *v = Value::Nil;
+        }
         self.cur.n_ccalls = 0;
         self.cur.base_ccalls = 0;
         self.rust_depth = 0;

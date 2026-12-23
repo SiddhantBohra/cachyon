@@ -1,0 +1,281 @@
+# ---- values and returns ----
+return 1
+=> :1
+return 'hello'
+=> $hello
+return nil
+=> _
+return true
+=> :1
+return false
+=> _
+return 3.99
+=> :3
+return -3.99
+=> :-3
+return {1, 2, 3}
+=> [:1, :2, :3]
+return {1, 2, nil, 4}
+=> [:1, :2]
+return {1, 'two', {3, {4}}, true, false}
+=> [:1, $two, [:3, [:4]], :1, _]
+return {ok = 'fine'}
+=> +fine
+return {err = 'bad thing'}
+=> -bad thing
+return {a = 1}
+=> []
+return 1e400
+=> :9223372036854775807
+return -1e400
+=> :-9223372036854775808
+return 0/0
+=> :0
+return 2^53
+=> :9007199254740992
+return 1, 2, 3
+=> :1
+local x
+=> _
+return
+=> _
+return function() end
+=> _
+return {function() end, 1}
+=> [_, :1]
+return {1, 2, 3, n = 5, [4] = 4}
+=> [:1, :2, :3, :4]
+return "a\0b"
+=> $a\x00b
+return 'tab\there\nnl\\ \'q\' \065\10\1234'
+=> $tab\x09here\x0anl\\ 'q' A\x0a{4
+return [[long
+string]]
+=> $long\x0astring
+return [==[with ]] inside]==]
+=> $with ]] inside
+return #[[
+skip first newline]]
+=> :18
+return 0x10 + 0xff
+=> :271
+return {1e2, .5e1, 3., 0x.1p4}
+=> -ERR Error compiling script (new function): user_script:1: malformed number near '0x'
+return tostring(1e15) .. ' ' .. tostring(1e14) .. ' ' .. tostring(123456789012345) .. ' ' .. tostring(0.1) .. ' ' .. tostring(-0.0) .. ' ' .. tostring(1/3)
+=> $1e+15 1e+14 1.2345678901234e+14 0.1 -0 0.33333333333333
+return tostring(1/0) .. tostring(-1/0) .. tostring(0/0) .. tostring(-(0/0))
+=> $inf-infnan-nan
+return tostring(2^63) .. ' ' .. tostring(2^53 + 1) .. ' ' .. tostring(1e100) .. ' ' .. tostring(123.456e-7)
+=> $9.2233720368548e+18 9.007199254741e+15 1e+100 1.23456e-05
+# ---- arithmetic ----
+return {1 + 2, 7 - 10, 6 * 7, 7 / 2, 7 % 3, -7 % 3, 7 % -3, 2 ^ 10, -2 ^ 2}
+=> [:3, :-3, :42, :3, :1, :2, :-2, :1024, :-4]
+return {tostring(7 / 2), tostring(5.5 % 2), tostring(-5.5 % 2), tostring(5 % math.huge), tostring(-5 % math.huge), tostring(5 % 0)}
+=> [$3.5, $1.5, $0.5, $nan, $nan, $nan]
+return {'10' + 5, '0x10' * 2, 10 .. 20, '3' ^ '2', -'2', ' 5 ' + 1}
+=> [:15, :32, $1020, :9, :-2, :6]
+return {1 == 1, 1 == 1.0, '1' == 1, 'a' == 'a', nil == false, 0 == -0}
+=> [:1, :1, _, :1, _, :1]
+return {1 < 2, 2 <= 2, 'a' < 'b', 'a' < 'ab', 'Z' < 'a', '' < 'a', 2 > 1, 2 >= 3, 'a\0b' < 'a\0c'}
+=> [:1, :1, :1, :1, :1, :1, :1, _, :1]
+return {not nil, not 0, not '', not false}
+=> [:1, _, _, :1]
+return {1 and 2, nil and 1, false or 'x', nil or false, 1 or error('no'), false and error('no')}
+=> [:2]
+return {#'abc', #'', #{1, 2, 3}, #{}, #{n = 1}}
+=> [:3, :0, :3, :0, :0]
+return 1 .. 2 .. 3
+=> $123
+return 'a' .. 'b' .. 'c' .. 1.5 .. -0
+=> $abc1.5-0
+return 2 ^ 3 ^ 2
+=> :512
+return (2 ^ 3) ^ 2
+=> :64
+return 1 + 2 * 3 - 4 / 2
+=> :5
+return 'x' .. 1 + 2
+=> $x3
+return -2 ^ -2
+=> :0
+return not 1 == 2
+=> _
+return 1 .. 2 == '12'
+=> :1
+local a, b = 0, -0 return tostring(a) .. tostring(b)
+=> $00
+local a, b = -0, 0 return tostring(a) .. tostring(b)
+=> $-0-0
+return tostring(-0) .. tostring(0)
+=> $-0-0
+return tostring(0) .. tostring(-0)
+=> $00
+return 5 // 2
+=> -ERR Error compiling script (new function): user_script:1: unexpected symbol near '/'
+return 1 ~= 2
+=> :1
+return 7 % 0 == 7 % 0
+=> _
+return {math.huge > 1, -math.huge < 1, 0/0 == 0/0, 0/0 ~= 0/0}
+=> [:1, :1, _, :1]
+# ---- locals, scoping, assignment ----
+local a, b, c = 1, 2 return {a, b, c}
+=> [:1, :2]
+local a, b = 1, 2, 3 return {a, b}
+=> [:1, :2]
+local a, b = 1, 2 a, b = b, a return {a, b}
+=> [:2, :1]
+local t = {} local i = 1 i, t[i] = i + 1, 20 return {i, t[1], t[2]}
+=> [:2, :20]
+local a = {} a.x, a.y, a.z = 1, 2 return {a.x, a.y, a.z}
+=> [:1, :2]
+local x = 1 do local x = 2 end return x
+=> :1
+local x = 1 local x = x + 1 return x
+=> :2
+local function f() return 1, 2, 3 end local a, b, c, d = f() return {a, b, c, d}
+=> [:1, :2, :3]
+local function f() return 1, 2, 3 end local a, b = f(), 10 return {a, b}
+=> [:1, :10]
+local function f() return 1, 2, 3 end return {f(), f()}
+=> [:1, :1, :2, :3]
+local function f() return 1, 2, 3 end return {(f())}
+=> [:1]
+local function f() return 1, 2, 3 end return {f(), 10}
+=> [:1, :10]
+local function f() end return {f(), 10}
+=> []
+local function f() end local x = f() return x
+=> _
+local t = {} t[1], t[2], t[3] = (function() return 1, 2, 3 end)() return t
+=> [:1, :2, :3]
+# ---- control flow ----
+local s = 0 for i = 1, 10 do s = s + i end return s
+=> :55
+local s = 0 for i = 10, 1, -2 do s = s + i end return s
+=> :30
+local s = 0 for i = 1, 0 do s = s + 1 end return s
+=> :0
+local t = {} for i = 1, 3 do t[#t + 1] = i * 0.5 end return {tostring(t[1]), tostring(t[2]), tostring(t[3])}
+=> [$0.5, $1, $1.5]
+local n = 0 for i = 0.1, 1, 0.1 do n = n + 1 end return n
+=> :10
+local n = 0 for i = 1, 3 do local j = i i = 10 n = n + j end return n
+=> :6
+local i = 0 while i < 10 do i = i + 3 end return i
+=> :12
+local i = 0 repeat i = i + 1 until i >= 5 return i
+=> :5
+local i = 0 repeat local j = i i = i + 1 until j >= 3 return i
+=> :4
+local s = 0 for i = 1, 10 do if i > 5 then break end s = s + i end return s
+=> :15
+local s = 0 for i = 1, 3 do for j = 1, 3 do if j == 2 then break end s = s + 1 end end return s
+=> :3
+local x = 5 if x > 3 then return 'big' elseif x > 1 then return 'mid' else return 'small' end
+=> $big
+local x = 2 if x > 3 then return 'big' elseif x > 1 then return 'mid' else return 'small' end
+=> $mid
+local x = 0 if x > 3 then return 'big' elseif x > 1 then return 'mid' else return 'small' end
+=> $small
+local r = {} for k, v in pairs({10, 20, 30}) do r[#r + 1] = k * v end return r
+=> [:10, :40, :90]
+local r = {} for i, v in ipairs({'a', 'b', nil, 'd'}) do r[#r + 1] = i .. v end return r
+=> [$1a, $2b]
+local r = {} for k, v in next, {5, 6} do r[#r + 1] = k + v end return r
+=> [:6, :8]
+local function iter(s, c) if c < s then return c + 1, c * c end end local r = {} for i, sq in iter, 4, 0 do r[#r + 1] = sq end return r
+=> [:0, :1, :4, :9]
+local t = {} for i = 1, 3 do t[i] = function() return i end end return {t[1](), t[2](), t[3]()}
+=> [:1, :2, :3]
+local t = {} local i = 1 while i <= 3 do local j = i t[i] = function() return j end i = i + 1 end return {t[1](), t[2](), t[3]()}
+=> [:1, :2, :3]
+local t = {} local i = 0 repeat i = i + 1 local j = i t[i] = function() return j end until j >= 3 return {t[1](), t[2](), t[3]()}
+=> [:1, :2, :3]
+for i = 1, 3 do local x = function() return i end if i == 2 then return x() end end
+=> :2
+local t = {} for i = 1, 3 do local f = function() return i end if i == 2 then break end t[#t + 1] = f end return #t
+=> :1
+do return 1 end
+=> :1
+while true do return 'w' end
+=> $w
+# ---- functions, closures, varargs ----
+local function fact(n) if n <= 1 then return 1 end return n * fact(n - 1) end return fact(10)
+=> :3628800
+local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end return fib(20)
+=> :6765
+local function counter() local c = 0 return function() c = c + 1 return c end end local a, b = counter(), counter() a() a() return {a(), b()}
+=> [:3, :1]
+local function f(...) return select('#', ...) end return {f(), f(nil), f(1, nil, nil)}
+=> [:0, :1, :3]
+local function f(...) return ... end return {f(1, 2, 3)}
+=> [:1, :2, :3]
+local function f(...) local a, b = ... return {a, b} end return f(1, 2, 3)
+=> [:1, :2]
+local function f(...) return {...} end return #f(1, 2, 3, 4)
+=> :4
+local function f(a, ...) return a, select('#', ...) end return {f(1, 2, 3)}
+=> [:1, :2]
+local function f(...) return arg.n, arg[1], arg[2] end return {f('x', 'y')}
+=> [:2, $x, $y]
+local function f(...) local n = select('#', ...) return type(arg) end return f(1)
+=> $nil
+local function f(a, b, ...) return arg.n end return f(1)
+=> :0
+local function f(...) return (...) end return {f(1, 2, 3)}
+=> [:1]
+local function f(...) return ..., 'end' end return {f(1, 2, 3)}
+=> [:1, $end]
+local function f(...) return 'start', ... end return {f(1, 2, 3)}
+=> [$start, :1, :2, :3]
+local function f(a, b) return a, b end return {f(1), f(1, 2, 3)}
+=> [:1, :1, :2]
+local t = {} function t.f(x) return x * 2 end function t:g(x) return self == t and x end return {t.f(4), t:g(5), t.g(t, 6)}
+=> [:8, :5, :6]
+local t = {a = {b = {}}} function t.a.b.f() return 'deep' end function t.a.b:m() return self == t.a.b end return {t.a.b.f(), t.a.b:m()}
+=> [$deep, :1]
+local function g(n) if n == 0 then return 'done' end return g(n - 1) end return g(100000)
+=> $done
+local function even(n) if n == 0 then return true end return odd(n - 1) end return 1
+=> :1
+local odd local function even(n) if n == 0 then return true end return odd(n - 1) end function odd(n) if n == 0 then return false end return even(n - 1) end return {even(10), odd(7), even(7)}
+=> [:1, :1, _]
+local function f() return 1 end return f {} == 1 and f 'x' == 1 and f [[y]] == 1
+=> :1
+local s = 'abc' return s:upper() .. ('x'):rep(3) .. #s
+=> $ABCxxx3
+return (function(...) return select('#', ...) end)(nil, nil)
+=> :2
+local f = function(a) return function(b) return function(c) return a + b + c end end end return f(1)(2)(3)
+=> :6
+local a = 1 local function f() a = a + 1 return a end local function g() return a * 10 end f() return g()
+=> :20
+local function f() local x = 0 local function inc() x = x + 1 end local function get() return x end return inc, get end local inc, get = f() inc() inc() return get()
+=> :2
+local fns = {} for i = 1, 3 do local x = i * 10 fns[i] = function() x = x + 1 return x end end fns[1]() return {fns[1](), fns[2](), fns[3]()}
+=> [:12, :21, :31]
+local function f(n) local t = {} for i = 1, n do t[i] = i end return unpack(t) end return {f(5)}
+=> [:1, :2, :3, :4, :5]
+return select(-1, 1, 2, 3)
+=> :3
+return {select(2, 'a', 'b', 'c')}
+=> [$b, $c]
+return {pcall(select, 0)}
+=> [_, $bad argument #1 to '?' (index out of range)]
+return {pcall(select, -5, 1)}
+=> [_, $bad argument #1 to '?' (index out of range)]
+return select('#')
+=> :0
+return {unpack({1, 2, 3}, 2)}
+=> [:2, :3]
+return {unpack({1, 2, 3}, 2, 3)}
+=> [:2, :3]
+return {unpack({1, 2, 3}, -1, 1)}
+=> []
+return {unpack({}, 1, 3)}
+=> []
+return {pcall(unpack, {}, 1, 1e7)}
+=> [_, $too many results to unpack]
+return {pcall(unpack)}
+=> [_, $bad argument #1 to '?' (table expected, got no value)]

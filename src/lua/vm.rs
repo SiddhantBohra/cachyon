@@ -149,6 +149,10 @@ impl<'a> Vm<'a> {
                 let line = self.current_line_in(&p, i);
                 self.l.err_pos = Some((p.source, line));
             }
+        } else if i > 0 {
+            // A built-in called by a built-in: the reference names it so.
+            let c = self.l.intern(b"=[C]");
+            self.l.err_pos = Some((c, -1));
         }
     }
 
