@@ -28,8 +28,8 @@
 #   twice). Redis at its default accepts them and may crash reading the key;
 #   Cachyon always refuses them. tests/dump_compat.rs compares those with the
 #   setting on.
-# * Streams and hashes with expiring fields: Redis restores them, Cachyon has
-#   no such types and replies ERR Bad data format.
+# * Streams, and sets whose members have an expiry: Redis restores them,
+#   Cachyon does not and replies ERR Bad data format.
 
 # --- DUMP: missing key, arity
 DUMP missing

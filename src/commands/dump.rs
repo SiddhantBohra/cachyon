@@ -2221,6 +2221,110 @@ mod tests {
         }
     }
 
+    /// Hashes with field expiries, against payloads the reference wrote
+    /// (redis:8.12.2) and what it said to ones made up for it.
+    #[test]
+    fn hashes_with_field_expiries_dump_and_restore() {
+        let ints = |values: &[i64]| Resp::Array(values.iter().map(|&value| Resp::Integer(value)).collect());
+        // `HSET k a 1`, `HPEXPIREAT k 1999999999000 FIELDS 1 a`.
+        let small = hex("19181c4aa9d1010000161600000003008161020101f4181c4aa9d101000009ff1100c8b16b19bf786662");
+        let e = engine();
+        run(&e, "HSET k a 1");
+        run(&e, "HPEXPIREAT k 1999999999000 FIELDS 1 a");
+        assert_eq!(dump_of(&e, b"k"), small);
+        assert_eq!(raw(&e, &[b"RESTORE", b"k2", b"0", &small]), Resp::ok());
+        assert_eq!(run(&e, "HGETALL k2"), bulks(&["a", "1"]));
+        assert_eq!(run(&e, "HPEXPIRETIME k2 FIELDS 1 a"), ints(&[1999999999000]));
+        assert_eq!(run(&e, "OBJECT ENCODING k2"), bulk("listpackex"));
+        assert_eq!(dump_of(&e, b"k2"), small);
+        // The expiry taken away: what the reference writes for that hash
+        // once it has been restored (see the module documentation).
+        run(&e, "HPERSIST k FIELDS 1 a");
+        let persisted = hex("1900000000000000000e0e000000030081610201010001ff1100b3206e6eb9f2dd6a");
+        assert_eq!(dump_of(&e, b"k"), persisted);
+        assert_eq!(raw(&e, &[b"RESTORE", b"k3", b"0", &persisted]), Resp::ok());
+        assert_eq!(run(&e, "HPEXPIRETIME k3 FIELDS 1 a"), ints(&[-1]));
+        assert_eq!(run(&e, "OBJECT ENCODING k3"), bulk("listpackex"));
+        // Soonest first, then the fields with no expiry.
+        run(&e, "HSET order none 0 late 2 soon 1");
+        run(&e, "HPEXPIREAT order 1999999999002 FIELDS 1 late");
+        run(&e, "HPEXPIREAT order 1999999999001 FIELDS 1 soon");
+        let payload = dump_of(&e, b"order");
+        assert_eq!(payload[..9], hex("19191c4aa9d1010000")[..]);
+        let blob = Reader { data: &payload[9..] }.string().ok().unwrap();
+        let fields: Vec<Bytes> = listpack(&blob).ok().unwrap().into_iter().step_by(3).collect();
+        assert_eq!(fields, ["soon", "late", "none"]);
+        // A table: the soonest expiry, and each field's counted from it.
+        let long = "x".repeat(70);
+        run(&e, &format!("HSET t a {long}"));
+        run(&e, "HPEXPIREAT t 1999999999000 FIELDS 1 a");
+        let table = hex("18181c4aa9d101000001010161c3094046017878e03900017878110079ed2dd7ee5bd05a");
+        assert_eq!(dump_of(&e, b"t")[..table.len() - 10], table[..table.len() - 10]);
+        assert_eq!(run(&e, "OBJECT ENCODING t"), bulk("hashtable"));
+        run(&e, &format!("HSET t b {long}"));
+        let (reply, _) = restored(&dump_of(&e, b"t")[..dump_of(&e, b"t").len() - 10]);
+        assert_eq!(reply, Resp::ok());
+        // With no expiry left it is the table of a hash that never had one.
+        run(&e, "HPERSIST t FIELDS 1 a");
+        assert_eq!(dump_of(&e, b"t")[0], TYPE_HASH);
+
+        // Made up, and judged as the reference judged them.
+        let string = |text: &[u8]| [&[text.len() as u8][..], text].concat();
+        let pack = |entries: &[&[u8]]| {
+            let mut pack = Listpack::new();
+            entries.iter().for_each(|entry| pack.push(entry));
+            pack.finish()
+        };
+        let at: u64 = 1999999999000;
+        let field_at = |at: u64| -> Vec<u8> { at.to_string().into_bytes() };
+        let ex = |entries: &[&[u8]]| [&[TYPE_HASH_LISTPACK_EX][..], &[0; 8], &string(&pack(entries))].concat();
+        let (t, t1) = (field_at(at), field_at(at + 1));
+        let accepted: Vec<(Vec<u8>, &str, Resp)> = vec![
+            (ex(&[b"a", b"1", &t, b"b", b"2", b"0"]), "ttl then none", ints(&[at as i64, -1])),
+            (ex(&[b"a", b"1", &t, b"b", b"2", &t]), "equal", ints(&[at as i64, at as i64])),
+            (ex(&[b"a", b"1", &field_at((1 << 48) - 1)]), "48 bits", ints(&[(1 << 48) - 1, -2])),
+            // Before 7.4 was released: no soonest expiry ahead of the listpack.
+            ([&[TYPE_HASH_LISTPACK_EX_PRE_GA][..], &string(&pack(&[b"a", b"1", &t]))].concat(), "23", ints(&[at as i64, -2])),
+            // And a table of absolute expiries.
+            ([&[TYPE_HASH_METADATA_PRE_GA, 1, 0x81][..], &at.to_be_bytes(), b"\x01a\x01b"].concat(), "22", ints(&[at as i64, -2])),
+            // A table: counted from the soonest less one, zero for none.
+            ([&[TYPE_HASH_METADATA][..], &at.to_le_bytes(), &[2, 5], b"\x01a\x01b\x00\x01b\x01d"].concat(), "24", ints(&[at as i64 + 4, -1])),
+            ([&[TYPE_HASH_METADATA][..], &(1u64 << 48).to_le_bytes(), &[1, 0], b"\x01a\x01b"].concat(), "24 unused", ints(&[-1, -2])),
+            ([&[TYPE_HASH_METADATA][..], &0u64.to_le_bytes(), &[1, 1], b"\x01a\x01b"].concat(), "24 of 0", ints(&[-1, -2])),
+        ];
+        for (body, label, times) in accepted {
+            let e = engine();
+            assert_eq!(raw(&e, &[b"RESTORE", b"k", b"0", &sealed(&body)]), Resp::ok(), "{label}");
+            assert_eq!(run(&e, "HPEXPIRETIME k FIELDS 2 a b"), times, "{label}");
+            assert_eq!(run(&e, "OBJECT ENCODING k"), bulk("listpackex"), "{label}");
+        }
+        let refused: Vec<(Vec<u8>, &str)> = vec![
+            (ex(&[b"a", b"1", b"0", b"b", b"2", &t]), "none then ttl"),
+            (ex(&[b"a", b"1", &t1, b"b", b"2", &t]), "descending"),
+            (ex(&[b"a", b"1", &field_at(1 << 48)]), "over 48 bits"),
+            (ex(&[b"a", b"1", b"-1"]), "negative"),
+            (ex(&[b"a", b"1", b"x"]), "no number"),
+            (ex(&[b"a", b"1"]), "two of three"),
+            (ex(&[]), "empty"),
+            (ex(&[b"a", b"1", &t, b"a", b"2", &t]), "twice"),
+            ([&[TYPE_HASH_LISTPACK_EX_PRE_GA][..], &[0; 8], &string(&pack(&[b"a", b"1", &t]))].concat(), "23 with a soonest"),
+            ([&[TYPE_HASH_METADATA][..], &((1u64 << 48) - 1).to_le_bytes(), &[1, 2], b"\x01a\x01b"].concat(), "24 over 48 bits"),
+            ([&[TYPE_HASH_METADATA][..], &at.to_le_bytes(), &[0]].concat(), "24 empty"),
+            ([&[TYPE_HASH_METADATA_PRE_GA, 1, 0x81][..], &(1u64 << 48).to_be_bytes(), b"\x01a\x01b"].concat(), "22 over 48 bits"),
+        ];
+        for (body, label) in refused {
+            assert!(bad_data(&restored(&body).0), "{label}");
+        }
+        // A field whose time has passed is restored, and gone when looked at.
+        let e = engine();
+        let body = ex(&[b"a", b"1", b"1", b"b", b"2", b"0"]);
+        assert_eq!(raw(&e, &[b"RESTORE", b"k", b"0", &sealed(&body)]), Resp::ok());
+        assert_eq!(run(&e, "HGETALL k"), bulks(&["b", "2"]));
+        let body = ex(&[b"a", b"1", b"1"]);
+        assert_eq!(raw(&e, &[b"RESTORE", b"gone", b"0", &sealed(&body)]), Resp::ok());
+        assert_eq!(run(&e, "EXISTS gone"), Resp::Integer(0));
+    }
+
     #[test]
     fn restore_refuses_types_this_server_does_not_have() {
         // Modules, streams, ziplists, zipmaps, and numbers that are no type

@@ -72,9 +72,12 @@ fn contents(engine: &Engine) -> BTreeMap<Vec<u8>, (String, Option<u64>)> {
                 ValueRef::String(text) => format!("string {text:?}"),
                 ValueRef::List(list) => format!("list {list:?}"),
                 ValueRef::Hash(hash) => {
-                    let mut pairs: Vec<_> = hash.iter().collect();
-                    pairs.sort();
-                    format!("hash {pairs:?}")
+                    // Each field with its own expiry, and whether the hash
+                    // has ever had to do with one (`OBJECT ENCODING` shows).
+                    let mut fields: Vec<_> =
+                        hash.iter().map(|(field, value)| (field, value, hash.expiry_of(field))).collect();
+                    fields.sort();
+                    format!("hash {fields:?} {}", hash.tracks_expiry())
                 }
                 ValueRef::Set(set) => {
                     let mut members: Vec<_> = set.iter().collect();
@@ -194,6 +197,138 @@ fn replay_never_expires_keys_itself() {
     );
     assert_eq!(run(&recovered, much_later, "LRANGE k 0 -1"), Resp::bulk_array(["a"]));
     assert_eq!(run(&recovered, much_later, "GET swept"), Resp::bulk("w"));
+}
+
+/// A field's expiry is kept through the log and through a snapshot, as the
+/// absolute time it was set to, with what `OBJECT ENCODING` shows of it.
+#[test]
+fn field_expiries_survive_a_reopen() {
+    for snapshot in [false, true] {
+        let dir = TempDir::new("fields");
+        let (engine, journal) = open(dir.path(), 0);
+        run(&engine, T, "HSET h a 1 b 2 c 3 d 4 e 5 f 6 g 7");
+        run(&engine, T, "HEXPIRE h 10 FIELDS 1 a");
+        run(&engine, T, "HPEXPIRE h 4000 FIELDS 1 b");
+        run(&engine, T, &format!("HPEXPIREAT h {} FIELDS 1 c", T + 5_000));
+        run(&engine, T, "HGETEX h EX 6 FIELDS 1 d");
+        run(&engine, T, "HSETEX h PX 7000 FIELDS 2 e 55 new 0");
+        // Conditions are not replayed: what they let through is.
+        run(&engine, T, "HPEXPIRE h 8000 NX FIELDS 2 a f");
+        run(&engine, T, "HPEXPIRE h 9000 GT FIELDS 2 a g");
+        run(&engine, T, "HPEXPIRE h 1 LT FIELDS 1 nope");
+        // Taken away again, three ways; and a time already past.
+        run(&engine, T, "HSET away a 1 b 2 c 3 d 4 keep 5");
+        run(&engine, T, "HEXPIRE away 10 FIELDS 4 a b c d");
+        run(&engine, T, "HPERSIST away FIELDS 1 a");
+        run(&engine, T, "HGETEX away PERSIST FIELDS 1 b");
+        run(&engine, T, "HSET away c 33");
+        run(&engine, T, "HSETEX away KEEPTTL FIELDS 1 d 44");
+        run(&engine, T, "HEXPIREAT away 1 FIELDS 1 keep");
+        run(&engine, T, "HSETEX away EXAT 1 FIELDS 2 d 0 never 0");
+        // A hash too large for a listpack, in a snapshot of several records.
+        let pairs: Vec<String> = (0..3_000).map(|i| format!("f{i} {i}")).collect();
+        run(&engine, T, &format!("HSET big {}", pairs.join(" ")));
+        for i in (0..3_000).step_by(3) {
+            run(&engine, T, &format!("HPEXPIRE big {} FIELDS 1 f{i}", 1_000 + i));
+        }
+        // Only ever asked about expiry, or emptied of it: still `listpackex`.
+        run(&engine, T, "HSET asked a 1");
+        run(&engine, T, "HEXPIRE asked 10 XX FIELDS 1 a");
+        run(&engine, T, "HSET got a 1");
+        run(&engine, T, "HGETEX got EX 10 FIELDS 1 nope");
+        run(&engine, T, "HSET stayed a 1");
+        run(&engine, T, "HGETEX stayed PERSIST FIELDS 1 a");
+        run(&engine, T, "HSET past a 1 b 2");
+        run(&engine, T, "HSETEX past EXAT 1 FIELDS 1 a 0");
+        run(&engine, T, "HSET plain a 1");
+        run(&engine, T, "HPERSIST plain FIELDS 1 a");
+        run(&engine, T, "HSETEX plain KEEPTTL FIELDS 1 b 2");
+        // Carried by RENAME and COPY.
+        run(&engine, T, "HSET moved a 1 b 2");
+        run(&engine, T, "HPEXPIRE moved 3000 FIELDS 1 a");
+        run(&engine, T, "COPY moved copied");
+        run(&engine, T, "RENAME moved renamed");
+        if snapshot {
+            journal.snapshot(engine.store()).unwrap();
+        }
+        let recovered = reopen_matches(dir.path(), engine, journal);
+        let later = T + 3_000;
+        let ints = |values: &[i64]| Resp::Array(values.iter().map(|&value| Resp::Integer(value)).collect());
+        assert_eq!(run(&recovered, later - 1, "HLEN copied"), Resp::Integer(2));
+        assert_eq!(
+            run(&recovered, later, "HPTTL h FIELDS 9 a b c d e new f g nope"),
+            ints(&[7_000, 1_000, 2_000, 3_000, 4_000, 4_000, 5_000, -1, -2])
+        );
+        assert_eq!(run(&recovered, later, "HPTTL away FIELDS 6 a b c d keep never"), ints(&[-1, -1, -1, -2, -2, -2]));
+        assert_eq!(run(&recovered, later, "HLEN big"), Resp::Integer(3_000 - 667));
+        assert_eq!(run(&recovered, later, "HPTTL big FIELDS 3 f2001 f2002 f1998"), ints(&[1, -1, -2]));
+        for key in ["h", "away", "asked", "got", "stayed", "past", "copied", "renamed"] {
+            assert_eq!(run(&recovered, later, &format!("OBJECT ENCODING {key}")), Resp::bulk("listpackex"), "{key}");
+        }
+        assert_eq!(run(&recovered, later, "OBJECT ENCODING plain"), Resp::bulk("listpack"));
+        assert_eq!(run(&recovered, later, "HGETALL renamed"), Resp::bulk_array(["b", "2"]));
+        assert_eq!(run(&recovered, later, "HGETALL copied"), Resp::bulk_array(["b", "2"]));
+    }
+}
+
+/// Fields are taken out of their hash when a command or the sweeper meets
+/// them expired, never by the replay: each removal is logged ahead of the
+/// command that met it, and the key goes with its last field.
+#[test]
+fn every_expired_field_removal_is_logged() {
+    let dir = TempDir::new("field-removals");
+    let (engine, journal) = open(dir.path(), 0);
+    let keys = ["setnx", "len", "last", "swept", "swept-last", "ren", "copy", "del", "watch", "txn", "unmet"];
+    for key in keys {
+        // The two for the sweeper are due before the others.
+        let after = if key.starts_with("swept") { 10 } else { 50 };
+        run(&engine, T, &format!("HSET {key} a old b 2"));
+        run(&engine, T, &format!("HPEXPIRE {key} {after} FIELDS 1 a"));
+    }
+    for key in ["last", "swept-last", "del"] {
+        run(&engine, T, &format!("HDEL {key} b"));
+    }
+    let records = || journal.dir().wal().stats().records;
+    // The sweeper, for one field of several and for the last.
+    assert_eq!(engine.store().sweep(T + 20, 1_000), 2);
+    assert_eq!(run(&engine, T + 20, "HSETNX swept a new"), Resp::Integer(1));
+    assert_eq!(run(&engine, T + 20, "SADD swept-last m"), Resp::Integer(1));
+    let later = T + 100;
+    // A write that would do something else to a field that is still there.
+    assert_eq!(run(&engine, later, "HSETNX setnx a new"), Resp::Integer(1));
+    // A read logs the removal and nothing else.
+    let before = records();
+    assert_eq!(run(&engine, later, "HLEN len"), Resp::Integer(1));
+    assert_eq!(records(), before + 1);
+    assert_eq!(run(&engine, later, "HLEN len"), Resp::Integer(1));
+    assert_eq!(records(), before + 1);
+    // The last field takes the key, which another type may then have.
+    assert_eq!(run(&engine, later, "RPUSH last x"), Resp::Integer(1));
+    // Whole-key commands meet the fields too.
+    run(&engine, later, "RENAME ren ren2");
+    run(&engine, later, "COPY copy copy2");
+    assert_eq!(run(&engine, later, "DEL del"), Resp::Integer(0));
+    assert_eq!(run(&engine, later, "SETNX del new"), Resp::Integer(1));
+    // In a transaction, with its other commands, as one record.
+    let before = records();
+    exec(&engine, later, &["HSETNX txn a new", "HEXPIRE txn 10 FIELDS 2 a b", "HGETEX txn EX 20 FIELDS 1 b"]);
+    assert_eq!(records(), before + 1);
+    // `unmet` is met by nothing: its field is in the log as it was.
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    let much_later = T + 15_000;
+    let ints = |values: &[i64]| Resp::Array(values.iter().map(|&value| Resp::Integer(value)).collect());
+    assert_eq!(run(&recovered, later + 1_000, "HPTTL txn FIELDS 2 a b"), ints(&[9_000, 19_000]));
+    for key in ["setnx", "swept"] {
+        assert_eq!(run(&recovered, much_later, &format!("HGET {key} a")), Resp::bulk("new"), "{key}");
+        assert_eq!(run(&recovered, much_later, &format!("HTTL {key} FIELDS 1 a")), ints(&[-1]), "{key}");
+    }
+    assert_eq!(run(&recovered, much_later, "TYPE last"), Resp::simple("list"));
+    assert_eq!(run(&recovered, much_later, "TYPE swept-last"), Resp::simple("set"));
+    assert_eq!(run(&recovered, much_later, "HGETALL ren2"), Resp::bulk_array(["b", "2"]));
+    assert_eq!(run(&recovered, much_later, "HGETALL copy2"), Resp::bulk_array(["b", "2"]));
+    assert_eq!(run(&recovered, much_later, "GET del"), Resp::bulk("new"));
+    assert_eq!(run(&recovered, much_later, "HGETALL txn"), Resp::bulk_array(["b", "2"]));
+    assert_eq!(run(&recovered, much_later, "HGETALL unmet"), Resp::bulk_array(["b", "2"]));
 }
 
 /// Every way a command can meet, and remove, an expired key: each must log
@@ -439,6 +574,8 @@ fn commands_that_change_nothing_are_not_logged() {
     run(&engine, T, "RPUSH l a");
     run(&engine, T, "SADD s a");
     run(&engine, T, "ZADD z +inf a");
+    run(&engine, T, "HSET hx plain 1 timed 2");
+    run(&engine, T, "HEXPIRE hx 1000 FIELDS 1 timed");
     let records = || journal.dir().wal().stats().records;
     let before = records();
     for line in [
@@ -478,6 +615,31 @@ fn commands_that_change_nothing_are_not_logged() {
         "ZADD z NX 5 a",
         "LTRIM l 0 -1",
         "SPOP s 0",
+        // Field expiry: refused, missing, read, or in error.
+        "HEXPIRE hx 100 XX FIELDS 1 plain",
+        "HEXPIRE hx 100 NX FIELDS 1 timed",
+        "HEXPIRE hx 100 GT FIELDS 2 plain timed",
+        "HEXPIRE hx 100000 LT FIELDS 1 timed",
+        "HEXPIRE hx 100 FIELDS 1 nofield",
+        "HEXPIREAT hx 1 FIELDS 1 nofield",
+        "HEXPIRE nothing 100 FIELDS 1 a",
+        "HEXPIRE hx abc FIELDS 1 timed",
+        "HEXPIRE hx 100 FIELDS 2 timed",
+        "HEXPIRE k 100 FIELDS 1 a",
+        "HTTL hx FIELDS 2 plain timed",
+        "HPEXPIRETIME hx FIELDS 1 timed",
+        "HPERSIST hx FIELDS 2 plain nofield",
+        "HPERSIST nothing FIELDS 1 a",
+        "HGETEX hx FIELDS 2 plain timed",
+        "HGETEX hx PERSIST FIELDS 2 plain nofield",
+        "HGETEX hx EX 100 FIELDS 1 nofield",
+        "HGETEX nothing EX 100 FIELDS 1 a",
+        "HSETEX hx FNX EX 100 FIELDS 1 plain v",
+        "HSETEX hx FXX FIELDS 1 nofield v",
+        "HSETEX nothing FXX FIELDS 1 a v",
+        "HSETEX hx EX abc FIELDS 1 plain v",
+        "HSETEX k FIELDS 1 a v",
+        "HGETDEL hx FIELDS 1 nofield",
     ] {
         run(&engine, T, line);
     }
@@ -519,6 +681,22 @@ fn random_commands_replay_exactly_from(seed: u64) {
         "HMSET {h} {f} {v} {f} {v}", "LPOP {l} 2", "RENAME {k} {k}", "SET {s} {v} EXAT 1",
         "SET {s} {v} PXAT {t}", "SET {s} {v} GET", "SET {s} {v} IFEQ {v}", "PEXPIRE {s} -1",
         "SETEX {k} {n} {v}", "INCR {k}", "GETSET {k} {v}", "MSET {k} {v}", "RPOP {k}",
+        // Fields with an expiry of their own: set, conditionally, in the
+        // past, taken away, and met again once they have expired.
+        "HPEXPIRE {h} {t} FIELDS 2 {f} {f}", "HEXPIRE {h} {n} FIELDS 1 {f}",
+        "HPEXPIRE {h} {t} NX FIELDS 2 {f} {f}", "HPEXPIRE {h} {t} XX FIELDS 1 {f}",
+        "HPEXPIRE {h} {t} GT FIELDS 3 {f} {f} {f}", "HPEXPIRE {h} {t} LT FIELDS 2 {f} {f}",
+        "HPEXPIREAT {h} {t} FIELDS 1 {f}", "HEXPIREAT {h} 1 FIELDS 1 {f}",
+        "HPERSIST {h} FIELDS 2 {f} {f}", "HGETEX {h} PX {t} FIELDS 2 {f} {f}",
+        "HGETEX {h} PERSIST FIELDS 1 {f}", "HGETEX {h} EX {n} FIELDS 1 {f}",
+        "HGETEX {h} FIELDS 2 {f} {f}", "HSETEX {h} PX {t} FIELDS 2 {f} {v} {f} {v}",
+        "HSETEX {h} FNX PX {t} FIELDS 1 {f} {v}", "HSETEX {h} FXX KEEPTTL FIELDS 1 {f} {v}",
+        "HSETEX {h} FIELDS 1 {f} {v}", "HSETEX {h} EX {n} FIELDS 1 {f} {v}",
+        "HSETEX {h} PXAT 1 FIELDS 2 {f} {v} {f} {v}", "HGETDEL {h} FIELDS 2 {f} {f}",
+        "HSETNX {h} {f} {v}", "HTTL {h} FIELDS 1 {f}", "HLEN {h}", "HGETALL {h}",
+        "HPEXPIRE {k} {t} FIELDS 1 {f}", "HSETEX {k} PX {t} FIELDS 1 {f} {v}",
+        "HGETEX {k} PX {t} FIELDS 1 {f}", "RENAME {h} {h}", "COPY {h} {h} REPLACE",
+        "COPY {h} {h}", "EXISTS {h}", "DEL {h}", "HINCRBY {h} {f} 1", "HSET {h} {f} {v} {f} {v}",
         "LSET {k} 0 {v}", "LTRIM {k} 0 0", "HDEL {k} {f}", "HINCRBY {k} {f} 1", "SREM {k} {v}",
         "SPOP {k}", "ZINCRBY {k} 1 {f}", "ZREM {k} {f}", "ZADD {z} INCR {n} {f}",
     ];
@@ -553,7 +731,9 @@ fn random_commands_replay_exactly_from(seed: u64) {
         if step % 7_919 == 7_918 {
             run(&engine, now, "FLUSHALL");
         }
-        if step % 5_000 == 4_999 {
+        // Not at the last step: what follows the last snapshot is what
+        // the reopened store has to replay.
+        if step % 6_000 == 2_999 {
             journal.snapshot(engine.store()).unwrap();
         }
     }

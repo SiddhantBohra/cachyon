@@ -7,7 +7,9 @@
 # seconds read back at once, so both servers give the same number. Redis
 # removes an expired field some tens of milliseconds late and until then still
 # counts it (HLEN, EXISTS, TYPE, DBSIZE); every line that would show that comes
-# after a sleep long enough for Redis to have caught up.
+# after a sleep long enough for Redis to have caught up. The short expiries
+# are long enough (300 ms) for the lines between setting one and sleeping to
+# run on both servers before it is reached, on a busy machine too.
 
 # ---------------------------------------------------------------------------
 # Part 1: HEXPIRE, HPEXPIRE, HEXPIREAT, HPEXPIREAT
@@ -61,7 +63,7 @@ HEXPIRETIME hx:round FIELDS 3 a b c
 HPEXPIRETIME hx:round FIELDS 3 a b c
 HPEXPIRE hx:round 1500 FIELDS 1 a
 HTTL hx:round FIELDS 1 a
-HPEXPIRE hx:round 99001 FIELDS 1 a
+HPEXPIRE hx:round 99500 FIELDS 1 a
 HTTL hx:round FIELDS 1 a
 
 # --- lower case, mixed case, binary and empty fields
@@ -761,33 +763,33 @@ DUMP hx:d3
 
 # --- one field of several
 HSET hx:live keep 1 gone 2 gone2 3 n 5
-HPEXPIRE hx:live 100 FIELDS 1 gone
-HSETEX hx:live PX 100 FIELDS 1 set v
-HGETEX hx:live PX 100 FIELDS 1 gone2
-HPEXPIRE hx:live 150 FIELDS 1 n
+HPEXPIRE hx:live 300 FIELDS 1 gone
+HSETEX hx:live PX 300 FIELDS 1 set v
+HGETEX hx:live PX 300 FIELDS 1 gone2
+HPEXPIRE hx:live 450 FIELDS 1 n
 HINCRBY hx:live n 1
 HTTL hx:live FIELDS 2 gone keep
 # --- the last field of a hash, and of a hash with an expiry of its own
 HSET hx:last a 1
-HPEXPIRE hx:last 100 FIELDS 1 a
-HSETEX hx:made PX 100 FIELDS 2 a 1 b 2
+HPEXPIRE hx:last 300 FIELDS 1 a
+HSETEX hx:made PX 300 FIELDS 2 a 1 b 2
 HSET hx:both a 1
 EXPIRE hx:both 1000
-HPEXPIRE hx:both 100 FIELDS 1 a
+HPEXPIRE hx:both 300 FIELDS 1 a
 # --- a field that would have expired, saved in time
 HSET hx:saved a 1 b 2 c 3 d 4
-HPEXPIRE hx:saved 100 FIELDS 4 a b c d
+HPEXPIRE hx:saved 300 FIELDS 4 a b c d
 HPERSIST hx:saved FIELDS 1 a
 HSET hx:saved b 2
 HGETEX hx:saved PERSIST FIELDS 1 c
 HEXPIREAT hx:saved 4000000000 FIELDS 1 d
 # --- renamed and copied while waiting
 HSET hx:mv a 1 b 2
-HPEXPIRE hx:mv 100 FIELDS 1 a
+HPEXPIRE hx:mv 300 FIELDS 1 a
 RENAME hx:mv hx:mv2
 COPY hx:mv2 hx:mv3
 DBSIZE
-@sleep 700
+@sleep 900
 DBSIZE
 HGET hx:live gone
 HGET hx:live keep
@@ -847,10 +849,10 @@ EXISTS hx:mv
 # --- sorting by a field that has expired, and by one that has not
 HSET hx:w1 f 2 g 2
 HSET hx:w2 f 1 g 1
-HPEXPIRE hx:w1 100 FIELDS 1 f
+HPEXPIRE hx:w1 300 FIELDS 1 f
 RPUSH hx:sortme 1 2
 SORT hx:sortme BY hx:w*->g GET hx:w*->f
-@sleep 700
+@sleep 900
 SORT hx:sortme BY hx:w*->g GET hx:w*->f
 SORT hx:sortme BY hx:w*->f
 
@@ -962,31 +964,31 @@ HEXPIRETIME hx:tx FIELDS 4 a b c d
 
 # --- a field that expires after the WATCH: EXEC runs nothing
 HSET hx:wx a 1 b 2
-HPEXPIRE hx:wx 100 FIELDS 1 a
+HPEXPIRE hx:wx 300 FIELDS 1 a
 WATCH hx:wx
-@sleep 700
+@sleep 900
 MULTI
 PING
 EXEC
 # --- and so does the last one, taking the key with it
 HSET hx:wy a 1
-HPEXPIRE hx:wy 100 FIELDS 1 a
+HPEXPIRE hx:wy 300 FIELDS 1 a
 WATCH hx:wy
-@sleep 700
+@sleep 900
 MULTI
 PING
 EXEC
 # --- one that was gone before the WATCH is not a change
 HSET hx:wz a 1 b 2
-HPEXPIRE hx:wz 100 FIELDS 1 a
-@sleep 700
+HPEXPIRE hx:wz 300 FIELDS 1 a
+@sleep 900
 WATCH hx:wz
 MULTI
 HGETALL hx:wz
 EXEC
 HSET hx:wv a 1
-HPEXPIRE hx:wv 100 FIELDS 1 a
-@sleep 700
+HPEXPIRE hx:wv 300 FIELDS 1 a
+@sleep 900
 WATCH hx:wv
 MULTI
 EXISTS hx:wv

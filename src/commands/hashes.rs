@@ -8,7 +8,9 @@
 //! late, and until then still counts them in `HLEN` and still finds the
 //! key with `EXISTS`, `TYPE`, `KEYS` and `DBSIZE` while `HGET` and `HGETALL`
 //! already hide them; here a field is gone for every command at the moment
-//! it expires.
+//! it expires. (All but `DBSIZE`, which counts a hash whose last field
+//! expired until a command or the sweeper has met it, as it counts a key
+//! that expired.)
 //!
 //! What writing a field does to its expiry: `HSET`, `HMSET` and `HSETEX`
 //! without `KEEPTTL` clear it (even when the value does not change);
@@ -2118,5 +2120,229 @@ mod tests {
         assert_eq!(run_at(&e, later, "TTL h"), Resp::Integer(-1));
         assert_eq!(run_at(&e, later, "HSETNX h f other"), Resp::Integer(0));
         assert_eq!(run_at(&e, later, "HGET h f"), bulk("1.5"));
+    }
+
+    // ------------------------------------------------------- field expiry
+
+    fn ints(values: &[i64]) -> Resp {
+        Resp::Array(values.iter().map(|&value| Resp::Integer(value)).collect())
+    }
+
+    /// A hash `h` whose field `a` expires 100 ms after `NOW`, with (`b`) or
+    /// without another field.
+    fn expiring(alone: bool) -> Engine {
+        let e = engine();
+        run(&e, if alone { "HSET h a 1" } else { "HSET h a 1 b 2" });
+        assert_eq!(run(&e, "HPEXPIRE h 100 FIELDS 1 a"), ints(&[1]));
+        e
+    }
+
+    /// No sweeper runs here: each command is the first to meet the field
+    /// after its time, and must not see it.
+    #[test]
+    fn a_field_is_gone_for_every_command_at_the_millisecond_it_expires() {
+        let last = NOW + 99;
+        let e = expiring(false);
+        assert_eq!(run_at(&e, last, "HGET h a"), bulk("1"));
+        assert_eq!(run_at(&e, last, "HLEN h"), Resp::Integer(2));
+        assert_eq!(run_at(&e, last, "HPTTL h FIELDS 1 a"), ints(&[1]));
+        assert_eq!(run_at(&e, last, "HTTL h FIELDS 1 a"), ints(&[1]));
+        let gone = NOW + 100;
+        for (line, reply) in [
+            ("HGET h a", Resp::Null),
+            ("HLEN h", Resp::Integer(1)),
+            ("HEXISTS h a", Resp::Integer(0)),
+            ("HSTRLEN h a", Resp::Integer(0)),
+            ("HMGET h a b", Resp::Array(vec![Resp::Null, bulk("2")])),
+            ("HGETALL h", bulks(&["b", "2"])),
+            ("HKEYS h", bulks(&["b"])),
+            ("HVALS h", bulks(&["2"])),
+            ("HRANDFIELD h -4", bulks(&["b", "b", "b", "b"])),
+            ("HRANDFIELD h 4 WITHVALUES", bulks(&["b", "2"])),
+            ("HTTL h FIELDS 2 a b", ints(&[-2, -1])),
+            ("HPTTL h FIELDS 1 a", ints(&[-2])),
+            ("HEXPIRETIME h FIELDS 1 a", ints(&[-2])),
+            ("HPEXPIRETIME h FIELDS 1 a", ints(&[-2])),
+            ("HPERSIST h FIELDS 1 a", ints(&[-2])),
+            ("HEXPIRE h 100 FIELDS 1 a", ints(&[-2])),
+            ("HGETEX h FIELDS 1 a", Resp::Array(vec![Resp::Null])),
+            ("HGETEX h EX 100 FIELDS 1 a", Resp::Array(vec![Resp::Null])),
+            ("HGETDEL h FIELDS 1 a", Resp::Array(vec![Resp::Null])),
+            ("HDEL h a", Resp::Integer(0)),
+            ("HSETNX h a new", Resp::Integer(1)),
+            ("HSET h a new", Resp::Integer(1)),
+            ("HINCRBY h a 5", Resp::Integer(5)),
+            ("HINCRBYFLOAT h a 1.5", bulk("1.5")),
+            ("HSETEX h FNX FIELDS 1 a new", Resp::Integer(1)),
+            ("HSETEX h FXX FIELDS 1 a new", Resp::Integer(0)),
+            ("OBJECT ENCODING h", bulk("listpackex")),
+        ] {
+            let e = expiring(false);
+            assert_eq!(run_at(&e, gone, line), reply, "{line}");
+        }
+        // A field written again after its time has no expiry.
+        let e = expiring(false);
+        run_at(&e, gone, "HSETNX h a new");
+        assert_eq!(run_at(&e, gone, "HTTL h FIELDS 1 a"), ints(&[-1]));
+        let (cursor, fields) = scan_reply(run_at(&expiring(false), gone, "HSCAN h 0"));
+        assert_eq!((cursor.as_str(), fields), ("0", vec!["b".to_string(), "2".to_string()]));
+    }
+
+    /// The key of a hash goes with its last field, at that millisecond, for
+    /// the commands that look a key up and for those that walk the key
+    /// space without changing it.
+    #[test]
+    fn a_hash_is_gone_at_the_millisecond_its_last_field_expires() {
+        let last = NOW + 99;
+        let e = expiring(true);
+        for (line, reply) in [
+            ("EXISTS h", Resp::Integer(1)),
+            ("DBSIZE", Resp::Integer(1)),
+            ("KEYS *", bulks(&["h"])),
+            ("RANDOMKEY", bulk("h")),
+            ("TYPE h", Resp::simple("hash")),
+        ] {
+            assert_eq!(run_at(&e, last, line), reply, "{line}");
+        }
+        let gone = NOW + 100;
+        for (line, reply) in [
+            ("EXISTS h", Resp::Integer(0)),
+            ("TYPE h", Resp::simple("none")),
+            ("KEYS *", bulks(&[])),
+            ("RANDOMKEY", Resp::Null),
+            ("TTL h", Resp::Integer(-2)),
+            ("OBJECT ENCODING h", Resp::Null),
+            ("HLEN h", Resp::Integer(0)),
+            ("HGETALL h", bulks(&[])),
+            ("HTTL h FIELDS 1 a", ints(&[-2])),
+            ("HEXPIRE h 100 FIELDS 1 a", ints(&[-2])),
+            ("HGETEX h EX 100 FIELDS 1 a", Resp::Array(vec![Resp::Null])),
+            ("HSETEX h FXX FIELDS 1 a 1", Resp::Integer(0)),
+            ("DEL h", Resp::Integer(0)),
+            ("UNLINK h", Resp::Integer(0)),
+            ("COPY h other", Resp::Integer(0)),
+            ("EXPIRE h 100", Resp::Integer(0)),
+            ("PERSIST h", Resp::Integer(0)),
+            ("SETNX h v", Resp::Integer(1)),
+            ("RPUSH h v", Resp::Integer(1)),
+            ("SADD h v", Resp::Integer(1)),
+        ] {
+            let e = expiring(true);
+            assert_eq!(run_at(&e, gone, line), reply, "{line}");
+        }
+        let e = expiring(true);
+        assert!(matches!(run_at(&e, gone, "RENAME h other"), Resp::Error(_)));
+        let e = expiring(true);
+        let Resp::Array(scan) = run_at(&e, gone, "SCAN 0") else { panic!() };
+        assert_eq!(scan[1], bulks(&[]));
+        // The walks changed nothing: the hash is held until something
+        // meets it or the sweeper does, and till then `DBSIZE` counts it, as
+        // it counts a key that has expired.
+        let e = expiring(true);
+        run(&e, "SET other v");
+        run(&e, "EXPIRE h 1000");
+        assert_eq!(run_at(&e, gone, "KEYS *"), bulks(&["other"]));
+        assert_eq!(run_at(&e, gone, "DBSIZE"), Resp::Integer(2));
+        {
+            let shard = e.store().lock(b"h");
+            assert_eq!((shard.len() - shard.live_len(gone), shard.expiring_len(gone)), (1, 0));
+            assert_eq!((shard.len() - shard.live_len(gone - 1), shard.expiring_len(gone - 1)), (0, 1));
+        }
+        assert_eq!(e.store().sweep(gone, 100), 1);
+        assert_eq!(run_at(&e, gone, "DBSIZE"), Resp::Integer(1));
+        // A new hash under the name starts afresh.
+        let e = expiring(true);
+        assert_eq!(run_at(&e, gone, "HSET h b 2"), Resp::Integer(1));
+        assert_eq!(run_at(&e, gone, "OBJECT ENCODING h"), bulk("listpack"));
+        assert_eq!(run_at(&e, gone, "HGETALL h"), bulks(&["b", "2"]));
+    }
+
+    /// The sweeper takes expired fields out a few at a time, soonest
+    /// first, and the hash with the last of them.
+    #[test]
+    fn the_sweeper_reaps_expired_fields() {
+        let e = Engine::new(crate::store::Store::new(1));
+        for key in ["h1", "h2"] {
+            for i in 0..10 {
+                run(&e, &format!("HSET {key} f{i} {i}"));
+                run(&e, &format!("HPEXPIRE {key} {} FIELDS 1 f{i}", 10 + i));
+            }
+        }
+        run(&e, "HSET h1 stays 1");
+        run(&e, "HSET plain a 1");
+        let store = e.store();
+        assert_eq!(store.sweep(NOW + 9, 100), 0);
+        assert_eq!(store.sweep(NOW + 10, 100), 2);
+        assert_eq!(store.lock_shard(0).sweep(NOW + 14, 3), 3);
+        assert_eq!(store.lock_shard(0).sweep(NOW + 14, 100), 5);
+        assert_eq!(store.sweep(NOW + 14, 100), 0);
+        assert_eq!(run_at(&e, NOW + 14, "HLEN h1"), Resp::Integer(6));
+        assert_eq!(run_at(&e, NOW + 14, "HLEN h2"), Resp::Integer(5));
+        // An expiry moved or taken away leaves nothing for the sweeper.
+        run_at(&e, NOW + 14, "HPERSIST h1 FIELDS 1 f5");
+        run_at(&e, NOW + 14, "HPEXPIRE h1 500 FIELDS 1 f6");
+        run_at(&e, NOW + 14, "HSET h1 f7 again");
+        run_at(&e, NOW + 14, "HDEL h1 f8");
+        assert_eq!(store.sweep(NOW + 100, 100), 1 + 5);
+        assert_eq!(store.len(), 2);
+        assert_eq!(run_at(&e, NOW + 100, "EXISTS h2"), Resp::Integer(0));
+        assert_eq!(sorted(items(run_at(&e, NOW + 100, "HKEYS h1"))), ["f5", "f6", "f7", "stays"]);
+        assert_eq!(store.sweep(NOW + 514, 100), 1);
+        assert_eq!(store.sweep(u64::MAX / 4, 100), 0);
+        assert_eq!(run_at(&e, NOW + 514, "HLEN h1"), Resp::Integer(3));
+    }
+
+    /// What `examples/hash_bench.rs` measures, stated as fact: a hash no
+    /// field of which was ever given an expiry carries one null pointer for
+    /// the feature and nothing else, whatever is done to it.
+    #[test]
+    fn a_hash_without_field_expiry_keeps_nothing_for_it() {
+        use crate::value::{Hash, Value};
+        use std::collections::HashMap;
+        assert_eq!(
+            std::mem::size_of::<Hash>(),
+            std::mem::size_of::<HashMap<bytes::Bytes, bytes::Bytes>>() + std::mem::size_of::<usize>()
+        );
+        let e = engine();
+        for line in [
+            "HSET h a 1 b 2 n 1",
+            "HSET h a 3",
+            "HSETNX h c 3",
+            "HINCRBY h n 2",
+            "HINCRBYFLOAT h n 1.5",
+            "HDEL h b",
+            "HGETDEL h FIELDS 1 c",
+            "HPERSIST h FIELDS 1 a",
+            "HTTL h FIELDS 1 a",
+            "HGETEX h FIELDS 1 a",
+            "HSETEX h FIELDS 1 d 4",
+            "HSETEX h KEEPTTL FIELDS 1 d 5",
+            "HEXPIRE h abc FIELDS 1 a",
+            "COPY h h2",
+            "RENAME h2 h",
+        ] {
+            run(&e, line);
+            let mut shard = e.store().lock(b"h");
+            let Some(Value::Hash(hash)) = shard.get_mut(b"h", NOW) else { panic!("{line}") };
+            assert!(!hash.tracks_expiry(), "{line}");
+        }
+    }
+
+    /// The same field named twice, and the commands' order of work.
+    #[test]
+    fn field_expiry_commands_work_through_their_fields_in_order() {
+        let e = engine();
+        run(&e, "HSET h a 1 b 2 c 3");
+        assert_eq!(run(&e, "HPEXPIRE h 100 NX FIELDS 3 a a nope"), ints(&[1, 0, -2]));
+        assert_eq!(run(&e, "HPEXPIRE h 0 FIELDS 3 a a b"), ints(&[2, -2, 2]));
+        assert_eq!(run(&e, "HGETEX h PX 0 FIELDS 2 c c"), Resp::Array(vec![bulk("3"), Resp::Null]));
+        assert_eq!(run(&e, "EXISTS h"), Resp::Integer(0));
+        // A time that is now has passed; one millisecond on has not.
+        run(&e, "HSET h a 1 b 2");
+        assert_eq!(run(&e, &format!("HPEXPIREAT h {NOW} FIELDS 1 a")), ints(&[2]));
+        assert_eq!(run(&e, &format!("HPEXPIREAT h {} FIELDS 1 b", NOW + 1)), ints(&[1]));
+        assert_eq!(run(&e, "HPTTL h FIELDS 2 a b"), ints(&[-2, 1]));
+        assert_eq!(run(&e, &format!("HSETEX h PXAT {NOW} FIELDS 1 b 2")), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS h"), Resp::Integer(0));
     }
 }

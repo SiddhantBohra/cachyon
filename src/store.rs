@@ -502,6 +502,24 @@ impl Shard {
         }
     }
 
+    /// Check that `fields` lists exactly the hashes that have a field with
+    /// an expiry, each under the soonest of them.
+    #[cfg(test)]
+    pub(crate) fn check_field_expiries(&self) {
+        let mut filed = self.fields.filed.clone();
+        for (_, block) in self.table.iter() {
+            let soonest = match block.value() {
+                ValueRef::Hash(hash) => hash.soonest_expiry(),
+                _ => None,
+            };
+            assert_eq!(filed.remove(block.key()), soonest, "{:?}", Bytes::copy_from_slice(block.key()));
+        }
+        assert!(filed.is_empty(), "filed without a hash: {filed:?}");
+        let order: BTreeSet<(u64, Bytes)> =
+            self.fields.filed.iter().map(|(key, &at)| (at, key.clone())).collect();
+        assert_eq!(order, self.fields.order);
+    }
+
     /// Whether the block holds a hash whose every field has expired by
     /// `now`, and so a key that is gone but for being removed.
     fn all_fields_expired(&self, block: &Block, now: u64) -> bool {
@@ -2408,6 +2426,68 @@ mod tests {
         assert_eq!(shard.remove(b"a", 0), Some(s("1")));
         assert_eq!(shard.remove(b"a", 0), None);
         assert_eq!(shard.expiry(b"a", 0), None);
+    }
+
+    /// Whatever commands do to hashes with field expiries, to their keys
+    /// and to the clock, each shard's index of such hashes is exact, and no
+    /// hash is left with a field past its time or with no field at all.
+    #[test]
+    fn the_index_of_hashes_with_field_expiries_stays_exact() {
+        use crate::commands::testutil::run_at;
+        use crate::engine::Engine;
+        use rand::{Rng, SeedableRng};
+        let templates = [
+            "HSET {h} {f} v", "HSET {h} {f} v {f} v", "HDEL {h} {f}", "HINCRBY {h} {f} 1",
+            "HSETNX {h} {f} v", "HGETDEL {h} FIELDS 2 {f} {f}", "HPEXPIRE {h} {t} FIELDS 2 {f} {f}",
+            "HPEXPIRE {h} {t} NX FIELDS 1 {f}", "HPEXPIRE {h} {t} GT FIELDS 2 {f} {f}",
+            "HPEXPIRE {h} {t} LT FIELDS 1 {f}", "HPEXPIRE {h} 0 FIELDS 1 {f}", "HPERSIST {h} FIELDS 1 {f}",
+            "HGETEX {h} PX {t} FIELDS 1 {f}", "HGETEX {h} PERSIST FIELDS 2 {f} {f}",
+            "HGETEX {h} PX 0 FIELDS 1 {f}", "HSETEX {h} PX {t} FIELDS 2 {f} v {f} v",
+            "HSETEX {h} KEEPTTL FIELDS 1 {f} v", "HSETEX {h} FIELDS 1 {f} v", "HSETEX {h} PX 0 FIELDS 1 {f} v",
+            "HLEN {h}", "HGETALL {h}", "EXISTS {h}", "DEL {h}", "UNLINK {h}", "RENAME {h} {h}",
+            "RENAMENX {h} {h}", "COPY {h} {h}", "COPY {h} {h} REPLACE", "SET {h} v", "SET {h} v PX {t}",
+            "PEXPIRE {h} {t}", "PERSIST {h}", "GETDEL {h}", "LPUSH {h} v", "SADD {h} v", "TYPE {h}",
+            "OBJECT ENCODING {h}", "HRANDFIELD {h}", "HSCAN {h} 0", "KEYS *", "DBSIZE",
+        ];
+        for seed in 0..4 {
+            let engine = Engine::new(Store::new(2));
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let mut now = 1_000_000;
+            for step in 0..20_000 {
+                let mut line = String::new();
+                for part in templates[rng.gen_range(0..templates.len())].split_inclusive('}') {
+                    line.push_str(&match part.split_once('{') {
+                        Some((text, "h}")) => format!("{text}h{}", rng.gen_range(0..6)),
+                        Some((text, "f}")) => format!("{text}f{}", rng.gen_range(0..4)),
+                        Some((text, _)) => format!("{text}{}", rng.gen_range(1..300)),
+                        None => part.to_string(),
+                    });
+                }
+                run_at(&engine, now, &line);
+                now += rng.gen_range(0..15);
+                match step % 211 {
+                    0 => drop(engine.store().sweep(now, 3)),
+                    100 => drop(engine.store().lock_shard(step % 2).sweep(now, 1)),
+                    150 if step % 3 == 0 => drop(run_at(&engine, now, "FLUSHALL")),
+                    _ => {}
+                }
+                for index in 0..2 {
+                    let shard = engine.store().lock_shard(index);
+                    shard.check_field_expiries();
+                    assert!(shard.iter_all().all(|(_, value, _)| !value.is_empty_collection()), "{line}");
+                }
+            }
+            // Once everything due has been swept, nothing held is past its time.
+            while engine.store().sweep(now, 100) > 0 {}
+            for index in 0..2 {
+                let shard = engine.store().lock_shard(index);
+                shard.check_field_expiries();
+                assert_eq!(shard.len(), shard.live_len(now));
+                for (_, value, _) in shard.iter_all() {
+                    assert!(!matches!(value, ValueRef::Hash(hash) if hash.has_expired(now)));
+                }
+            }
+        }
     }
 
     #[test]
