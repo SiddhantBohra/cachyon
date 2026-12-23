@@ -484,6 +484,70 @@ EXISTS bl:s
 LRANGE bl:d 0 -1
 DEL bl:d
 
+# A command that moves waits for its source alone: a push to the destination
+# neither wakes it nor costs it its place.
+@conn=2 @replies=0 BLMOVE bl:s bl:d LEFT RIGHT 0
+@sleep 60
+@conn=3 @replies=0 BLPOP bl:s 0
+@sleep 60
+RPUSH bl:d x
+RPUSH bl:s v
+@conn=2 @read 1
+LRANGE bl:d 0 -1
+RPUSH bl:s w
+@conn=3 @read 1
+DEL bl:d
+@conn=2 @replies=0 BRPOPLPUSH bl:s bl:d 0
+@sleep 60
+@conn=3 @replies=0 BLPOP bl:s 0
+@sleep 60
+RPUSH bl:d x
+RPUSH bl:s v
+@conn=2 @read 1
+RPUSH bl:s w
+@conn=3 @read 1
+DEL bl:d
+@conn=2 @replies=0 BLMOVEM bl:s bl:d LEFT RIGHT 0 COUNT 2 BULK
+@sleep 60
+@conn=3 @replies=0 BLPOP bl:s 0
+@sleep 60
+RPUSH bl:d x
+RPUSH bl:s v
+@conn=2 @read 1
+RPUSH bl:s w
+@conn=3 @read 1
+DEL bl:d
+# A waiter that is tried and waits still keeps its place: the next push is
+# its own again, not that of whoever came after it.
+@conn=2 @replies=0 BLMOVEM bl:s bl:da LEFT RIGHT 0 EXACTLY 2 BULK
+@sleep 60
+@conn=3 @replies=0 BLPOP bl:s 0
+@sleep 60
+@conn=4 @replies=0 BLMOVEM bl:s bl:dc LEFT RIGHT 0 EXACTLY 2 BULK
+@sleep 60
+RPUSH bl:s 1
+@conn=3 @read 1
+RPUSH bl:s 2 3
+@conn=2 @read 1
+EXISTS bl:s bl:dc
+LRANGE bl:da 0 -1
+RPUSH bl:s 4 5
+@conn=4 @read 1
+LRANGE bl:dc 0 -1
+DEL bl:da bl:dc
+# The same with two that both wait still: the first is first again.
+@conn=2 @replies=0 BLMOVEM bl:s bl:da LEFT RIGHT 0 EXACTLY 2 BULK
+@sleep 60
+@conn=3 @replies=0 BLMOVEM bl:s bl:dc LEFT RIGHT 0 EXACTLY 2 BULK
+@sleep 60
+RPUSH bl:s 1
+RPUSH bl:s 2
+@conn=2 @read 1
+RPUSH bl:s 3
+RPUSH bl:s 4
+@conn=3 @read 1
+DEL bl:da bl:dc
+
 # --------------------------------------------------------- sorted sets ---
 @conn=2 @replies=0 BZPOPMIN bl:z 0
 @sleep 60
@@ -536,6 +600,17 @@ ZADD bl:z 1 a
 @conn=2 @read 1
 ZRANGE bl:z 0 -1 WITHSCORES
 DEL bl:z bl:y
+@conn=2 @replies=0 BZMOVE bl:z bl:y MIN 0
+@sleep 60
+@conn=3 @replies=0 BZPOPMIN bl:z 0
+@sleep 60
+ZADD bl:y 1 x
+ZADD bl:z 1 v
+@conn=2 @read 1
+ZADD bl:z 1 w
+@conn=3 @read 1
+ZRANGE bl:y 0 -1 WITHSCORES
+DEL bl:y
 # A set over the key is not a sorted set.
 @conn=2 @replies=0 BZPOPMIN bl:z 0
 @sleep 60
@@ -586,6 +661,25 @@ RPUSH bl:w a
 @conn=3 MULTI
 @conn=3 PING
 @conn=3 EXEC
+# What the served waiter itself changed is heard: the destination of its
+# move, which the push did not touch.
+@conn=2 @replies=0 BLMOVE bl:w bl:w2 LEFT RIGHT 0
+@sleep 60
+@conn=3 WATCH bl:w2
+RPUSH bl:w a
+@conn=2 @read 1
+@conn=3 MULTI
+@conn=3 PING
+@conn=3 EXEC
+@conn=2 @replies=0 BZMOVE bl:w bl:w3 MIN 0
+@sleep 60
+@conn=3 WATCH bl:w3
+ZADD bl:w 1 a
+@conn=2 @read 1
+@conn=3 MULTI
+@conn=3 PING
+@conn=3 EXEC
+DEL bl:w2 bl:w3
 
 # ------------------------------------------------------ CLIENT UNBLOCK ---
 CLIENT UNBLOCK

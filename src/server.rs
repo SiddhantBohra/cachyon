@@ -732,23 +732,26 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
 fn blocking_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, Option<Ticket>) {
     let resp3 = client.mode & RESP3 != 0;
     let peer = &client.peer;
-    let attempt = engine.block(args, resp3, || {
-        // Whoever serves the command calls this, on its own thread and with
-        // no lock held: the reply goes to the connection's mailbox.
-        let peer: Weak<Peer> = Arc::downgrade(peer);
-        Box::new(move |reply, ticket| {
-            if let Some(peer) = peer.upgrade() {
-                peer.blocked.lock().take();
-                peer.mailbox.unblocked(reply, ticket);
-            }
-        })
-    });
+    let attempt = engine.block(
+        args,
+        resp3,
+        || {
+            // Whoever serves the command calls this, on its own thread and
+            // with no lock held: the reply goes to the connection's mailbox.
+            let peer: Weak<Peer> = Arc::downgrade(peer);
+            Box::new(move |reply, ticket| {
+                if let Some(peer) = peer.upgrade() {
+                    peer.blocked.lock().take();
+                    peer.mailbox.unblocked(reply, ticket);
+                }
+            })
+        },
+        // From the moment it can be served, it can be found and unblocked.
+        |waiter| *peer.blocked.lock() = Some(Arc::clone(waiter)),
+    );
     match attempt {
         Attempt::Done(reply, ticket) => (reply, ticket),
         Attempt::Blocked { waiter, timeout } => {
-            // (If it has been served already, this is put right as soon as
-            // the connection reads its mailbox, which is next.)
-            *client.peer.blocked.lock() = Some(Arc::clone(&waiter));
             // A time too far off to be told is never.
             let deadline = (timeout > 0)
                 .then(|| Instant::now().checked_add(Duration::from_millis(timeout)))

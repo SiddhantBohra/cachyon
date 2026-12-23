@@ -35,9 +35,13 @@
 //! the waiters on it first come first, for as long as the key holds
 //! something for the next of them, and for each locks the shards of *that
 //! waiter's* keys and runs its command there. A waiter that still finds
-//! nothing goes to the back of its queues, as on Redis, and is not tried
+//! nothing keeps its place in its queues, as on Redis, and is not tried
 //! again for that signal. Serving one waiter may make another key ready
 //! (`BLMOVE` pushes), which is served in the same loop.
+//!
+//! A waiter is queued under the keys it waits for, which for a command that
+//! moves (`BLMOVE`, `BRPOPLPUSH`, `BLMOVEM`, `BZMOVE`) is the source alone:
+//! nothing done to the destination wakes it.
 //!
 //! As on Redis, a key is worth a look when it is created, set over or
 //! pushed to, and a waiter is tried only if the key now holds its type:
@@ -53,12 +57,16 @@
 //!
 //! * A waiter's command and its place in the queues are one step under the
 //!   locks of all its keys ([`Store::hold`], the mechanism of `EXEC`): the
-//!   first try and the listing; each later try and the move to the back or
-//!   the removal; and [`Engine::unblock`], which takes a waiter out for a
+//!   first try and the listing; each later try and, if it is served, the
+//!   removal; and [`Engine::unblock`], which takes a waiter out for a
 //!   timeout, `CLIENT UNBLOCK`, `CLIENT KILL` or a connection that went
 //!   away. A push signals under the lock of its key's shard. So a push and
 //!   the start of a wait cannot miss each other: either the try sees what
 //!   was pushed, or the push sees the waiter and its thread looks again.
+//! * A connection's note of the waiter it is blocked as (the server's, for
+//!   `CLIENT LIST` and `CLIENT UNBLOCK`) is a lock of its own, taken under
+//!   the shards when the waiter is listed and otherwise alone; nobody locks
+//!   a shard while holding it.
 //! * [`Waiter::done`] changes only under those locks, and whoever sets it
 //!   owes the connection its one answer: a serve calls the waiter's `wake`
 //!   (the server's: a message in the connection's mailbox, which never
@@ -104,21 +112,33 @@ enum Kind {
     Stream,
 }
 
+/// How a command waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Waits {
+    kind: Kind,
+    /// It is also tried when its key is missing or of another type
+    /// (`XREADGROUP`, which then fails).
+    on_missing: bool,
+    /// It waits for its first key alone; its second is where it moves what
+    /// it takes (`BLMOVE`), and nothing done to that wakes it.
+    source_only: bool,
+}
+
 impl Kind {
-    /// What `name` waits for, and whether it is also tried when its key is
-    /// missing or of another type (`XREADGROUP`); `None` if it never waits.
-    fn of(name: &[u8]) -> Option<(Kind, bool)> {
+    /// How `name` waits; `None` if it never does.
+    fn of(name: &[u8]) -> Option<Waits> {
         let mut buffer = [0u8; 12];
         let upper = buffer.get_mut(..name.len())?;
         upper.copy_from_slice(name);
         upper.make_ascii_uppercase();
+        let waits = |kind, on_missing, source_only| Waits { kind, on_missing, source_only };
         Some(match &*upper {
-            b"BLPOP" | b"BRPOP" | b"BLMOVE" | b"BRPOPLPUSH" | b"BLMPOP" | b"BLMOVEM" => {
-                (Kind::List, false)
-            }
-            b"BZPOPMIN" | b"BZPOPMAX" | b"BZMPOP" | b"BZMOVE" => (Kind::ZSet, false),
-            b"XREAD" => (Kind::Stream, false),
-            b"XREADGROUP" => (Kind::Stream, true),
+            b"BLPOP" | b"BRPOP" | b"BLMPOP" => waits(Kind::List, false, false),
+            b"BLMOVE" | b"BRPOPLPUSH" | b"BLMOVEM" => waits(Kind::List, false, true),
+            b"BZPOPMIN" | b"BZPOPMAX" | b"BZMPOP" => waits(Kind::ZSet, false, false),
+            b"BZMOVE" => waits(Kind::ZSet, false, true),
+            b"XREAD" => waits(Kind::Stream, false, false),
+            b"XREADGROUP" => waits(Kind::Stream, true, false),
             _ => return None,
         })
     }
@@ -144,8 +164,12 @@ pub(crate) fn may_block(name: &[u8]) -> bool {
 pub(crate) struct Waiter {
     /// The command, name and all, in allocations of its own.
     args: Vec<Bytes>,
-    /// The keys it waits for, each once, in the command's order.
+    /// The keys of the command, each once, in the command's order: what is
+    /// locked to run it.
     keys: Vec<Bytes>,
+    /// How many of them, from the first, it waits for: all, or only the
+    /// source of a command that moves.
+    waited: usize,
     kind: Kind,
     /// Tried even when the key that became ready is gone or retyped.
     on_missing: bool,
@@ -167,6 +191,11 @@ impl Waiter {
     /// The name of the command, as the client sent it.
     pub(crate) fn command(&self) -> &[u8] {
         &self.args[0]
+    }
+
+    /// The keys it is queued under.
+    fn waited_keys(&self) -> &[Bytes] {
+        &self.keys[..self.waited]
     }
 
     /// Whether it is tried even when the key that was signalled is gone or
@@ -291,6 +320,9 @@ impl Engine {
     /// its keys, with the `wake` that `make_wake` returns (not called
     /// otherwise), and stays so until it is served (`wake` is then called,
     /// once, from another thread) or [`Engine::unblock`] takes it out.
+    /// `listed` is called with the waiter as it is listed, before anyone
+    /// can serve it, under the locks of its keys: it must take none but a
+    /// lock of its own that is never held while a shard is locked.
     ///
     /// `resp3` is the connection's protocol. The caller must not be inside
     /// a transaction: there a blocking command is run like any other and
@@ -300,13 +332,15 @@ impl Engine {
         args: &[Bytes],
         resp3: bool,
         make_wake: impl FnOnce() -> Wake,
+        listed: impl FnOnce(&Arc<Waiter>),
     ) -> Attempt {
         let now = now_ms();
         let plain = || {
             let (reply, ticket) = self.execute_deferred(args);
             Attempt::Done(reply, ticket)
         };
-        let Some((kind, on_missing)) = args.first().and_then(|name| Kind::of(name)) else {
+        let Some(Waits { kind, on_missing, source_only }) = args.first().and_then(|name| Kind::of(name))
+        else {
             return plain();
         };
         // A command that cannot say what its keys are is wrong in some way
@@ -349,6 +383,7 @@ impl Engine {
                 let waiter = Arc::new(Waiter {
                     args: owned_args
                         .unwrap_or_else(|| args.iter().map(|arg| owned(arg)).collect()),
+                    waited: if source_only { 1 } else { keys.len() },
                     keys,
                     kind,
                     on_missing,
@@ -358,9 +393,10 @@ impl Engine {
                     revoked: AtomicBool::new(false),
                     wake: make_wake(),
                 });
+                listed(&waiter);
                 // Before the shards know: see `Store::blocked`.
                 self.store().count_blocked(true);
-                for key in &waiter.keys {
+                for key in waiter.waited_keys() {
                     if let Some(shard) = running.hold.shard(key) {
                         shard.wait(key, &waiter);
                     }
@@ -389,7 +425,7 @@ impl Engine {
         if waiter.done.swap(true, Ordering::AcqRel) {
             return false;
         }
-        for key in &waiter.keys {
+        for key in waiter.waited_keys() {
             locked.shard(key).stop_waiting(key, waiter);
         }
         drop(locked);
@@ -414,10 +450,9 @@ impl Engine {
     fn serve_ready(&self) {
         // Serving may signal further keys, which join the end of the list.
         while let Some(key) = take_ready() {
-            // Those tried for this signal and waiting still: each waiter
-            // gets one try, also one that went to the back of the queue
-            // because it found nothing.
-            let mut tried: Vec<*const Waiter> = Vec::new();
+            // Those tried for this signal and waiting still, in their
+            // places: each waiter gets one try.
+            let mut tried: Vec<Arc<Waiter>> = Vec::new();
             loop {
                 // The next in line that the key now holds something for.
                 // Looked up again after each, under the key's lock alone:
@@ -428,14 +463,14 @@ impl Engine {
                     let holds = shard.get(&key, now_ms()).and_then(|value| Kind::held_by(&value));
                     shard.first_waiter(&key, holds.is_none(), |waiter| {
                         (waiter.on_missing || Some(waiter.kind) == holds)
-                            && !tried.contains(&Arc::as_ptr(waiter))
+                            && !tried.iter().any(|other| Arc::ptr_eq(other, waiter))
                     })
                 };
                 let Some(waiter) = next else {
                     break;
                 };
                 if !self.serve(&waiter, &key) {
-                    tried.push(Arc::as_ptr(&waiter));
+                    tried.push(waiter);
                 }
             }
         }
@@ -462,24 +497,15 @@ impl Engine {
         };
         let outcome = self.run_held(&mut running, &mut job, now);
         drop(request);
-        let reply = match outcome {
-            Outcome::Reply(reply) => Some(reply),
-            Outcome::WouldBlock(_) => None,
-            // It keeps its place.
-            Outcome::Skipped => return false,
-        };
-        for key in &waiter.keys {
-            if let Some(shard) = running.hold.shard(key) {
-                shard.stop_waiting(key, waiter);
-                if reply.is_none() {
-                    // Behind whoever came while it was first in line.
-                    shard.wait(key, waiter);
-                }
-            }
-        }
-        let Some(reply) = reply else {
+        // One that waits still keeps its place in every queue, as on Redis.
+        let Outcome::Reply(reply) = outcome else {
             return false;
         };
+        for key in waiter.waited_keys() {
+            if let Some(shard) = running.hold.shard(key) {
+                shard.stop_waiting(key, waiter);
+            }
+        }
         waiter.done.store(true, Ordering::Release);
         let ticket = running.commit();
         drop(running);
