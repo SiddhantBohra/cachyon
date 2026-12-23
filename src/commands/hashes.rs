@@ -223,8 +223,8 @@ fn hgetall(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let pairs = hash
         .into_iter()
         .flatten()
-        .flat_map(|(field, value)| [field.clone(), value.clone()]);
-    Ok(Resp::bulk_array(pairs))
+        .flat_map(|(field, value)| [Resp::Bulk(field.clone()), Resp::Bulk(value.clone())]);
+    Ok(Resp::Map(pairs.collect()))
 }
 
 fn hlen(store: &Store, args: &[Bytes], now: u64) -> Reply {
@@ -503,12 +503,12 @@ fn hrandfield(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut items = Vec::with_capacity(picked.len() * if with_values { 2 } else { 1 });
     for (field, value) in picked {
-        items.push(field.clone());
+        items.push(Resp::Bulk(field.clone()));
         if with_values {
-            items.push(value.clone());
+            items.push(Resp::Bulk(value.clone()));
         }
     }
-    Ok(Resp::bulk_array(items))
+    Ok(if with_values { Resp::Pairs(items) } else { Resp::Array(items) })
 }
 
 /// A field's place in `HSCAN`'s total order (FNV-1a), which, unlike `SCAN`'s

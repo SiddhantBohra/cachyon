@@ -95,8 +95,9 @@ fn read_zset<'a>(shard: &'a mut Shard, key: &[u8], now: u64) -> Result<Option<&'
     }
 }
 
+/// A score as a reply: a bulk string in RESP2, a double in RESP3.
 fn score_bulk(score: f64) -> Resp {
-    Resp::Bulk(Bytes::from(format_score(score)))
+    Resp::Double(Bytes::from(format_score(score)))
 }
 
 /// `ZADD key [NX|XX] [GT|LT] [CH] [INCR] score member [score member ...]`
@@ -307,7 +308,7 @@ fn range_reply<'a>(
             reply.push(score_bulk(score));
         }
     }
-    Resp::Array(reply)
+    if with_scores { Resp::Pairs(reply) } else { Resp::Array(reply) }
 }
 
 /// What a range command's two range arguments select by.
@@ -822,7 +823,8 @@ fn zpop(name: &str, reverse: bool, store: &Store, args: &[Bytes], now: u64) -> R
         reply.push(Resp::Bulk(member));
         reply.push(score_bulk(score));
     }
-    Ok(Resp::Array(reply))
+    // RESP3 pairs them up when a count was given, and only then.
+    Ok(if rest.is_empty() { Resp::Array(reply) } else { Resp::Pairs(reply) })
 }
 
 /// Take up to `count` members off the low end of `zset`, lowest first, or
@@ -1157,7 +1159,7 @@ fn zrandmember(store: &Store, args: &[Bytes], now: u64) -> Reply {
                 reply.push(score_bulk(score));
             }
         }
-        return Ok(Resp::Array(reply));
+        return Ok(if with_scores { Resp::Pairs(reply) } else { Resp::Array(reply) });
     }
     // With repeats: independent uniform draws. Unlike Redis, refuse a count
     // no reply could reasonably hold: building billions of elements under
@@ -1175,7 +1177,7 @@ fn zrandmember(store: &Store, args: &[Bytes], now: u64) -> Reply {
             }
         }
     }
-    Ok(Resp::Array(reply))
+    Ok(if with_scores { Resp::Pairs(reply) } else { Resp::Array(reply) })
 }
 
 // ---------------------------------------------------------------------------
@@ -1534,7 +1536,8 @@ fn zscan(store: &Store, args: &[Bytes], now: u64) -> Reply {
     for (member, score) in zset.range(start, stop) {
         if pattern.is_none_or(|pattern| member_matches(pattern, member)) {
             found.push(Resp::Bulk(member.clone()));
-            found.push(score_bulk(score));
+            // A bulk string in RESP3 too.
+            found.push(Resp::Bulk(Bytes::from(format_score(score))));
         }
     }
     let next = if stop == zset.len() { 0 } else { stop as u64 };

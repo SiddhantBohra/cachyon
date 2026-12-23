@@ -82,8 +82,14 @@ impl Engine {
     /// Run one command as if the wall clock read `now` (milliseconds since the
     /// Unix epoch). With a journal, returns once the command's changes are
     /// durable.
+    ///
+    /// The reply is the RESP2 one: a caller of this has no connection, and
+    /// so no protocol to choose. [`execute_deferred`](Engine::execute_deferred)
+    /// and [`exec`](Engine::exec), which the server uses, return the reply
+    /// as the command built it, to be written in either protocol (see
+    /// [`crate::resp`]).
     pub fn execute_at(&self, args: &[Bytes], now: u64) -> Resp {
-        match &self.journal {
+        let mut reply = match &self.journal {
             None => self.dispatch(args, now),
             Some(journal) => {
                 let (reply, ticket) = journal.record(args, now, || self.dispatch(args, now));
@@ -92,7 +98,9 @@ impl Engine {
                 }
                 reply
             }
-        }
+        };
+        reply.make_resp2();
+        reply
     }
 
     /// Run one command at the current time without waiting for its changes
@@ -894,7 +902,7 @@ impl Engine {
                         None => return Err(Resp::error(NOT_FLOAT)),
                     },
                 };
-                let float = |number: Decimal| Resp::Bulk(Bytes::from(number.human_string()));
+                let float = |number: Decimal| Resp::Double(Bytes::from(number.human_string()));
                 let sum = old.add(&by);
                 // A sum too large for a long double is an infinity to Redis:
                 // past every bound, even an infinite one.
@@ -929,7 +937,7 @@ impl Engine {
                     return Err(Resp::error("ERR applied increment would be Infinity"));
                 }
                 let text = new.human_string();
-                let reply = pair(Resp::Bulk(Bytes::from(text.clone())), float(applied));
+                let reply = pair(Resp::Double(Bytes::from(text.clone())), float(applied));
                 (text, reply)
             }
         };
@@ -1097,7 +1105,7 @@ impl Engine {
         if !idx {
             return Ok(Resp::Bulk(Bytes::from(text)));
         }
-        Ok(Resp::Array(vec![
+        Ok(Resp::Map(vec![
             Resp::Bulk(Bytes::from_static(b"matches")),
             Resp::Array(matches),
             Resp::Bulk(Bytes::from_static(b"len")),

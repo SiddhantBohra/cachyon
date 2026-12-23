@@ -882,7 +882,7 @@ fn info(store: &Store, args: &[Bytes], now: u64) -> Reply {
         }
         sections.push(section);
     }
-    Ok(Resp::bulk(sections.join("\r\n")))
+    Ok(Resp::Verbatim(Bytes::from(sections.join("\r\n"))))
 }
 
 /// `CLIENT SETNAME|GETNAME|SETINFO|ID` answered without connection state.

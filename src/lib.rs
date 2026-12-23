@@ -4,6 +4,7 @@ pub mod commands;
 pub mod engine;
 pub mod journal;
 pub mod persist;
+pub mod pubsub;
 pub mod resp;
 pub mod server;
 pub mod store;

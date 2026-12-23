@@ -1,24 +1,62 @@
 //! The TCP server: accepts connections and runs each client's commands.
+//!
+//! # What a connection is, besides its commands
+//!
+//! The engine knows nothing about connections, so everything that is about
+//! one lives here, in its [`Client`]: its name, the protocol it speaks, its
+//! transaction, what it is subscribed to. Three things reach across
+//! connections, and they belong to the server ([`Shared`]), not the process:
+//! the pub/sub [`Hub`], the list of connections `CLIENT LIST` and `CLIENT
+//! KILL` read, and each connection's [`Mailbox`], through which the others
+//! reach it.
+//!
+//! # The protocol, and the cost of having two
+//!
+//! A connection speaks RESP2 until `HELLO 3`. Replies say what they are and
+//! are written in the connection's protocol when they leave (see
+//! [`crate::resp`]), so no command knows or cares.
+//!
+//! Almost every connection is a *plain* one: RESP2, subscribed to nothing,
+//! replies on. Everything else a connection can be is one bit of
+//! [`Client::mode`], so the common path pays one comparison of that byte to
+//! zero before a command and one after ([`answer`]), and everything unusual
+//! (RESP3 encoding, delivering messages between replies, the commands a
+//! subscribed RESP2 connection may not send, `CLIENT REPLY`) happens behind
+//! them, in [`answer_special`].
+//!
+//! # Messages
+//!
+//! `PUBLISH` puts a message in the mailbox of each subscriber and returns: a
+//! publisher never waits for a subscriber, and may publish from inside
+//! `EXEC`, where shard locks are held and nothing may be awaited. A
+//! connection takes its mail out while it waits for input (the first arm of
+//! the `select!` in [`handle`]), and, when it is subscribed to something,
+//! around each of its own commands, so that what it published to itself
+//! follows the reply, as it does on Redis.
 
+use crate::commands::command;
 use crate::commands::keyspace::{
-    attribute_error, glob_match, is_library_attribute, is_plain_token, token_error,
-    unknown_client_subcommand, REDIS_VERSION,
+    attribute_error, glob_match, is_library_attribute, is_plain_token, token_error, REDIS_VERSION,
 };
 use crate::commands::owned;
-use crate::engine::{c_str, error_from_bytes, parse_i64, wrong_arity, Reply, SYNTAX};
+use crate::engine::{c_str, error_from_bytes, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX};
 use crate::engine::Engine;
 use crate::persist::Ticket;
+use crate::pubsub::{Event, Hub, Kind, Mailbox};
 use crate::resp::{CommandParser, ParseError, Resp};
 use crate::store::{now_ms, Watch};
 use crate::transaction::{exec_abort, EXEC_ABORT};
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -90,6 +128,7 @@ pub async fn serve_until(
 ) -> io::Result<()> {
     let (stop_tx, stop_rx) = watch::channel(false);
     let clients = Arc::new(AtomicUsize::new(0));
+    let shared = Arc::new(Shared::default());
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
@@ -112,11 +151,12 @@ pub async fn serve_until(
                     continue;
                 };
                 let engine = Arc::clone(&engine);
+                let shared = Arc::clone(&shared);
                 let stop = stop_rx.clone();
                 connections.spawn(async move {
                     let _slot = slot;
                     let mut socket = socket;
-                    match handle(&mut socket, &engine, stop).await {
+                    match handle(&mut socket, &engine, &shared, stop).await {
                         Ok(how) => close(socket, how).await,
                         Err(error) => {
                             tracing::debug!(%peer, %error, "connection ended with an error");
@@ -288,6 +328,7 @@ pub async fn sweep_expired(engine: Arc<Engine>) {
 async fn handle(
     socket: &mut TcpStream,
     engine: &Engine,
+    shared: &Arc<Shared>,
     stop: watch::Receiver<bool>,
 ) -> io::Result<Close> {
     socket.set_nodelay(true)?;
@@ -301,13 +342,14 @@ async fn handle(
     // The latest log record behind a reply in `output`: replies may only be
     // sent once it is durable (always `None` without persistence).
     let mut unsynced = None;
-    // What the connection commands (HELLO, AUTH, RESET, CLIENT) answer from,
-    // and the connection's transaction. Dropped however this function ends
-    // (an error, or the task being aborted at shutdown), which is when the
-    // keys the connection still watches are let go.
+    // What the connection commands (HELLO, AUTH, RESET, CLIENT, SUBSCRIBE)
+    // answer from, and the connection's transaction. Dropped however this
+    // function ends (an error, or the task being aborted at shutdown), which
+    // is when the keys the connection still watches are let go, and its
+    // subscriptions with them.
     let mut session = Session {
         engine,
-        client: Client::new(),
+        client: Client::connect(shared, Some(socket)),
     };
     // Waits for shutdown while the connection waits for input. Created once
     // and reused: waiting registers the connection with the shutdown signal,
@@ -332,14 +374,26 @@ async fn handle(
                 Ok(Some(args)) => {
                     let Some(name) = args.first() else { continue };
                     if name.eq_ignore_ascii_case(b"QUIT") {
-                        Resp::ok().encode(&mut output);
+                        if session.client.mode & SILENT == 0 {
+                            Resp::ok().encode(&mut output);
+                        }
+                        // Before the answer, so that whoever is told the
+                        // connection quit no longer finds it subscribed.
+                        session.client.leave_all();
                         engine.durable(unsynced.take()).await;
                         socket.write_all(&output).await?;
                         return Ok(Close::Linger);
                     }
-                    let (reply, ticket) = run_command(engine, &mut session.client, args);
-                    reply.encode(&mut output);
+                    let (ticket, closing) = answer(engine, &mut session.client, args, &mut output);
                     unsynced = unsynced.max(ticket);
+                    if closing {
+                        // It killed itself (CLIENT KILL), or was killed
+                        // while it ran the command: it gets the replies it
+                        // is owed and nothing after them is run.
+                        engine.durable(unsynced.take()).await;
+                        socket.write_all(&output).await?;
+                        return Ok(Close::Linger);
+                    }
                     if output.len() >= FLUSH_AT {
                         engine.durable(unsynced.take()).await;
                         socket.write_all(&output).await?;
@@ -365,23 +419,153 @@ async fn handle(
         }
         shrink_input(&mut input, &mut input_grown);
         make_room(&mut input, &mut input_grown);
-        tokio::select! {
-            read = socket.read_buf(&mut input) => {
+        // In this order, so that the arms are polled without drawing a
+        // random number first. Mail is rare and soon emptied; it cannot
+        // keep input from being read.
+        let woken = tokio::select! {
+            biased;
+            event = session.client.events.recv() => Woken::Mail(event),
+            read = socket.read_buf(&mut input) => Woken::Read(read),
+            _ = &mut stopping => Woken::Stopping,
+        };
+        match woken {
+            Woken::Read(read) => {
                 if read? == 0 {
                     return Ok(Close::Now);
                 }
             }
             // Shutting down while waiting for a client: nothing is running
             // and every reply has been sent.
-            _ = &mut stopping => return Ok(Close::Now),
+            Woken::Stopping => return Ok(Close::Now),
+            // A message for this connection, or the order to close it. Take
+            // everything that waits, and send it at once.
+            Woken::Mail(event) => {
+                let Some(event) = event else { return Ok(Close::Now) };
+                session.client.take_event(event, &mut output);
+                session.client.deliver(&mut output);
+                if session.client.mode & CLOSING != 0 {
+                    return Ok(Close::Now);
+                }
+                // A subscriber that does not read would hold this write
+                // forever while its mailbox filled; the mailbox closing is
+                // what ends it (see `pubsub::MAILBOX_LIMIT`).
+                let mailbox = Arc::clone(&session.client.peer.mailbox);
+                tokio::select! {
+                    biased;
+                    written = socket.write_all(&output) => written?,
+                    () = mailbox.killed() => return Ok(Close::Now),
+                }
+                clear_output(&mut output);
+            }
         }
     }
+}
+
+/// What ended a connection's wait for input.
+enum Woken {
+    Read(io::Result<usize>),
+    Mail(Option<Event>),
+    Stopping,
+}
+
+/// Run one command of a connection and append what it is answered with to
+/// `output`. The answer may be sent once the ticket, if any, is durable;
+/// `true` means the connection is to be closed once it has been.
+///
+/// A plain connection (see the module documentation) goes straight through:
+/// one test of [`Client::mode`] before the command and one after, since the
+/// command may be the one that makes the connection something else.
+#[inline]
+fn answer(
+    engine: &Engine,
+    client: &mut Client,
+    args: &[Bytes],
+    output: &mut BytesMut,
+) -> (Option<Ticket>, bool) {
+    if client.mode == PLAIN {
+        let (reply, ticket) = run_command(engine, client, args);
+        if client.mode == PLAIN {
+            reply.encode(output);
+            return (ticket, false);
+        }
+        return (ticket, client.reply(&reply, output));
+    }
+    answer_special(engine, client, args, output)
+}
+
+/// [`answer`] for a connection that is not a plain one.
+#[inline(never)]
+fn answer_special(
+    engine: &Engine,
+    client: &mut Client,
+    args: &[Bytes],
+    output: &mut BytesMut,
+) -> (Option<Ticket>, bool) {
+    if client.mode & SUBSCRIBED != 0 {
+        // What was published before this command was read goes out before
+        // its reply.
+        client.deliver(output);
+        if client.mode & CLOSING != 0 {
+            return (None, true);
+        }
+    }
+    if client.mode & RESTRICTED != 0 {
+        if let Some(mut reply) = subscribed_command(args) {
+            if args.first().is_some_and(|name| name.eq_ignore_ascii_case(b"EXEC")) {
+                // As on the reference, an EXEC that is refused is told so
+                // as a transaction that was discarded, though there is
+                // none, and lets the watched keys go.
+                engine.unwatch(&mut client.watches);
+                client.peer.watching.store(0, Ordering::Relaxed);
+                reply = exec_abort(&reply);
+            }
+            return (None, client.reply(&reply, output));
+        }
+    }
+    let (reply, ticket) = run_command(engine, client, args);
+    (ticket, client.reply(&reply, output))
+}
+
+/// What a RESP2 connection with subscriptions is told instead of having
+/// `args` run, if anything. In RESP2 a message looks like a reply, so Redis
+/// lets such a connection send only the commands whose replies look like
+/// messages too; PING is one of them by answering differently. (A RESP3
+/// connection tells the two apart and may send anything.)
+///
+/// As on the reference, a command that does not exist or has the wrong
+/// number of arguments is told that first.
+fn subscribed_command(args: &[Bytes]) -> Option<Resp> {
+    let row = match command::describe(args) {
+        Ok(row) => row,
+        Err(refusal) => return Some(refusal),
+    };
+    match row.name {
+        "PING" => Some(subscribed_pong(args)),
+        "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE"
+        | "SUNSUBSCRIBE" | "QUIT" | "RESET" => None,
+        _ => Some(Resp::error(format!(
+            "ERR Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / \
+             RESET are allowed in this context",
+            row.spelling
+        ))),
+    }
+}
+
+/// `PING [message]` as a RESP2 connection with subscriptions is answered:
+/// an array of `pong` and the message, or an empty string.
+fn subscribed_pong(args: &[Bytes]) -> Resp {
+    if args.len() > 2 {
+        return wrong_arity("ping");
+    }
+    let message = args.get(1).cloned().unwrap_or_default();
+    Resp::Array(vec![Resp::bulk("pong"), Resp::Bulk(message)])
 }
 
 /// Run one command of a connection: the transaction commands and a
 /// transaction's queueing first, then the connection commands, and the
 /// engine for everything else. The reply may be sent once the ticket, if
-/// any, is durable.
+/// any, is durable. ([`answer`] is what a connection calls: it writes the
+/// reply, in the connection's protocol.)
 fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, Option<Ticket>) {
     if let Some(done) = transaction_command(engine, client, args) {
         return done;
@@ -395,8 +579,9 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
 /// A connection's [`Client`] with the engine it runs on, so that what the
 /// engine keeps for the connection is given back when the connection ends,
 /// however it ends: dropping this lets go of the watched keys. State added
-/// to `Client` that the engine (or anything shared) must hear the end of
-/// belongs in this `Drop`.
+/// to `Client` that the engine must hear the end of belongs in this `Drop`;
+/// what the server's other connections must hear the end of (subscriptions,
+/// the entry in the list of clients) is given back by `Client`'s own.
 struct Session<'a> {
     engine: &'a Engine,
     client: Client,
@@ -472,6 +657,22 @@ fn transaction_command(
     if client.multi.is_none() && kind.is_none() {
         return None;
     }
+    let done = transaction_step(engine, client, args, kind);
+    // For CLIENT LIST, which other connections answer.
+    let queued = client.multi.as_ref().map_or(-1, |multi| multi.queue.len() as i64);
+    client.peer.queued.store(queued, Ordering::Relaxed);
+    client.peer.watching.store(client.watches.len(), Ordering::Relaxed);
+    done
+}
+
+/// [`transaction_command`], for a command that is the transaction's
+/// business: the connection is in one, or `kind` is not `None`.
+fn transaction_step(
+    engine: &Engine,
+    client: &mut Client,
+    args: &[Bytes],
+    kind: Option<TransactionCommand>,
+) -> Option<(Resp, Option<Ticket>)> {
     let reply = |reply: Resp| Some((reply, None));
     let arguments = args.len() - 1;
     let Some(multi) = client.multi.as_mut() else {
@@ -526,9 +727,69 @@ fn transaction_command(
                 engine.unwatch(&mut watches);
                 return reply(Resp::error(EXEC_ABORT));
             }
-            Some(engine.exec(&multi.queue, &mut watches, |args| {
-                connection_command(client, args)
-            }))
+            // Each reply is written as the connection was to be written to
+            // when its command had run: a queued HELLO changes the protocol
+            // for itself and for what follows it, and a queued CLIENT REPLY
+            // OFF silences itself and what follows it, as on the reference,
+            // whose EXEC writes the length of its array first and then
+            // whatever each command writes. `written` holds, for each reply,
+            // the protocol ([`RESP3`] or 0) and whether it is kept back
+            // ([`SILENT`]); it stays empty unless one of the two changes.
+            client.executing = Some(multi.queue.len());
+            let before = client.replies;
+            let start = client.mode & RESP3;
+            let mut written: Vec<u8> = Vec::new();
+            let mut ran = 0;
+            let (mut reply, ticket) = engine.exec(&multi.queue, &mut watches, |args| {
+                // No command is refused here for the connection having
+                // subscriptions (it was accepted when it was queued), but
+                // PING answers as it does to such a connection.
+                let subscribed_ping = client.mode & RESTRICTED != 0
+                    && args.first().is_some_and(|name| name.eq_ignore_ascii_case(b"PING"));
+                let reply = if subscribed_ping {
+                    Some(subscribed_pong(args))
+                } else {
+                    connection_command(client, args)
+                };
+                // The reference loses the reply to a failed AUTH (alone or
+                // in HELLO) that a transaction runs: its place in the array
+                // stays empty, and the array is one reply short.
+                let reply = match reply {
+                    Some(Resp::Error(error)) if error.starts_with(b"WRONGPASS") => {
+                        Some(Resp::Several(Vec::new()))
+                    }
+                    reply => reply,
+                };
+                let mut now = client.mode & RESP3;
+                if client.replies == Replies::Off {
+                    now |= SILENT;
+                }
+                if now != start || !written.is_empty() {
+                    if written.is_empty() {
+                        written.resize(ran, start);
+                    }
+                    written.push(now);
+                }
+                ran += 1;
+                reply
+            });
+            client.executing = None;
+            // (CLIENT REPLY SKIP is not sent a reply of its own, and silences
+            // the command after EXEC: the rest of the array is sent.)
+            let plain = written.is_empty() && before == Replies::On && client.mode & SILENT == 0;
+            if let (false, Resp::Array(replies)) = (plain, &reply) {
+                let mut wire = BytesMut::new();
+                if before == Replies::On {
+                    wire.put_slice(format!("*{}\r\n", replies.len()).as_bytes());
+                }
+                written.resize(replies.len(), start);
+                for (reply, written) in replies.iter().zip(&written) {
+                    write_reply(reply, written & RESP3 != 0, written & SILENT == 0, &mut wire);
+                }
+                // Not as a reply: it has been through CLIENT REPLY already.
+                reply = Resp::Several(vec![Resp::Wire(wire.freeze())]);
+            }
+            Some((reply, ticket))
         }
         Some(TransactionCommand::Discard) => {
             client.multi = None;
@@ -556,44 +817,252 @@ fn transaction_command(
 
 // ------------------------------------------------- connection commands
 
+/// What the connections of one server share: who is subscribed to what, and
+/// the list of connections. It belongs to the server and not to the process,
+/// so that several servers (in tests, say) do not see each other's clients.
+#[derive(Default)]
+pub(crate) struct Shared {
+    hub: Hub,
+    /// Every connection by id, for CLIENT LIST and CLIENT KILL.
+    clients: Mutex<BTreeMap<u64, Arc<Peer>>>,
+}
+
+/// What other connections can see of a connection, and reach it through.
+struct Peer {
+    id: u64,
+    mailbox: Arc<Mailbox>,
+    /// The two ends of the socket, as `CLIENT LIST` prints them.
+    addr: String,
+    laddr: String,
+    fd: i64,
+    connected: Instant,
+    /// Commands queued by MULTI (-1 outside a transaction) and keys watched.
+    /// Stored after each transaction command, read by CLIENT LIST.
+    queued: AtomicI64,
+    watching: AtomicUsize,
+    /// A copy of what the connection's own [`Client`] holds, made whenever
+    /// one of these (rarely changed) things changes.
+    status: Mutex<Status>,
+}
+
+/// The part of a connection's state `CLIENT LIST` reports that changes
+/// rarely: kept in the [`Client`], and copied to its [`Peer`] on change.
+#[derive(Clone, Default)]
+struct Status {
+    name: Option<Bytes>,
+    lib_name: Option<Bytes>,
+    lib_ver: Option<Bytes>,
+    resp3: bool,
+    no_evict: bool,
+    no_touch: bool,
+    /// Channels, patterns and shard channels subscribed to.
+    subscriptions: [usize; 3],
+}
+
+impl Peer {
+    /// One line of `CLIENT LIST`, in the reference's format.
+    ///
+    /// The fields Cachyon keeps are true: `id`, `addr`, `laddr`, `fd`,
+    /// `name`, `age`, `flags` (of `P`, `x`, `e`, `T` and `N`), `db`, `sub`,
+    /// `psub`, `ssub`, `multi`, `watch`, `user`, `redir`, `resp`, `lib-name`
+    /// and `lib-ver`. The rest would have to be counted on every command of
+    /// every connection, and are not: `idle` and the buffer, memory and
+    /// traffic counters are 0, and `cmd` is the command being run for the
+    /// connection that asks and `NULL` for the others.
+    fn line(&self, status: &Status, queued: i64, watching: usize, cmd: &str, out: &mut Vec<u8>) {
+        let mut flags = String::new();
+        if status.subscriptions.iter().any(|&count| count > 0) {
+            flags.push('P');
+        }
+        if queued >= 0 {
+            flags.push('x');
+        }
+        if status.no_evict {
+            flags.push('e');
+        }
+        if status.no_touch {
+            flags.push('T');
+        }
+        if flags.is_empty() {
+            flags.push('N');
+        }
+        let text = |value: &Option<Bytes>| value.clone().unwrap_or_default();
+        let [sub, psub, ssub] = status.subscriptions;
+        out.extend_from_slice(
+            format!(
+                "id={} addr={} laddr={} fd={} name=",
+                self.id, self.addr, self.laddr, self.fd
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&text(&status.name));
+        out.extend_from_slice(
+            format!(
+                " age={} idle=0 flags={flags} db=0 sub={sub} psub={psub} ssub={ssub} \
+                 multi={queued} watch={watching} qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 \
+                 rbs=0 rbp=0 obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=0 \
+                 events=r cmd={cmd} user=default redir=-1 resp={} lib-name=",
+                self.connected.elapsed().as_secs(),
+                if status.resp3 { 3 } else { 2 },
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&text(&status.lib_name));
+        out.extend_from_slice(b" lib-ver=");
+        out.extend_from_slice(&text(&status.lib_ver));
+        out.extend_from_slice(
+            b" io-thread=0 tot-net-in=0 tot-net-out=0 tot-cmds=0 read-events=0 \
+              avg-pipeline-len-sum=0 avg-pipeline-len-cnt=0\n",
+        );
+    }
+
+    /// `normal` or `pubsub`, as `CLIENT LIST TYPE` and `CLIENT KILL TYPE`
+    /// tell connections apart. (There are no replicas and no master.)
+    fn is_pubsub(status: &Status) -> bool {
+        status.subscriptions.iter().any(|&count| count > 0)
+    }
+}
+
+/// [`Client::mode`] of a plain connection: RESP2, no subscription, replies
+/// on. The bits below are everything else a connection can be.
+const PLAIN: u8 = 0;
+/// The connection speaks RESP3.
+const RESP3: u8 = 1;
+/// It is subscribed to something: messages may be waiting in its mailbox.
+const SUBSCRIBED: u8 = 2;
+/// It is subscribed to something and speaks RESP2, where only the commands
+/// of [`subscribed_command`] may be sent.
+const RESTRICTED: u8 = 4;
+/// `CLIENT REPLY` is not `ON`.
+const SILENT: u8 = 8;
+/// It is to be closed once the replies it is owed are written.
+const CLOSING: u8 = 16;
+
+/// `CLIENT REPLY`: whether the connection is sent the replies to its
+/// commands. (It is sent messages and the confirmations of subscriptions
+/// whatever this says, as on the reference.)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replies {
+    On,
+    Off,
+    /// The command now running is the one after `SKIP`, whose reply is not
+    /// sent.
+    Skip,
+}
+
 /// What the server remembers about one connection: the state the connection
 /// commands read and write. The engine knows nothing about connections, so
-/// HELLO, AUTH, RESET and CLIENT are answered here instead.
+/// HELLO, AUTH, RESET, CLIENT and the pub/sub commands are answered here
+/// instead.
 struct Client {
     /// Reported by CLIENT ID and HELLO; unique among the connections of one
     /// run of the server.
     id: u64,
+    /// [`PLAIN`], or the bits that say how the connection is not: see
+    /// [`answer`]. Derived from the rest of the state by [`Client::changed`],
+    /// except for [`RESP3`] and [`CLOSING`], which are kept here.
+    mode: u8,
     /// CLIENT SETNAME, which RESET clears. An empty name is no name.
     name: Option<Bytes>,
     /// CLIENT SETINFO's lib-name and lib-ver, which RESET leaves alone.
-    /// Nothing reports them back yet (only CLIENT INFO and CLIENT LIST would,
-    /// and Cachyon has neither), so the tests are their only reader.
-    #[cfg_attr(not(test), allow(dead_code))]
     lib_name: Option<Bytes>,
-    #[cfg_attr(not(test), allow(dead_code))]
     lib_ver: Option<Bytes>,
+    /// CLIENT NO-EVICT and CLIENT NO-TOUCH: remembered and reported. Nothing
+    /// is ever evicted, so the first changes nothing by being kept; the
+    /// second does not yet keep reads from counting as accesses.
+    no_evict: bool,
+    no_touch: bool,
+    /// CLIENT REPLY.
+    replies: Replies,
+    /// `CLIENT REPLY SKIP` has run since the last command ended (by itself,
+    /// or in the transaction EXEC is running): the reply to the next command
+    /// is not sent. `ON` does not take that back, as on the reference.
+    skip_next: bool,
     /// The transaction being queued, between MULTI and EXEC.
     multi: Option<Multi>,
+    /// The number of commands of the transaction EXEC is running, while it
+    /// runs them.
+    executing: Option<usize>,
     /// The keys WATCH registered with the engine, which must hear of their
     /// end: EXEC, DISCARD, UNWATCH and RESET tell it, and [`Session`] does
     /// when the connection goes away.
     watches: Vec<Watch>,
+    /// The channels, patterns and shard channels subscribed to (indexed by
+    /// [`slot`]), each in the order they were subscribed to. The hub holds
+    /// the same, the other way around.
+    subscriptions: [Vec<Bytes>; 3],
+    /// What other connections sent this one: see [`Mailbox`].
+    events: UnboundedReceiver<Event>,
+    /// This connection as the others see it.
+    peer: Arc<Peer>,
+    shared: Arc<Shared>,
 }
 
 /// Where the next connection id comes from. Redis hands them out in order from
 /// 1 and does not reuse them while the server runs.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Where a kind of subscription is kept in [`Client::subscriptions`] and
+/// counted in [`Status::subscriptions`].
+fn slot(kind: Kind) -> usize {
+    match kind {
+        Kind::Channel => 0,
+        Kind::Pattern => 1,
+        Kind::Shard => 2,
+    }
+}
+
 impl Client {
-    fn new() -> Client {
+    /// A connection of the server `shared` belongs to, over `socket` (tests
+    /// have connections with no socket).
+    fn connect(shared: &Arc<Shared>, socket: Option<&TcpStream>) -> Client {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (mailbox, events) = Mailbox::new(id);
+        let address = |address: io::Result<std::net::SocketAddr>| {
+            address.map(|address| address.to_string()).unwrap_or_default()
+        };
+        #[cfg(unix)]
+        let fd = socket.map_or(-1, |socket| {
+            i64::from(std::os::fd::AsRawFd::as_raw_fd(socket))
+        });
+        #[cfg(not(unix))]
+        let fd = -1;
+        let peer = Arc::new(Peer {
+            id,
+            mailbox,
+            addr: socket.map(|socket| address(socket.peer_addr())).unwrap_or_default(),
+            laddr: socket.map(|socket| address(socket.local_addr())).unwrap_or_default(),
+            fd,
+            connected: Instant::now(),
+            queued: AtomicI64::new(-1),
+            watching: AtomicUsize::new(0),
+            status: Mutex::new(Status::default()),
+        });
+        shared.clients.lock().insert(id, Arc::clone(&peer));
         Client {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id,
+            mode: PLAIN,
             name: None,
             lib_name: None,
             lib_ver: None,
+            no_evict: false,
+            no_touch: false,
+            replies: Replies::On,
+            skip_next: false,
             multi: None,
+            executing: None,
             watches: Vec::new(),
+            subscriptions: Default::default(),
+            events,
+            peer,
+            shared: Arc::clone(shared),
         }
+    }
+
+    /// A connection of a server of its own.
+    #[cfg(test)]
+    fn new() -> Client {
+        Client::connect(&Arc::new(Shared::default()), None)
     }
 
     /// The id as a reply: RESP integers are signed, and an id that no longer
@@ -607,26 +1076,174 @@ impl Client {
     fn set_name(&mut self, name: &Bytes) {
         self.name = (!name.is_empty()).then(|| owned(name));
     }
+
+    /// The state other connections may ask about.
+    fn status(&self) -> Status {
+        Status {
+            name: self.name.clone(),
+            lib_name: self.lib_name.clone(),
+            lib_ver: self.lib_ver.clone(),
+            resp3: self.mode & RESP3 != 0,
+            no_evict: self.no_evict,
+            no_touch: self.no_touch,
+            subscriptions: [0, 1, 2].map(|slot| self.subscriptions[slot].len()),
+        }
+    }
+
+    /// To be called after changing anything [`Client::mode`] or [`Status`]
+    /// is made from: the protocol, the subscriptions, CLIENT REPLY, the
+    /// names and the flags. (These change rarely; no data command does.)
+    fn changed(&mut self) {
+        let mut mode = self.mode & (RESP3 | CLOSING);
+        if self.subscriptions.iter().any(|names| !names.is_empty()) {
+            mode |= SUBSCRIBED;
+            if mode & RESP3 == 0 {
+                mode |= RESTRICTED;
+            }
+        }
+        if self.replies != Replies::On || self.skip_next {
+            mode |= SILENT;
+        }
+        self.mode = mode;
+        *self.peer.status.lock() = self.status();
+    }
+
+    /// Append `reply` to `output` as this connection is to see it: in its
+    /// protocol, or not at all if `CLIENT REPLY` says so. Then what the
+    /// command published to its own connection. Returns whether the
+    /// connection is to be closed.
+    fn reply(&mut self, reply: &Resp, output: &mut BytesMut) -> bool {
+        write_reply(reply, self.mode & RESP3 != 0, self.replies == Replies::On, output);
+        if self.replies == Replies::Skip || self.skip_next {
+            // The command that was skipped has ended, or SKIP itself has.
+            if self.replies == Replies::Skip {
+                self.replies = Replies::On;
+            }
+            if std::mem::take(&mut self.skip_next) && self.replies == Replies::On {
+                self.replies = Replies::Skip;
+            }
+            self.changed();
+        }
+        if self.mode & SUBSCRIBED != 0 {
+            self.deliver(output);
+        }
+        self.mode & CLOSING != 0
+    }
+
+    /// Append everything waiting in the mailbox to `output`.
+    fn deliver(&mut self, output: &mut BytesMut) {
+        while let Ok(event) = self.events.try_recv() {
+            self.take_event(event, output);
+        }
+    }
+
+    /// Act on one event from the mailbox: a message is appended to `output`
+    /// in the connection's protocol.
+    fn take_event(&mut self, event: Event, output: &mut BytesMut) {
+        match event {
+            Event::Push(frame) => {
+                self.peer.mailbox.taken(frame.len());
+                if self.mode & RESP3 != 0 {
+                    // The same frame, as a push instead of an array.
+                    output.put_u8(b'>');
+                    output.put_slice(&frame[1..]);
+                } else {
+                    output.put_slice(&frame);
+                }
+            }
+            Event::Kill => self.mode |= CLOSING,
+        }
+    }
+
+    /// Move everything waiting in the mailbox to `replies`, to be sent
+    /// before what is pushed after it.
+    fn take_mail(&mut self, replies: &mut Vec<Resp>) {
+        let mut mail = BytesMut::new();
+        self.deliver(&mut mail);
+        if !mail.is_empty() {
+            replies.push(Resp::Wire(mail.freeze()));
+        }
+    }
+
+    /// End every subscription, telling the hub and not the client.
+    fn leave_all(&mut self) {
+        for kind in [Kind::Channel, Kind::Pattern, Kind::Shard] {
+            for name in std::mem::take(&mut self.subscriptions[slot(kind)]) {
+                self.shared.hub.unsubscribe(kind, &name, self.id);
+            }
+        }
+    }
+
+    /// The connection's own line of `CLIENT LIST`, while it runs `cmd`.
+    fn line(&self, cmd: &str, out: &mut Vec<u8>) {
+        let (queued, cmd) = match (self.executing, &self.multi) {
+            (Some(queued), _) => (queued as i64, "exec"),
+            (None, Some(multi)) => (multi.queue.len() as i64, cmd),
+            (None, None) => (-1, cmd),
+        };
+        self.peer.line(&self.status(), queued, self.watches.len(), cmd, out);
+    }
+}
+
+/// Append `reply` to `output` in RESP3 or RESP2. If `replies` is false
+/// (`CLIENT REPLY` is not `ON`) only what is not a reply is written: messages
+/// and the confirmations of subscriptions, which are sent whatever CLIENT
+/// REPLY says, and what was written beforehand.
+fn write_reply(reply: &Resp, resp3: bool, replies: bool, output: &mut BytesMut) {
+    let encode = |reply: &Resp, output: &mut BytesMut| {
+        if resp3 {
+            reply.encode3(output);
+        } else {
+            reply.encode(output);
+        }
+    };
+    match reply {
+        reply if replies => encode(reply, output),
+        Resp::Push(_) => encode(reply, output),
+        Resp::Several(parts) => {
+            for part in parts.iter().filter(|part| matches!(part, Resp::Push(_) | Resp::Wire(_))) {
+                encode(part, output);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Drop for Client {
+    /// However a connection ends, the others stop seeing it: it leaves the
+    /// channels it was subscribed to and the list of clients.
+    fn drop(&mut self) {
+        self.leave_all();
+        self.shared.clients.lock().remove(&self.id);
+    }
 }
 
 /// Answer `args` if the server owns it — the connection commands (HELLO, AUTH,
-/// RESET, CLIENT) and CONFIG — and return the reply; `None` means the engine
-/// runs the command. None of these touch the store, so answering them here
-/// keeps them out of the journal.
+/// RESET, CLIENT), the pub/sub commands and CONFIG — and return the reply;
+/// `None` means the engine runs the command. None of these touch the store,
+/// so answering them here keeps them out of the journal.
+///
+/// Nearly every command is none of these, and is told apart from them by
+/// the length of its name alone (GET and SET are compared with nothing).
 fn connection_command(client: &mut Client, args: &[Bytes]) -> Option<Resp> {
     let (name, rest) = args.split_first()?;
-    let reply = if name.eq_ignore_ascii_case(b"HELLO") {
-        hello(client, rest)
-    } else if name.eq_ignore_ascii_case(b"AUTH") {
-        auth(rest)
-    } else if name.eq_ignore_ascii_case(b"RESET") {
-        reset(client, rest)
-    } else if name.eq_ignore_ascii_case(b"CLIENT") {
-        client_command(client, rest)
-    } else if name.eq_ignore_ascii_case(b"CONFIG") {
-        config(rest)
-    } else {
-        return None;
+    let is = |command: &[u8]| name.eq_ignore_ascii_case(command);
+    let reply = match name.len() {
+        4 if is(b"AUTH") => auth(rest),
+        5 if is(b"HELLO") => hello(client, rest),
+        5 if is(b"RESET") => reset(client, rest),
+        6 if is(b"CLIENT") => client_command(client, args),
+        6 if is(b"CONFIG") => config(rest),
+        6 if is(b"PUBSUB") => pubsub(client, args),
+        7 if is(b"PUBLISH") => publish(client, Kind::Channel, rest),
+        8 if is(b"SPUBLISH") => publish(client, Kind::Shard, rest),
+        9 if is(b"SUBSCRIBE") => subscribe(client, Kind::Channel, rest),
+        10 if is(b"PSUBSCRIBE") => subscribe(client, Kind::Pattern, rest),
+        10 if is(b"SSUBSCRIBE") => subscribe(client, Kind::Shard, rest),
+        11 if is(b"UNSUBSCRIBE") => Ok(unsubscribe(client, Kind::Channel, rest)),
+        12 if is(b"PUNSUBSCRIBE") => Ok(unsubscribe(client, Kind::Pattern, rest)),
+        12 if is(b"SUNSUBSCRIBE") => Ok(unsubscribe(client, Kind::Shard, rest)),
+        _ => return None,
     };
     Some(reply.unwrap_or_else(|error| error))
 }
@@ -634,11 +1251,11 @@ fn connection_command(client: &mut Client, args: &[Bytes]) -> Option<Resp> {
 /// `HELLO [protover [AUTH user pass] [SETNAME name]]`
 ///
 /// The reply describes the connection and the server, its version the one INFO
-/// reports. RESP3 is refused with `NOPROTO`: [`crate::resp`] speaks RESP2 only,
-/// and a client told NOPROTO falls back to RESP2, which is the truth here,
-/// where an array dressed up as a map would desynchronise it.
+/// reports. `HELLO 3` makes the connection speak RESP3 from this reply on, and
+/// `HELLO 2` RESP2 again; with no version it keeps the protocol it speaks.
 fn hello(client: &mut Client, args: &[Bytes]) -> Reply {
     let mut options = args;
+    let mut resp3 = client.mode & RESP3 != 0;
     if let Some((version, rest)) = args.split_first() {
         // The version is read as a canonical integer (so `+2` and `02` are
         // refused) and comes before any option.
@@ -648,9 +1265,11 @@ fn hello(client: &mut Client, args: &[Bytes]) -> Reply {
                     "ERR Protocol version is not an integer or out of range",
                 ))
             }
-            Some(2) => options = rest,
+            Some(2) => resp3 = false,
+            Some(3) => resp3 = true,
             Some(_) => return Err(Resp::error("NOPROTO unsupported protocol version")),
         }
+        options = rest;
     }
     let mut setname: Option<&Bytes> = None;
     let mut credentials: Option<(&Bytes, &Bytes)> = None;
@@ -685,18 +1304,21 @@ fn hello(client: &mut Client, args: &[Bytes]) -> Reply {
     if let Some(name) = setname {
         client.set_name(name);
     }
+    client.mode = (client.mode & !RESP3) | if resp3 { RESP3 } else { 0 };
+    client.changed();
     Ok(hello_reply(client))
 }
 
-/// HELLO's reply: what Redis sends, with no modules loaded.
+/// HELLO's reply: what Redis sends, with no modules loaded. A map, which a
+/// RESP2 connection gets as a flat array.
 fn hello_reply(client: &Client) -> Resp {
-    Resp::Array(vec![
+    Resp::Map(vec![
         Resp::bulk("server"),
         Resp::bulk("redis"),
         Resp::bulk("version"),
         Resp::bulk(REDIS_VERSION),
         Resp::bulk("proto"),
-        Resp::Integer(2),
+        Resp::Integer(if client.mode & RESP3 != 0 { 3 } else { 2 }),
         Resp::bulk("id"),
         Resp::Integer(client.id()),
         Resp::bulk("mode"),
@@ -745,37 +1367,325 @@ fn check_password(user: &[u8], _password: &[u8]) -> Reply {
     }
 }
 
-/// `RESET`: forget the connection name, keeping the library info. The
-/// connection's transaction and watched keys go too, which
-/// [`transaction_command`] sees to before this runs. Redis also drops the
-/// connection's subscriptions and selected database here; Cachyon has
-/// neither, and its only database is 0.
+/// `RESET`: the connection as it was when it connected, but for its library
+/// info. The name goes, and the subscriptions (without the confirmations
+/// UNSUBSCRIBE sends), and it speaks RESP2 with replies on again. Its
+/// transaction and watched keys go too, which [`transaction_command`] sees
+/// to before this runs. (Redis also selects database 0; Cachyon has no
+/// other.)
 fn reset(client: &mut Client, args: &[Bytes]) -> Reply {
     if !args.is_empty() {
         return Err(wrong_arity("reset"));
     }
+    client.leave_all();
+    // What was published before the subscriptions ended is still owed, in
+    // the protocol they were made in.
+    let mut replies = Vec::new();
+    client.take_mail(&mut replies);
     client.name = None;
-    Ok(Resp::simple("RESET"))
+    client.no_evict = false;
+    client.no_touch = false;
+    // (A RESET that comes after CLIENT REPLY SKIP is itself the command
+    // that is skipped.)
+    if client.replies == Replies::Off {
+        client.replies = Replies::On;
+    }
+    client.skip_next = false;
+    client.mode &= !RESP3;
+    client.changed();
+    if replies.is_empty() {
+        return Ok(Resp::simple("RESET"));
+    }
+    replies.push(Resp::simple("RESET"));
+    Ok(Resp::Several(replies))
 }
 
-/// `CLIENT SETNAME|GETNAME|SETINFO|ID`, from the connection's state. The same
-/// commands answered without a connection live in [`crate::commands::keyspace`].
-fn client_command(client: &mut Client, args: &[Bytes]) -> Reply {
-    let [subcommand, rest @ ..] = args else {
-        return Err(wrong_arity("client"));
+// ---------------------------------------------------------------- pub/sub
+
+/// The first word of the confirmation of a subscription, and of its end.
+const SUBSCRIBED_WORD: [&str; 3] = ["subscribe", "psubscribe", "ssubscribe"];
+const UNSUBSCRIBED_WORD: [&str; 3] = ["unsubscribe", "punsubscribe", "sunsubscribe"];
+
+/// The number a confirmation ends with: the connection's channels and
+/// patterns together, or its shard channels.
+fn subscription_count(client: &Client, kind: Kind) -> i64 {
+    let [channels, patterns, shard_channels] = &client.subscriptions;
+    let count = match kind {
+        Kind::Channel | Kind::Pattern => channels.len() + patterns.len(),
+        Kind::Shard => shard_channels.len(),
     };
-    match (subcommand.to_ascii_uppercase().as_slice(), rest) {
-        (b"SETNAME", [name]) => {
+    count as i64
+}
+
+/// One reply, or several, or none.
+fn one_or_several(mut replies: Vec<Resp>) -> Resp {
+    if replies.len() == 1 {
+        replies.remove(0)
+    } else {
+        Resp::Several(replies)
+    }
+}
+
+/// `SUBSCRIBE channel [channel ...]`, `PSUBSCRIBE pattern [pattern ...]` and
+/// `SSUBSCRIBE shardchannel [shardchannel ...]`: one confirmation per name,
+/// each with the number of subscriptions the connection then has. A name
+/// already subscribed to is confirmed again and counted once.
+fn subscribe(client: &mut Client, kind: Kind, names: &[Bytes]) -> Reply {
+    if names.is_empty() {
+        return Err(wrong_arity(SUBSCRIBED_WORD[slot(kind)]));
+    }
+    let mut replies = Vec::with_capacity(names.len());
+    for name in names {
+        if !client.subscriptions[slot(kind)].contains(name) {
+            // The argument is a slice of the read buffer: see `owned`.
+            let name = owned(name);
+            client.subscriptions[slot(kind)].push(name.clone());
+            client.shared.hub.subscribe(kind, &name, &client.peer.mailbox);
+        }
+        replies.push(Resp::Push(vec![
+            Resp::bulk(SUBSCRIBED_WORD[slot(kind)]),
+            Resp::Bulk(name.clone()),
+            Resp::Integer(subscription_count(client, kind)),
+        ]));
+    }
+    client.changed();
+    Ok(one_or_several(replies))
+}
+
+/// `UNSUBSCRIBE [channel ...]`, `PUNSUBSCRIBE [pattern ...]` and
+/// `SUNSUBSCRIBE [shardchannel ...]`: one confirmation per name, subscribed
+/// to or not. With no name, every subscription of the kind ends, in the
+/// order they were made (the reference's order is that of a hash table), and
+/// a connection that had none is sent one confirmation with a null name.
+///
+/// No message from a channel follows the confirmation that it was left:
+/// what was published before is sent before.
+fn unsubscribe(client: &mut Client, kind: Kind, names: &[Bytes]) -> Resp {
+    let every;
+    let names = if names.is_empty() {
+        every = client.subscriptions[slot(kind)].clone();
+        &every[..]
+    } else {
+        names
+    };
+    let word = || Resp::bulk(UNSUBSCRIBED_WORD[slot(kind)]);
+    let mut replies = Vec::with_capacity(names.len().max(1));
+    for name in names {
+        let subscribed = &mut client.subscriptions[slot(kind)];
+        if let Some(at) = subscribed.iter().position(|subscribed| subscribed == name) {
+            subscribed.remove(at);
+            client.shared.hub.unsubscribe(kind, name, client.id);
+            client.take_mail(&mut replies);
+        }
+        replies.push(Resp::Push(vec![
+            word(),
+            Resp::Bulk(name.clone()),
+            Resp::Integer(subscription_count(client, kind)),
+        ]));
+    }
+    if names.is_empty() {
+        replies.push(Resp::Push(vec![
+            word(),
+            Resp::Null,
+            Resp::Integer(subscription_count(client, kind)),
+        ]));
+    }
+    client.changed();
+    one_or_several(replies)
+}
+
+/// `PUBLISH channel message` and `SPUBLISH shardchannel message`: the number
+/// of subscriptions the message was delivered to. Delivered means put in a
+/// mailbox: see [`crate::pubsub`].
+fn publish(client: &Client, kind: Kind, args: &[Bytes]) -> Reply {
+    let [channel, message] = args else {
+        return Err(wrong_arity(if kind == Kind::Shard { "spublish" } else { "publish" }));
+    };
+    let hub = &client.shared.hub;
+    let receivers = match kind {
+        Kind::Shard => hub.publish_shard(channel, message),
+        _ => hub.publish(channel, message),
+    };
+    Ok(Resp::Integer(receivers as i64))
+}
+
+/// Redis's reply to a subcommand given arguments it cannot take, naming the
+/// subcommand as the client wrote it.
+fn subcommand_syntax_error(subcommand: &[u8], container: &str) -> Resp {
+    let subcommand = c_str(subcommand);
+    let subcommand = &subcommand[..subcommand.len().min(128)];
+    let message = [
+        b"ERR unknown subcommand or wrong number of arguments for '",
+        subcommand,
+        b"'. Try ",
+        container.as_bytes(),
+        b" HELP.",
+    ]
+    .concat();
+    error_from_bytes(&message)
+}
+
+/// What `PUBSUB HELP` prints.
+const PUBSUB_HELP: &[&str] = &[
+    "PUBSUB <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "CHANNELS [<pattern>]",
+    "    Return the currently active channels matching a <pattern> (default: '*').",
+    "NUMPAT",
+    "    Return number of subscriptions to patterns.",
+    "NUMSUB [<channel> ...]",
+    "    Return the number of subscribers for the specified channels, excluding",
+    "    pattern subscriptions(default: no channels).",
+    "SHARDCHANNELS [<pattern>]",
+    "    Return the currently active shard level channels matching a <pattern> (default: '*').",
+    "SHARDNUMSUB [<shardchannel> ...]",
+    "    Return the number of subscribers for the specified shard level channel(s)",
+    "HELP",
+    "    Print this help.",
+];
+
+/// `PUBSUB CHANNELS [pattern] | NUMSUB [channel ...] | NUMPAT | SHARDCHANNELS
+/// [pattern] | SHARDNUMSUB [shardchannel ...] | HELP`. `args` is the whole
+/// command.
+fn pubsub(client: &Client, args: &[Bytes]) -> Reply {
+    let row = command::describe(args)?;
+    let rest = &args[2..];
+    let hub = &client.shared.hub;
+    let kind = match row.name {
+        "PUBSUB|SHARDCHANNELS" | "PUBSUB|SHARDNUMSUB" => Kind::Shard,
+        _ => Kind::Channel,
+    };
+    match row.name {
+        "PUBSUB|CHANNELS" | "PUBSUB|SHARDCHANNELS" => match rest {
+            [] => Ok(Resp::bulk_array(hub.channels(kind, None))),
+            [pattern] => Ok(Resp::bulk_array(hub.channels(kind, Some(pattern)))),
+            _ => Err(subcommand_syntax_error(&args[1], "PUBSUB")),
+        },
+        "PUBSUB|NUMSUB" | "PUBSUB|SHARDNUMSUB" => Ok(Resp::Array(
+            rest.iter()
+                .flat_map(|channel| {
+                    let subscribers = hub.subscribers(kind, channel) as i64;
+                    [Resp::Bulk(channel.clone()), Resp::Integer(subscribers)]
+                })
+                .collect(),
+        )),
+        "PUBSUB|NUMPAT" => Ok(Resp::Integer(hub.patterns() as i64)),
+        _ => Ok(Resp::Array(PUBSUB_HELP.iter().map(|line| Resp::simple(line)).collect())),
+    }
+}
+
+// ----------------------------------------------------------------- CLIENT
+
+/// What `CLIENT HELP` prints.
+const CLIENT_HELP: &[&str] = &[
+    "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "CACHING (YES|NO)",
+    "    Enable/disable tracking of the keys for next command in OPTIN/OPTOUT modes.",
+    "GETREDIR",
+    "    Return the client ID we are redirecting to when tracking is enabled.",
+    "GETNAME",
+    "    Return the name of the current connection.",
+    "ID",
+    "    Return the ID of the current connection.",
+    "INFO",
+    "    Return information about the current client connection.",
+    "KILL <ip:port>",
+    "    Kill connection made from <ip:port>.",
+    "KILL <option> <value> [<option> <value> [...]]",
+    "    Kill connections. Options are:",
+    "    * ADDR (<ip:port>|<unixsocket>:0)",
+    "      Kill connections made from the specified address",
+    "    * LADDR (<ip:port>|<unixsocket>:0)",
+    "      Kill connections made to specified local address",
+    "    * TYPE (NORMAL|MASTER|REPLICA|PUBSUB)",
+    "      Kill connections by type.",
+    "    * USER <username>",
+    "      Kill connections authenticated by <username>.",
+    "    * SKIPME (YES|NO)",
+    "      Skip killing current connection (default: yes).",
+    "    * ID <client-id>",
+    "      Kill connections by client id.",
+    "    * MAXAGE <maxage>",
+    "      Kill connections older than the specified age.",
+    "LIST [options ...]",
+    "    Return information about client connections. Options:",
+    "    * TYPE (NORMAL|MASTER|REPLICA|PUBSUB)",
+    "      Return clients of specified type.",
+    "UNPAUSE",
+    "    Stop the current client pause, resuming traffic.",
+    "PAUSE <timeout> [WRITE|ALL]",
+    "    Suspend all, or just write, clients for <timeout> milliseconds.",
+    "REPLY (ON|OFF|SKIP)",
+    "    Control the replies sent to the current connection.",
+    "SETNAME <name>",
+    "    Assign the name <name> to the current connection.",
+    "SETINFO <option> <value>",
+    "    Set client meta attr. Options are:",
+    "    * LIB-NAME: the client lib name.",
+    "    * LIB-VER: the client lib version.",
+    "UNBLOCK <clientid> [TIMEOUT|ERROR]",
+    "    Unblock the specified blocked client.",
+    "TRACKING (ON|OFF) [REDIRECT <id>] [BCAST] [PREFIX <prefix> [...]]",
+    "         [OPTIN] [OPTOUT] [NOLOOP]",
+    "    Control server assisted client side caching.",
+    "TRACKINGINFO",
+    "    Report tracking status for the current connection.",
+    "NO-EVICT (ON|OFF)",
+    "    Protect current client connection from eviction.",
+    "NO-TOUCH (ON|OFF)",
+    "    Will not touch LRU/LFU stats when this mode is on.",
+    "HELP",
+    "    Print this help.",
+];
+
+/// Is `argument` the option `word`? Compared as Redis compares options: as
+/// C strings, without regard to case.
+fn is_word(argument: &[u8], word: &str) -> bool {
+    c_str(argument).eq_ignore_ascii_case(word.as_bytes())
+}
+
+/// `ON` or `OFF`.
+fn on_or_off(argument: &[u8]) -> Result<bool, Resp> {
+    if is_word(argument, "on") {
+        Ok(true)
+    } else if is_word(argument, "off") {
+        Ok(false)
+    } else {
+        Err(Resp::error(SYNTAX))
+    }
+}
+
+/// `CLIENT <subcommand>`, from the connection's state; `args` is the whole
+/// command. The subcommands that need no connection are also answered
+/// without one, in [`crate::commands::keyspace`].
+///
+/// What each does here, where it is not all the reference does:
+///
+/// * `LIST` and `INFO` report the fields Cachyon keeps (see [`Peer::line`]).
+/// * `PAUSE` and `UNPAUSE` check their arguments and answer `OK`, and pause
+///   nothing.
+/// * `UNBLOCK` answers 0: no command blocks yet, so no client is blocked.
+/// * `TRACKING ON` is refused, because Cachyon does not track the keys a
+///   connection reads and could never send it an invalidation; saying `OK`
+///   would leave a client serving stale values from its cache for ever.
+///   `TRACKING OFF`, `TRACKINGINFO`, `GETREDIR` and `CACHING` answer as the
+///   reference does for a connection that is not tracking, which is every
+///   connection.
+/// * `NO-EVICT` and `NO-TOUCH` are remembered and reported.
+fn client_command(client: &mut Client, args: &[Bytes]) -> Reply {
+    let row = command::describe(args)?;
+    // `describe` refuses CLIENT with no subcommand.
+    let rest = &args[2..];
+    match (row.name, rest) {
+        ("CLIENT|SETNAME", [name]) => {
             if !is_plain_token(c_str(name)) {
                 return Err(token_error(b"Client names"));
             }
             client.set_name(name);
+            client.changed();
             Ok(Resp::ok())
         }
-        (b"SETNAME", _) => Err(wrong_arity("client|setname")),
-        (b"GETNAME", []) => Ok(client.name.clone().map_or(Resp::Null, Resp::Bulk)),
-        (b"GETNAME", _) => Err(wrong_arity("client|getname")),
-        (b"SETINFO", [attribute, value]) => {
+        ("CLIENT|GETNAME", _) => Ok(client.name.clone().map_or(Resp::Null, Resp::Bulk)),
+        ("CLIENT|SETINFO", [attribute, value]) => {
             // Redis reads both as C strings and repeats the attribute as the
             // client spelled it.
             let attribute = c_str(attribute);
@@ -791,13 +1701,329 @@ fn client_command(client: &mut Client, args: &[Bytes]) -> Reply {
             } else {
                 client.lib_ver = Some(value);
             }
+            client.changed();
             Ok(Resp::ok())
         }
-        (b"SETINFO", _) => Err(wrong_arity("client|setinfo")),
-        (b"ID", []) => Ok(Resp::Integer(client.id())),
-        (b"ID", _) => Err(wrong_arity("client|id")),
-        _ => Err(unknown_client_subcommand(subcommand)),
+        ("CLIENT|ID", _) => Ok(Resp::Integer(client.id())),
+        ("CLIENT|INFO", _) => {
+            let mut line = Vec::new();
+            client.line("client|info", &mut line);
+            Ok(Resp::Verbatim(Bytes::from(line)))
+        }
+        ("CLIENT|LIST", _) => client_list(client, rest),
+        ("CLIENT|KILL", _) => client_kill(client, rest),
+        ("CLIENT|NO-EVICT", [switch]) => {
+            client.no_evict = on_or_off(switch)?;
+            client.changed();
+            Ok(Resp::ok())
+        }
+        ("CLIENT|NO-TOUCH", [switch]) => {
+            client.no_touch = on_or_off(switch)?;
+            client.changed();
+            Ok(Resp::ok())
+        }
+        ("CLIENT|REPLY", [mode]) => {
+            // Only ON is answered: the others say there is to be no answer.
+            let reply = if is_word(mode, "on") {
+                client.replies = Replies::On;
+                Resp::ok()
+            } else if is_word(mode, "off") {
+                client.replies = Replies::Off;
+                Resp::Several(Vec::new())
+            } else if is_word(mode, "skip") {
+                if client.replies != Replies::Off {
+                    client.skip_next = true;
+                }
+                Resp::Several(Vec::new())
+            } else {
+                return Err(Resp::error(SYNTAX));
+            };
+            client.changed();
+            Ok(reply)
+        }
+        ("CLIENT|TRACKING", _) => client_tracking(client, rest),
+        ("CLIENT|TRACKINGINFO", _) => Ok(Resp::Map(vec![
+            Resp::bulk("flags"),
+            Resp::Set(vec![Resp::bulk("off")]),
+            Resp::bulk("redirect"),
+            Resp::Integer(-1),
+            Resp::bulk("prefixes"),
+            Resp::Array(Vec::new()),
+        ])),
+        ("CLIENT|GETREDIR", _) => Ok(Resp::Integer(-1)),
+        ("CLIENT|CACHING", _) => Err(Resp::error(
+            "ERR CLIENT CACHING can be called only when the client is in tracking mode with \
+             OPTIN or OPTOUT mode enabled",
+        )),
+        ("CLIENT|PAUSE", [timeout, mode @ ..]) => {
+            if mode.len() > 1 {
+                return Err(subcommand_syntax_error(&args[1], "CLIENT"));
+            }
+            let timeout = parse_i64(timeout)
+                .ok_or_else(|| Resp::error("ERR timeout is not an integer or out of range"))?;
+            if timeout < 0 {
+                return Err(Resp::error("ERR timeout is negative"));
+            }
+            if mode.first().is_some_and(|mode| !is_word(mode, "write") && !is_word(mode, "all")) {
+                return Err(Resp::error("ERR CLIENT PAUSE mode must be WRITE or ALL"));
+            }
+            Ok(Resp::ok())
+        }
+        ("CLIENT|UNPAUSE", _) => Ok(Resp::ok()),
+        ("CLIENT|UNBLOCK", [id, reason @ ..]) => {
+            if reason.len() > 1 {
+                return Err(subcommand_syntax_error(&args[1], "CLIENT"));
+            }
+            parse_i64(id).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+            if reason.first().is_some_and(|reason| !is_word(reason, "timeout") && !is_word(reason, "error")) {
+                return Err(Resp::error("ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR"));
+            }
+            Ok(Resp::Integer(0))
+        }
+        ("CLIENT|HELP", _) => {
+            Ok(Resp::Array(CLIENT_HELP.iter().map(|line| Resp::simple(line)).collect()))
+        }
+        // `describe` has checked the number of arguments of each.
+        _ => Err(Resp::error(SYNTAX)),
     }
+}
+
+/// `CLIENT TYPE`'s argument: whether it names the connections with
+/// subscriptions (`pubsub`), the others (`normal`) or the replication links
+/// (of which there are none).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientType {
+    Normal,
+    Pubsub,
+    Replication,
+}
+
+impl ClientType {
+    fn parse(name: &[u8]) -> Result<ClientType, Resp> {
+        if is_word(name, "normal") {
+            Ok(ClientType::Normal)
+        } else if is_word(name, "pubsub") {
+            Ok(ClientType::Pubsub)
+        } else if ["master", "replica", "slave"].iter().any(|word| is_word(name, word)) {
+            Ok(ClientType::Replication)
+        } else {
+            let message = [b"ERR Unknown client type '", c_str(name), b"'"].concat();
+            Err(error_from_bytes(&message))
+        }
+    }
+
+    fn fits(self, status: &Status) -> bool {
+        match self {
+            ClientType::Normal => !Peer::is_pubsub(status),
+            ClientType::Pubsub => Peer::is_pubsub(status),
+            ClientType::Replication => false,
+        }
+    }
+}
+
+/// `CLIENT LIST [TYPE normal|pubsub|master|replica] | [ID id [id ...]]`: a
+/// line per connection (see [`Peer::line`]), in id order.
+fn client_list(client: &Client, args: &[Bytes]) -> Reply {
+    let mut of_type = None;
+    let mut ids: Option<Vec<i64>> = None;
+    match args {
+        [] => {}
+        [option, name] if is_word(option, "type") => of_type = Some(ClientType::parse(name)?),
+        [option, wanted @ ..] if is_word(option, "id") && !wanted.is_empty() => {
+            let wanted = wanted.iter().map(|id| parse_i64(id));
+            let wanted: Option<Vec<i64>> = wanted.collect();
+            ids = Some(wanted.ok_or_else(|| Resp::error("ERR Invalid client ID"))?);
+        }
+        _ => return Err(Resp::error(SYNTAX)),
+    }
+    // The list is copied out so that no line is written under its lock.
+    let peers: Vec<Arc<Peer>> = client.shared.clients.lock().values().cloned().collect();
+    let mut lines = Vec::new();
+    for peer in peers {
+        if ids.as_ref().is_some_and(|ids| !ids.contains(&i64::try_from(peer.id).unwrap_or(i64::MAX))) {
+            continue;
+        }
+        if peer.id == client.id {
+            if of_type.is_none_or(|of_type| of_type.fits(&client.status())) {
+                client.line("client|list", &mut lines);
+            }
+            continue;
+        }
+        let status = peer.status.lock().clone();
+        if of_type.is_none_or(|of_type| of_type.fits(&status)) {
+            let queued = peer.queued.load(Ordering::Relaxed);
+            let watching = peer.watching.load(Ordering::Relaxed);
+            peer.line(&status, queued, watching, "NULL", &mut lines);
+        }
+    }
+    Ok(Resp::Verbatim(Bytes::from(lines)))
+}
+
+/// `CLIENT KILL ip:port`, and `CLIENT KILL <filter> <value> [<filter> <value>
+/// ...]` with the filters `ID`, `TYPE`, `USER`, `ADDR`, `LADDR`, `SKIPME` and
+/// `MAXAGE`: close the connections every filter fits. The first form answers
+/// `OK` or that there is no such client, the second with the number closed.
+///
+/// A connection killed by another is told through its mailbox and closes
+/// when it next looks (between commands, or at once if it is waiting for
+/// input) without another reply; one that kills itself gets its reply first.
+fn client_kill(client: &mut Client, args: &[Bytes]) -> Reply {
+    let mut id = None;
+    let mut of_type = None;
+    let mut addr: Option<&[u8]> = None;
+    let mut laddr: Option<&[u8]> = None;
+    let mut max_age = None;
+    let mut skip_me = true;
+    let old_form = args.len() == 1;
+    if old_form {
+        addr = Some(&args[0]);
+        skip_me = false;
+    } else if !args.len().is_multiple_of(2) {
+        return Err(Resp::error(SYNTAX));
+    }
+    for pair in args.chunks_exact(2) {
+        let (filter, value) = (&pair[0], &pair[1]);
+        if is_word(filter, "id") {
+            let wanted = parse_i64(value).filter(|&id| id > 0);
+            id = Some(wanted.ok_or_else(|| Resp::error("ERR client-id should be greater than 0"))?);
+        } else if is_word(filter, "type") {
+            of_type = Some(ClientType::parse(value)?);
+        } else if is_word(filter, "addr") {
+            addr = Some(value);
+        } else if is_word(filter, "laddr") {
+            laddr = Some(value);
+        } else if is_word(filter, "user") {
+            // `default` is the only user there is.
+            if c_str(value) != b"default" {
+                let message = [b"ERR No such user '", c_str(value), b"'"].concat();
+                return Err(error_from_bytes(&message));
+            }
+        } else if is_word(filter, "skipme") {
+            skip_me = if is_word(value, "yes") {
+                true
+            } else if is_word(value, "no") {
+                false
+            } else {
+                return Err(Resp::error(SYNTAX));
+            };
+        } else if is_word(filter, "maxage") {
+            let age = parse_i64(value)
+                .ok_or_else(|| Resp::error("ERR maxage is not an integer or out of range"))?;
+            if age <= 0 {
+                return Err(Resp::error("ERR maxage should be greater than 0"));
+            }
+            max_age = Some(age as u64);
+        } else {
+            return Err(Resp::error(SYNTAX));
+        }
+    }
+    let peers: Vec<Arc<Peer>> = client.shared.clients.lock().values().cloned().collect();
+    let mut killed = 0;
+    for peer in peers {
+        let own = peer.id == client.id;
+        let status = if own { client.status() } else { peer.status.lock().clone() };
+        let fits = id.is_none_or(|id| i64::try_from(peer.id).is_ok_and(|peer| peer == id))
+            && of_type.is_none_or(|of_type| of_type.fits(&status))
+            && addr.is_none_or(|addr| c_str(addr) == peer.addr.as_bytes())
+            && laddr.is_none_or(|laddr| c_str(laddr) == peer.laddr.as_bytes())
+            && max_age.is_none_or(|age| peer.connected.elapsed().as_secs() >= age)
+            && !(own && skip_me);
+        if !fits {
+            continue;
+        }
+        if own {
+            client.mode |= CLOSING;
+        } else {
+            peer.mailbox.kill();
+        }
+        killed += 1;
+    }
+    if !old_form {
+        Ok(Resp::Integer(killed))
+    } else if killed > 0 {
+        Ok(Resp::ok())
+    } else {
+        Err(Resp::error("ERR No such client"))
+    }
+}
+
+/// `CLIENT TRACKING ON|OFF [REDIRECT id] [PREFIX prefix ...] [BCAST] [OPTIN]
+/// [OPTOUT] [NOLOOP]`: the options are checked as the reference checks them,
+/// `OFF` is `OK` (nothing is tracked), and `ON` is refused: see
+/// [`client_command`].
+fn client_tracking(client: &Client, args: &[Bytes]) -> Reply {
+    let [switch, options @ ..] = args else {
+        return Err(wrong_arity("client|tracking"));
+    };
+    let (mut bcast, mut optin, mut optout) = (false, false, false);
+    let mut redirect = None;
+    let mut prefixes: Vec<&[u8]> = Vec::new();
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        if is_word(option, "redirect") {
+            let id = options.next().ok_or_else(|| Resp::error(SYNTAX))?;
+            if redirect.is_some() {
+                return Err(Resp::error(
+                    "ERR A client can only redirect to a single other client",
+                ));
+            }
+            redirect = Some(parse_i64(id).ok_or_else(|| Resp::error(NOT_INTEGER))?);
+        } else if is_word(option, "bcast") {
+            bcast = true;
+        } else if is_word(option, "optin") {
+            optin = true;
+        } else if is_word(option, "optout") {
+            optout = true;
+        } else if is_word(option, "noloop") {
+        } else if is_word(option, "prefix") {
+            prefixes.push(options.next().ok_or_else(|| Resp::error(SYNTAX))?);
+        } else {
+            return Err(Resp::error(SYNTAX));
+        }
+    }
+    if let Some(id) = redirect {
+        let exists = u64::try_from(id)
+            .is_ok_and(|id| client.shared.clients.lock().contains_key(&id));
+        if !exists {
+            return Err(Resp::error(
+                "ERR The client ID you want redirect to does not exist",
+            ));
+        }
+    }
+    if !on_or_off(switch)? {
+        return Ok(Resp::ok());
+    }
+    if !bcast && !prefixes.is_empty() {
+        return Err(Resp::error("ERR PREFIX option requires BCAST mode to be enabled"));
+    }
+    if bcast && (optin || optout) {
+        return Err(Resp::error("ERR OPTIN and OPTOUT are not compatible with BCAST"));
+    }
+    if optin && optout {
+        return Err(Resp::error(
+            "ERR You can't specify both OPTIN mode and OPTOUT mode",
+        ));
+    }
+    for (at, prefix) in prefixes.iter().enumerate() {
+        if let Some(other) = prefixes[at + 1..]
+            .iter()
+            .find(|other| other.starts_with(prefix) || prefix.starts_with(other))
+        {
+            let message = [
+                b"ERR Prefix '",
+                c_str(prefix),
+                b"' overlaps with another provided prefix '",
+                c_str(other),
+                b"'. Prefixes for a single client must not overlap.",
+            ]
+            .concat();
+            return Err(error_from_bytes(&message));
+        }
+    }
+    Err(Resp::error(
+        "ERR CLIENT TRACKING ON is not supported: this server does not track the keys a \
+         connection reads, so it could never invalidate them",
+    ))
 }
 
 /// The settings CONFIG GET reports, as (name, value). Only settings whose value
@@ -837,7 +2063,8 @@ fn config(args: &[Bytes]) -> Reply {
     }
 }
 
-/// `CONFIG GET pattern [pattern ...]`: a flat array of name/value pairs, in
+/// `CONFIG GET pattern [pattern ...]`: a map of names to values (a flat
+/// array of name/value pairs to a RESP2 connection), in
 /// pattern order and each parameter once. A pattern with no wildcard is looked
 /// up as it is and echoed as the client spelled it, so a client can see which
 /// name it asked for; a pattern with one is matched against the names, which
@@ -865,7 +2092,7 @@ fn config_get(patterns: &[Bytes]) -> Resp {
             }
         }
     }
-    Resp::Array(found)
+    Resp::Map(found)
 }
 
 /// Does the glob `pattern` match the config name `name`? Names are matched
@@ -935,6 +2162,7 @@ mod tests {
         input: BytesMut,
         input_grown: bool,
         output: BytesMut,
+        client: Client,
         commands: usize,
     }
 
@@ -945,6 +2173,7 @@ mod tests {
                 input: BytesMut::with_capacity(READ_BUFFER),
                 input_grown: false,
                 output: BytesMut::with_capacity(WRITE_BUFFER),
+                client: Client::new(),
                 commands: 0,
             }
         }
@@ -958,7 +2187,7 @@ mod tests {
             let n = room.min(read).min(wire.len());
             self.input.extend_from_slice(&wire[..n]);
             while let Some(args) = self.parser.next(&mut self.input).unwrap() {
-                engine.execute_at(args, 1_000_000).encode(&mut self.output);
+                answer(engine, &mut self.client, args, &mut self.output);
                 self.commands += 1;
                 if self.output.len() >= FLUSH_AT {
                     clear_output(&mut self.output);
@@ -1082,7 +2311,11 @@ mod tests {
     /// NULs and spaces, which a line cannot show).
     fn connection_raw(client: &mut Client, parts: &[&[u8]]) -> Option<Resp> {
         let args: Vec<Bytes> = parts.iter().map(|part| Bytes::copy_from_slice(part)).collect();
-        connection_command(client, &args)
+        // As a RESP2 connection is sent it: see `wire` for the bytes.
+        connection_command(client, &args).map(|mut reply| {
+            reply.make_resp2();
+            reply
+        })
     }
 
     /// A flat array reply, as CONFIG GET sends one.
@@ -1135,7 +2368,7 @@ mod tests {
     #[test]
     fn hello_refuses_the_protocols_it_does_not_speak() {
         let mut client = Client::new();
-        for line in ["HELLO 1", "HELLO 0", "HELLO -1", "HELLO 3", "HELLO 4", "hello 255"] {
+        for line in ["HELLO 1", "HELLO 0", "HELLO -1", "HELLO 4", "hello 255"] {
             assert_eq!(
                 connection(&mut client, line),
                 Some(Resp::error("NOPROTO unsupported protocol version")),
@@ -1460,7 +2693,20 @@ mod tests {
     fn send(engine: &Engine, client: &mut Client, line: &str) -> Resp {
         let args: Vec<Bytes> =
             line.split_whitespace().map(|part| Bytes::copy_from_slice(part.as_bytes())).collect();
-        run_command(engine, client, &args).0
+        // As a RESP2 connection is sent it: see `wire` for the bytes.
+        let mut reply = run_command(engine, client, &args).0;
+        reply.make_resp2();
+        reply
+    }
+
+    /// Run a command as [`handle`] does and return what the connection is
+    /// sent for it, with a space for each CRLF.
+    fn wire(engine: &Engine, client: &mut Client, line: &str) -> String {
+        let args: Vec<Bytes> =
+            line.split_whitespace().map(|part| Bytes::copy_from_slice(part.as_bytes())).collect();
+        let mut output = BytesMut::new();
+        answer(engine, client, &args, &mut output);
+        String::from_utf8_lossy(&output).replace("\r\n", " ")
     }
 
     fn queued() -> Resp {
@@ -1622,7 +2868,7 @@ mod tests {
         let engine = Engine::new(Store::new(4));
         let mut client = Client::new();
         send(&engine, &mut client, "MULTI");
-        for line in ["CLIENT SETNAME conn", "CLIENT GETNAME", "CLIENT ID", "HELLO 3",
+        for line in ["CLIENT SETNAME conn", "CLIENT GETNAME", "CLIENT ID", "HELLO 4",
             "AUTH default pw", "CONFIG GET maxmemory", "COMMAND COUNT", "PING", "UNWATCH",
             "SELECT 0"]
         {
@@ -1980,17 +3226,47 @@ mod tests {
         ("XREVRANGE", &["XADD A 1-1 f v"], "XREVRANGE A + -"),
         ("XSETID", &["XADD A 1-1 f v"], "XSETID A 2-0"),
         ("XTRIM", &["XADD A 1-1 f v"], "XTRIM A MAXLEN 0"),
+        ("CLIENT|CACHING", &[], "CLIENT CACHING yes"),
+        ("CLIENT|GETREDIR", &[], "CLIENT GETREDIR"),
+        ("CLIENT|HELP", &[], "CLIENT HELP"),
+        ("CLIENT|INFO", &[], "CLIENT INFO"),
+        ("CLIENT|KILL", &[], "CLIENT KILL ID 999999999"),
+        ("CLIENT|LIST", &[], "CLIENT LIST"),
+        ("CLIENT|NO-EVICT", &[], "CLIENT NO-EVICT on"),
+        ("CLIENT|NO-TOUCH", &[], "CLIENT NO-TOUCH on"),
+        ("CLIENT|PAUSE", &[], "CLIENT PAUSE 0"),
+        ("CLIENT|REPLY", &[], "CLIENT REPLY ON"),
+        ("CLIENT|TRACKING", &[], "CLIENT TRACKING off"),
+        ("CLIENT|TRACKINGINFO", &[], "CLIENT TRACKINGINFO"),
+        ("CLIENT|UNBLOCK", &[], "CLIENT UNBLOCK 1"),
+        ("CLIENT|UNPAUSE", &[], "CLIENT UNPAUSE"),
+        ("PSUBSCRIBE", &[], "PSUBSCRIBE A*"),
+        ("PUBLISH", &[], "PUBLISH A x"),
+        ("PUBSUB|CHANNELS", &[], "PUBSUB CHANNELS"),
+        ("PUBSUB|HELP", &[], "PUBSUB HELP"),
+        ("PUBSUB|NUMPAT", &[], "PUBSUB NUMPAT"),
+        ("PUBSUB|NUMSUB", &[], "PUBSUB NUMSUB A"),
+        ("PUBSUB|SHARDCHANNELS", &[], "PUBSUB SHARDCHANNELS"),
+        ("PUBSUB|SHARDNUMSUB", &[], "PUBSUB SHARDNUMSUB A"),
+        ("PUNSUBSCRIBE", &[], "PUNSUBSCRIBE A*"),
+        ("SPUBLISH", &[], "SPUBLISH A x"),
+        ("SSUBSCRIBE", &[], "SSUBSCRIBE A"),
+        ("SUBSCRIBE", &[], "SUBSCRIBE A"),
+        ("SUNSUBSCRIBE", &[], "SUNSUBSCRIBE A"),
+        ("UNSUBSCRIBE", &[], "UNSUBSCRIBE A"),
     ];
 
     /// Implemented commands with no sample: a container is run through its
     /// subcommands, and these a transaction never queues.
-    const NEVER_QUEUED: &[&str] =
-        &["CLIENT", "CONFIG", "DISCARD", "EXEC", "MULTI", "OBJECT", "QUIT", "RESET", "WATCH", "XGROUP", "XINFO"];
+    const NEVER_QUEUED: &[&str] = &[
+        "CLIENT", "CONFIG", "DISCARD", "EXEC", "MULTI", "OBJECT", "PUBSUB", "QUIT", "RESET",
+        "WATCH", "XGROUP", "XINFO",
+    ];
 
     /// Samples allowed to reply with an error (CONFIG SET refuses every
     /// setting, and OBJECT FREQ needs an LFU policy, as it does in Redis at
     /// its defaults).
-    const SAMPLES_THAT_FAIL: &[&str] = &["CONFIG|SET", "OBJECT|FREQ", "RESTORE"];
+    const SAMPLES_THAT_FAIL: &[&str] = &["CLIENT|CACHING", "CONFIG|SET", "OBJECT|FREQ", "RESTORE"];
 
     /// `EXEC` locks the shards the command table says a queued command
     /// needs. A command that then asks for another shard would have to be
@@ -2074,6 +3350,7 @@ mod tests {
             // draws at random or reads the clock) and the same store.
             let alone = send(&plain, &mut other, &line);
             let varies = ["SPOP", "SRANDMEMBER", "HRANDFIELD", "TIME", "CLIENT|ID", "HELLO",
+                "CLIENT|INFO", "CLIENT|LIST",
                 "INFO", "SCAN", "KEYS", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL"];
             // Sets and hashes list their members in an order of their own,
             // which differs from store to store.
@@ -2104,6 +3381,403 @@ mod tests {
                 assert_eq!(contents(&transacted), contents(&plain), "{line}");
             }
         }
+    }
+
+    // ------------------------------------------- protocols and pub/sub
+
+    /// Another connection of the server `client` is connected to.
+    fn peer_of(client: &Client) -> Client {
+        Client::connect(&client.shared, None)
+    }
+
+    #[test]
+    fn hello_3_switches_the_connection_to_resp3() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        for line in ["HSET h f v", "SADD s m", "ZADD z 1.5 m"] {
+            wire(&engine, &mut client, line);
+        }
+        assert_eq!(wire(&engine, &mut client, "GET missing"), "$-1 ");
+        assert_eq!(wire(&engine, &mut client, "HGETALL h"), "*2 $1 f $1 v ");
+        assert_eq!(wire(&engine, &mut client, "ZSCORE z m"), "$3 1.5 ");
+        assert_eq!(client.mode, PLAIN);
+        let hello = |proto: u8, id: u64| {
+            format!(
+                "$6 server $5 redis $7 version ${} {REDIS_VERSION} $5 proto :{proto} $2 id :{id} \
+                 $4 mode $10 standalone $4 role $6 master $7 modules *0 ",
+                REDIS_VERSION.len()
+            )
+        };
+        let id = client.id;
+        assert_eq!(wire(&engine, &mut client, "HELLO 3"), format!("%7 {}", hello(3, id)));
+        assert_eq!(client.mode, RESP3);
+        for (line, reply) in [
+            ("GET missing", "_ "),
+            ("LPOP missing", "_ "),
+            ("ZRANK z nope WITHSCORE", "_ "),
+            ("MGET missing missing", "*2 _ _ "),
+            ("HGETALL h", "%1 $1 f $1 v "),
+            ("HGETALL missing", "%0 "),
+            ("SMEMBERS s", "~1 $1 m "),
+            ("SRANDMEMBER s 1", "*1 $1 m "),
+            ("ZSCORE z m", ",1.5 "),
+            ("ZRANGE z 0 -1 WITHSCORES", "*1 *2 $1 m ,1.5 "),
+            ("ZRANGE z 0 -1", "*1 $1 m "),
+            ("ZSCAN z 0", "*2 $1 0 *2 $1 m $3 1.5 "),
+            ("ZPOPMIN z 1", "*1 *2 $1 m ,1.5 "),
+            ("INFO keyspace", "=48 txt:# Keyspace db0:keys=2,expires=0,avg_ttl=0  "),
+            ("CONFIG GET maxmemory", "%1 $9 maxmemory $1 0 "),
+            ("CONFIG GET nosuch", "%0 "),
+            ("CLIENT TRACKINGINFO", "%3 $5 flags ~1 $3 off $8 redirect :-1 $8 prefixes *0 "),
+            ("COMMAND DOCS get", "%0 "),
+            ("PING", "+PONG "),
+        ] {
+            assert_eq!(wire(&engine, &mut client, line), reply, "{line}");
+        }
+        // With no version HELLO keeps the protocol; a failed one too.
+        assert_eq!(wire(&engine, &mut client, "HELLO"), format!("%7 {}", hello(3, id)));
+        assert_eq!(
+            wire(&engine, &mut client, "HELLO 2 AUTH nobody pw"),
+            "-WRONGPASS invalid username-password pair or user is disabled. "
+        );
+        assert_eq!(wire(&engine, &mut client, "GET missing"), "_ ");
+        assert!(wire(&engine, &mut client, "CLIENT INFO").contains(" resp=3 "));
+        assert_eq!(wire(&engine, &mut client, "HELLO 2"), format!("*14 {}", hello(2, id)));
+        assert_eq!(wire(&engine, &mut client, "GET missing"), "$-1 ");
+        assert_eq!(client.mode, PLAIN);
+        // RESET goes back to RESP2 as well.
+        wire(&engine, &mut client, "HELLO 3 SETNAME conn");
+        assert_eq!(wire(&engine, &mut client, "CLIENT GETNAME"), "$4 conn ");
+        assert_eq!(wire(&engine, &mut client, "RESET"), "+RESET ");
+        assert_eq!(wire(&engine, &mut client, "CLIENT GETNAME"), "$-1 ");
+        assert_eq!(client.mode, PLAIN);
+    }
+
+    #[test]
+    fn exec_writes_each_reply_in_the_protocol_of_its_moment() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        for line in ["MULTI", "GET missing", "HELLO 3", "GET missing", "HELLO 2", "GET missing"] {
+            wire(&engine, &mut client, line);
+        }
+        let reply = wire(&engine, &mut client, "EXEC");
+        assert!(reply.starts_with("*5 $-1 %7 $6 server "), "{reply}");
+        assert!(reply.contains(" modules *0 _ *14 $6 server "), "{reply}");
+        assert!(reply.ends_with(" modules *0 $-1 "), "{reply}");
+        // A transaction that ends in RESP3 and aborts in it.
+        for line in ["MULTI", "HELLO 3", "GET missing"] {
+            wire(&engine, &mut client, line);
+        }
+        let reply = wire(&engine, &mut client, "EXEC");
+        assert!(reply.starts_with("*2 %7 ") && reply.ends_with(" modules *0 _ "), "{reply}");
+        wire(&engine, &mut client, "WATCH k");
+        engine.execute(&[Bytes::from("SET"), Bytes::from("k"), Bytes::from("v")]);
+        wire(&engine, &mut client, "MULTI");
+        assert_eq!(wire(&engine, &mut client, "EXEC"), "_ ");
+        assert_eq!(wire(&engine, &mut client, "MULTI"), "+OK ");
+        assert_eq!(wire(&engine, &mut client, "SMEMBERS nokey"), "+QUEUED ");
+        assert_eq!(wire(&engine, &mut client, "EXEC"), "*1 ~0 ");
+    }
+
+    const NOT_WHILE_SUBSCRIBED: &str = "only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / \
+                                        RESET are allowed in this context ";
+
+    #[test]
+    fn messages_reach_subscribers_between_their_replies() {
+        let engine = Engine::new(Store::new(4));
+        let mut subscriber = Client::new();
+        let mut publisher = peer_of(&subscriber);
+        assert_eq!(
+            wire(&engine, &mut subscriber, "SUBSCRIBE news sport news"),
+            "*3 $9 subscribe $4 news :1 *3 $9 subscribe $5 sport :2 *3 $9 subscribe $4 news :2 "
+        );
+        assert_eq!(subscriber.mode, SUBSCRIBED | RESTRICTED);
+        assert_eq!(wire(&engine, &mut publisher, "PUBLISH news hi"), ":1 ");
+        assert_eq!(wire(&engine, &mut publisher, "PUBLISH other hi"), ":0 ");
+        // The message is sent before the reply to the command that follows
+        // it; PING answers a subscribed RESP2 connection in its own way.
+        assert_eq!(
+            wire(&engine, &mut subscriber, "PING"),
+            "*3 $7 message $4 news $2 hi *2 $4 pong $0  "
+        );
+        assert_eq!(wire(&engine, &mut subscriber, "PING x"), "*2 $4 pong $1 x ");
+        // Anything else is refused, once it is known to be a command.
+        for (line, name) in [("GET k", "get"), ("CLIENT ID", "client|id"), ("MULTI", "multi"),
+            ("PUBLISH news x", "publish"), ("PUBSUB CHANNELS", "pubsub|channels"),
+            ("HELLO 3", "hello")]
+        {
+            assert_eq!(
+                wire(&engine, &mut subscriber, line),
+                format!("-ERR Can't execute '{name}': {NOT_WHILE_SUBSCRIBED}"),
+            );
+        }
+        assert_eq!(
+            wire(&engine, &mut subscriber, "NOSUCH k"),
+            "-ERR unknown command 'NOSUCH', with args beginning with: 'k'  "
+        );
+        assert_eq!(
+            wire(&engine, &mut subscriber, "GET"),
+            "-ERR wrong number of arguments for 'get' command "
+        );
+        assert_eq!(
+            wire(&engine, &mut subscriber, "CLIENT NOSUCH"),
+            "-ERR unknown subcommand 'NOSUCH'. Try CLIENT HELP. "
+        );
+        // A pattern counts with the channels, and gets its own kind of
+        // message, after the channel's.
+        assert_eq!(wire(&engine, &mut subscriber, "PSUBSCRIBE n*"), "*3 $10 psubscribe $2 n* :3 ");
+        assert_eq!(wire(&engine, &mut subscriber, "SSUBSCRIBE news"), "*3 $10 ssubscribe $4 news :1 ");
+        assert_eq!(wire(&engine, &mut publisher, "PUBLISH news x"), ":2 ");
+        assert_eq!(wire(&engine, &mut publisher, "SPUBLISH news s"), ":1 ");
+        assert_eq!(wire(&engine, &mut publisher, "PUBSUB NUMSUB news nosuch"), "*4 $4 news :1 $6 nosuch :0 ");
+        assert_eq!(wire(&engine, &mut publisher, "PUBSUB NUMPAT"), ":1 ");
+        assert_eq!(wire(&engine, &mut publisher, "PUBSUB SHARDNUMSUB news"), "*2 $4 news :1 ");
+        assert_eq!(wire(&engine, &mut publisher, "PUBSUB CHANNELS s*"), "*1 $5 sport ");
+        assert_eq!(wire(&engine, &mut publisher, "PUBSUB SHARDCHANNELS"), "*1 $4 news ");
+        assert_eq!(
+            wire(&engine, &mut publisher, "PUBSUB CHANNELS a b"),
+            "-ERR unknown subcommand or wrong number of arguments for 'CHANNELS'. Try PUBSUB HELP. "
+        );
+        assert!(wire(&engine, &mut publisher, "CLIENT LIST TYPE pubsub").contains(" flags=P db=0 sub=2 psub=1 ssub=1 "));
+        // What was published before the subscriptions end is sent first.
+        assert_eq!(
+            wire(&engine, &mut subscriber, "UNSUBSCRIBE"),
+            "*3 $7 message $4 news $1 x *4 $8 pmessage $2 n* $4 news $1 x *3 $8 smessage $4 news $1 s \
+             *3 $11 unsubscribe $4 news :2 *3 $11 unsubscribe $5 sport :1 "
+        );
+        assert_eq!(wire(&engine, &mut subscriber, "UNSUBSCRIBE"), "*3 $11 unsubscribe $-1 :1 ");
+        assert_eq!(
+            wire(&engine, &mut subscriber, "PUNSUBSCRIBE n* nosuch"),
+            "*3 $12 punsubscribe $2 n* :0 *3 $12 punsubscribe $6 nosuch :0 "
+        );
+        // Still subscribed to a shard channel, so still restricted.
+        assert_eq!(subscriber.mode, SUBSCRIBED | RESTRICTED);
+        assert_eq!(wire(&engine, &mut subscriber, "SUNSUBSCRIBE"), "*3 $12 sunsubscribe $4 news :0 ");
+        assert_eq!(subscriber.mode, PLAIN);
+        assert_eq!(wire(&engine, &mut subscriber, "GET k"), "$-1 ");
+        assert_eq!(wire(&engine, &mut publisher, "PUBSUB CHANNELS"), "*0 ");
+    }
+
+    #[test]
+    fn a_resp3_subscriber_gets_pushes_and_may_send_anything() {
+        let engine = Engine::new(Store::new(4));
+        let mut subscriber = Client::new();
+        let mut publisher = peer_of(&subscriber);
+        wire(&engine, &mut subscriber, "HELLO 3");
+        assert_eq!(
+            wire(&engine, &mut subscriber, "SUBSCRIBE a b"),
+            ">3 $9 subscribe $1 a :1 >3 $9 subscribe $1 b :2 "
+        );
+        assert_eq!(subscriber.mode, RESP3 | SUBSCRIBED);
+        assert_eq!(wire(&engine, &mut publisher, "PUBLISH a one"), ":1 ");
+        assert_eq!(wire(&engine, &mut subscriber, "GET k"), ">3 $7 message $1 a $3 one _ ");
+        // Its own message follows the reply to its PUBLISH.
+        assert_eq!(wire(&engine, &mut subscriber, "PUBLISH b two"), ":1 >3 $7 message $1 b $3 two ");
+        assert_eq!(wire(&engine, &mut subscriber, "PING"), "+PONG ");
+        assert_eq!(wire(&engine, &mut subscriber, "UNSUBSCRIBE nosuch"), ">3 $11 unsubscribe $6 nosuch :2 ");
+        // In a transaction the confirmations are where the replies would be.
+        for line in ["MULTI", "SUBSCRIBE c", "PUBLISH c three", "PING"] {
+            assert_eq!(wire(&engine, &mut subscriber, line), "+QUEUED ".replace("QUEUED", if line == "MULTI" { "OK" } else { "QUEUED" }));
+        }
+        assert_eq!(
+            wire(&engine, &mut subscriber, "EXEC"),
+            "*3 >3 $9 subscribe $1 c :3 :1 +PONG >3 $7 message $1 c $5 three "
+        );
+        // HELLO 2 is allowed, and leaves a RESP2 connection with
+        // subscriptions; RESET ends them without a word.
+        assert!(wire(&engine, &mut subscriber, "HELLO 2").starts_with("*14 "));
+        assert_eq!(subscriber.mode, SUBSCRIBED | RESTRICTED);
+        assert_eq!(wire(&engine, &mut publisher, "PUBLISH a four"), ":1 ");
+        assert_eq!(wire(&engine, &mut subscriber, "RESET"), "*3 $7 message $1 a $4 four +RESET ");
+        assert_eq!(subscriber.mode, PLAIN);
+        assert_eq!(wire(&engine, &mut publisher, "PUBLISH a five"), ":0 ");
+        // A connection that goes away takes its subscriptions with it.
+        wire(&engine, &mut subscriber, "SUBSCRIBE a");
+        wire(&engine, &mut subscriber, "PSUBSCRIBE a*");
+        assert_eq!(wire(&engine, &mut publisher, "PUBLISH a six"), ":2 ");
+        drop(subscriber);
+        assert_eq!(wire(&engine, &mut publisher, "PUBLISH a seven"), ":0 ");
+        assert_eq!(wire(&engine, &mut publisher, "PUBSUB NUMPAT"), ":0 ");
+        assert_eq!(wire(&engine, &mut publisher, "CLIENT LIST").matches("id=").count(), 1);
+    }
+
+    #[test]
+    fn a_resp2_transaction_that_subscribes() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        for line in ["SET k v", "MULTI", "SUBSCRIBE m1 m2", "PUBLISH m1 x", "PING", "GET k", "CLIENT INFO"] {
+            wire(&engine, &mut client, line);
+        }
+        let reply = wire(&engine, &mut client, "EXEC");
+        let (replies, info) = reply.split_once("id=").unwrap();
+        assert_eq!(
+            replies.rsplit_once('$').unwrap().0,
+            "*5 *3 $9 subscribe $2 m1 :1 *3 $9 subscribe $2 m2 :2 :1 *2 $4 pong $0  $1 v "
+        );
+        assert!(info.contains(" flags=Px db=0 sub=2 psub=0 ssub=0 multi=5 watch=0 "), "{info}");
+        assert!(info.contains(" cmd=exec "), "{info}");
+        assert!(info.ends_with("\n *3 $7 message $2 m1 $1 x "), "{info}");
+        assert_eq!(
+            wire(&engine, &mut client, "MULTI"),
+            format!("-ERR Can't execute 'multi': {NOT_WHILE_SUBSCRIBED}")
+        );
+    }
+
+    #[test]
+    fn client_reply_silences_replies_and_not_messages() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        assert_eq!(wire(&engine, &mut client, "CLIENT REPLY OFF"), "");
+        assert_eq!(client.mode, SILENT);
+        assert_eq!(wire(&engine, &mut client, "PING"), "");
+        assert_eq!(wire(&engine, &mut client, "SET k v"), "");
+        assert_eq!(wire(&engine, &mut client, "CLIENT REPLY SKIP"), "");
+        assert_eq!(wire(&engine, &mut client, "NOSUCH"), "");
+        assert_eq!(wire(&engine, &mut client, "SUBSCRIBE r"), "*3 $9 subscribe $1 r :1 ");
+        let mut publisher = peer_of(&client);
+        wire(&engine, &mut publisher, "PUBLISH r m");
+        assert_eq!(wire(&engine, &mut client, "PING"), "*3 $7 message $1 r $1 m ");
+        assert_eq!(wire(&engine, &mut client, "UNSUBSCRIBE"), "*3 $11 unsubscribe $1 r :0 ");
+        assert_eq!(wire(&engine, &mut client, "CLIENT REPLY ON"), "+OK ");
+        assert_eq!(client.mode, PLAIN);
+        assert_eq!(wire(&engine, &mut client, "GET k"), "$1 v ");
+        // SKIP: no reply to itself or to the next command.
+        assert_eq!(wire(&engine, &mut client, "CLIENT REPLY SKIP"), "");
+        assert_eq!(wire(&engine, &mut client, "CLIENT REPLY SKIP"), "");
+        assert_eq!(wire(&engine, &mut client, "PING a"), "");
+        assert_eq!(wire(&engine, &mut client, "PING b"), "$1 b ");
+        assert_eq!(client.mode, PLAIN);
+        assert_eq!(wire(&engine, &mut client, "CLIENT REPLY SKIP"), "");
+        assert_eq!(wire(&engine, &mut client, "CLIENT REPLY ON"), "+OK ");
+        assert_eq!(wire(&engine, &mut client, "PING"), "+PONG ");
+        // A transaction's reply is cut where the transaction turns replies
+        // off: the length it started with stays, as on the reference.
+        for line in ["MULTI", "PING", "CLIENT REPLY OFF", "PING"] {
+            wire(&engine, &mut client, line);
+        }
+        assert_eq!(wire(&engine, &mut client, "EXEC"), "*3 +PONG ");
+        assert_eq!(wire(&engine, &mut client, "PING"), "");
+        // And one that turns them on starts where it does.
+        for line in ["MULTI", "PING", "CLIENT REPLY ON", "PING"] {
+            assert_eq!(wire(&engine, &mut client, line), "");
+        }
+        assert_eq!(wire(&engine, &mut client, "EXEC"), "+OK +PONG ");
+        // SKIP has no reply of its own, and skips the command after EXEC.
+        for line in ["MULTI", "PING", "CLIENT REPLY SKIP", "PING x"] {
+            wire(&engine, &mut client, line);
+        }
+        assert_eq!(wire(&engine, &mut client, "EXEC"), "*3 +PONG $1 x ");
+        assert_eq!(wire(&engine, &mut client, "PING a"), "");
+        assert_eq!(wire(&engine, &mut client, "PING b"), "$1 b ");
+        // Neither has a password that was refused, on the reference.
+        for line in ["MULTI", "AUTH nobody pw", "HELLO 3 AUTH nobody pw", "PING"] {
+            wire(&engine, &mut client, line);
+        }
+        assert_eq!(wire(&engine, &mut client, "EXEC"), "*3 +PONG ");
+        wire(&engine, &mut client, "CLIENT REPLY OFF");
+        assert_eq!(wire(&engine, &mut client, "PING"), "");
+        assert_eq!(wire(&engine, &mut client, "RESET"), "+RESET ");
+        assert_eq!(wire(&engine, &mut client, "CLIENT REPLY maybe"), "-ERR syntax error ");
+    }
+
+    #[test]
+    fn client_list_and_kill_see_the_other_connections() {
+        let engine = Engine::new(Store::new(4));
+        let mut alice = Client::new();
+        let mut bob = peer_of(&alice);
+        for line in ["CLIENT SETNAME alice", "CLIENT SETINFO lib-name lib", "CLIENT NO-EVICT on",
+            "CLIENT NO-TOUCH on", "WATCH a b", "MULTI", "SET k v"]
+        {
+            wire(&engine, &mut alice, line);
+        }
+        let list = wire(&engine, &mut bob, "CLIENT LIST");
+        let lines: Vec<&str> = list.split('\n').collect();
+        assert_eq!(lines.len(), 3, "{list}");
+        assert!(lines[0].contains(&format!("id={} addr= laddr= fd=-1 name=alice age=", alice.id)));
+        assert!(lines[0].contains(" flags=xeT db=0 sub=0 psub=0 ssub=0 multi=1 watch=2 "), "{list}");
+        assert!(lines[0].contains(" cmd=NULL user=default redir=-1 resp=2 lib-name=lib lib-ver= "));
+        assert!(lines[1].starts_with(&format!("id={} addr= laddr= fd=-1 name= age=", bob.id)));
+        assert!(lines[1].contains(" flags=N db=0 sub=0 psub=0 ssub=0 multi=-1 watch=0 "), "{list}");
+        assert!(lines[1].contains(" cmd=client|list user=default redir=-1 resp=2 lib-name= lib-ver= "));
+        // Alice's own view of herself is the same line, but for the command.
+        let info = wire(&engine, &mut alice, "DISCARD");
+        assert_eq!(info, "+OK ");
+        let info = wire(&engine, &mut alice, "CLIENT INFO");
+        assert!(info.contains(" name=alice ") && info.contains(" flags=eT ") && info.ends_with("\n "));
+        assert!(info.contains(" multi=-1 watch=0 ") && info.contains(" cmd=client|info "));
+        // Filters.
+        let only = |list: String| list.matches("id=").count();
+        assert_eq!(only(wire(&engine, &mut bob, "CLIENT LIST TYPE normal")), 2);
+        assert_eq!(wire(&engine, &mut bob, "CLIENT LIST TYPE pubsub"), "$0  ");
+        assert_eq!(wire(&engine, &mut bob, "CLIENT LIST TYPE replica"), "$0  ");
+        assert_eq!(only(wire(&engine, &mut bob, &format!("client list id {} 0 -1", alice.id))), 1);
+        for (line, error) in [
+            ("CLIENT LIST TYPE bogus", "ERR Unknown client type 'bogus'"),
+            ("CLIENT LIST TYPE", "ERR syntax error"),
+            ("CLIENT LIST ID", "ERR syntax error"),
+            ("CLIENT LIST ID 1 abc", "ERR Invalid client ID"),
+            ("CLIENT LIST TYPE normal ID 1", "ERR syntax error"),
+            ("CLIENT LIST USER default", "ERR syntax error"),
+            ("CLIENT INFO x", "ERR wrong number of arguments for 'client|info' command"),
+            ("CLIENT KILL", "ERR wrong number of arguments for 'client|kill' command"),
+            ("CLIENT KILL 1.2.3.4:5", "ERR No such client"),
+            ("CLIENT KILL ID abc", "ERR client-id should be greater than 0"),
+            ("CLIENT KILL ID 0", "ERR client-id should be greater than 0"),
+            ("CLIENT KILL BOGUS x", "ERR syntax error"),
+            ("CLIENT KILL a b c", "ERR syntax error"),
+            ("CLIENT KILL TYPE bogus", "ERR Unknown client type 'bogus'"),
+            ("CLIENT KILL USER nosuch", "ERR No such user 'nosuch'"),
+            ("CLIENT KILL SKIPME maybe", "ERR syntax error"),
+            ("CLIENT KILL MAXAGE abc", "ERR maxage is not an integer or out of range"),
+            ("CLIENT KILL MAXAGE 0", "ERR maxage should be greater than 0"),
+            ("CLIENT PAUSE abc", "ERR timeout is not an integer or out of range"),
+            ("CLIENT PAUSE -1", "ERR timeout is negative"),
+            ("CLIENT PAUSE 10 BOGUS", "ERR CLIENT PAUSE mode must be WRITE or ALL"),
+            ("CLIENT PAUSE 10 all x", "ERR unknown subcommand or wrong number of arguments for 'PAUSE'. Try CLIENT HELP."),
+            ("CLIENT UNBLOCK abc", "ERR value is not an integer or out of range"),
+            ("CLIENT UNBLOCK 1 BOGUS", "ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR"),
+            ("CLIENT NO-EVICT maybe", "ERR syntax error"),
+            ("CLIENT TRACKING maybe", "ERR syntax error"),
+            ("CLIENT TRACKING on BOGUS", "ERR syntax error"),
+            ("CLIENT TRACKING on PREFIX a", "ERR PREFIX option requires BCAST mode to be enabled"),
+            ("CLIENT TRACKING on OPTIN OPTOUT", "ERR You can't specify both OPTIN mode and OPTOUT mode"),
+            ("CLIENT TRACKING on BCAST OPTIN", "ERR OPTIN and OPTOUT are not compatible with BCAST"),
+            ("CLIENT TRACKING off REDIRECT 999999999", "ERR The client ID you want redirect to does not exist"),
+            ("CLIENT TRACKING on REDIRECT abc", "ERR value is not an integer or out of range"),
+            ("CLIENT CACHING yes", "ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled"),
+        ] {
+            assert_eq!(wire(&engine, &mut bob, line), format!("-{error} "), "{line}");
+        }
+        // Tracking is refused, not pretended.
+        assert!(wire(&engine, &mut bob, "CLIENT TRACKING on").starts_with("-ERR CLIENT TRACKING ON is not supported"));
+        for (line, reply) in [
+            ("CLIENT TRACKING off", "+OK "),
+            ("CLIENT TRACKING off BCAST PREFIX a", "+OK "),
+            ("CLIENT GETREDIR", ":-1 "),
+            ("CLIENT TRACKINGINFO", "*6 $5 flags *1 $3 off $8 redirect :-1 $8 prefixes *0 "),
+            ("CLIENT PAUSE 0 write", "+OK "),
+            ("CLIENT UNPAUSE", "+OK "),
+            ("CLIENT UNBLOCK 1 error", ":0 "),
+            ("CLIENT KILL ID 999999999", ":0 "),
+            ("CLIENT KILL TYPE pubsub", ":0 "),
+            ("CLIENT KILL MAXAGE 100000", ":0 "),
+            ("CLIENT KILL ADDR 1.2.3.4:5 LADDR 1.2.3.4:6", ":0 "),
+            ("CLIENT KILL USER default SKIPME yes ID 999999999", ":0 "),
+        ] {
+            assert_eq!(wire(&engine, &mut bob, line), reply, "{line}");
+        }
+        assert!(wire(&engine, &mut bob, "CLIENT HELP").starts_with("*58 +CLIENT <subcommand> "));
+        assert!(wire(&engine, &mut bob, "PUBSUB HELP").starts_with("*14 +PUBSUB <subcommand> "));
+        // Killing another connection tells it through its mailbox; killing
+        // oneself is answered first.
+        assert_eq!(wire(&engine, &mut bob, &format!("CLIENT KILL ID {}", alice.id)), ":1 ");
+        assert!(matches!(alice.events.try_recv(), Ok(Event::Kill)));
+        let args = [Bytes::from("CLIENT"), Bytes::from("KILL"), Bytes::from("TYPE"),
+            Bytes::from("normal"), Bytes::from("SKIPME"), Bytes::from("no")];
+        let mut output = BytesMut::new();
+        let (_, closing) = answer(&engine, &mut bob, &args, &mut output);
+        assert!(closing);
+        assert_eq!(&output[..], b":2\r\n");
     }
 
     #[test]

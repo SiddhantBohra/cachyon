@@ -5,11 +5,18 @@
 //! empty. The raw RESP replies are compared; every difference is printed with
 //! its file, line, command and both replies.
 //!
+//! Every script is run twice: once as it is, over RESP2, and once with every
+//! connection it opens saying `HELLO 3` first, over RESP3, where many replies
+//! have another shape (maps, sets, doubles, nulls, pushes). The two runs are
+//! reported apart. A script that sends `HELLO` or `RESET` itself changes the
+//! protocol of that connection from there on, on both servers alike.
+//!
 //! Differences that are known and accepted for now (a feature not built yet, or
 //! a deliberate divergence) are listed, with the reason, in
-//! `tests/compat/known_mismatches.list`. The test fails on any difference not
-//! listed there, and also on a listed one that no longer differs, so the list
-//! stays exact: a change that makes a line match deletes its entry.
+//! `tests/compat/known_mismatches.list`. An entry accepts its line in both
+//! runs. The test fails on any difference not listed there, and also on a
+//! listed line that no longer differs in either run, so the list stays exact:
+//! a change that makes a line match deletes its entry.
 //!
 //! # Running
 //!
@@ -38,6 +45,7 @@
 //!   so a plain `cargo test` needs no Redis. When it is set but Redis cannot be
 //!   reached, the suite fails.
 //! * `CACHYON_COMPAT_ONLY=strings,hashes` (optional) runs only those scripts.
+//! * `CACHYON_COMPAT_RESP=2` or `=3` (optional) makes only that run.
 //! * `CACHYON_COMPAT_TARGET=host:port` (optional) compares Redis with the server
 //!   at that address instead of an in-process Cachyon. Pointing it at a second
 //!   Redis is how the scripts themselves are checked: that run must show no
@@ -65,14 +73,17 @@
 //!
 //! | annotation   | comparison                                                   |
 //! |--------------|--------------------------------------------------------------|
-//! | `@unordered` | arrays are compared as multisets, at every nesting level     |
-//! |              | (SMEMBERS, KEYS, HKEYS, SCAN)                                |
+//! | `@unordered` | arrays, sets, maps and pushes are compared as multisets (a   |
+//! |              | map as one of entries), at every nesting level (SMEMBERS,    |
+//! |              | KEYS, HKEYS, SCAN)                                           |
 //! | `@pairs`     | a flat array is read as pairs and compared as a multiset of  |
-//! |              | pairs (HGETALL)                                              |
+//! |              | pairs, and a map as a multiset of entries (HGETALL)          |
 //! | `@within=N`  | two non-negative integer replies may differ by up to N       |
 //! |              | (TTL, PTTL); negative ones (-1, -2) must still be identical  |
 //! | `@type`      | only the reply type must agree: status, error, integer,      |
-//! |              | bulk, null, array or null array (INFO, CLIENT ID)            |
+//! |              | bulk, null, array or null array, and in RESP3 double,        |
+//! |              | verbatim string, boolean, big number, map, set or push       |
+//! |              | (INFO, CLIENT ID)                                            |
 //! | `@skip`      | the command runs on both servers, the replies are not        |
 //! |              | compared (SPOP, SRANDMEMBER)                                 |
 //!
@@ -92,9 +103,12 @@
 //! |              | Connection 1 is the one every other line uses; any other     |
 //! |              | number (up to 99) is opened when first used and lives until  |
 //! |              | the end of the script                                        |
-//! | `@replies=N` | the command is answered by N replies (N >= 1) instead of     |
-//! |              | one: `SUBSCRIBE a b` gets two. Each is compared as the line  |
-//! |              | says, and the two servers must send the same number          |
+//! | `@replies=N` | the command is answered by N replies instead of one:         |
+//! |              | `SUBSCRIBE a b` gets two. Each is compared as the line says, |
+//! |              | and the two servers must send the same number. With          |
+//! |              | `@replies=0` nothing is read (`CLIENT REPLY OFF`): a server  |
+//! |              | that answers all the same is found out by the next line of   |
+//! |              | that connection, which gets that answer for its own          |
 //!
 //! Lines run strictly one after the other, whatever their connections: a line
 //! is sent only after the line before it has been answered on both servers.
@@ -116,6 +130,12 @@
 //!   timed out, which differs from one that sends them; if neither server
 //!   sends them the line matches, but both connections are closed.
 //!
+//! Two servers that fail a line alike (both close the connection, or neither
+//! answers in time) match on it, and that proves little: a line may be meant
+//! to find the connection closed, but two replies cut short at different
+//! places would pass too. Every such line is printed, marked `UNANSWERED`,
+//! for whoever writes a script to check that it is one that was meant.
+//!
 //! To send a command whose name starts with `@`, quote it.
 
 use cachyon::engine::Engine;
@@ -133,6 +153,7 @@ use tokio::net::{TcpListener, TcpStream};
 const REDIS_ENV: &str = "CACHYON_COMPAT_REDIS";
 const ONLY_ENV: &str = "CACHYON_COMPAT_ONLY";
 const TARGET_ENV: &str = "CACHYON_COMPAT_TARGET";
+const RESP_ENV: &str = "CACHYON_COMPAT_RESP";
 /// Accepted differences, in `tests/compat/`. Not a `.txt`, so not a script.
 const KNOWN_FILE: &str = "known_mismatches.list";
 /// How long one server may take to answer one command.
@@ -321,8 +342,8 @@ fn parse_step(text: &str) -> Result<Step, String> {
                     }
                 } else if let Some(number) = number("replies=") {
                     match number {
-                        Ok(number) if number >= 1 => once(&mut replies, number as usize, "@replies")?,
-                        _ => return Err("@replies needs a number, at least 1".into()),
+                        Ok(number) => once(&mut replies, number as usize, "@replies")?,
+                        _ => return Err("@replies needs a number".into()),
                     }
                 } else {
                     return Err(format!("unknown annotation @{other}"));
@@ -347,17 +368,33 @@ fn parse_step(text: &str) -> Result<Step, String> {
 // Replies
 // ---------------------------------------------------------------------------
 
-/// One parsed RESP2 reply. Integers keep their text, so that `:07` and `:7`
-/// never look alike.
+/// One parsed reply, RESP2 or RESP3. Numbers keep their text, so that `:07`
+/// and `:7` (or `,1` and `,1.0`) never look alike.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Reply {
     Simple(Vec<u8>),
     Error(Vec<u8>),
     Integer(Vec<u8>),
     Bulk(Vec<u8>),
+    /// `$-1` in RESP2, `_` in RESP3.
     Null,
     Array(Vec<Reply>),
+    /// `*-1`, which RESP3 does not have.
     NullArray,
+    /// `,1.5`
+    Double(Vec<u8>),
+    /// `=7\r\ntxt:abc`, with its three-letter format.
+    Verbatim(Vec<u8>),
+    /// `#t` or `#f`
+    Boolean(bool),
+    /// `(123`
+    BigNumber(Vec<u8>),
+    /// `%2`: keys and values in turn.
+    Map(Vec<Reply>),
+    /// `~2`
+    Set(Vec<Reply>),
+    /// `>3`
+    Push(Vec<Reply>),
 }
 
 impl Reply {
@@ -370,16 +407,33 @@ impl Reply {
             Reply::Null => 4,
             Reply::Array(_) => 5,
             Reply::NullArray => 6,
+            Reply::Double(_) => 7,
+            Reply::Verbatim(_) => 8,
+            Reply::Boolean(_) => 9,
+            Reply::BigNumber(_) => 10,
+            Reply::Map(_) => 11,
+            Reply::Set(_) => 12,
+            Reply::Push(_) => 13,
         }
     }
 
-    /// The same reply with every array sorted, at every depth.
+    /// The same reply with every array, set and push sorted, and the entries
+    /// of every map, at every depth.
     fn sorted(&self) -> Reply {
+        let sort = |items: &[Reply]| {
+            let mut items: Vec<Reply> = items.iter().map(Reply::sorted).collect();
+            items.sort();
+            items
+        };
         match self {
-            Reply::Array(items) => {
-                let mut items: Vec<Reply> = items.iter().map(Reply::sorted).collect();
-                items.sort();
-                Reply::Array(items)
+            Reply::Array(items) => Reply::Array(sort(items)),
+            Reply::Set(items) => Reply::Set(sort(items)),
+            Reply::Push(items) => Reply::Push(sort(items)),
+            Reply::Map(items) => {
+                let items: Vec<Reply> = items.iter().map(Reply::sorted).collect();
+                let mut entries: Vec<&[Reply]> = items.chunks(2).collect();
+                entries.sort();
+                Reply::Map(entries.concat())
             }
             other => other.clone(),
         }
@@ -395,7 +449,7 @@ impl Reply {
 
     fn sorted_pairs(&self) -> Option<Vec<&[Reply]>> {
         match self {
-            Reply::Array(items) if items.len() % 2 == 0 => {
+            Reply::Array(items) | Reply::Map(items) if items.len() % 2 == 0 => {
                 let mut pairs: Vec<&[Reply]> = items.chunks(2).collect();
                 pairs.sort();
                 Some(pairs)
@@ -422,40 +476,64 @@ fn parse_reply(buf: &[u8]) -> Parsed {
     };
     let after_line = line_end + 2;
     let length = || std::str::from_utf8(body).ok()?.parse::<i64>().ok();
+    // A string of `length` bytes after the first line, and its CRLF.
+    let string = |length: i64, reply: fn(Vec<u8>) -> Reply| {
+        let end = after_line + length as usize;
+        match buf.get(end..end + 2) {
+            None => Parsed::Incomplete,
+            Some(b"\r\n") => Parsed::Done(reply(buf[after_line..end].to_vec()), end + 2),
+            Some(_) => Parsed::Invalid,
+        }
+    };
+    // `count` replies after the first line.
+    let aggregate = |count: i64, reply: fn(Vec<Reply>) -> Reply| {
+        let mut items = Vec::new();
+        let mut at = after_line;
+        for _ in 0..count {
+            match parse_reply(&buf[at..]) {
+                Parsed::Done(item, used) => {
+                    items.push(item);
+                    at += used;
+                }
+                other => return other,
+            }
+        }
+        Parsed::Done(reply(items), at)
+    };
     match marker {
         b'+' => Parsed::Done(Reply::Simple(body.to_vec()), after_line),
         b'-' => Parsed::Done(Reply::Error(body.to_vec()), after_line),
         b':' => Parsed::Done(Reply::Integer(body.to_vec()), after_line),
         b'$' => match length() {
             Some(-1) => Parsed::Done(Reply::Null, after_line),
-            Some(length) if length >= 0 => {
-                let end = after_line + length as usize;
-                match buf.get(end..end + 2) {
-                    None => Parsed::Incomplete,
-                    Some(b"\r\n") => {
-                        Parsed::Done(Reply::Bulk(buf[after_line..end].to_vec()), end + 2)
-                    }
-                    Some(_) => Parsed::Invalid,
-                }
-            }
+            Some(length) if length >= 0 => string(length, Reply::Bulk),
             _ => Parsed::Invalid,
         },
         b'*' => match length() {
             Some(-1) => Parsed::Done(Reply::NullArray, after_line),
-            Some(length) if length >= 0 => {
-                let mut items = Vec::new();
-                let mut at = after_line;
-                for _ in 0..length {
-                    match parse_reply(&buf[at..]) {
-                        Parsed::Done(item, used) => {
-                            items.push(item);
-                            at += used;
-                        }
-                        other => return other,
-                    }
-                }
-                Parsed::Done(Reply::Array(items), at)
-            }
+            Some(length) if length >= 0 => aggregate(length, Reply::Array),
+            _ => Parsed::Invalid,
+        },
+        // RESP3.
+        b'_' if body.is_empty() => Parsed::Done(Reply::Null, after_line),
+        b',' => Parsed::Done(Reply::Double(body.to_vec()), after_line),
+        b'(' => Parsed::Done(Reply::BigNumber(body.to_vec()), after_line),
+        b'#' if body == b"t" => Parsed::Done(Reply::Boolean(true), after_line),
+        b'#' if body == b"f" => Parsed::Done(Reply::Boolean(false), after_line),
+        b'=' => match length() {
+            Some(length) if length >= 4 => string(length, Reply::Verbatim),
+            _ => Parsed::Invalid,
+        },
+        b'%' => match length() {
+            Some(length) if length >= 0 => aggregate(length * 2, Reply::Map),
+            _ => Parsed::Invalid,
+        },
+        b'~' => match length() {
+            Some(length) if length >= 0 => aggregate(length, Reply::Set),
+            _ => Parsed::Invalid,
+        },
+        b'>' => match length() {
+            Some(length) if length >= 0 => aggregate(length, Reply::Push),
             _ => Parsed::Invalid,
         },
         _ => Parsed::Invalid,
@@ -469,7 +547,7 @@ enum Outcome {
         raw: Vec<u8>,
         reply: Reply,
     },
-    /// Bytes that are not RESP2, or replies nobody was to get.
+    /// Bytes that are not RESP, or replies nobody was to get.
     Garbage(Vec<u8>),
     Closed,
     Timeout,
@@ -559,7 +637,7 @@ fn matches(mode: Mode, expected: &Outcome, actual: &Outcome) -> bool {
         Mode::Type => a.kind() == b.kind(),
         Mode::Unordered => a.sorted() == b.sorted(),
         Mode::Pairs => match (a.sorted_pairs(), b.sorted_pairs()) {
-            (Some(a), Some(b)) => a == b,
+            (Some(pairs_a), Some(pairs_b)) if a.kind() == b.kind() => pairs_a == pairs_b,
             _ => exact,
         },
         Mode::Within(slack) => match (a.non_negative(), b.non_negative()) {
@@ -577,6 +655,8 @@ fn matches(mode: Mode, expected: &Outcome, actual: &Outcome) -> bool {
 /// and the next command reconnects.
 struct Conn {
     addr: String,
+    /// 3 if the connection says `HELLO 3` whenever it is opened, else 2.
+    protocol: u8,
     stream: Option<TcpStream>,
     /// Bytes received and not yet read as a reply. Only a `@read` leaves any.
     unread: Vec<u8>,
@@ -586,9 +666,45 @@ impl Conn {
     fn new(addr: impl Into<String>) -> Conn {
         Conn {
             addr: addr.into(),
+            protocol: 2,
             stream: None,
             unread: Vec::new(),
         }
+    }
+
+    /// The same connection, speaking RESP `protocol` (2 or 3).
+    fn speaking(mut self, protocol: u8) -> Conn {
+        self.protocol = protocol;
+        // What is open speaks the protocol it was opened with.
+        self.stream = None;
+        self.unread.clear();
+        self
+    }
+
+    /// Open the connection, and say `HELLO 3` if it is to speak RESP3. The
+    /// answer must be the map RESP3 answers with; it is not otherwise looked
+    /// at, since it names the server.
+    async fn open(&mut self) -> Result<(), Outcome> {
+        self.unread.clear();
+        let mut stream = TcpStream::connect(&self.addr).await.map_err(|_| Outcome::Closed)?;
+        if self.protocol == 3 {
+            let hello = b"*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n";
+            stream.write_all(hello).await.map_err(|_| Outcome::Closed)?;
+            let mut answer = Vec::new();
+            loop {
+                match parse_reply(&answer) {
+                    Parsed::Done(Reply::Map(_), used) if used == answer.len() => break,
+                    Parsed::Incomplete => {}
+                    _ => return Err(Outcome::Garbage(answer)),
+                }
+                match stream.read_buf(&mut answer).await {
+                    Ok(0) | Err(_) => return Err(Outcome::Closed),
+                    Ok(_) => {}
+                }
+            }
+        }
+        self.stream = Some(stream);
+        Ok(())
     }
 
     /// Send one command and read its one reply.
@@ -624,10 +740,8 @@ impl Conn {
     /// keeps the ones that did.
     async fn exchange(&mut self, args: Option<&[Vec<u8>]>, replies: usize, outcomes: &mut Vec<Outcome>) {
         if self.stream.is_none() {
-            self.unread.clear();
-            match TcpStream::connect(&self.addr).await {
-                Ok(stream) => self.stream = Some(stream),
-                Err(_) => return outcomes.push(Outcome::Closed),
+            if let Err(outcome) = self.open().await {
+                return outcomes.push(outcome);
             }
         }
         let stream = self.stream.as_mut().unwrap();
@@ -701,8 +815,10 @@ impl Side {
         if number == MAIN_CONN {
             return &mut self.main;
         }
-        let addr = &self.main.addr;
-        self.others.entry(number).or_insert_with(|| Conn::new(addr.clone()))
+        let (addr, protocol) = (&self.main.addr, self.main.protocol);
+        self.others
+            .entry(number)
+            .or_insert_with(|| Conn::new(addr.clone()).speaking(protocol))
     }
 }
 
@@ -734,6 +850,9 @@ struct Mismatch {
 struct ScriptResult {
     commands: usize,
     mismatches: Vec<Mismatch>,
+    /// The lines that neither server answered with replies, and alike: each
+    /// with its number, its text and what happened.
+    unanswered: Vec<(usize, String, String)>,
 }
 
 /// Run a script on both servers. `expected` is the reference. The
@@ -763,6 +882,8 @@ async fn run_script(lines: &[Line], expected: Conn, actual: Conn) -> ScriptResul
                 expected: want,
                 actual: got,
             });
+        } else if !want.is_replies() {
+            result.unanswered.push((line.number, line.text.clone(), want.show()));
         }
     }
     result
@@ -903,65 +1024,92 @@ async fn replies_match_redis() {
     } else {
         Known::new()
     };
-    let mut summary = String::new();
+    let protocols: Vec<u8> = match std::env::var(RESP_ENV).ok().as_deref() {
+        None => vec![2, 3],
+        Some("2") => vec![2],
+        Some("3") => vec![3],
+        Some(other) => panic!("compat: {RESP_ENV} must be 2 or 3, not {other}"),
+    };
+    let mut summaries = String::new();
     let mut by_command: BTreeMap<String, usize> = BTreeMap::new();
     let mut unexpected = 0;
-    let mut accepted = 0;
-    let mut stale = Vec::new();
     let mut ran = 0;
-    for (name, lines) in scripts {
-        let stem = name.trim_end_matches(".txt");
-        if only
-            .as_ref()
-            .is_some_and(|only| !only.iter().any(|o| o == stem))
-        {
-            continue;
-        }
-        ran += 1;
-        let redis = flushed(&redis_addr).await;
-        let cachyon = match &target {
-            Some(addr) => flushed(addr).await,
-            None => Conn::new(start_cachyon().await),
-        };
-
-        let result = run_script(&lines, redis, cachyon).await;
-        let mut accepted_here = 0;
-        for mismatch in &result.mismatches {
-            if known.contains_key(&(name.clone(), mismatch.line)) {
-                accepted_here += 1;
+    // The listed lines that differed, in any run.
+    let mut still_differ: std::collections::BTreeSet<(String, usize)> = Default::default();
+    for &protocol in &protocols {
+        let mut summary = String::new();
+        let mut accepted = 0;
+        for (name, lines) in &scripts {
+            let stem = name.trim_end_matches(".txt");
+            if only
+                .as_ref()
+                .is_some_and(|only| !only.iter().any(|o| o == stem))
+            {
                 continue;
             }
-            say(&format!(
-                "MISMATCH tests/compat/{name}:{}: {}\n    redis:    {}\n    {label} {}",
-                mismatch.line,
-                mismatch.text,
-                mismatch.expected.show(),
-                mismatch.actual.show()
-            ));
-            *by_command.entry(mismatch.command.clone()).or_default() += 1;
-        }
-        for ((script, number), text) in known.range((name.clone(), 0)..=(name.clone(), usize::MAX)) {
-            if !result.mismatches.iter().any(|m| m.line == *number) {
-                stale.push(format!("{script}:{number} {text}"));
+            ran += 1;
+            let redis = flushed(&redis_addr).await.speaking(protocol);
+            let cachyon = match &target {
+                Some(addr) => flushed(addr).await,
+                None => Conn::new(start_cachyon().await),
             }
-        }
-        let new_here = result.mismatches.len() - accepted_here;
-        unexpected += new_here;
-        accepted += accepted_here;
-        writeln!(
-            summary,
-            "  {name:<20} {new_here:>4} new, {accepted_here:>3} known, in {:>4} commands",
-            result.commands
-        )
-        .unwrap();
-    }
+            .speaking(protocol);
 
-    say(&format!("\ncompat: mismatches per script\n{summary}"));
-    if accepted > 0 {
-        say(&format!(
-            "compat: {accepted} known differences accepted (tests/compat/{KNOWN_FILE})\n"
-        ));
+            let result = run_script(lines, redis, cachyon).await;
+            let mut accepted_here = 0;
+            for mismatch in &result.mismatches {
+                if known.contains_key(&(name.clone(), mismatch.line)) {
+                    accepted_here += 1;
+                    still_differ.insert((name.clone(), mismatch.line));
+                    continue;
+                }
+                say(&format!(
+                    "MISMATCH tests/compat/{name}:{} (RESP{protocol}): {}\n    redis:    {}\n    {label} {}",
+                    mismatch.line,
+                    mismatch.text,
+                    mismatch.expected.show(),
+                    mismatch.actual.show()
+                ));
+                *by_command.entry(mismatch.command.clone()).or_default() += 1;
+            }
+            for (number, text, outcome) in &result.unanswered {
+                say(&format!(
+                    "UNANSWERED tests/compat/{name}:{number} (RESP{protocol}), alike on both: \
+                     {text}\n    {outcome}"
+                ));
+            }
+            let new_here = result.mismatches.len() - accepted_here;
+            unexpected += new_here;
+            accepted += accepted_here;
+            writeln!(
+                summary,
+                "  {name:<20} {new_here:>4} new, {accepted_here:>3} known, in {:>4} commands",
+                result.commands
+            )
+            .unwrap();
+        }
+        writeln!(summaries, "compat: mismatches per script, RESP{protocol}\n{summary}").unwrap();
+        if accepted > 0 {
+            writeln!(
+                summaries,
+                "compat: {accepted} known differences accepted in RESP{protocol} \
+                 (tests/compat/{KNOWN_FILE})\n"
+            )
+            .unwrap();
+        }
     }
+    // An entry is stale when its line differed in none of the runs made.
+    let stale: Vec<String> = known
+        .iter()
+        .filter(|((script, _), _)| {
+            let stem = script.trim_end_matches(".txt");
+            only.as_ref().is_none_or(|only| only.iter().any(|o| o == stem))
+        })
+        .filter(|(place, _)| !still_differ.contains(place))
+        .map(|((script, number), text)| format!("{script}:{number} {text}"))
+        .collect();
+
+    say(&format!("\n{summaries}"));
     for entry in &stale {
         say(&format!(
             "STALE tests/compat/{KNOWN_FILE}: `{entry}` now matches Redis; delete the entry"
@@ -981,7 +1129,7 @@ async fn replies_match_redis() {
     assert!(
         unexpected == 0,
         "{unexpected} replies differ from Redis and are not in tests/compat/{KNOWN_FILE} \
-         (details above)\n{summary}"
+         (details above)\n{summaries}"
     );
     assert!(
         stale.is_empty(),
@@ -1125,7 +1273,7 @@ fn script_parser_reads_connections_and_reply_counts() {
         "@conn=100 PING",
         "@conn=x PING",
         "@conn=2 @conn=3 PING",
-        "@replies=0 PING",
+        "@replies=-1 PING",
         "@replies=-1 PING",
         "@replies=2 @replies=2 PING",
         "@unordered @pairs KEYS *",
@@ -1196,6 +1344,112 @@ fn reply_parser_reads_resp2() {
             escape(invalid)
         );
     }
+}
+
+#[test]
+fn reply_parser_reads_resp3() {
+    let done = |raw: &[u8]| match parse_reply(raw) {
+        Parsed::Done(reply, used) => (reply, used),
+        _ => panic!("did not parse: {}", escape(raw)),
+    };
+    let bulk = |text: &str| Reply::Bulk(text.as_bytes().to_vec());
+    assert_eq!(done(b"_\r\n"), (Reply::Null, 3));
+    assert_eq!(done(b",1.5\r\n"), (Reply::Double(b"1.5".to_vec()), 6));
+    assert_eq!(done(b",inf\r\n"), (Reply::Double(b"inf".to_vec()), 6));
+    assert_eq!(done(b"#t\r\n"), (Reply::Boolean(true), 4));
+    assert_eq!(done(b"#f\r\n"), (Reply::Boolean(false), 4));
+    assert_eq!(done(b"(123\r\n"), (Reply::BigNumber(b"123".to_vec()), 6));
+    assert_eq!(
+        done(b"=7\r\ntxt:a\r\n\r\n"),
+        (Reply::Verbatim(b"txt:a\r\n".to_vec()), 13)
+    );
+    assert_eq!(
+        done(b"%1\r\n$1\r\nk\r\n~2\r\n:1\r\n_\r\n"),
+        (
+            Reply::Map(vec![
+                bulk("k"),
+                Reply::Set(vec![Reply::Integer(b"1".to_vec()), Reply::Null]),
+            ]),
+            22
+        )
+    );
+    assert_eq!(
+        done(b">2\r\n$1\r\na\r\n:1\r\n+OK\r\n"),
+        (Reply::Push(vec![bulk("a"), Reply::Integer(b"1".to_vec())]), 15)
+    );
+    assert_eq!(done(b"%0\r\n"), (Reply::Map(Vec::new()), 4));
+    for partial in [&b"%1\r\n$1\r\nk\r\n"[..], b"~1\r\n", b">1\r\n", b"=7\r\ntxt:a", b",1.5"] {
+        assert!(
+            matches!(parse_reply(partial), Parsed::Incomplete),
+            "{}",
+            escape(partial)
+        );
+    }
+    for invalid in [&b"_x\r\n"[..], b"#x\r\n", b"%-1\r\n", b"~x\r\n", b">-1\r\n", b"=2\r\nab\r\n"] {
+        assert!(
+            matches!(parse_reply(invalid), Parsed::Invalid),
+            "{}",
+            escape(invalid)
+        );
+    }
+}
+
+#[test]
+fn comparison_modes_in_resp3() {
+    let same = |mode, a: &[u8], b: &[u8]| matches(mode, &Outcome::of(a), &Outcome::of(b));
+    let ab = b"~2\r\n$1\r\na\r\n$1\r\nb\r\n";
+    let ba = b"~2\r\n$1\r\nb\r\n$1\r\na\r\n";
+    assert!(!same(Mode::Exact, ab, ba));
+    assert!(same(Mode::Unordered, ab, ba));
+    assert!(
+        !same(Mode::Unordered, ab, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n"),
+        "a set is not an array"
+    );
+    let f1_a_f2_b = b"%2\r\n$2\r\nf1\r\n$1\r\na\r\n$2\r\nf2\r\n$1\r\nb\r\n";
+    let f2_b_f1_a = b"%2\r\n$2\r\nf2\r\n$1\r\nb\r\n$2\r\nf1\r\n$1\r\na\r\n";
+    let f1_b_f2_a = b"%2\r\n$2\r\nf1\r\n$1\r\nb\r\n$2\r\nf2\r\n$1\r\na\r\n";
+    for mode in [Mode::Pairs, Mode::Unordered] {
+        assert!(same(mode, f1_a_f2_b, f2_b_f1_a), "{mode:?}");
+        assert!(
+            !same(mode, f1_a_f2_b, f1_b_f2_a),
+            "{mode:?}: a map's values stay with their keys"
+        );
+    }
+    assert!(!same(
+        Mode::Pairs,
+        f1_a_f2_b,
+        b"*4\r\n$2\r\nf1\r\n$1\r\na\r\n$2\r\nf2\r\n$1\r\nb\r\n"
+    ));
+    assert!(same(Mode::Type, b",1.5\r\n", b",2\r\n"));
+    assert!(!same(Mode::Type, b",1.5\r\n", b"$3\r\n1.5\r\n"));
+    assert!(same(Mode::Type, b"%0\r\n", f1_a_f2_b));
+    assert!(!same(Mode::Type, b"%0\r\n", b"*0\r\n"));
+    assert!(!same(Mode::Type, b"~0\r\n", b"*0\r\n"));
+    assert!(!same(Mode::Type, b">0\r\n", b"*0\r\n"));
+    assert!(same(Mode::Type, b"=5\r\ntxt:a\r\n", b"=6\r\ntxt:bc\r\n"));
+    assert!(same(Mode::Type, b"_\r\n", b"_\r\n"));
+    assert!(!same(Mode::Exact, b"_\r\n", b"$-1\r\n"), "the bytes differ");
+}
+
+/// A connection that is to speak RESP3 says so each time it is opened, and
+/// the connections a script opens speak what its first does.
+#[tokio::test]
+async fn harness_speaks_resp3_on_every_connection() {
+    let lines = parse_script(
+        "GET missing\n@conn=2 GET missing\n@type HELLO 2\nGET missing\n@conn=2 GET missing\n\
+         @replies=2 SUBSCRIBE a b\n@conn=2 PUBLISH a m\n@read 1\nQUIT\nGET missing\n",
+    )
+    .unwrap();
+    let (one, two) = (start_cachyon().await, start_cachyon().await);
+    let result = run_script(&lines, Conn::new(one).speaking(3), Conn::new(two.clone()).speaking(3)).await;
+    assert!(result.mismatches.is_empty(), "{:?}", result.mismatches);
+    let mut conn = Conn::new(two.clone()).speaking(3);
+    assert_eq!(conn.run(&words("GET missing")).await.show(), "_\\r\\n");
+    assert_eq!(conn.run(&words("QUIT")).await.show(), "+OK\\r\\n");
+    assert_eq!(conn.run(&words("GET missing")).await, Outcome::Closed);
+    assert_eq!(conn.run(&words("GET missing")).await.show(), "_\\r\\n", "reconnected");
+    let mut conn = Conn::new(two);
+    assert_eq!(conn.run(&words("GET missing")).await.show(), "$-1\\r\\n");
 }
 
 #[test]

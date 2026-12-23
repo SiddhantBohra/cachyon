@@ -189,7 +189,7 @@ fn smembers(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut shard = store.lock(key);
     let set = read_set(&mut shard, key, now)?;
-    Ok(Resp::bulk_array(set.into_iter().flatten().cloned()))
+    Ok(Resp::Set(set.into_iter().flatten().cloned().map(Resp::Bulk).collect()))
 }
 
 /// `SISMEMBER key member`
@@ -229,7 +229,7 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut shard = store.lock(key);
     let Some(set) = write_set(&mut shard, key, now)? else {
-        return Ok(if count.is_some() { Resp::Array(Vec::new()) } else { Resp::Null });
+        return Ok(if count.is_some() { Resp::Set(Vec::new()) } else { Resp::Null });
     };
     let mut rng = rand::thread_rng();
     let Some(count) = count else {
@@ -246,7 +246,7 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
         // Everything goes, and an empty set must not stay behind.
         let all = std::mem::take(set);
         shard.remove(key, now);
-        return Ok(Resp::bulk_array(all));
+        return Ok(Resp::Set(all.into_iter().map(Resp::Bulk).collect()));
     }
     // Drawing without replacement, one uniform pick at a time, gives every
     // subset of `count` members the same chance, in O(count).
@@ -257,7 +257,7 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
         log_popped(key, &popped);
         shard.mark_changed();
     }
-    Ok(Resp::bulk_array(popped))
+    Ok(Resp::Set(popped.into_iter().map(Resp::Bulk).collect()))
 }
 
 /// Have the journal log a random pop as what it did: `SREM` of the members
@@ -377,7 +377,7 @@ fn combine(store: &Store, name: &str, how: Combine, keys: &[Bytes], now: u64) ->
     }
     let mut locked = store.lock_many(keys);
     let result = combine_members(&mut locked, how, keys, now)?;
-    Ok(Resp::bulk_array(result))
+    Ok(Resp::Set(result.into_iter().map(Resp::Bulk).collect()))
 }
 
 /// SUNIONSTORE, SINTERSTORE and SDIFFSTORE: `dst key [key ...]` replaces

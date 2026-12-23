@@ -532,7 +532,8 @@ fn distance_bulk(distance: f64) -> Resp {
 }
 
 fn coordinates(xy: [f64; 2]) -> Resp {
-    Resp::Array(vec![Resp::bulk(format_score(xy[0])), Resp::bulk(format_score(xy[1]))])
+    let double = |coordinate: f64| Resp::Double(Bytes::from(format_score(coordinate)));
+    Resp::Array(vec![double(xy[0]), double(xy[1])])
 }
 
 /// The sorted set under `key`: `Ok(None)` if the key is missing, an error if

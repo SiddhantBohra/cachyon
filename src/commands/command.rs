@@ -33,10 +33,24 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "BITPOS",
     "BITRANGEINTARRAY",
     "CLIENT",
+    "CLIENT|CACHING",
     "CLIENT|GETNAME",
+    "CLIENT|GETREDIR",
+    "CLIENT|HELP",
     "CLIENT|ID",
+    "CLIENT|INFO",
+    "CLIENT|KILL",
+    "CLIENT|LIST",
+    "CLIENT|NO-EVICT",
+    "CLIENT|NO-TOUCH",
+    "CLIENT|PAUSE",
+    "CLIENT|REPLY",
     "CLIENT|SETINFO",
     "CLIENT|SETNAME",
+    "CLIENT|TRACKING",
+    "CLIENT|TRACKINGINFO",
+    "CLIENT|UNBLOCK",
+    "CLIENT|UNPAUSE",
     "COMMAND",
     "COMMAND|COUNT",
     "COMMAND|DOCS",
@@ -142,7 +156,17 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "PFSELFTEST",
     "PING",
     "PSETEX",
+    "PSUBSCRIBE",
     "PTTL",
+    "PUBLISH",
+    "PUBSUB",
+    "PUBSUB|CHANNELS",
+    "PUBSUB|HELP",
+    "PUBSUB|NUMPAT",
+    "PUBSUB|NUMSUB",
+    "PUBSUB|SHARDCHANNELS",
+    "PUBSUB|SHARDNUMSUB",
+    "PUNSUBSCRIBE",
     "QUIT",
     "RANDOMKEY",
     "RENAME",
@@ -175,19 +199,24 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "SORT",
     "SORT_RO",
     "SPOP",
+    "SPUBLISH",
     "SRANDMEMBER",
     "SREM",
     "SSCAN",
+    "SSUBSCRIBE",
     "STRLEN",
+    "SUBSCRIBE",
     "SUBSTR",
     "SUNION",
     "SUNIONCARD",
     "SUNIONSTORE",
+    "SUNSUBSCRIBE",
     "TIME",
     "TOUCH",
     "TTL",
     "TYPE",
     "UNLINK",
+    "UNSUBSCRIBE",
     "UNWATCH",
     "WATCH",
     "XACK",
@@ -326,11 +355,11 @@ fn unknown_subcommand(container: &Command, subcommand: &[u8]) -> Resp {
     error_from_bytes(&message)
 }
 
-/// Check `args` the way Redis checks a command before queueing it in a
-/// transaction, and return its row: the command must exist (and, if it is a
-/// container, the subcommand too), have the right number of arguments, and
-/// be allowed inside `MULTI`. The errors are the reference's, word for word.
-pub(crate) fn check(args: &[Bytes]) -> Result<&'static Command, Resp> {
+/// The row of the command `args` invokes, checked the way Redis checks
+/// every command before it does anything else with it: the command must
+/// exist (and, if it is a container, the subcommand too) and have the right
+/// number of arguments. The errors are the reference's, word for word.
+pub(crate) fn describe(args: &[Bytes]) -> Result<&'static Command, Resp> {
     let Some((name, rest)) = args.split_first() else {
         return Err(Resp::error("ERR empty command"));
     };
@@ -351,6 +380,14 @@ pub(crate) fn check(args: &[Bytes]) -> Result<&'static Command, Resp> {
             return Err(wrong_arity(command.spelling));
         }
     }
+    Ok(command)
+}
+
+/// Check `args` the way Redis checks a command before queueing it in a
+/// transaction, and return its row: [`describe`]'s checks, and the command
+/// must be allowed inside `MULTI`.
+pub(crate) fn check(args: &[Bytes]) -> Result<&'static Command, Resp> {
+    let command = describe(args)?;
     if has_flag(command, "no_multi") {
         return Err(Resp::error("ERR Command not allowed inside a transaction"));
     }
@@ -470,7 +507,7 @@ pub(crate) enum Shards<'a> {
 /// TIME reads the clock, CONFIG reads or refuses constant settings, OBJECT
 /// HELP prints a fixed text and PFSELFTEST works on values of its own.
 const KEYLESS_AND_STORELESS: &[&str] =
-    &["CONFIG|GET", "CONFIG|SET", "OBJECT|HELP", "PFSELFTEST", "TIME", "XGROUP|HELP", "XINFO|HELP"];
+    &["CONFIG|GET", "CONFIG|SET", "OBJECT|HELP", "PFSELFTEST", "PUBSUB|HELP", "TIME", "XGROUP|HELP", "XINFO|HELP"];
 
 /// Which shards `args` (a whole command, already accepted by [`check`])
 /// must find locked when it runs inside `EXEC`.
@@ -494,6 +531,11 @@ pub(crate) fn shards(args: &[Bytes]) -> Shards<'_> {
     let Some(command) = invoked(args) else {
         return Shards::All;
     };
+    // Pub/sub is about connections, not keys: a shard channel stands where
+    // a key would in SPUBLISH and SSUBSCRIBE, and is not one.
+    if command.acl_categories.contains(&"@pubsub") {
+        return Shards::None;
+    }
     if command.key_specs.is_empty() {
         let storeless = KEYLESS_AND_STORELESS.contains(&command.name)
             || command
@@ -514,8 +556,9 @@ pub(crate) fn shards(args: &[Bytes]) -> Shards<'_> {
 /// subcommands in name order; the reference's order is that of a hash
 /// table).
 fn info_entry(command: &Command) -> Resp {
+    // Sets and maps to a RESP3 client, arrays to a RESP2 one.
     let statuses =
-        |items: &[&'static str]| Resp::Array(items.iter().map(|item| Resp::simple(item)).collect());
+        |items: &[&'static str]| Resp::Set(items.iter().map(|item| Resp::simple(item)).collect());
     let pair = |name: &'static str, value: i32| [Resp::bulk(name), Resp::Integer(i64::from(value))];
     let key_specs = command
         .key_specs
@@ -543,11 +586,11 @@ fn info_entry(command: &Command) -> Resp {
                 FindKeys::Unknown => ("unknown", Vec::new()),
             };
             let search = |kind: &'static str, spec: Vec<Resp>| {
-                Resp::Array(vec![
+                Resp::Map(vec![
                     Resp::bulk("type"),
                     Resp::bulk(kind),
                     Resp::bulk("spec"),
-                    Resp::Array(spec),
+                    Resp::Map(spec),
                 ])
             };
             let mut entry = Vec::with_capacity(8);
@@ -562,10 +605,10 @@ fn info_entry(command: &Command) -> Resp {
                 Resp::bulk("find_keys"),
                 search(find_type, find),
             ]);
-            Resp::Array(entry)
+            Resp::Map(entry)
         })
         .collect();
-    let subcommands = command
+    let subcommands: Vec<Resp> = command
         .subcommands
         .iter()
         .filter_map(|name| table::lookup(name.as_bytes()))
@@ -579,9 +622,10 @@ fn info_entry(command: &Command) -> Resp {
         Resp::Integer(i64::from(command.last_key)),
         Resp::Integer(i64::from(command.key_step)),
         statuses(command.acl_categories),
-        Resp::Array(command.tips.iter().map(|tip| Resp::bulk(*tip)).collect()),
-        Resp::Array(key_specs),
-        Resp::Array(subcommands),
+        Resp::Set(command.tips.iter().map(|tip| Resp::bulk(*tip)).collect()),
+        Resp::Set(key_specs),
+        // The reference's own asymmetry: an empty set, or an array of entries.
+        if subcommands.is_empty() { Resp::Set(subcommands) } else { Resp::Array(subcommands) },
     ])
 }
 
@@ -654,7 +698,7 @@ pub(crate) fn command(args: &[Bytes]) -> Reply {
                 .map(|name| named(name).map_or(Resp::Null, info_entry))
                 .collect(),
         )),
-        "COMMAND|DOCS" => Ok(Resp::Array(Vec::new())),
+        "COMMAND|DOCS" => Ok(Resp::Map(Vec::new())),
         "COMMAND|GETKEYS" => getkeys(rest, false),
         "COMMAND|GETKEYSANDFLAGS" => getkeys(rest, true),
         _ => Ok(Resp::Array(HELP.iter().map(|line| Resp::simple(line)).collect())),
@@ -734,7 +778,7 @@ fn getkeys(args: &[Bytes], with_flags: bool) -> Reply {
                 if with_flags {
                     let flags = variable_flags(command, args).unwrap_or(flags);
                     let flags = flags.iter().map(|flag| Resp::simple(flag)).collect();
-                    Resp::Array(vec![key, Resp::Array(flags)])
+                    Resp::Array(vec![key, Resp::Set(flags)])
                 } else {
                     key
                 }
@@ -863,7 +907,7 @@ mod tests {
         assert_eq!(find(b"get", None).unwrap().name, "GET");
         assert_eq!(find(b"Client", Some(b"setName")).unwrap().name, "CLIENT|SETNAME");
         assert!(find(b"client|setname", None).is_none());
-        assert!(find(b"client", Some(b"kill")).is_none(), "in the table, not implemented");
+        assert!(find(b"cluster", Some(b"info")).is_none(), "in the table, not implemented");
         assert!(find(&[b'x'; 100], None).is_none());
         assert!(find(b"", None).is_none());
     }
@@ -879,7 +923,7 @@ mod tests {
         let Resp::Array(names) = run(&e, "COMMAND LIST") else { panic!("not an array") };
         assert_eq!(names.len(), IMPLEMENTED.len());
         assert!(names.contains(&bulk("get")) && names.contains(&bulk("client|id")));
-        assert!(!names.contains(&bulk("client|kill")) && !names.contains(&bulk("eval")));
+        assert!(!names.contains(&bulk("cluster|info")) && !names.contains(&bulk("eval")));
         assert_eq!(
             run(&e, "COMMAND LIST FILTERBY ACLCAT transaction"),
             bulks(&["discard", "exec", "multi", "unwatch", "watch"])
@@ -918,7 +962,7 @@ mod tests {
                    $4\r\nspec\r\n*2\r\n$5\r\nindex\r\n:1\r\n$9\r\nfind_keys\r\n*4\r\n$4\r\ntype\r\n\
                    $5\r\nrange\r\n$4\r\nspec\r\n*6\r\n$7\r\nlastkey\r\n:0\r\n$7\r\nkeystep\r\n:1\r\n\
                    $5\r\nlimit\r\n:0\r\n*0\r\n";
-        let reply = run(&e, "COMMAND INFO GET nosuch eval client|kill");
+        let reply = run(&e, "COMMAND INFO GET nosuch eval cluster|info");
         let expected = format!("*4\r\n{get}$-1\r\n$-1\r\n$-1\r\n");
         assert_eq!(reply.to_bytes(), expected.as_bytes());
         // A subcommand by its full name, and a container with all of the
@@ -926,7 +970,22 @@ mod tests {
         let Resp::Array(entries) = run(&e, "COMMAND INFO client|id CLIENT get|x") else {
             panic!("not an array")
         };
-        assert_eq!(entries[0], info_entry(table::lookup(b"CLIENT|ID").unwrap()));
+        let mut id = info_entry(table::lookup(b"CLIENT|ID").unwrap());
+        id.make_resp2();
+        assert_eq!(entries[0], id);
+        // To a RESP3 client the flags are sets and the key specifications
+        // maps, as the reference sends them.
+        let args = [Bytes::from("COMMAND"), Bytes::from("INFO"), Bytes::from("get")];
+        let get3 = get
+            .replacen("*2\r\n+readonly", "~2\r\n+readonly", 1)
+            .replacen("*3\r\n+@read", "~3\r\n+@read", 1)
+            .replacen("*0\r\n*1\r\n*6\r\n$5\r\nflags\r\n*2", "~0\r\n~1\r\n%3\r\n$5\r\nflags\r\n~2", 1)
+            .replacen("begin_search\r\n*4", "begin_search\r\n%2", 1)
+            .replacen("spec\r\n*2", "spec\r\n%1", 1)
+            .replacen("find_keys\r\n*4", "find_keys\r\n%2", 1)
+            .replacen("spec\r\n*6", "spec\r\n%3", 1)
+            .replacen("limit\r\n:0\r\n*0", "limit\r\n:0\r\n~0", 1);
+        assert_eq!(command(&args[1..]).unwrap().to_bytes3(), format!("*1\r\n{get3}").as_bytes());
         let Resp::Array(client) = &entries[1] else { panic!("not an entry") };
         assert!(matches!(&client[9], Resp::Array(subcommands) if subcommands.len() == 18));
         assert_eq!(entries[2], Resp::Null);

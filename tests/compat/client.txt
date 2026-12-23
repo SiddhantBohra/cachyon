@@ -1,0 +1,220 @@
+# CLIENT: the subcommands that tell about connections or change one, and the
+# protocol of a connection (HELLO). SETNAME, GETNAME, SETINFO and ID are in
+# server.txt.
+#
+# Replies that name a connection (its id, its address, its age) are compared
+# by type only.
+
+# ------------------------------------------------------------------- INFO, LIST
+@type CLIENT INFO
+CLIENT INFO x
+@type CLIENT LIST
+@type CLIENT LIST TYPE normal
+CLIENT LIST TYPE pubsub
+CLIENT LIST TYPE replica
+CLIENT LIST TYPE master
+CLIENT LIST TYPE slave
+CLIENT LIST TYPE bogus
+CLIENT LIST TYPE
+CLIENT LIST ID
+CLIENT LIST ID 0
+CLIENT LIST ID -1
+CLIENT LIST ID 999999999
+CLIENT LIST ID 999999999 999999998
+CLIENT LIST ID abc
+CLIENT LIST ID 1 abc
+CLIENT LIST ID 99999999999999999999
+CLIENT LIST TYPE normal ID 1
+CLIENT LIST USER default
+CLIENT LIST BOGUS
+CLIENT LIST BOGUS x
+client list id 999999999
+
+# ------------------------------------------------------------------------- KILL
+# Nothing here kills anybody: every filter matches no connection.
+CLIENT KILL
+CLIENT KILL 1.2.3.4:5
+CLIENT KILL nonsense
+CLIENT KILL ID
+CLIENT KILL ID abc
+CLIENT KILL ID 0
+CLIENT KILL ID -1
+CLIENT KILL ID 99999999999999999999
+CLIENT KILL ID 999999999
+CLIENT KILL ID 999999999 ID 999999998
+CLIENT KILL BOGUS x
+CLIENT KILL a b c
+CLIENT KILL TYPE bogus
+CLIENT KILL TYPE pubsub
+CLIENT KILL TYPE replica
+CLIENT KILL TYPE master
+CLIENT KILL USER nosuch
+CLIENT KILL USER default ID 999999999
+CLIENT KILL SKIPME maybe
+CLIENT KILL SKIPME
+CLIENT KILL SKIPME yes ID 999999999
+CLIENT KILL SKIPME no ID 999999999
+CLIENT KILL ADDR 1.2.3.4:5
+CLIENT KILL LADDR 1.2.3.4:5
+CLIENT KILL ADDR 1.2.3.4:5 LADDR 1.2.3.4:6
+CLIENT KILL MAXAGE abc
+CLIENT KILL MAXAGE 0
+CLIENT KILL MAXAGE -1
+CLIENT KILL MAXAGE 100000
+CLIENT KILL ID 999999999 MAXAGE
+client kill id 999999999
+
+# A killed connection is closed: its next command finds nobody, and the one
+# after it a new connection, which has lost the name.
+@conn=2 CLIENT SETNAME victim
+@conn=2 CLIENT GETNAME
+CLIENT KILL TYPE normal SKIPME yes
+@sleep 100
+@conn=2 CLIENT GETNAME
+@conn=2 CLIENT GETNAME
+CLIENT KILL USER default
+@sleep 100
+@conn=2 PING
+@conn=2 PING
+
+# -------------------------------------------------------- NO-EVICT and NO-TOUCH
+CLIENT NO-EVICT
+CLIENT NO-EVICT on
+CLIENT NO-EVICT ON
+CLIENT NO-EVICT off
+CLIENT NO-EVICT maybe
+CLIENT NO-EVICT on off
+CLIENT NO-TOUCH
+CLIENT NO-TOUCH on
+CLIENT NO-TOUCH OFF
+CLIENT NO-TOUCH maybe
+CLIENT NO-TOUCH on off
+
+# -------------------------------------------------------------- PAUSE, UNBLOCK
+CLIENT PAUSE
+CLIENT PAUSE abc
+CLIENT PAUSE -1
+CLIENT PAUSE 10 BOGUS
+CLIENT PAUSE 10 all x
+CLIENT PAUSE 0
+CLIENT PAUSE 0 write
+CLIENT PAUSE 0 ALL
+CLIENT UNPAUSE
+CLIENT UNPAUSE x
+CLIENT UNBLOCK
+CLIENT UNBLOCK abc
+CLIENT UNBLOCK 999999999
+CLIENT UNBLOCK 999999999 TIMEOUT
+CLIENT UNBLOCK 999999999 error
+CLIENT UNBLOCK 999999999 BOGUS
+CLIENT UNBLOCK 999999999 error x
+CLIENT UNBLOCK 0
+CLIENT UNBLOCK -1
+
+# --------------------------------------------------------------------- tracking
+# Turning tracking on is not compared here: Cachyon refuses it.
+CLIENT TRACKING
+CLIENT TRACKING maybe
+CLIENT TRACKING off
+CLIENT TRACKING OFF
+CLIENT TRACKING off BCAST
+CLIENT TRACKING off BCAST PREFIX a
+CLIENT TRACKING off NOLOOP
+CLIENT TRACKING off BOGUS
+CLIENT TRACKING on BOGUS
+CLIENT TRACKING on PREFIX a
+CLIENT TRACKING on PREFIX
+CLIENT TRACKING on REDIRECT
+CLIENT TRACKING on REDIRECT abc
+CLIENT TRACKING on REDIRECT 999999999
+CLIENT TRACKING off REDIRECT 999999999
+CLIENT TRACKING on OPTIN OPTOUT
+CLIENT TRACKING on BCAST OPTIN
+CLIENT TRACKING on BCAST OPTOUT
+CLIENT TRACKING on BCAST PREFIX ab PREFIX a
+CLIENT TRACKINGINFO
+CLIENT TRACKINGINFO x
+CLIENT GETREDIR
+CLIENT GETREDIR x
+CLIENT CACHING
+CLIENT CACHING yes
+CLIENT CACHING no
+CLIENT CACHING maybe
+CLIENT CACHING yes x
+
+# ------------------------------------------------------------------------- HELP
+CLIENT HELP
+CLIENT HELP x
+CLIENT
+CLIENT NOSUCH
+CLIENT NOSUCH a b
+
+# ------------------------------------------------------------------------ HELLO
+# A connection may change its protocol at any time; what it is told from then
+# on has the shape of the new one.
+SET cl:s v
+HSET cl:h f v
+SADD cl:set m
+ZADD cl:z 1.5 m
+@conn=3 @type HELLO 3
+@conn=3 GET cl:nokey
+@conn=3 HGETALL cl:h
+@conn=3 SMEMBERS cl:set
+@conn=3 ZSCORE cl:z m
+@conn=3 ZRANGE cl:z 0 -1 WITHSCORES
+@conn=3 CONFIG GET maxmemory-policy
+@conn=3 CLIENT TRACKINGINFO
+@conn=3 EXEC
+@conn=3 @type HELLO
+@conn=3 GET cl:nokey
+@conn=3 HELLO 4
+@conn=3 HELLO 1
+@conn=3 HELLO abc
+@conn=3 HELLO 3 BOGUS
+@conn=3 HELLO 2 AUTH nobody pw
+@conn=3 GET cl:nokey
+@conn=3 HELLO 3 SETNAME
+@conn=3 @type HELLO 3 SETNAME cl:three
+@conn=3 CLIENT GETNAME
+@conn=3 @type HELLO 2
+@conn=3 GET cl:nokey
+@conn=3 HGETALL cl:h
+@conn=3 SMEMBERS cl:set
+@conn=3 ZSCORE cl:z m
+@conn=3 ZRANGE cl:z 0 -1 WITHSCORES
+@conn=3 CONFIG GET maxmemory-policy
+@conn=3 CLIENT TRACKINGINFO
+@conn=3 CLIENT GETNAME
+# Inside a transaction too: each reply is written as the connection speaks
+# when its command runs. Redis loses the reply to a refused password there
+# (not the other errors of AUTH): the array is short by as many replies, so
+# nothing is read after EXEC, and the replies to the next commands are read
+# with it, as the rest of its array.
+@conn=3 MULTI
+@conn=3 GET cl:nokey
+@conn=3 HGETALL cl:h
+@conn=3 CLIENT SETNAME ""
+@conn=3 HELLO 3 AUTH nobody pw
+@conn=3 AUTH nobody pw
+@conn=3 AUTH pw
+@conn=3 AUTH default pw
+@conn=3 HELLO 4
+@conn=3 GET cl:nokey
+@conn=3 @replies=0 EXEC
+@conn=3 @replies=0 PING filler
+@conn=3 PING filler
+@conn=3 GET cl:nokey
+@conn=3 MULTI
+@conn=3 GET cl:nokey
+@conn=3 HELLO 3
+@conn=3 GET cl:nokey
+@conn=3 HGETALL cl:h
+@conn=3 @type EXEC
+@conn=3 GET cl:nokey
+@conn=3 MULTI
+@conn=3 HELLO 2
+@conn=3 @type EXEC
+@conn=3 GET cl:nokey
+@conn=3 @type HELLO 3
+@conn=3 RESET
+@conn=3 GET cl:nokey
