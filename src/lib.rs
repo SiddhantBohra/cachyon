@@ -4,6 +4,7 @@ pub mod blocking;
 pub mod commands;
 pub mod engine;
 pub mod journal;
+pub mod lua;
 pub mod persist;
 pub mod pubsub;
 pub mod resp;
