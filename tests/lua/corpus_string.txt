@@ -1,0 +1,744 @@
+# ---- string: len, sub, byte, char, rep, reverse, lower, upper ----
+return {string.len(''), string.len('abc'), ('a\0b'):len(), #'a\0b'}
+=> [:0, :3, :3, :3]
+return {pcall(string.len)}
+=> [_, $bad argument #1 to '?' (string expected, got no value)]
+return {pcall(string.len, {})}
+=> [_, $bad argument #1 to '?' (string expected, got table)]
+return string.len(12345)
+=> :5
+return {('hello'):sub(2), ('hello'):sub(2, 3), ('hello'):sub(-3), ('hello'):sub(-3, -2), ('hello'):sub(0), ('hello'):sub(10), ('hello'):sub(2, 100), ('hello'):sub(3, 2), ('hello'):sub(-100, 2), ('hello'):sub(1, -1), ('hello'):sub(1, 0), ('hello'):sub(5, 5), ('hello'):sub(6, 6)}
+=> [$ello, $el, $llo, $ll, $hello, $, $ello, $, $he, $hello, $, $o, $]
+return {('hello'):sub(2.9, 4.9), ('hello'):sub('2', '3'), (12345):sub(2, 3)}
+=> -ERR user_script:1: attempt to index a number value script: SHA, on @user_script:1.
+return {pcall(string.sub, 'x')}
+=> [_, $bad argument #2 to '?' (number expected, got no value)]
+return {pcall(string.sub, 'x', 'a')}
+=> [_, $bad argument #2 to '?' (number expected, got string)]
+return {pcall(function() return ('x'):sub({}) end)}
+=> [_, $user_script:1: bad argument #1 to 'sub' (number expected, got table)]
+return {('hello'):sub(-2^31, 2^31), ('hello'):sub(2^53, 2^60), ('hello'):sub(-2^60, -2^53)}
+=> [$hello, $, $]
+return {string.byte('A'), string.byte('abc', 2), string.byte('abc', -1), string.byte('abc', 1, 3)}
+=> [:65, :98, :99, :97, :98, :99]
+return {string.byte('abc', 0), 'x', string.byte('abc', 4), 'y', string.byte('abc', 3, 2), 'z', string.byte('', 1)}
+=> []
+return {string.byte('abc', -10, 10)}
+=> [:97, :98, :99]
+return {string.byte('\0\255\128')}
+=> [:0]
+return {string.byte('\0\255\128', 1, -1)}
+=> [:0, :255, :128]
+return {pcall(string.byte)}
+=> [_, $bad argument #1 to '?' (string expected, got no value)]
+return {string.char(), string.char(65), string.char(72, 105, 0, 255)}
+=> [$, $A, $Hi\x00\xff]
+return {pcall(string.char, 256)}
+=> [_, $bad argument #1 to '?' (invalid value)]
+return {pcall(string.char, -1)}
+=> [_, $bad argument #1 to '?' (invalid value)]
+return {pcall(string.char, 65, 'x')}
+=> [_, $bad argument #2 to '?' (number expected, got string)]
+return {string.char(65.7), string.char('66')}
+=> [$A, $B]
+return {string.rep('ab', 3), string.rep('ab', 0), string.rep('ab', -1), string.rep('', 5), string.rep('x', 1), string.rep('ab', 2.9)}
+=> [$ababab, $, $, $, $x, $abab]
+return {pcall(string.rep, 'x')}
+=> [_, $bad argument #2 to '?' (number expected, got no value)]
+return {pcall(string.rep)}
+=> [_, $bad argument #1 to '?' (string expected, got no value)]
+return {pcall(function() return ('x'):rep('y') end)}
+=> [_, $user_script:1: bad argument #1 to 'rep' (number expected, got string)]
+return #string.rep('abc', 1000)
+=> :3000
+return {string.reverse(''), string.reverse('abc'), string.reverse('a\0b'), string.reverse(123)}
+=> [$, $cba, $b\x00a, $321]
+return {string.lower('HeLLo 123 ÀB'), string.upper('HeLLo 123 àb'), string.lower(''), string.upper('\0a')}
+=> [$hello 123 \xc3\x80b, $HELLO 123 \xc3\xa0B, $, $\x00A]
+return {pcall(string.upper)}
+=> [_, $bad argument #1 to '?' (string expected, got no value)]
+return {pcall(string.lower, nil)}
+=> [_, $bad argument #1 to '?' (string expected, got nil)]
+return {pcall(string.reverse, true)}
+=> [_, $bad argument #1 to '?' (string expected, got boolean)]
+# ---- string methods through the metatable ----
+local s = 'abc' return {s:len(), s:upper(), ('x'):rep(3), #s}
+=> [:3, $ABC, $xxx, :3]
+return {pcall(function() local s = 'abc' return s.nope() end)}
+=> [_, $user_script:1: attempt to call field 'nope' (a nil value)]
+return {pcall(function() local s = 'abc' return s:nope() end)}
+=> [_, $user_script:1: attempt to call method 'nope' (a nil value)]
+return {pcall(function() local s = 'abc' s.x = 1 end)}
+=> [_, $user_script:1: attempt to index local 's' (a string value)]
+return {pcall(function() getmetatable('').__index = nil end)}
+=> [_, $user_script:1: Attempt to modify a readonly table]
+return {pcall(function() getmetatable('').__add = function() return 1 end end)}
+=> [_, $user_script:1: Attempt to modify a readonly table]
+return {type(getmetatable('')), getmetatable('').__index == string, pcall(setmetatable, getmetatable(''), {})}
+=> [$table, :1, _, $Attempt to modify a readonly table]
+local n = 0 for k in pairs(getmetatable('')) do n = n + 1 end return n
+=> :1
+return {pcall(function() return ('x')[1] end)}
+=> [:1]
+return {pcall(function() return (5):len() end)}
+=> [_, $user_script:1: attempt to index a number value]
+return {pcall(function() string.x = 1 end)}
+=> [_, $user_script:1: Attempt to modify a readonly table]
+local r = {} for k in pairs(string) do r[#r + 1] = k end return r
+=> [$sub, $upper, $len, $gfind, $rep, $find, $match, $char, $dump, $gmatch, $reverse, $byte, $format, $gsub, $lower]
+# ---- string.find ----
+return {string.find('hello world', 'wor')}
+=> [:7, :9]
+return {string.find('hello world', 'o', 6)}
+=> [:8, :8]
+return {string.find('hello world', 'xyz')}
+=> []
+return {string.find('hello', '')}
+=> [:1, :0]
+return {string.find('hello', '', 10)}
+=> [:6, :5]
+return {string.find('hello', '', 6)}
+=> [:6, :5]
+return {string.find('hello', '', -1)}
+=> [:5, :4]
+return {string.find('hello', 'l', -2)}
+=> [:4, :4]
+return {string.find('hello', 'l', -100)}
+=> [:3, :3]
+return {string.find('a.b', '.', 1, true)}
+=> [:2, :2]
+return {string.find('a.b', '.')}
+=> [:1, :1]
+return {string.find('a.b', '%.')}
+=> [:2, :2]
+return {string.find('a+b', '+', 1, true)}
+=> [:2, :2]
+return {string.find('abc', 'b', nil, true)}
+=> [:2, :2]
+return {string.find('hello world', '(o)(%s)')}
+=> [:5, :6, $o, $ ]
+return {string.find('hello', '()ll()')}
+=> [:3, :4, :3, :5]
+return {string.find('hello', '^h')}
+=> [:1, :1]
+return {string.find('hello', '^e')}
+=> []
+return {string.find('hello', 'o$')}
+=> [:5, :5]
+return {string.find('hello', 'l$')}
+=> []
+return {string.find('hello', '^hello$')}
+=> [:1, :5]
+return {string.find('a$b', '$b')}
+=> [:2, :3]
+return {string.find('a^b', 'a^')}
+=> [:1, :2]
+return {string.find('hello', 'l+')}
+=> [:3, :4]
+return {string.find('hello', 'l*')}
+=> [:1, :0]
+return {string.find('hello', 'l-')}
+=> [:1, :0]
+return {string.find('hello', 'l-o')}
+=> [:3, :5]
+return {string.find('hello', 'xl?l')}
+=> []
+return {string.find('hello', 'el?l?l?o')}
+=> [:2, :5]
+return {string.find('a\0b', '\0')}
+=> [:2, :2]
+return {string.find('a\0b', 'b')}
+=> [:3, :3]
+return {string.find('a\0b', '%z')}
+=> [:2, :2]
+return {string.find('a\0b', '[%z]b')}
+=> [:2, :3]
+return {string.find('abc', 'b\0c')}
+=> []
+return {string.find('ab\0c', 'b\0c', 1, true)}
+=> [:2, :4]
+return {string.find('abc', 'b\0zzz')}
+=> []
+return {string.find('abc', '\0')}
+=> []
+return {string.find('', '')}
+=> [:1, :0]
+return {string.find('', 'a')}
+=> []
+return {string.find('abc', '[a-c]+')}
+=> [:1, :3]
+return {string.find('abc', '[^a]+')}
+=> [:2, :3]
+return {string.find('abc]', '[]]')}
+=> [:4, :4]
+return {string.find('a-c', '[a%-]+')}
+=> [:1, :2]
+return {string.find('a-c', '[a-]+')}
+=> [:1, :2]
+return {string.find('abc^', '[%^]')}
+=> [:4, :4]
+return {string.find('abc^', '[c^]+')}
+=> [:3, :4]
+return {string.find('x]y', '[^]]+')}
+=> [:1, :1]
+return {string.find('hello123', '%d+')}
+=> [:6, :8]
+return {string.find('hello 123', '%s%d')}
+=> [:6, :7]
+return {string.find('hello_World9!', '%u%l+%d%p')}
+=> [:7, :13]
+return {string.find('  x', '%S')}
+=> [:3, :3]
+return {string.find('ab12', '%D+')}
+=> [:1, :2]
+return {string.find('ab12', '%A+')}
+=> [:3, :4]
+return {string.find('ab12 ', '%w+')}
+=> [:1, :4]
+return {string.find('ab12 !', '%W+')}
+=> [:5, :6]
+return {string.find('\1\2a', '%c+')}
+=> [:1, :2]
+return {string.find('zzff0G', '%x+')}
+=> [:3, :5]
+return {string.find('a,b', '%p')}
+=> [:2, :2]
+return {string.find('abc', '%a%a%a%a')}
+=> []
+return {string.find('THE (quick) fox', '%((%a+)%)')}
+=> [:5, :11, $quick]
+return {string.find('THE (quick) fox', '%b()')}
+=> [:5, :11]
+return {string.find('a (b (c) d) e)', '%b()')}
+=> [:3, :11]
+return {string.find('a (b (c d', '%b()')}
+=> []
+return {string.find('xAAx', '%bxx')}
+=> [:1, :4]
+return {string.find('THE (quick) fox', '%f[%a]%a+', 5)}
+=> [:6, :10]
+return {string.find('hello world', '%f[%w]%w+%f[%W]', 2)}
+=> [:7, :11]
+return {string.find('hello', '%f[%z]')}
+=> [:6, :5]
+return {string.find('hello', '%f[h]')}
+=> [:1, :0]
+return {string.find('abcabc', '(abc)%1')}
+=> [:1, :6, $abc]
+return {string.find('abcabd', '(abc)%1')}
+=> []
+return {string.find('xyzzy', '(z)%1')}
+=> [:3, :4, $z]
+return {string.find('hello', '(h)(e)(l)(l)(o)')}
+=> [:1, :5, $h, $e, $l, $l, $o]
+return {string.find('hello', '((h)(e))')}
+=> [:1, :2, $he, $h, $e]
+return {string.find('hello', '(()h)')}
+=> [:1, :1, $h, :1]
+return {string.find('é', '[\128-\255]+')}
+=> [:1, :2]
+return {string.find('abc', '.-b')}
+=> [:1, :2]
+return {string.find('aXb', '%u')}
+=> [:2, :2]
+return {string.find(12345, 34)}
+=> [:3, :4]
+return {string.find('abc', 'b', '2')}
+=> [:2, :2]
+# ---- pattern errors ----
+return {pcall(string.find, 'a', '%')}
+=> [_, $malformed pattern (ends with '%')]
+return {pcall(string.find, 'a', '[a')}
+=> [_, $malformed pattern (missing ']')]
+return {pcall(string.find, 'a', '[a-')}
+=> [_, $malformed pattern (missing ']')]
+return {pcall(string.find, 'a', '[')}
+=> [_, $malformed pattern (missing ']')]
+return {pcall(string.find, 'a', '[^')}
+=> [_, $malformed pattern (missing ']')]
+return {pcall(string.find, 'a', '[]')}
+=> [_, $malformed pattern (missing ']')]
+return {pcall(string.find, 'a', '[%')}
+=> [_, $malformed pattern (missing ']')]
+return {pcall(string.find, 'a', '(a')}
+=> [_, $unfinished capture]
+return {pcall(string.find, 'a', 'a)')}
+=> [:1]
+return {pcall(string.find, 'a', '(a)%2')}
+=> [_, $invalid capture index]
+return {pcall(string.find, 'a', '%1')}
+=> [_, $invalid capture index]
+return {pcall(string.find, 'a', '(a%1)')}
+=> [_, $invalid capture index]
+return {pcall(string.find, 'a', '%b')}
+=> [_, $unbalanced pattern]
+return {pcall(string.find, 'a', '%bx')}
+=> [_, $unbalanced pattern]
+return {pcall(string.find, 'a', '%f')}
+=> [_, $missing '[' after '%f' in pattern]
+return {pcall(string.find, 'a', '%fa')}
+=> [_, $missing '[' after '%f' in pattern]
+return {pcall(string.find, 'a', '()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()')}
+=> [_, $too many captures]
+return {select('#', string.find('a', '()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()()'))}
+=> [:34]
+return {pcall(function() return ('a'):find('%') end)}
+=> [_, $user_script:1: malformed pattern (ends with '%')]
+return {pcall(function() return string.find('a', '[a') end)}
+=> [_, $user_script:1: malformed pattern (missing ']')]
+return {pcall(string.find)}
+=> [_, $bad argument #1 to '?' (string expected, got no value)]
+return {pcall(string.find, 'a')}
+=> [_, $bad argument #2 to '?' (string expected, got no value)]
+return {pcall(string.find, 'a', {})}
+=> [_, $bad argument #2 to '?' (string expected, got table)]
+return {pcall(string.find, 'a', 'a', 'x')}
+=> [_, $bad argument #3 to '?' (number expected, got string)]
+return {pcall(string.find, 'a', '%g')}
+=> [:1]
+return {string.find('g', '%g')}
+=> [:1, :1]
+return {string.find('a', 'a%')}
+=> -ERR user_script:1: malformed pattern (ends with '%') script: SHA, on @user_script:1.
+return {pcall(string.find, 'b', 'a%')}
+=> [:1]
+# ---- string.match ----
+return {string.match('hello world', '%w+')}
+=> [$hello]
+return {string.match('hello world', '(%w+) (%w+)')}
+=> [$hello, $world]
+return {string.match('key=value', '(%w+)=(%w+)')}
+=> [$key, $value]
+return {string.match('hello', 'xyz')}
+=> []
+return {string.match('hello', '()')}
+=> [:1]
+return {string.match('hello', '.-(l+)(.*)')}
+=> [$ll, $o]
+return {string.match('  trim  ', '^%s*(.-)%s*$')}
+=> [$trim]
+return {string.match('2024-01-15', '(%d+)-(%d+)-(%d+)')}
+=> [$2024, $01, $15]
+return {string.match('hello', 'l', 4)}
+=> [$l]
+return {string.match('hello', 'l', 5)}
+=> []
+return {string.match('hello', '', 6)}
+=> [$]
+return {string.match('hello', '', 7)}
+=> [$]
+return {string.match('abc', '^(a)(b)?')}
+=> []
+return {string.match('x = 10', '^(%w+)%s*=%s*(%d+)$')}
+=> [$x, $10]
+return {string.match('foo.bar', '^(.-)%.(.*)$')}
+=> [$foo, $bar]
+return {string.match('aaa', 'a-', 2)}
+=> [$]
+return {string.match('aaab', 'a-b')}
+=> [$aaab]
+return {string.match('0x1F', '^0[xX](%x+)$')}
+=> [$1F]
+return {pcall(string.match, 'a', '(')}
+=> [_, $unfinished capture]
+return {pcall(string.match, 'a', '(()')}
+=> [_, $unfinished capture]
+return {pcall(string.match, 'a', ')')}
+=> [_, $invalid pattern capture]
+return {pcall(string.match)}
+=> [_, $bad argument #1 to '?' (string expected, got no value)]
+return {type(string.match('a1', '%d')), string.match(123, '2')}
+=> [$string, $2]
+# ---- string.gmatch / gfind ----
+local r = {} for w in string.gmatch('one two  three', '%a+') do r[#r + 1] = w end return r
+=> [$one, $two, $three]
+local r = {} for k, v in string.gmatch('a=1, b=2, c=3', '(%w+)=(%w+)') do r[#r + 1] = k .. v end return r
+=> [$a1, $b2, $c3]
+local r = {} for p in string.gmatch('abc', '()') do r[#r + 1] = p end return r
+=> [:1, :2, :3, :4]
+local r = {} for w in string.gmatch('abc', '') do r[#r + 1] = '[' .. w .. ']' end return r
+=> [$[], $[], $[], $[]]
+local r = {} for w in string.gmatch('abc', 'x*') do r[#r + 1] = '[' .. w .. ']' end return r
+=> [$[], $[], $[], $[]]
+local r = {} for w in string.gmatch('hello', '^h') do r[#r + 1] = w end return r
+=> []
+local r = {} for w in string.gmatch('^h^h', '^h') do r[#r + 1] = w end return r
+=> [$^h, $^h]
+local r = {} for w in string.gfind('a b c', '%a') do r[#r + 1] = w end return r
+=> [$a, $b, $c]
+return string.gfind == string.gmatch
+=> :1
+local f = string.gmatch('ab', '.') return {f(), f(), f(), f()}
+=> [$a, $b]
+return {pcall(string.gmatch, 'a')}
+=> [_, $bad argument #2 to '?' (string expected, got no value)]
+return {pcall(string.gmatch)}
+=> [_, $bad argument #1 to '?' (string expected, got no value)]
+local f = string.gmatch('a', '%') return {pcall(f)}
+=> [_, $malformed pattern (ends with '%')]
+return type(string.gmatch('a', '%'))
+=> $function
+local r = {} for a, b in ('k1=v1;k2=v2'):gmatch('(%w+)=(%w+)') do r[#r + 1] = a r[#r + 1] = b end return r
+=> [$k1, $v1, $k2, $v2]
+# ---- string.gsub ----
+return {string.gsub('hello world', 'o', '0')}
+=> [$hell0 w0rld, :2]
+return {string.gsub('hello world', 'o', '0', 1)}
+=> [$hell0 world, :1]
+return {string.gsub('hello world', 'o', '0', 0)}
+=> [$hello world, :0]
+return {string.gsub('hello world', 'o', '0', -1)}
+=> [$hello world, :0]
+return {string.gsub('hello', '', '-')}
+=> [$-h-e-l-l-o-, :6]
+return {string.gsub('hello', '.', '%0%0')}
+=> [$hheelllloo, :5]
+return {string.gsub('hello world', '(%w+) (%w+)', '%2 %1')}
+=> [$world hello, :1]
+return {string.gsub('hello', 'l+', '[%0]')}
+=> [$he[ll]o, :1]
+return {string.gsub('abc', '%w', '%%')}
+=> [$%%%, :3]
+return {string.gsub('abc', 'b', '%1')}
+=> [$abc, :1]
+return {pcall(string.gsub, 'abc', 'b', '%2')}
+=> [_, $invalid capture index]
+return {pcall(string.gsub, 'abc', '(b)', '%2')}
+=> [_, $invalid capture index]
+return {string.gsub('abc', 'b', '%x')}
+=> [$axc, :1]
+return {string.gsub('abc', 'b', 'x%')}
+=> [$ax\x00c, :1]
+return {string.gsub('abc', '()b', '%1')}
+=> [$a2c, :1]
+return {string.gsub('hello world', '%w+', string.upper)}
+=> [$HELLO WORLD, :2]
+return {string.gsub('hello world', '%w+', function(w) return #w end)}
+=> [$5 5, :2]
+return {string.gsub('hello world', '%w+', function(w) if w == 'hello' then return nil end return false end)}
+=> [$hello world, :2]
+return {string.gsub('hello world', '(%w)(%w*)', function(a, b) return a:upper() .. b end)}
+=> [$Hello World, :2]
+return {string.gsub('$name is $age', '%$(%w+)', {name = 'Bob', age = 42})}
+=> [$Bob is 42, :2]
+return {string.gsub('$name is $x', '%$(%w+)', {name = 'Bob'})}
+=> [$Bob is $x, :2]
+return {string.gsub('a b c', '%w', {a = true, b = false})}
+=> -ERR user_script:1: invalid replacement value (a boolean) script: SHA, on @user_script:1.
+return {pcall(string.gsub, 'a b c', '%w', {a = true})}
+=> [_, $invalid replacement value (a boolean)]
+return {pcall(string.gsub, 'abc', 'b', function() return {} end)}
+=> [_, $invalid replacement value (a table)]
+return {pcall(string.gsub, 'abc', 'b', function() return true end)}
+=> [_, $invalid replacement value (a boolean)]
+return {pcall(string.gsub, 'abc', 'b', {b = function() end})}
+=> [_, $invalid replacement value (a function)]
+return {pcall(string.gsub, 'abc', 'b')}
+=> [_, $bad argument #3 to '?' (string/function/table expected)]
+return {pcall(string.gsub, 'abc', 'b', true)}
+=> [_, $bad argument #3 to '?' (string/function/table expected)]
+return {pcall(string.gsub, 'abc', 'b', nil)}
+=> [_, $bad argument #3 to '?' (string/function/table expected)]
+return {pcall(string.gsub, 'abc')}
+=> [_, $bad argument #2 to '?' (string expected, got no value)]
+return {pcall(string.gsub, 'abc', 'b', 'x', 'y')}
+=> [_, $bad argument #4 to '?' (number expected, got string)]
+return {string.gsub('abc', 'b', 5)}
+=> [$a5c, :1]
+return {string.gsub('abc', '^a', 'x')}
+=> [$xbc, :1]
+return {string.gsub('aaa', '^a', 'x')}
+=> [$xaa, :1]
+return {string.gsub('abc', 'c$', 'x')}
+=> [$abx, :1]
+return {string.gsub('abc', 'x*', '-')}
+=> [$-a-b-c-, :4]
+return {string.gsub('  a  b  ', '%s+', ' ')}
+=> [$ a b , :3]
+return {string.gsub('a,b,,c', ',', ';')}
+=> [$a;b;;c, :3]
+return {string.gsub('abc', '.', {a = 1, b = 2.5})}
+=> [$12.5c, :3]
+return {string.gsub('abc def', '%f[%w]%w+', '<%0>')}
+=> [$<abc> <def>, :2]
+return {string.gsub('a\0b', '%z', '0')}
+=> [$a0b, :1]
+return {string.gsub('a\0b', '\0', '0')}
+=> [$0a0\x000b0, :4]
+return {string.gsub('abc', 'b', 'x\0y')}
+=> [$ax\x00yc, :1]
+return {string.gsub('abc', 'b', function() error('in callback') end)}
+=> -ERR user_script:1: in callback script: SHA, on @user_script:1.
+return {pcall(string.gsub, 'abc', 'b', function() error('in callback') end)}
+=> [_, $user_script:1: in callback]
+return {pcall(string.gsub, 'abc', 'b', function() error({code = 1}) end)}
+=> [_, []]
+return {string.gsub('hello', 'l', {l = 'L'}, 1)}
+=> [$heLlo, :1]
+return {string.gsub('abc', '(a)(b)(c)', '%3%2%1%0')}
+=> [$cbaabc, :1]
+return {string.gsub('abc', 'a(b)c', {b = 'B'})}
+=> [$B, :1]
+return {string.gsub('abc', '()', {[1] = 'x', [3] = 'y'})}
+=> [$xabyc, :4]
+return {string.gsub('x', 'x', '%9')}
+=> -ERR user_script:1: invalid capture index script: SHA, on @user_script:1.
+local t = setmetatable({}, {__index = function(t, k) return k .. k end}) return {string.gsub('abc', '%w', t)}
+=> [$aabbcc, :3]
+return {string.gsub('abc', '%w', '%0', 2.9)}
+=> [$abc, :2]
+return {('x'):gsub('x', 'y')}
+=> [$y, :1]
+return {string.gsub('abc', 'b', '%%1')}
+=> [$a%1c, :1]
+return {string.gsub('abc', '(b', 'x')}
+=> [$axc, :1]
+# ---- string.format ----
+return string.format('%d %i %u', 42, -7, 5)
+=> $42 -7 5
+return string.format('%5d|%-5d|%05d|%+d|% d', 42, 42, 42, 42, 42)
+=> $   42|42   |00042|+42| 42
+return string.format('%d', 3.99)
+=> $3
+return string.format('%d', -3.99)
+=> $-3
+return string.format('%d', 2^53)
+=> $9007199254740992
+return string.format('%d', 2^63)
+=> $9223372036854775807
+return string.format('%d', -2^63)
+=> $-9223372036854775808
+return string.format('%d', 1e100)
+=> $9223372036854775807
+return string.format('%d', 0/0)
+=> $0
+return string.format('%d', '10')
+=> $10
+return string.format('%x %X %o', 255, 255, 8)
+=> $ff FF 10
+return string.format('%#x %#X %#o', 255, 255, 8)
+=> $0xff 0XFF 010
+return string.format('%x', -1)
+=> $0
+return string.format('%u', -1)
+=> $0
+return string.format('%x', 2^63)
+=> $8000000000000000
+return string.format('%x', 2^64)
+=> $ffffffffffffffff
+return string.format('%x', 3.7)
+=> $3
+return string.format('%08x|%-8x|%8X|', 48879, 48879, 48879)
+=> $0000beef|beef    |    BEEF|
+return string.format('%.3d|%.0d|%5.3d|', 5, 0, 7)
+=> $005||  007|
+return string.format('%c%c%c', 72, 105, 33)
+=> $Hi!
+return string.format('%5c|%-5c|', 65, 66)
+=> $    A|B    |
+return string.format('[%c]', 0)
+=> $[]
+return string.format('%c', 256 + 65)
+=> $A
+return string.format('%s %s %s', 'a', 1, 2.5)
+=> $a 1 2.5
+return {pcall(string.format, '%s', nil)}
+=> [_, $bad argument #2 to '?' (string expected, got nil)]
+return {pcall(string.format, '%s', true)}
+=> [_, $bad argument #2 to '?' (string expected, got boolean)]
+return {pcall(string.format, '%s', {})}
+=> [_, $bad argument #2 to '?' (string expected, got table)]
+return {pcall(string.format, '%s')}
+=> [_, $bad argument #2 to '?' (no value)]
+return {pcall(string.format, '%d', 'x')}
+=> [_, $bad argument #2 to '?' (number expected, got string)]
+return {pcall(string.format, '%d')}
+=> [_, $bad argument #2 to '?' (no value)]
+return {pcall(string.format)}
+=> [_, $bad argument #1 to '?' (string expected, got no value)]
+return string.format('%10s|%-10s|%.2s|%10.2s|%-10.2s|', 'hello', 'hello', 'hello', 'hello', 'hello')
+=> $     hello|hello     |he|        he|he        |
+return string.format('%.0s|%.s|', 'hello', 'hello')
+=> $||
+return string.format('%s', 'a\0b')
+=> $a
+return string.format('%5s', 'a\0b')
+=> $    a
+return string.format('%.5s', 'a\0b')
+=> $a
+return #string.format('%s', string.rep('x', 99) .. '\0y')
+=> :101
+return #string.format('%s', string.rep('x', 100) .. '\0y')
+=> :102
+return #string.format('%.200s', string.rep('x', 100) .. '\0y')
+=> -ERR user_script:1: invalid format (width or precision too long) script: SHA, on @user_script:1.
+return #string.format('%120s', string.rep('x', 100))
+=> -ERR user_script:1: invalid format (width or precision too long) script: SHA, on @user_script:1.
+return string.format('%q', 'he said "hi"\n\\ \r \0 \t end')
+=> $"he said \\"hi\\"\\\x0a\\\\ \\r \\000 \x09 end"
+return string.format('%q', '')
+=> $""
+return string.format('%q', 123)
+=> $"123"
+return {pcall(string.format, '%q', {})}
+=> [_, $bad argument #2 to '?' (string expected, got table)]
+return string.format('%10q', 'x')
+=> $"x"
+return string.format('%f %e %g', 3.14159, 3.14159, 3.14159)
+=> $3.141590 3.141590e+00 3.14159
+return string.format('%.2f %.3e %.4g', 3.14159, 31415.9, 0.000031415)
+=> $3.14 3.142e+04 3.142e-05
+return string.format('%10.3f|%-10.3f|%+.2f|% .2f|%010.2f', 3.14159, 3.14159, 3.14159, 3.14159, -3.14159)
+=> $     3.142|3.142     |+3.14| 3.14|-000003.14
+return string.format('%.0f %.0f %.0f %.0f', 0.5, 1.5, 2.5, 3.5)
+=> $0 2 2 4
+return string.format('%#.0f %#.0e %#g', 3, 3, 3)
+=> $3. 3.e+00 3.00000
+return string.format('%g %g %g %g %g', 1e20, 1e-5, 123456789, 0.0001, 100000)
+=> $1e+20 1e-05 1.23457e+08 0.0001 100000
+return string.format('%g %g %g', 1e15, 1e16, 123456)
+=> $1e+15 1e+16 123456
+return string.format('%G %E', 1e-20, 12345.678)
+=> $1E-20 1.234568E+04
+return string.format('%f %f %f', 1/0, -1/0, 0/0)
+=> $inf -inf nan
+return string.format('%g %e %G %E %F', 1/0, -1/0, 0/0, 1/0, 1/0)
+=> -ERR user_script:1: invalid option '%F' to 'format' script: SHA, on @user_script:1.
+return string.format('%5.1f|%05.1f|%-8g|', 1/0, 1/0, 0/0)
+=> $  inf|  inf|nan     |
+return string.format('%.14g %.17g %.3g', 0.1, 0.1, 2/3)
+=> $0.1 0.10000000000000001 0.667
+return string.format('%.99f', 1/3)
+=> $0.333333333333333314829616256247390992939472198486328125000000000000000000000000000000000000000000000
+return string.format('%99.2f|', 1.5)
+=> $                                                                                               1.50|
+return string.format('%.20e', 1/3)
+=> $3.33333333333333314830e-01
+return string.format('%f', 1e300)
+=> $1000000000000000052504760255204420248704468581108159154915854115511802457988908195786371375080447864043704443832883878176942523235360430575644792184786706982848387200926575803737830233794788090059368953234970799945081119038967640880074652742780142494579258788820056842838115669472196386865459400540160.000000
+return string.format('%.3f', 2^70)
+=> $1180591620717411303424.000
+return string.format('%e', 0)
+=> $0.000000e+00
+return string.format('%g %g', 0, -0.0)
+=> $0 0
+return string.format('%.0e %.0g %.1g', 12345, 12345, 0.00012345)
+=> $1e+04 1e+04 0.0001
+return string.format('%g', 5e-324)
+=> $4.94066e-324
+return string.format('%.3g|%.10g|%#.3g', 1234567, 1234567, 1)
+=> $1.23e+06|1234567|1.00
+return string.format('%5%|%%|%-5%')
+=> -ERR user_script:1: bad argument #2 to 'format' (no value) script: SHA, on @user_script:1.
+return string.format('100%%')
+=> $100%
+return {pcall(string.format, '%')}
+=> [_, $bad argument #2 to '?' (no value)]
+return {pcall(string.format, '%y', 1)}
+=> [_, $invalid option '%y' to 'format']
+return {pcall(string.format, '%l', 1)}
+=> [_, $invalid option '%l' to 'format']
+return {pcall(string.format, '%ld', 1)}
+=> [_, $invalid option '%l' to 'format']
+return {pcall(string.format, '%a', 1)}
+=> [_, $invalid option '%a' to 'format']
+return {pcall(string.format, '%p', 1)}
+=> [_, $invalid option '%p' to 'format']
+return {pcall(string.format, '%n', 1)}
+=> [_, $invalid option '%n' to 'format']
+return {pcall(string.format, '%*d', 1, 2)}
+=> [_, $invalid option '%*' to 'format']
+return {pcall(string.format, '%100d', 1)}
+=> [_, $invalid format (width or precision too long)]
+return {pcall(string.format, '%.100d', 1)}
+=> [_, $invalid format (width or precision too long)]
+return {pcall(string.format, '%1.100d', 1)}
+=> [_, $invalid format (width or precision too long)]
+return {pcall(string.format, '%-+ #0d', 1)}
+=> [:1, $+1]
+return {pcall(string.format, '%-+ #00d', 1)}
+=> [_, $invalid format (repeated flags)]
+return {pcall(string.format, '%--+ #0d', 1)}
+=> [_, $invalid format (repeated flags)]
+return {pcall(string.format, '%------d', 1)}
+=> [_, $invalid format (repeated flags)]
+return {pcall(function() return string.format('%y', 1) end)}
+=> [_, $user_script:1: invalid option '%y' to 'format']
+return {pcall(function() return ('%d'):format('x') end)}
+=> [_, $user_script:1: bad argument #1 to 'format' (number expected, got string)]
+return string.format('%d%%', 50)
+=> $50%
+return string.format('no args')
+=> $no args
+return string.format('%s', 'extra', 'ignored')
+=> $extra
+return string.format('a\0b%d', 5)
+=> $a\x00b5
+return string.format('%+5d|%+5d|% 5d|%-+5d|', 3, -3, 3, 3)
+=> $   +3|   -3|    3|+3   |
+return string.format('%#5x|%#-8o|%#08x|', 10, 10, 10)
+=> $  0xa|012     |0x00000a|
+return string.format('%+x|% x|%+u|', 10, 10, 10)
+=> $a|a|10|
+return string.format('%.0x|%.0o|%#.0x|%#.0o|', 0, 0, 0, 0)
+=> $|||0|
+return string.format('%+.3e|% .3E|%015.3e|%-15.3e|', 12345.6789, 12345.6789, -12345.6789, 12345.6789)
+=> $+1.235e+04| 1.235E+04|-000001.235e+04|1.235e+04      |
+return string.format('%+g|% g|%010g|%-10g|%#g|', 0.5, 0.5, -0.5, 0.5, 0.5)
+=> $+0.5| 0.5|-0000000.5|0.5       |0.500000|
+return string.format('%+s|% s|%05s|%#s|', 'a', 'b', 'c', 'd')
+=> $a|b|    c|d|
+return string.format('%05c|%+c|', 65, 66)
+=> $    A|B|
+return string.format('%5.1s|%.10s|%1s|', 'abc', 'abc', 'abc')
+=> $    a|abc|abc|
+return string.format('%i', 2^31)
+=> $2147483648
+return string.format('%5i|%-5i|', -42, -42)
+=> $  -42|-42  |
+return string.format('%.3f %.3f', 0.0005, 0.0015)
+=> $0.001 0.002
+return string.format('%.2f %.2f %.2f', 2.675, 1.005, 0.125)
+=> $2.67 1.00 0.12
+return string.format('%.15g %.16g %.17g', 0.3, 0.3, 0.3)
+=> $0.3 0.3 0.29999999999999999
+return string.format('%g %g %g %g', 1e100, 1e-100, 1.5e300, 2^-1074)
+=> $1e+100 1e-100 1.5e+300 4.94066e-324
+return string.format('%g|%g|%g', 99999.95, 999999.5, 0.00009999995)
+=> $99999.9|1e+06|0.0001
+return string.format('%.1f|%.1f|%.1f|%.1f', 0.05, 0.15, 0.25, 0.35)
+=> $0.1|0.1|0.2|0.3
+# ---- string.dump ----
+return {pcall(string.dump)}
+=> [_, $bad argument #1 to '?' (function expected, got no value)]
+return {pcall(string.dump, 1)}
+=> [_, $bad argument #1 to '?' (function expected, got number)]
+return {pcall(string.dump, print)}
+=> -ERR user_script:1: Script attempted to access nonexistent global variable 'print' script: SHA, on @user_script:1.
+return {pcall(string.dump, string.len)}
+=> [_, $unable to dump given function]
+return string.dump(function() end):sub(1, 12)
+=> $\x1bLuaQ\x00\x01\x04\x08\x04\x08\x00
+return string.dump(function(a, b) local x = a + b return x * 2, 'str', nil, true end)
+=> $\x1bLuaQ\x00\x01\x04\x08\x04\x08\x00\x0d\x00\x00\x00\x00\x00\x00\x00@user_script\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x02\x00\x07\x07\x00\x00\x00\x8c@\x00\x00\xce\x00@\x01\x01A\x00\x00C\x01\x80\x02\x82\x01\x80\x00\xde\x00\x80\x02\x1e\x00\x80\x00\x02\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00@\x04\x04\x00\x00\x00\x00\x00\x00\x00str\x00\x00\x00\x00\x00\x07\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00a\x00\x00\x00\x00\x00\x06\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00b\x00\x00\x00\x00\x00\x06\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00x\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00
+local up = 1 return string.dump(function(...) local t = {...} for i = 1, #t do up = up + t[i] end return function() return up end end)
+=> $\x1bLuaQ\x00\x01\x04\x08\x04\x08\x00\x0d\x00\x00\x00\x00\x00\x00\x00@user_script\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x03\x08\x10\x00\x00\x00J\x00\x00\x00\xa5\x00\x00\x00b@\x00\x00\x81\x00\x00\x00\xd4\x00\x80\x00\x01\x01\x00\x00\xa0\xc0\x00\x80\x84\x01\x00\x00\xc6A\x81\x00\x8c\xc1\x01\x03\x88\x01\x00\x00\x9f\x80\xfe\x7f\xa4\x00\x00\x00\x04\x00\x00\x00\x9e\x00\x00\x01\x1e\x00\x80\x00\x01\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\xf0?\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x02\x03\x00\x00\x00\x04\x00\x00\x00\x1e\x00\x00\x01\x1e\x00\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00up\x00\x10\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x06\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00arg\x00\x00\x00\x00\x00\x0f\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00t\x00\x03\x00\x00\x00\x0f\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00(for index)\x00\x06\x00\x00\x00\x0c\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00(for limit)\x00\x06\x00\x00\x00\x0c\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00(for step)\x00\x06\x00\x00\x00\x0c\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00i\x00\x07\x00\x00\x00\x0b\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00up\x00
+return type(loadstring(string.dump(function() return 1 end)))
+=> $nil
+# ---- coercions between strings and numbers ----
+return {'10' + 5, '3' * '4', 10 .. 20, '0x10' + 0, ' 5 ' + 0, '1e1' + 0}
+=> [:15, :12, $1020, :16, :5, :10]
+return {pcall(function() return 'a' + 1 end)}
+=> [_, $user_script:1: attempt to perform arithmetic on a string value]
+return {pcall(function() return {} .. 'x' end)}
+=> [_, $user_script:1: attempt to concatenate a table value]
+return {1 .. '', -0.0 .. '', 1e15 .. '', 1e14 .. '', 2^53 .. '', 0.1 .. '', (1/3) .. '', 1e100 .. '', -1e-7 .. '', 123456789012345 .. ''}
+=> [$1, $-0, $1e+15, $1e+14, $9.007199254741e+15, $0.1, $0.33333333333333, $1e+100, $-1e-07, $1.2345678901234e+14]
+return {tostring(1e15), tostring(-1e15), tostring(1e16), tostring(2^63), tostring(1/0), tostring(-1/0), tostring(3.0), tostring(-0.0), tostring(100), tostring(1.5e-10)}
+=> [$1e+15, $-1e+15, $1e+16, $9.2233720368548e+18, $inf, $-inf, $3, $0, $100, $1.5e-10]
+return {'a' < 'b', 'a' < 'A', 'abc' < 'abd', '' < 'a', 'a\0b' < 'a\0c', 'a\0' > 'a', 'Z' < 'a', '10' < '9'}
+=> [:1, _, :1, :1, :1, :1, :1, :1]
+return {pcall(function() return 'a' < 1 end)}
+=> [_, $user_script:1: attempt to compare string with number]
+return {'abc' == 'abc', 'abc' ~= 'abd', '1' == 1, #'\0\0\0'}
+=> [:1, :1, _, :3]

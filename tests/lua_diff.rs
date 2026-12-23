@@ -191,11 +191,7 @@ fn corpus_files() -> Vec<String> {
 
 #[test]
 fn corpus_matches_reference() {
-    with_big_stack(|| {
-        for f in corpus_files() {
-            run_corpus(&f, false);
-        }
-    });
+    with_big_stack(|| run_each(|f| run_corpus(f, false)));
 }
 
 /// The same corpus with a collection at every safe point: a value the
@@ -204,11 +200,18 @@ fn corpus_matches_reference() {
 /// are compared.
 #[test]
 fn corpus_survives_constant_collection() {
-    with_big_stack(|| {
-        for f in corpus_files() {
-            run_corpus_offline(&f);
+    with_big_stack(|| run_each(run_corpus_offline));
+}
+
+/// Runs every corpus file, so one failing file does not hide the others.
+fn run_each(run: fn(&str)) {
+    let mut failed = Vec::new();
+    for f in corpus_files() {
+        if std::panic::catch_unwind(|| run(&f)).is_err() {
+            failed.push(f);
         }
-    });
+    }
+    assert!(failed.is_empty(), "corpus files with failures: {:?}", failed);
 }
 
 fn run_corpus_offline(file: &str) {

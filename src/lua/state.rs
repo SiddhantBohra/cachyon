@@ -96,7 +96,7 @@ impl Exec {
         let base = CallInfo { func: 0, base: 1, top: 1 + MIN_STACK as u32, nresults: 0, savedpc: 0, tailcalls: 0, is_lua: false };
         Exec { stack: vec![Value::Nil; 64], top: 1, ci: vec![base], open: Vec::new(), n_ccalls: 0, base_ccalls: 0 }
     }
-    fn empty() -> Exec {
+    pub(crate) fn empty() -> Exec {
         Exec { stack: Vec::new(), top: 0, ci: Vec::new(), open: Vec::new(), n_ccalls: 0, base_ccalls: 0 }
     }
 }
@@ -569,9 +569,9 @@ impl Lua {
         let mut weak: Vec<TableId> = Vec::new();
 
         // Roots.
-        gray.push(Value::Table(self.globals));
+        self.mark_value(Value::Table(self.globals), &mut gray);
         if let Some(m) = self.string_meta {
-            gray.push(Value::Table(m));
+            self.mark_value(Value::Table(m), &mut gray);
         }
         for i in 0..self.pins.len() {
             let v = self.pins[i];
