@@ -34,6 +34,7 @@
 //! around each of its own commands, so that what it published to itself
 //! follows the reply, as it does on Redis.
 
+use crate::blocking::{may_block, Attempt, Waiter};
 use crate::commands::command;
 use crate::commands::keyspace::{
     attribute_error, glob_match, is_library_attribute, is_plain_token, token_error, REDIS_VERSION,
@@ -52,7 +53,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -314,7 +315,7 @@ pub async fn sweep_expired(engine: Arc<Engine>) {
         tick.tick().await;
         let engine = Arc::clone(&engine);
         let sweep = tokio::task::spawn_blocking(move || {
-            engine.store().sweep(now_ms(), SWEEP_LIMIT);
+            engine.sweep(now_ms(), SWEEP_LIMIT);
         });
         if sweep.await.is_err() {
             tracing::error!("expiry sweep panicked");
@@ -384,15 +385,32 @@ async fn handle(
                         socket.write_all(&output).await?;
                         return Ok(Close::Linger);
                     }
-                    let (ticket, closing) = answer(engine, &mut session.client, args, &mut output);
+                    let (ticket, next) = answer(engine, &mut session.client, args, &mut output);
                     unsynced = unsynced.max(ticket);
-                    if closing {
+                    if next != Next::Go {
                         // It killed itself (CLIENT KILL), or was killed
                         // while it ran the command: it gets the replies it
-                        // is owed and nothing after them is run.
+                        // is owed and nothing after them is run. Or the
+                        // command waits (BLPOP): the replies before it are
+                        // sent, and nothing after it is run until it is
+                        // answered.
                         engine.durable(unsynced.take()).await;
                         socket.write_all(&output).await?;
-                        return Ok(Close::Linger);
+                        if next == Next::Close {
+                            return Ok(Close::Linger);
+                        }
+                        clear_output(&mut output);
+                        let blocked = Blocking {
+                            socket: &mut *socket,
+                            engine,
+                            client: &mut session.client,
+                            input: &mut input,
+                            input_grown: &mut input_grown,
+                            output: &mut output,
+                        };
+                        if let Some(how) = blocked.wait(&mut stopping).await? {
+                            return Ok(how);
+                        }
                     }
                     if output.len() >= FLUSH_AT {
                         engine.durable(unsynced.take()).await;
@@ -436,7 +454,7 @@ async fn handle(
             }
             // Shutting down while waiting for a client: nothing is running
             // and every reply has been sent.
-            Woken::Stopping => return Ok(Close::Now),
+            Woken::Stopping | Woken::Timeout => return Ok(Close::Now),
             // A message for this connection, or the order to close it. Take
             // everything that waits, and send it at once.
             Woken::Mail(event) => {
@@ -466,6 +484,123 @@ enum Woken {
     Read(io::Result<usize>),
     Mail(Option<Event>),
     Stopping,
+    /// Only for a connection blocked in a command: its timeout has passed.
+    Timeout,
+}
+
+/// What a connection does after one of its commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// The next command.
+    Go,
+    /// Send what it is owed and close.
+    Close,
+    /// Wait for the reply to the command, which blocked: see [`Blocking`].
+    Block,
+}
+
+/// Most bytes a connection reads ahead while it is blocked in a command.
+/// What it sends then is not run until the command is answered, but it is
+/// read, so that a client going away is noticed; past this much the
+/// connection is left unread (and a client that closes it is noticed when
+/// the command is answered).
+const BLOCKED_READ_AHEAD: usize = 1024 * 1024;
+
+/// A connection whose command is waiting ([`Client::blocked`]), with what
+/// [`handle`] lends it to wait with.
+struct Blocking<'a> {
+    socket: &'a mut TcpStream,
+    engine: &'a Engine,
+    client: &'a mut Client,
+    input: &'a mut BytesMut,
+    input_grown: &'a mut bool,
+    output: &'a mut BytesMut,
+}
+
+impl Blocking<'_> {
+    /// Wait until the command is answered: served by a writer or ended by
+    /// `CLIENT UNBLOCK` (either hands over the reply as
+    /// [`Event::Unblocked`]), or timed out. The reply is then in `output`
+    /// and `None` is returned. `Some` means the connection is to be closed
+    /// instead: it was killed, its client went away, or the server stops.
+    ///
+    /// Meanwhile the connection gets its mail as ever (a RESP3 connection
+    /// with subscriptions is sent its messages while it is blocked, as on
+    /// Redis), and nothing it sends is run.
+    async fn wait(self, mut stopping: impl Future + Unpin) -> io::Result<Option<Close>> {
+        let Blocking { socket, engine, client, input, input_grown, output } = self;
+        let Some(blocked) = &client.blocked else {
+            return Ok(None);
+        };
+        let waiter = Arc::clone(&blocked.waiter);
+        let mut deadline = blocked.deadline;
+        let reply = loop {
+            make_room(input, input_grown);
+            let timeout = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let woken = tokio::select! {
+                biased;
+                event = client.events.recv() => Woken::Mail(event),
+                () = timeout => Woken::Timeout,
+                read = socket.read_buf(input), if input.len() < BLOCKED_READ_AHEAD => {
+                    Woken::Read(read)
+                }
+                _ = &mut stopping => Woken::Stopping,
+            };
+            match woken {
+                Woken::Mail(Some(Event::Unblocked(reply, ticket))) => {
+                    engine.durable(ticket).await;
+                    break reply;
+                }
+                Woken::Mail(Some(event)) => {
+                    client.take_event(event, output);
+                    if client.mode & CLOSING != 0 {
+                        client.end_block(engine);
+                        return Ok(Some(Close::Now));
+                    }
+                    let mailbox = Arc::clone(&client.peer.mailbox);
+                    tokio::select! {
+                        biased;
+                        written = socket.write_all(output) => written?,
+                        () = mailbox.killed() => {
+                            client.end_block(engine);
+                            return Ok(Some(Close::Now));
+                        }
+                    }
+                    clear_output(output);
+                }
+                Woken::Timeout => {
+                    // If it has just been served instead, the reply is on
+                    // its way and is waited for without a timeout.
+                    if engine.unblock(&waiter) {
+                        break Resp::NullArray;
+                    }
+                    deadline = None;
+                }
+                Woken::Read(read) => {
+                    // An error leaves the waiter to `Session`'s drop.
+                    if read? == 0 {
+                        client.end_block(engine);
+                        return Ok(Some(Close::Now));
+                    }
+                }
+                Woken::Mail(None) | Woken::Stopping => {
+                    client.end_block(engine);
+                    return Ok(Some(Close::Now));
+                }
+            }
+        };
+        client.unblocked();
+        if client.reply(&reply, output) {
+            socket.write_all(output).await?;
+            return Ok(Some(Close::Linger));
+        }
+        Ok(None)
+    }
 }
 
 /// Run one command of a connection and append what it is answered with to
@@ -481,14 +616,14 @@ fn answer(
     client: &mut Client,
     args: &[Bytes],
     output: &mut BytesMut,
-) -> (Option<Ticket>, bool) {
+) -> (Option<Ticket>, Next) {
     if client.mode == PLAIN {
         let (reply, ticket) = run_command(engine, client, args);
         if client.mode == PLAIN {
             reply.encode(output);
-            return (ticket, false);
+            return (ticket, Next::Go);
         }
-        return (ticket, client.reply(&reply, output));
+        return (ticket, client.answered(&reply, output));
     }
     answer_special(engine, client, args, output)
 }
@@ -500,13 +635,13 @@ fn answer_special(
     client: &mut Client,
     args: &[Bytes],
     output: &mut BytesMut,
-) -> (Option<Ticket>, bool) {
+) -> (Option<Ticket>, Next) {
     if client.mode & SUBSCRIBED != 0 {
         // What was published before this command was read goes out before
         // its reply.
         client.deliver(output);
         if client.mode & CLOSING != 0 {
-            return (None, true);
+            return (None, Next::Close);
         }
     }
     if client.mode & RESTRICTED != 0 {
@@ -519,14 +654,14 @@ fn answer_special(
                 client.peer.watching.store(0, Ordering::Relaxed);
                 reply = exec_abort(&reply);
             }
-            return (None, client.reply(&reply, output));
+            return (None, client.answered(&reply, output));
         }
     }
     // The few commands whose work depends on the protocol are told it here;
     // a plain connection never comes this way.
     let _protocol = (client.mode & RESP3 != 0).then(crate::resp::Resp3Scope::enter);
     let (reply, ticket) = run_command(engine, client, args);
-    (ticket, client.reply(&reply, output))
+    (ticket, client.answered(&reply, output))
 }
 
 /// What a RESP2 connection with subscriptions is told instead of having
@@ -573,15 +708,65 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
     if let Some(done) = transaction_command(engine, client, args) {
         return done;
     }
-    match connection_command(client, args) {
+    match connection_command(engine, client, args) {
         Some(reply) => (reply, None),
-        None => engine.execute_deferred(args),
+        // One comparison tells nearly every command from those that may
+        // wait: none of GET, SET and their like starts with a B or an X.
+        None => match args.first() {
+            Some(name) if matches!(name.first(), Some(b'b' | b'B' | b'x' | b'X')) && may_block(name) => {
+                blocking_command(engine, client, args)
+            }
+            _ => engine.execute_deferred(args),
+        },
+    }
+}
+
+/// Run a command that may wait (`BLPOP` and the like, `XREAD` and
+/// `XREADGROUP`): see [`crate::blocking`]. If it has to, the connection is
+/// marked as blocked and nothing is replied yet: [`handle`] then waits for
+/// the reply ([`Blocking::wait`]).
+///
+/// Only a command a connection sends by itself comes here. One queued in a
+/// transaction is run by `EXEC` like any other and never waits.
+#[inline(never)]
+fn blocking_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, Option<Ticket>) {
+    let resp3 = client.mode & RESP3 != 0;
+    let peer = &client.peer;
+    let attempt = engine.block(
+        args,
+        resp3,
+        || {
+            // Whoever serves the command calls this, on its own thread and
+            // with no lock held: the reply goes to the connection's mailbox.
+            let peer: Weak<Peer> = Arc::downgrade(peer);
+            Box::new(move |reply, ticket| {
+                if let Some(peer) = peer.upgrade() {
+                    peer.blocked.lock().take();
+                    peer.mailbox.unblocked(reply, ticket);
+                }
+            })
+        },
+        // From the moment it can be served, it can be found and unblocked.
+        |waiter| *peer.blocked.lock() = Some(Arc::clone(waiter)),
+    );
+    match attempt {
+        Attempt::Done(reply, ticket) => (reply, ticket),
+        Attempt::Blocked { waiter, timeout } => {
+            // A time too far off to be told is never.
+            let deadline = (timeout > 0)
+                .then(|| Instant::now().checked_add(Duration::from_millis(timeout)))
+                .flatten();
+            client.blocked = Some(Blocked { waiter, deadline });
+            client.mode |= BLOCKED;
+            (Resp::Several(Vec::new()), None)
+        }
     }
 }
 
 /// A connection's [`Client`] with the engine it runs on, so that what the
 /// engine keeps for the connection is given back when the connection ends,
 /// however it ends: dropping this lets go of the watched keys. State added
+/// (So is the command the connection is blocked in, if it is.) State added
 /// to `Client` that the engine must hear the end of belongs in this `Drop`;
 /// what the server's other connections must hear the end of (subscriptions,
 /// the entry in the list of clients) is given back by `Client`'s own.
@@ -593,6 +778,7 @@ struct Session<'a> {
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         self.engine.unwatch(&mut self.client.watches);
+        self.client.end_block(self.engine);
     }
 }
 
@@ -752,7 +938,7 @@ fn transaction_step(
                 let reply = if subscribed_ping {
                     Some(subscribed_pong(args))
                 } else {
-                    connection_command(client, args)
+                    connection_command(engine, client, args)
                 };
                 // The reference loses the reply to a failed AUTH (alone or
                 // in HELLO) that a transaction runs: its place in the array
@@ -777,6 +963,15 @@ fn transaction_step(
                 reply
             });
             client.executing = None;
+            // What a queued CLIENT UNBLOCK or CLIENT KILL could not do
+            // while the transaction held its shards.
+            for (peer, waiter, reply) in std::mem::take(&mut client.unblocking) {
+                if engine.unblock(&waiter) {
+                    if let Some(reply) = reply {
+                        peer.mailbox.unblocked(reply, None);
+                    }
+                }
+            }
             // (CLIENT REPLY SKIP is not sent a reply of its own, and silences
             // the command after EXEC: the rest of the array is sent.)
             let plain = written.is_empty() && before == Replies::On && client.mode & SILENT == 0;
@@ -846,6 +1041,10 @@ struct Peer {
     /// A copy of what the connection's own [`Client`] holds, made whenever
     /// one of these (rarely changed) things changes.
     status: Mutex<Status>,
+    /// The command the connection is blocked in, for CLIENT LIST, CLIENT
+    /// UNBLOCK and CLIENT KILL. Taken by whoever ends the wait. Never held
+    /// while anything else is locked.
+    blocked: Mutex<Option<Arc<Waiter>>>,
 }
 
 /// The part of a connection's state `CLIENT LIST` reports that changes
@@ -866,19 +1065,31 @@ impl Peer {
     /// One line of `CLIENT LIST`, in the reference's format.
     ///
     /// The fields Cachyon keeps are true: `id`, `addr`, `laddr`, `fd`,
-    /// `name`, `age`, `flags` (of `P`, `x`, `e`, `T` and `N`), `db`, `sub`,
+    /// `name`, `age`, `flags` (of `P`, `x`, `b`, `e`, `T` and `N`), `db`, `sub`,
     /// `psub`, `ssub`, `multi`, `watch`, `user`, `redir`, `resp`, `lib-name`
     /// and `lib-ver`. The rest would have to be counted on every command of
     /// every connection, and are not: `idle` and the buffer, memory and
     /// traffic counters are 0, and `cmd` is the command being run for the
-    /// connection that asks and `NULL` for the others.
-    fn line(&self, status: &Status, queued: i64, watching: usize, cmd: &str, out: &mut Vec<u8>) {
+    /// connection that asks, the command a blocked connection waits in, and
+    /// `NULL` for the others.
+    fn line(
+        &self,
+        status: &Status,
+        queued: i64,
+        watching: usize,
+        blocked: bool,
+        cmd: &str,
+        out: &mut Vec<u8>,
+    ) {
         let mut flags = String::new();
         if status.subscriptions.iter().any(|&count| count > 0) {
             flags.push('P');
         }
         if queued >= 0 {
             flags.push('x');
+        }
+        if blocked {
+            flags.push('b');
         }
         if status.no_evict {
             flags.push('e');
@@ -940,6 +1151,9 @@ const RESTRICTED: u8 = 4;
 const SILENT: u8 = 8;
 /// It is to be closed once the replies it is owed are written.
 const CLOSING: u8 = 16;
+/// Its command waits ([`Client::blocked`]): no reply yet, and no further
+/// command until there is one.
+const BLOCKED: u8 = 32;
 
 /// `CLIENT REPLY`: whether the connection is sent the replies to its
 /// commands. (It is sent messages and the confirmations of subscriptions
@@ -994,11 +1208,26 @@ struct Client {
     /// [`slot`]), each in the order they were subscribed to. The hub holds
     /// the same, the other way around.
     subscriptions: [Vec<Bytes>; 3],
+    /// The command the connection is blocked in (`BLPOP` and the like),
+    /// from when it finds nothing until it is answered: see [`Blocking`].
+    blocked: Option<Blocked>,
+    /// The blocked connections a `CLIENT UNBLOCK` or `CLIENT KILL` run by
+    /// `EXEC` means to take out of their queues, with the reply each is to
+    /// get: done once the transaction has let go of its shards.
+    unblocking: Vec<(Arc<Peer>, Arc<Waiter>, Option<Resp>)>,
     /// What other connections sent this one: see [`Mailbox`].
     events: UnboundedReceiver<Event>,
     /// This connection as the others see it.
     peer: Arc<Peer>,
     shared: Arc<Shared>,
+}
+
+/// A connection's place in the queues of the keys it waits for, and when it
+/// gives up.
+struct Blocked {
+    waiter: Arc<Waiter>,
+    /// `None` waits for as long as it takes.
+    deadline: Option<Instant>,
 }
 
 /// Where the next connection id comes from. Redis hands them out in order from
@@ -1040,6 +1269,7 @@ impl Client {
             queued: AtomicI64::new(-1),
             watching: AtomicUsize::new(0),
             status: Mutex::new(Status::default()),
+            blocked: Mutex::new(None),
         });
         shared.clients.lock().insert(id, Arc::clone(&peer));
         Client {
@@ -1056,6 +1286,8 @@ impl Client {
             executing: None,
             watches: Vec::new(),
             subscriptions: Default::default(),
+            blocked: None,
+            unblocking: Vec::new(),
             events,
             peer,
             shared: Arc::clone(shared),
@@ -1097,7 +1329,7 @@ impl Client {
     /// is made from: the protocol, the subscriptions, CLIENT REPLY, the
     /// names and the flags. (These change rarely; no data command does.)
     fn changed(&mut self) {
-        let mut mode = self.mode & (RESP3 | CLOSING);
+        let mut mode = self.mode & (RESP3 | CLOSING | BLOCKED);
         if self.subscriptions.iter().any(|names| !names.is_empty()) {
             mode |= SUBSCRIBED;
             if mode & RESP3 == 0 {
@@ -1133,6 +1365,37 @@ impl Client {
         self.mode & CLOSING != 0
     }
 
+    /// [`Client::reply`] to a command of the connection's own, and what the
+    /// connection does next.
+    fn answered(&mut self, reply: &Resp, output: &mut BytesMut) -> Next {
+        if self.mode & BLOCKED != 0 {
+            // The command waits; its reply comes later.
+            return Next::Block;
+        }
+        if self.reply(reply, output) {
+            Next::Close
+        } else {
+            Next::Go
+        }
+    }
+
+    /// The connection is no longer blocked in a command: it is taken out of
+    /// the queues, if it is still in them. For every way a wait ends.
+    fn end_block(&mut self, engine: &Engine) {
+        if let Some(blocked) = &self.blocked {
+            engine.unblock(&blocked.waiter);
+        }
+        self.unblocked();
+    }
+
+    /// [`Client::end_block`] for a connection that is known to be out of
+    /// the queues already: it has been served, unblocked or timed out.
+    fn unblocked(&mut self) {
+        self.blocked = None;
+        self.peer.blocked.lock().take();
+        self.mode &= !BLOCKED;
+    }
+
     /// Append everything waiting in the mailbox to `output`.
     fn deliver(&mut self, output: &mut BytesMut) {
         while let Ok(event) = self.events.try_recv() {
@@ -1155,6 +1418,9 @@ impl Client {
                 }
             }
             Event::Kill => self.mode |= CLOSING,
+            // The reply to a command the connection is blocked in is taken
+            // by `Blocking::wait`; one for a wait that is over is nobody's.
+            Event::Unblocked(..) => {}
         }
     }
 
@@ -1184,7 +1450,7 @@ impl Client {
             (None, Some(multi)) => (multi.queue.len() as i64, cmd),
             (None, None) => (-1, cmd),
         };
-        self.peer.line(&self.status(), queued, self.watches.len(), cmd, out);
+        self.peer.line(&self.status(), queued, self.watches.len(), false, cmd, out);
     }
 }
 
@@ -1228,14 +1494,14 @@ impl Drop for Client {
 ///
 /// Nearly every command is none of these, and is told apart from them by
 /// the length of its name alone (GET and SET are compared with nothing).
-fn connection_command(client: &mut Client, args: &[Bytes]) -> Option<Resp> {
+fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Option<Resp> {
     let (name, rest) = args.split_first()?;
     let is = |command: &[u8]| name.eq_ignore_ascii_case(command);
     let reply = match name.len() {
         4 if is(b"AUTH") => auth(rest),
         5 if is(b"HELLO") => hello(client, rest),
         5 if is(b"RESET") => reset(client, rest),
-        6 if is(b"CLIENT") => client_command(client, args),
+        6 if is(b"CLIENT") => client_command(engine, client, args),
         6 if is(b"CONFIG") => config(rest),
         6 if is(b"PUBSUB") => pubsub(client, args),
         7 if is(b"PUBLISH") => publish(client, Kind::Channel, rest),
@@ -1666,7 +1932,9 @@ fn on_or_off(argument: &[u8]) -> Result<bool, Resp> {
 /// * `LIST` and `INFO` report the fields Cachyon keeps (see [`Peer::line`]).
 /// * `PAUSE` and `UNPAUSE` check their arguments and answer `OK`, and pause
 ///   nothing.
-/// * `UNBLOCK` answers 0: no command blocks yet, so no client is blocked.
+/// * `UNBLOCK` ends the wait of a connection blocked in a command (see
+///   [`crate::blocking`]), which is answered as if it had timed out, or
+///   with an error if `ERROR` says so.
 /// * `TRACKING ON` is refused, because Cachyon does not track the keys a
 ///   connection reads and could never send it an invalidation; saying `OK`
 ///   would leave a client serving stale values from its cache for ever.
@@ -1674,7 +1942,7 @@ fn on_or_off(argument: &[u8]) -> Result<bool, Resp> {
 ///   reference does for a connection that is not tracking, which is every
 ///   connection.
 /// * `NO-EVICT` and `NO-TOUCH` are remembered and reported.
-fn client_command(client: &mut Client, args: &[Bytes]) -> Reply {
+fn client_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     let row = command::describe(args)?;
     // `describe` refuses CLIENT with no subcommand.
     let rest = &args[2..];
@@ -1714,7 +1982,7 @@ fn client_command(client: &mut Client, args: &[Bytes]) -> Reply {
             Ok(Resp::Verbatim(Bytes::from(line)))
         }
         ("CLIENT|LIST", _) => client_list(client, rest),
-        ("CLIENT|KILL", _) => client_kill(client, rest),
+        ("CLIENT|KILL", _) => client_kill(engine, client, rest),
         ("CLIENT|NO-EVICT", [switch]) => {
             client.no_evict = on_or_off(switch)?;
             client.changed();
@@ -1777,11 +2045,18 @@ fn client_command(client: &mut Client, args: &[Bytes]) -> Reply {
             if reason.len() > 1 {
                 return Err(subcommand_syntax_error(&args[1], "CLIENT"));
             }
-            parse_i64(id).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+            let id = parse_i64(id).ok_or_else(|| Resp::error(NOT_INTEGER))?;
             if reason.first().is_some_and(|reason| !is_word(reason, "timeout") && !is_word(reason, "error")) {
                 return Err(Resp::error("ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR"));
             }
-            Ok(Resp::Integer(0))
+            let reply = if reason.first().is_some_and(|reason| is_word(reason, "error")) {
+                Resp::error("UNBLOCKED client unblocked via CLIENT UNBLOCK")
+            } else {
+                Resp::NullArray
+            };
+            let peer = u64::try_from(id).ok().and_then(|id| client.shared.clients.lock().get(&id).cloned());
+            let unblocked = peer.is_some_and(|peer| unblock(engine, client, &peer, Some(reply)));
+            Ok(Resp::Integer(i64::from(unblocked)))
         }
         ("CLIENT|HELP", _) => {
             Ok(Resp::Array(CLIENT_HELP.iter().map(|line| Resp::simple(line)).collect()))
@@ -1789,6 +2064,33 @@ fn client_command(client: &mut Client, args: &[Bytes]) -> Reply {
         // `describe` has checked the number of arguments of each.
         _ => Err(Resp::error(SYNTAX)),
     }
+}
+
+/// End the wait of the connection `peer`, if it is blocked in a command, and
+/// hand it `reply` (or nothing: it is being killed). Returns whether it was
+/// blocked.
+///
+/// Taking a connection out of its queues locks the shards of its keys. A
+/// `client` that is running a transaction holds shards of its own and must
+/// not, so it only keeps the connection from being served
+/// ([`Waiter::revoke`]) and does the rest once `EXEC` is over.
+fn unblock(engine: &Engine, client: &mut Client, peer: &Arc<Peer>, reply: Option<Resp>) -> bool {
+    let Some(waiter) = peer.blocked.lock().take() else {
+        return false;
+    };
+    if client.executing.is_some() {
+        waiter.revoke();
+        client.unblocking.push((Arc::clone(peer), waiter, reply));
+        return true;
+    }
+    if !engine.unblock(&waiter) {
+        // It was served just now: its reply is on its way to it.
+        return false;
+    }
+    if let Some(reply) = reply {
+        peer.mailbox.unblocked(reply, None);
+    }
+    true
 }
 
 /// `CLIENT TYPE`'s argument: whether it names the connections with
@@ -1856,7 +2158,12 @@ fn client_list(client: &Client, args: &[Bytes]) -> Reply {
         if of_type.is_none_or(|of_type| of_type.fits(&status)) {
             let queued = peer.queued.load(Ordering::Relaxed);
             let watching = peer.watching.load(Ordering::Relaxed);
-            peer.line(&status, queued, watching, "NULL", &mut lines);
+            // A blocked connection is in the command it waits in.
+            let blocked = peer.blocked.lock().as_ref().map(|waiter| {
+                String::from_utf8_lossy(waiter.command()).to_ascii_lowercase()
+            });
+            let cmd = blocked.as_deref().unwrap_or("NULL");
+            peer.line(&status, queued, watching, blocked.is_some(), cmd, &mut lines);
         }
     }
     Ok(Resp::Verbatim(Bytes::from(lines)))
@@ -1869,8 +2176,9 @@ fn client_list(client: &Client, args: &[Bytes]) -> Reply {
 ///
 /// A connection killed by another is told through its mailbox and closes
 /// when it next looks (between commands, or at once if it is waiting for
-/// input) without another reply; one that kills itself gets its reply first.
-fn client_kill(client: &mut Client, args: &[Bytes]) -> Reply {
+/// input or blocked in a command) without another reply; one that kills
+/// itself gets its reply first.
+fn client_kill(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     let mut id = None;
     let mut of_type = None;
     let mut addr: Option<&[u8]> = None;
@@ -1937,6 +2245,9 @@ fn client_kill(client: &mut Client, args: &[Bytes]) -> Reply {
         if own {
             client.mode |= CLOSING;
         } else {
+            // A blocked connection leaves its queues now, not when it gets
+            // round to closing: what is pushed next is not for it.
+            unblock(engine, client, &peer, None);
             peer.mailbox.kill();
         }
         killed += 1;
@@ -2315,7 +2626,8 @@ mod tests {
     fn connection_raw(client: &mut Client, parts: &[&[u8]]) -> Option<Resp> {
         let args: Vec<Bytes> = parts.iter().map(|part| Bytes::copy_from_slice(part)).collect();
         // As a RESP2 connection is sent it: see `wire` for the bytes.
-        connection_command(client, &args).map(|mut reply| {
+        let engine = Engine::new(Store::new(4));
+        connection_command(&engine, client, &args).map(|mut reply| {
             reply.make_resp2();
             reply
         })
@@ -3139,6 +3451,16 @@ mod tests {
         ("ZREVRANK", &["ZADD A 1 m 2 n"], "ZREVRANK A m"),
         ("ZSCAN", &["ZADD A 1 m 2 n"], "ZSCAN A 0"),
         ("ZSCORE", &["ZADD A 1 m 2 n"], "ZSCORE A m"),
+        ("BLMOVE", &["RPUSH A x y"], "BLMOVE A B LEFT RIGHT 0"),
+        ("BLMOVEM", &["RPUSH A x y z"], "BLMOVEM A B LEFT RIGHT 0 COUNT 2 BULK"),
+        ("BLMPOP", &["RPUSH B x y"], "BLMPOP 0 3 A B C LEFT"),
+        ("BLPOP", &["RPUSH B x y"], "BLPOP A B C 0"),
+        ("BRPOP", &["RPUSH B x y"], "BRPOP A B C 0"),
+        ("BRPOPLPUSH", &["RPUSH A x y"], "BRPOPLPUSH A B 0"),
+        ("BZMOVE", &["ZADD A 1 m 2 n"], "BZMOVE A B MIN 0"),
+        ("BZMPOP", &["ZADD B 1 m 2 n"], "BZMPOP 0 3 A B C MIN"),
+        ("BZPOPMAX", &["ZADD B 1 m 2 n"], "BZPOPMAX A B C 0"),
+        ("BZPOPMIN", &["ZADD B 1 m 2 n"], "BZPOPMIN A B C 0"),
         ("BITCOUNT", &["SET A hello"], "BITCOUNT A"),
         ("BITFIELD", &[], "BITFIELD A SET u8 0 255 GET u4 0"),
         ("BITFIELD_RO", &["SET A hello"], "BITFIELD_RO A GET u8 0"),
@@ -3778,8 +4100,8 @@ mod tests {
         let args = [Bytes::from("CLIENT"), Bytes::from("KILL"), Bytes::from("TYPE"),
             Bytes::from("normal"), Bytes::from("SKIPME"), Bytes::from("no")];
         let mut output = BytesMut::new();
-        let (_, closing) = answer(&engine, &mut bob, &args, &mut output);
-        assert!(closing);
+        let (_, next) = answer(&engine, &mut bob, &args, &mut output);
+        assert_eq!(next, Next::Close);
         assert_eq!(&output[..], b":2\r\n");
     }
 

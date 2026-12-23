@@ -493,5 +493,7 @@ fn bench_runs_for_a_duration() {
     let report = stdout(&out);
     assert!(json_number(&report, "\"SET\"", "requests") > 0.0, "{report}");
     let seconds = json_number(&report, "{\"test\"", "seconds");
-    assert!((0.3..5.0).contains(&seconds), "{report}");
+    // The bench times its own run, which starts a little after the process:
+    // it may report a hair under what it was asked for.
+    assert!((0.29..5.0).contains(&seconds), "{report}");
 }

@@ -1,5 +1,10 @@
 //! Sorted-set commands.
+//!
+//! The blocking ones (`BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `BZMOVE`) are their
+//! plain commands with a timeout: finding nothing, they say that they
+//! would wait ([`would_block`]), and [`crate::blocking`] does the waiting.
 
+use crate::blocking::{parse_timeout, would_block};
 use crate::commands::keyspace::glob_match;
 use crate::commands::owned;
 use crate::engine::{c_str, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
@@ -81,6 +86,10 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"ZMPOP" => zmpop(store, args, now),
         b"ZMOVE" => zmove(store, args, now),
         b"ZMOVEMEMBER" => zmovemember(store, args, now),
+        b"BZPOPMIN" => bzpop("bzpopmin", false, store, args, now),
+        b"BZPOPMAX" => bzpop("bzpopmax", true, store, args, now),
+        b"BZMPOP" => bzmpop(store, args, now),
+        b"BZMOVE" => bzmove(store, args, now),
         _ => return None,
     })
 }
@@ -867,11 +876,18 @@ fn pairs_reply(members: Vec<(Bytes, f64)>) -> Resp {
 /// set, and answers with that key and the `[member, score]` pairs, or with a
 /// null array when every key is missing.
 fn zmpop(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let (keys, reverse, count) = zmpop_arguments("zmpop", args)?;
+    zmpop_keys(store, keys, reverse, count, now)
+}
+
+/// The arguments of `ZMPOP` (or of `BZMPOP`, after its timeout): the keys,
+/// whether to pop from the high end, and how many members.
+fn zmpop_arguments<'a>(name: &str, args: &'a [Bytes]) -> Result<(&'a [Bytes], bool, usize), Resp> {
     let [numkeys, rest @ ..] = args else {
-        return Err(wrong_arity("zmpop"));
+        return Err(wrong_arity(name));
     };
     if rest.len() < 2 {
-        return Err(wrong_arity("zmpop"));
+        return Err(wrong_arity(name));
     }
     let numkeys = parse_i64(numkeys)
         .filter(|&numkeys| numkeys >= 1)
@@ -888,7 +904,11 @@ fn zmpop(store: &Store, args: &[Bytes], now: u64) -> Reply {
         _ => return Err(Resp::error(SYNTAX)),
     };
     let count = parse_count_option(options)?.unwrap_or(1);
+    Ok((keys, reverse, count))
+}
 
+/// What `ZMPOP` does once its arguments are read.
+fn zmpop_keys(store: &Store, keys: &[Bytes], reverse: bool, count: usize, now: u64) -> Reply {
     let mut locked = store.lock_many(keys);
     for key in keys {
         let shard = locked.shard(key);
@@ -907,6 +927,101 @@ fn zmpop(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Ok(Resp::Array(vec![Resp::Bulk(key.clone()), pairs_reply(popped)]));
     }
     Ok(Resp::NullArray)
+}
+
+/// A record for the journal: the plain command that did what a blocking
+/// one did.
+fn effect(name: &'static str, args: &[&Bytes]) {
+    if crate::journal::recording() {
+        let mut record = vec![Bytes::from_static(name.as_bytes())];
+        record.extend(args.iter().map(|&arg| arg.clone()));
+        crate::journal::set_effect(vec![record]);
+    }
+}
+
+/// `BZPOPMIN key [key ...] timeout` and `BZPOPMAX`: pop the member with the
+/// lowest (or highest) score from the first of the keys that holds a sorted
+/// set, and reply with that key, the member and its score; wait if none
+/// does. Logged as the `ZPOPMIN` or `ZPOPMAX` of the key that answered.
+fn bzpop(name: &str, reverse: bool, store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [keys @ .., timeout] = args else {
+        return Err(wrong_arity(name));
+    };
+    if keys.is_empty() {
+        return Err(wrong_arity(name));
+    }
+    let timeout = parse_timeout(timeout)?;
+    let mut locked = store.lock_many(keys);
+    for key in keys {
+        let shard = locked.shard(key);
+        let popped = match shard.get_mut(key, now) {
+            None => continue,
+            Some(Value::ZSet(zset)) => pop_members(zset, 1, reverse),
+            Some(_) => return Err(Resp::error(WRONG_TYPE)),
+        };
+        let Some((member, score)) = popped.into_iter().next() else {
+            continue;
+        };
+        shard.mark_changed();
+        shard.remove_if_empty(key);
+        effect(if reverse { "ZPOPMAX" } else { "ZPOPMIN" }, &[key]);
+        return Ok(Resp::Array(vec![
+            Resp::Bulk(key.clone()),
+            Resp::Bulk(member),
+            score_bulk(score),
+        ]));
+    }
+    would_block(timeout, Resp::NullArray)
+}
+
+/// `BZMPOP timeout numkeys key [key ...] <MIN | MAX> [COUNT count]`:
+/// [`zmpop`], waiting for one of the keys to hold a sorted set. Logged as
+/// the `ZMPOP` it did. Everything else is read before the timeout.
+fn bzmpop(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [timeout, plain @ ..] = args else {
+        return Err(wrong_arity("bzmpop"));
+    };
+    let (keys, reverse, count) = zmpop_arguments("bzmpop", plain)?;
+    let timeout = parse_timeout(timeout)?;
+    match zmpop_keys(store, keys, reverse, count, now)? {
+        Resp::NullArray => would_block(timeout, Resp::NullArray),
+        popped => {
+            if let Resp::Array(reply) = &popped {
+                if let (Some(Resp::Bulk(key)), Some(Resp::Array(members))) = (reply.first(), reply.get(1)) {
+                    let one = Bytes::from_static(b"1");
+                    let end = Bytes::from_static(if reverse { b"MAX" } else { b"MIN" });
+                    let word = Bytes::from_static(b"COUNT");
+                    let count = Bytes::from(members.len().to_string());
+                    effect("ZMPOP", &[&one, key, &end, &word, &count]);
+                }
+            }
+            Ok(popped)
+        }
+    }
+}
+
+/// `BZMOVE src dst <MIN | MAX> timeout [COUNT count]`: [`zmove`] (without
+/// its `BYSCORE`), waiting for the source to exist. Logged as the `ZMOVE` it
+/// did. `MIN` or `MAX` is read before the timeout, the count after it.
+fn bzmove(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [src, dst, pick, timeout, options @ ..] = args else {
+        return Err(wrong_arity("bzmove"));
+    };
+    let word = c_str(pick);
+    if !word.eq_ignore_ascii_case(b"MIN") && !word.eq_ignore_ascii_case(b"MAX") {
+        return Err(Resp::error(SYNTAX));
+    }
+    let timeout = parse_timeout(timeout)?;
+    let mut plain = vec![src.clone(), dst.clone(), pick.clone()];
+    plain.extend_from_slice(options);
+    match zmove(store, &plain, now)? {
+        Resp::NullArray => would_block(timeout, Resp::NullArray),
+        moved => {
+            let plain: Vec<&Bytes> = plain.iter().collect();
+            effect("ZMOVE", &plain);
+            Ok(moved)
+        }
+    }
 }
 
 /// The `[COUNT count]` that may end ZMPOP: at least 1, and given at most
@@ -1658,7 +1773,7 @@ fn parse_bound(text: &[u8]) -> Option<Bound> {
 /// What C's `strtod` makes of `text`, provided it accepts all of it and the
 /// result is not NaN. The flag is true when the value was out of range:
 /// rounded to infinity, or a non-zero number rounded to zero.
-fn strtod(text: &[u8]) -> Option<(f64, bool)> {
+pub(crate) fn strtod(text: &[u8]) -> Option<(f64, bool)> {
     let (negative, body) = match text {
         [b'-', rest @ ..] => (true, rest),
         [b'+', rest @ ..] => (false, rest),

@@ -10,14 +10,14 @@
 //! pubsub`), instead of taking the server's memory with it.
 //!
 //! The mailbox is also how one connection reaches another for any other
-//! reason: `CLIENT KILL` sends [`Event::Kill`]. Commands that will block
-//! (`BLPOP` and friends) can be woken the same way, with an event of their
-//! own.
+//! reason: `CLIENT KILL` sends [`Event::Kill`], and a connection blocked in
+//! `BLPOP` or the like is handed its reply as [`Event::Unblocked`].
 //!
 //! A [`Hub`] belongs to one server (see `server::Shared`), never to the
 //! process: tests run several servers side by side.
 
 use crate::commands::keyspace::glob_match;
+use crate::persist::Ticket;
 use crate::resp::Resp;
 use bytes::{Bytes, BytesMut};
 use parking_lot::RwLock;
@@ -41,6 +41,10 @@ pub(crate) enum Event {
     Push(Bytes),
     /// Close the connection (`CLIENT KILL`, or a mailbox that overflowed).
     Kill,
+    /// The command the connection is blocked in has its reply: it was
+    /// served, or `CLIENT UNBLOCK` ended its wait. The reply may be sent
+    /// once the ticket, if any, is durable. See [`crate::blocking`].
+    Unblocked(Resp, Option<Ticket>),
 }
 
 /// The sending side of a connection's event queue.
@@ -87,6 +91,12 @@ impl Mailbox {
         }
         // An error means the connection is gone; so is the need to tell it.
         let _ = self.sender.send(Event::Push(frame.clone()));
+    }
+
+    /// Hand a blocked connection the reply to its command. Never blocks.
+    pub(crate) fn unblocked(&self, reply: Resp, ticket: Option<Ticket>) {
+        // An error means the connection is gone; so is the need to tell it.
+        let _ = self.sender.send(Event::Unblocked(reply, ticket));
     }
 
     /// Tell the connection to close. Nothing is queued after this.
@@ -283,6 +293,7 @@ mod tests {
             out.push(match event {
                 Event::Push(frame) => String::from_utf8_lossy(&frame).replace("\r\n", " "),
                 Event::Kill => "KILL".to_string(),
+                Event::Unblocked(..) => "UNBLOCKED".to_string(),
             });
         }
         out

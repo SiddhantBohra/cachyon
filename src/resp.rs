@@ -1032,6 +1032,23 @@ impl Drop for Resp3Scope {
     }
 }
 
+/// While one of these lives, [`for_resp3`] is what it was made with on its
+/// thread; then it is again what it was before. For a thread that runs a
+/// command on behalf of another connection (see [`crate::blocking`]).
+pub(crate) struct ProtocolScope(bool);
+
+impl ProtocolScope {
+    pub(crate) fn set(resp3: bool) -> ProtocolScope {
+        ProtocolScope(FOR_RESP3.with(|flag| flag.replace(resp3)))
+    }
+}
+
+impl Drop for ProtocolScope {
+    fn drop(&mut self) {
+        FOR_RESP3.with(|flag| flag.set(self.0));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

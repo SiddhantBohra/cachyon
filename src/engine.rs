@@ -99,6 +99,7 @@ impl Engine {
                 reply
             }
         };
+        self.serve_blocked();
         reply.make_resp2();
         reply
     }
@@ -108,10 +109,23 @@ impl Engine {
     /// [`durable`](Engine::durable) has returned for the ticket.
     pub fn execute_deferred(&self, args: &[Bytes]) -> (Resp, Option<Ticket>) {
         let now = now_ms();
-        match &self.journal {
+        let done = match &self.journal {
             None => (self.dispatch(args, now), None),
             Some(journal) => journal.record(args, now, || self.dispatch(args, now)),
-        }
+        };
+        // The command's locks are released: whoever was blocked on a key it
+        // gave something is served before its own client is answered. (One
+        // load when nobody is blocked; see `crate::blocking`.)
+        self.serve_blocked();
+        done
+    }
+
+    /// Reclaim up to `limit` expired keys per shard, as of `now` (see
+    /// [`Store::sweep`]), and tell those blocked on a key that went.
+    pub fn sweep(&self, now: u64, limit: usize) -> usize {
+        let removed = self.store.sweep(now, limit);
+        self.serve_blocked();
+        removed
     }
 
     /// Wait until the changes behind `ticket` (from
