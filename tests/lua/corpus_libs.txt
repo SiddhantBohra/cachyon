@@ -455,3 +455,19 @@ local t = setmetatable({}, {__call = function(self, a) return coroutine.yield(a)
 => [:1, :5]
 local co = coroutine.create(function() return redis.status_reply('x') end) local ok, v = coroutine.resume(co) return v
 => +x
+# ---- two wrong arguments: which one the error names is the C compiler's order ----
+return {pcall(function() return math.pow('', true) end)}
+=> [_, $user_script:1: bad argument #1 to 'pow' (number expected, got string)]
+=>[x86_64] [_, $user_script:1: bad argument #2 to 'pow' (number expected, got boolean)]
+return {pcall(function() return math.fmod(true, '') end)}
+=> [_, $user_script:1: bad argument #1 to 'fmod' (number expected, got boolean)]
+=>[x86_64] [_, $user_script:1: bad argument #2 to 'fmod' (number expected, got string)]
+return {pcall(function() return math.mod(true, '') end)}
+=> [_, $user_script:1: bad argument #1 to 'mod' (number expected, got boolean)]
+=>[x86_64] [_, $user_script:1: bad argument #2 to 'mod' (number expected, got string)]
+return {pcall(function() return math.atan2({}, true) end)}
+=> [_, $user_script:1: bad argument #1 to 'atan2' (number expected, got table)]
+=>[x86_64] [_, $user_script:1: bad argument #2 to 'atan2' (number expected, got boolean)]
+return {pcall(function() return math.ldexp('x', {}) end)}
+=> [_, $user_script:1: bad argument #1 to 'ldexp' (number expected, got string)]
+=>[x86_64] [_, $user_script:1: bad argument #2 to 'ldexp' (number expected, got table)]

@@ -59,9 +59,21 @@ fn unary(vm: &mut Vm, f: fn(f64) -> f64) -> R<usize> {
     Ok(1)
 }
 
+/// Whether a C call's arguments are evaluated last first. The reference
+/// checks both arguments of `fmod`, `pow`, `atan2` and `ldexp` inside the
+/// call of the C function, an order C leaves to the compiler: its x86-64
+/// build takes the second first, its AArch64 build the first. It shows when
+/// both are wrong, in which of them the error names.
+const LAST_ARGUMENT_FIRST: bool = cfg!(target_arch = "x86_64");
+
 fn binary(vm: &mut Vm, f: fn(f64, f64) -> f64) -> R<usize> {
-    let x = vm.check_num(1)?;
-    let y = vm.check_num(2)?;
+    let (x, y) = if LAST_ARGUMENT_FIRST {
+        let y = vm.check_num(2)?;
+        (vm.check_num(1)?, y)
+    } else {
+        let x = vm.check_num(1)?;
+        (x, vm.check_num(2)?)
+    };
     vm.push(Value::Num(f(x, y)));
     Ok(1)
 }
@@ -97,8 +109,13 @@ fn math_frexp(vm: &mut Vm) -> R<usize> {
 }
 
 fn math_ldexp(vm: &mut Vm) -> R<usize> {
-    let x = vm.check_num(1)?;
-    let e = vm.check_i32(2)?;
+    let (x, e) = if LAST_ARGUMENT_FIRST {
+        let e = vm.check_i32(2)?;
+        (vm.check_num(1)?, e)
+    } else {
+        let x = vm.check_num(1)?;
+        (x, vm.check_i32(2)?)
+    };
     vm.push(Value::Num(number::ldexp(x, e)));
     Ok(1)
 }
