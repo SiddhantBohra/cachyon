@@ -553,8 +553,10 @@ return {'a\0b' < 'a\0c', 'a' < 'a\0', '\255' > 'a'}
 return {2^53 + 1 == 2^53, tostring(2^1023 * 2), 9007199254740993 == 9007199254740992}
 => *3\r\n:1\r\n$3\r\ninf\r\n:1\r\n
 === lang/modulo-and-division-by-zero
-return {tostring(1 / 0), tostring(-1 / 0), tostring(5 % math.huge), 5.5 % 2, -5.5 % 2}
-=> *5\r\n$3\r\ninf\r\n$4\r\n-inf\r\n$3\r\nnan\r\n:1\r\n:0\r\n
+-- A NaN is compared, not printed: its sign, and so "nan" or "-nan", is the processor's.
+local nan = 5 % math.huge
+return {tostring(1 / 0), tostring(-1 / 0), nan ~= nan, 5.5 % 2, -5.5 % 2}
+=> *5\r\n$3\r\ninf\r\n$4\r\n-inf\r\n:1\r\n:1\r\n:0\r\n
 === lang/select-negative
 return {select(-1, 'a', 'b', 'c'), select(2, 'a', 'b', 'c')}
 => *3\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\nc\r\n
