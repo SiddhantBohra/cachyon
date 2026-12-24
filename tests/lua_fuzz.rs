@@ -1012,9 +1012,9 @@ fn gen_multi(r: &mut Rng) -> Script {
             9 => format!("return select({}, {})", r.pick(&["1", "2", "3", "-1", "-2", "'#'", "0", "5"]), if list.is_empty() { "nil" } else { &list }),
             10 => format!("local t = {{}} local i = 1 i, t[i] = i + 1, 20 return i, t[1], t[2], {}", if list.is_empty() { "nil" } else { &list }),
             11 => format!("local a, b, c = 1, 2, 3 a, b, c = c, a return a, b, c, cnt({list})"),
-            12 => format!("LOG = '' local t = {{}} t[W(1)], t[W(2)] = W(3), W(4) return LOG, t[1], t[2]"),
+            12 => "LOG = '' local t = {} t[W(1)], t[W(2)] = W(3), W(4) return LOG, t[1], t[2]".to_string(),
             13 => format!("LOG = '' local t = {{[W(1)] = W(2), W(3), [W(4)] = W(5), W(6)}} return LOG, cnt({list})"),
-            14 => format!("LOG = '' local x = W(1) + W(2) * W(3) .. W(4) .. W(5) return LOG, x, id(W(6), W(7))"),
+            14 => "LOG = '' local x = W(1) + W(2) * W(3) .. W(4) .. W(5) return LOG, x, id(W(6), W(7))".to_string(),
             15 => format!("local function f(a, b, ...) return a, b, cnt(...), ... end return f({list})"),
             16 => format!("local function f(...) local a, b = ... return a, b, cnt(...), cnt(..., ...) end return f({list})"),
             17 => format!("local function f(...) local t = {{...}} return #t, cnt(unpack(t)), (...) end return f({list})"),
@@ -2015,6 +2015,7 @@ fn fuzz(address: &str) {
     let mut env = bounded_env();
     let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("lua_fuzz");
     let mut failures: Vec<String> = Vec::new();
+    let mut platforms: Vec<String> = Vec::new();
     let (mut scripts, mut cases, mut differing, mut platform) = (0u64, 0u64, 0u64, 0u64);
     let mut per_generator = vec![(0u64, 0u64); GENERATORS.len()];
     for seed in from..to {
@@ -2060,8 +2061,15 @@ fn fuzz(address: &str) {
                         if g == w {
                             continue;
                         }
-                        if other.as_ref().is_some_and(|o| o.get(i) != Some(w)) {
+                        if let Some(o) = other.as_ref().filter(|o| o.get(i) != Some(w)) {
+                            // The two references do not agree with each
+                            // other here: said, and not held against us.
                             platform += 1;
+                            if platforms.len() < 25 {
+                                let part = script.parts.get(i).map(String::as_str).unwrap_or("?");
+                                let second = o.get(i).map(|e| harness::escape(e)).unwrap_or_default();
+                                platforms.push(format!("{name} seed {seed} element {i}: {}\n    reference: {}\n    second:    {}\n    here:      {}", part.replace('\n', "\\n"), harness::escape(w), second, harness::escape(g)));
+                            }
                             continue;
                         }
                         real += 1;
@@ -2093,6 +2101,9 @@ fn fuzz(address: &str) {
         if *cases > 0 {
             println!("  {name:<9} {cases:>8} cases, {differ} differ");
         }
+    }
+    for p in &platforms {
+        println!("the references differ: {p}");
     }
     if !failures.is_empty() {
         for f in &failures {
