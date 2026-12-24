@@ -47,6 +47,7 @@ return select(2, pcall(string.format, '%5\0d', 1))
 => $invalid option '%' to 'format'
 return {string.byte(string.format('%c%c%c', -891669292099739e3, 2^31 + 65, 256 + 66), 1, -1)}
 => [:255, :66]
+=>[x86_64] [:66]
 return string.format('x%11.16c %E', -891669292099739e3, 1e14)
 => $x           1.000000E+14
 
@@ -119,6 +120,7 @@ return select(2, loadstring('return 3e\0'))
 # ---- error levels are C ints ----
 return select(2, pcall(error, 1e100, 1e100))
 => :9223372036854775807
+=>[x86_64] :-9223372036854775808
 return select(2, pcall(error, 'm', 2^53))
 => $m
 return select(2, pcall(error, 'm', -2^31))

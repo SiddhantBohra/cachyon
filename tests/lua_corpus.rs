@@ -37,6 +37,55 @@ fn corpus_matches_reference() {
     harness::run("native", &mut |case, server| eval(&mut ScriptEnv::new(), case, server));
 }
 
+/// A case holds the reply of each architecture that answers in a way of
+/// its own; reading takes the one asked for, and recording writes only the
+/// lines of the architecture recorded on.
+#[test]
+fn a_case_carries_a_reply_for_each_architecture() {
+    let text = "# A comment.\n=== nan\nreturn 0/0\n=> :0\\r\\n\n=>[x86_64] :-9223372036854775808\\r\\n\n=== one\nreturn 1\n=> :1\\r\\n\n";
+    let reply = |arch: &str, case: usize| harness::escape(&harness::parse_corpus_for(text, arch)[case].expected);
+    assert_eq!(reply("aarch64", 0), ":0\\r\\n");
+    assert_eq!(reply("x86_64", 0), ":-9223372036854775808\\r\\n");
+    assert_eq!(reply("riscv64", 0), ":0\\r\\n");
+    assert_eq!(reply("x86_64", 1), ":1\\r\\n");
+    assert_eq!(harness::parse_corpus(text)[0].expected, harness::parse_corpus_for(text, harness::architecture())[0].expected);
+
+    let replies = |nan: &str, one: &str| {
+        std::collections::HashMap::from([("nan".to_string(), nan.as_bytes().to_vec()), ("one".to_string(), one.as_bytes().to_vec())])
+    };
+    // What is there already, recorded again, changes nothing.
+    assert_eq!(harness::recorded(text, &replies(":0\r\n", ":1\r\n"), "aarch64"), text);
+    assert_eq!(harness::recorded(text, &replies(":-9223372036854775808\r\n", ":1\r\n"), "x86_64"), text);
+    // On the architecture of the `=> ` lines those are rewritten and the
+    // others kept.
+    assert_eq!(harness::recorded(text, &replies(":7\r\n", ":1\r\n"), "aarch64"), text.replace("=> :0", "=> :7"));
+    // On another one the `=> ` lines are kept; a reply that is the `=> `
+    // one loses its line and one that is not gains it.
+    assert_eq!(
+        harness::recorded(text, &replies(":0\r\n", ":2\r\n"), "x86_64"),
+        "# A comment.\n=== nan\nreturn 0/0\n=> :0\\r\\n\n=== one\nreturn 1\n=> :1\\r\\n\n=>[x86_64] :2\\r\\n\n"
+    );
+    assert_eq!(
+        harness::recorded(text, &replies(":5\r\n", ":1\r\n"), "riscv64"),
+        text.replace("=>[x86_64]", "=>[riscv64] :5\\r\\n\n=>[x86_64]")
+    );
+}
+
+/// No case of the corpus says twice what one line says: a reply for an
+/// architecture is there only where it is not the `=> ` one.
+#[test]
+fn no_architecture_repeats_the_general_reply() {
+    let text = std::fs::read_to_string(harness::directory().join("corpus.txt")).expect("reading the corpus");
+    let mut general = "";
+    for (number, line) in text.lines().enumerate() {
+        if let Some(reply) = line.strip_prefix("=> ") {
+            general = reply;
+        } else if let Some((arch, reply)) = harness::tagged_reply(line) {
+            assert_ne!(reply, general, "corpus line {}: the reply for {arch} is the `=> ` one", number + 1);
+        }
+    }
+}
+
 /// One environment for the whole corpus gives the same replies as a fresh
 /// one per case: nothing a script does outlives it, because the sandbox
 /// refuses every write to what is shared.

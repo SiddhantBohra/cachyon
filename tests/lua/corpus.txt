@@ -16,6 +16,8 @@
 #                              implementation with another order may skip it
 #     <the script, one or more lines, verbatim>
 #     => <the reply>
+#     =>[x86_64] <the reply>   optional: the reply of a reference built for
+#                              that architecture, where it is another
 #
 # The directives come right after the `===` line, in any order. The script is
 # every line up to the `=> ` line, joined with `\n`, without a final newline.
@@ -23,6 +25,24 @@
 #
 # The reply is the raw RESP bytes Redis sends, on one line: printable ASCII as
 # it is, and `\r`, `\n`, `\t`, `\\` and `\xHH` for the rest.
+#
+# Replies per architecture
+# ------------------------
+# A few replies are the processor's: what a C cast makes of a NaN or of a
+# number its integer type cannot hold, the sign of a NaN the processor makes,
+# the last bits of `%`. The `=> ` line is the reply of a reference built for
+# AArch64, which is where this file is recorded, and it is the reply expected
+# on every architecture that has no line of its own. A `=>[arch] ` line right
+# after it is the reply of a reference built for `arch`, named as Rust's
+# `std::env::consts::ARCH` names it; a case has one only where that reply is
+# not the `=> ` one. The runner expects the line of the architecture it was
+# built for, from an implementation and from a live reference alike.
+#
+# The `=>[x86_64] ` lines of `conv/huge-saturates`, `conv/infinity` and
+# `conv/nan-is-zero` are what an x86-64 reference was seen to answer. The
+# others were worked out from the C sources and from what gcc emits for
+# x86-64, on a machine with no x86-64 reference; recording on x86-64 replaces
+# them with what is seen.
 #
 # Rules for scripts
 # -----------------
@@ -42,7 +62,11 @@
 # Recording
 # ---------
 # `CACHYON_COMPAT_REDIS=host:port CACHYON_LUA_RECORD=1 cargo test --test
-# lua_corpus` rewrites every `=> ` line from the reference.
+# lua_corpus` rewrites every `=> ` line from the reference when it is built
+# for AArch64. Built for another architecture it leaves the `=> ` lines alone
+# and writes that architecture's own lines: one for each case the reference
+# answers otherwise, none for the others. The runner and the reference must
+# be builds for the same architecture.
 
 === conv/integer
 return 42
@@ -59,15 +83,18 @@ return -3.99
 === conv/huge-saturates
 return 1e30
 => :9223372036854775807\r\n
+=>[x86_64] :-9223372036854775808\r\n
 === conv/negative-huge-saturates
 return -1e30
 => :-9223372036854775808\r\n
 === conv/infinity
 return {math.huge, -math.huge}
 => *2\r\n:9223372036854775807\r\n:-9223372036854775808\r\n
+=>[x86_64] *2\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n
 === conv/nan-is-zero
 return 0/0
 => :0\r\n
+=>[x86_64] :-9223372036854775808\r\n
 === conv/string
 return 'hello'
 => $5\r\nhello\r\n
@@ -1958,6 +1985,7 @@ return {cjson.decode('1'), cjson.decode('"s"'), tostring(cjson.decode('true')), 
 === cjson/decode-numbers
 return cjson.decode('[1e400, -0, 0.1, 123456789012345678, 1e2, -1.5, 2E+3, 0.5e-1]')
 => *8\r\n:9223372036854775807\r\n:0\r\n:0\r\n:123456789012345680\r\n:100\r\n:-1\r\n:2000\r\n:0\r\n
+=>[x86_64] *8\r\n:-9223372036854775808\r\n:0\r\n:0\r\n:123456789012345680\r\n:100\r\n:-1\r\n:2000\r\n:0\r\n
 === cjson/decode-number-texts
 local t = cjson.decode('[0.1, 1e100, -1e-7, 3.0, 12345678901234567890]')
 return {tostring(t[1]), tostring(t[2]), tostring(t[3]), tostring(t[4]), tostring(t[5])}
@@ -1969,6 +1997,7 @@ return {t[1], t[2], t[3], tostring(t[4]), tostring(t[5]), t[6]}
 === cjson/decode-nan-accepted
 return {pcall(cjson.decode, '[NaN]')}
 => *2\r\n:1\r\n*1\r\n:0\r\n
+=>[x86_64] *2\r\n:1\r\n*1\r\n:-9223372036854775808\r\n
 === cjson/decode-string-escapes
 return cjson.decode('"\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\u00e9\\u20ac\\ud83d\\ude00"')
 => $18\r\n"\\/\x08\x0c\n\r\tA\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\r\n
@@ -2096,3 +2125,89 @@ return {cmsgpack.unpack(cmsgpack.pack(1, 'two', 3))}
 === cmsgpack/unpack-errors
 return {pcall(cmsgpack.unpack, '\255\255'), pcall(cmsgpack.unpack, {}), pcall(cmsgpack.pack)}
 => *4\r\n:1\r\n$-1\r\n$-1\r\n$54\r\nbad argument #0 to '?' (MessagePack pack needs input.)\r\n
+=== arch/reply-integer-edges
+-- A number becomes the reply's integer by a C cast: at and past the ends of
+-- the 64-bit range the answer is the processor's.
+return {2^63 - 1024, 2^63, -2^63, -2^63 - 2048, 2^64, 1e300, -1e300, 2^31, -2^31 - 1, 2^32 + 5, -0.5, 0.5}
+=> *12\r\n:9223372036854774784\r\n:9223372036854775807\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:9223372036854775807\r\n:9223372036854775807\r\n:-9223372036854775808\r\n:2147483648\r\n:-2147483649\r\n:4294967301\r\n:0\r\n:0\r\n
+=>[x86_64] *12\r\n:9223372036854774784\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:2147483648\r\n:-2147483649\r\n:4294967301\r\n:0\r\n:0\r\n
+=== arch/reply-negated-nan
+return -(0/0)
+=> :0\r\n
+=>[x86_64] :-9223372036854775808\r\n
+=== arch/reply-nan-from-text-and-nested
+return {{0/0, {1/0, {-1/0}}}, tonumber('nan'), tonumber('-nan'), tonumber('inf'), math.huge - math.huge, math.sqrt(-1)}
+=> *6\r\n*2\r\n:0\r\n*2\r\n:9223372036854775807\r\n*1\r\n:-9223372036854775808\r\n:0\r\n:0\r\n:9223372036854775807\r\n:0\r\n:0\r\n
+=>[x86_64] *6\r\n*2\r\n:-9223372036854775808\r\n*2\r\n:-9223372036854775808\r\n*1\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n
+=== arch/reply-double-nan
+@resp3
+return {{double = 0/0}, {double = -(0/0)}, {double = math.huge - math.huge}, {double = tonumber('nan')}}
+=> *4\r\n,nan\r\n,nan\r\n,nan\r\n,nan\r\n
+=== arch/reply-double-nan-resp2-caller
+return {{double = 0/0}, {double = -(0/0)}, {double = math.huge - math.huge}}
+=> *3\r\n$3\r\nnan\r\n$3\r\nnan\r\n$3\r\nnan\r\n
+=== arch/setresp-is-kept-in-an-int
+local r = {} for i, x in ipairs({2.5, 3.99, 2^32 + 2, 2^31 + 2, 1/0, -1/0, 0/0, 1.99, 4, -0.5, 2^63, -2^63}) do r[i] = tostring(pcall(redis.setresp, x)) end redis.setresp(2) return r
+=> *12\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n
+=== arch/setresp-fraction-takes-effect
+@keys luacorpus:k
+redis.setresp(3.99)
+return type(redis.call('get', KEYS[1]))
+=> $3\r\nnil\r\n
+=== arch/set-repl-is-kept-in-an-int
+local r = {} for i, x in ipairs({0.5, 3.99, -0.5, 4, -1, 1/0, -1/0, 2^32, 2^32 + 1, -2^31, 1e30, 2^31 + 1, 2^63, -2^63}) do r[i] = tostring(pcall(redis.set_repl, x)) end redis.set_repl(redis.REPL_ALL) return r
+=> *14\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n
+=== arch/set-repl-invalid-through-pcall
+return {pcall(redis.set_repl, 4)}
+=> *2\r\n$-1\r\n$81\r\nERR Invalid replication flags. Use REPL_AOF, REPL_REPLICA, REPL_ALL or REPL_NONE.\r\n
+=== arch/set-repl-nan
+-- No flag at all on AArch64, where a NaN is 0; every flag there is and more
+-- on x86-64, where it is the smallest int.
+local r = {pcall(redis.set_repl, 0/0)} redis.set_repl(redis.REPL_ALL) return r
+=> *1\r\n:1\r\n
+=>[x86_64] *2\r\n$-1\r\n$81\r\nERR Invalid replication flags. Use REPL_AOF, REPL_REPLICA, REPL_ALL or REPL_NONE.\r\n
+=== arch/log-level-is-kept-in-an-int
+local r = {} for i, x in ipairs({0.5, -0.5, 3.99, 4, -1, 1/0, -1/0, 2^32, 2^32 + 1, 1e30, '2.5', ' 1 ', 2^63, -2^63}) do r[i] = tostring(pcall(redis.log, x, 'lua corpus')) end return r
+=> *14\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n
+=== arch/log-level-invalid-through-pcall
+return {pcall(redis.log, 4, 'lua corpus')}
+=> *2\r\n$-1\r\n$22\r\nERR Invalid log level.\r\n
+=== arch/log-level-nan
+-- The lowest level on AArch64; no level at all on x86-64.
+return {pcall(redis.log, 0/0, 'lua corpus')}
+=> *1\r\n:1\r\n
+=>[x86_64] *2\r\n$-1\r\n$22\r\nERR Invalid log level.\r\n
+=== arch/call-nan-argument
+-- A NaN as a command's argument is written with its sign.
+return {redis.call('echo', 0/0), redis.call('echo', -(0/0)), redis.call('echo', math.huge - math.huge), redis.call('echo', tonumber('nan')), redis.call('echo', tonumber('-nan'))}
+=> *5\r\n$3\r\nnan\r\n$4\r\n-nan\r\n$3\r\nnan\r\n$3\r\nnan\r\n$4\r\n-nan\r\n
+=>[x86_64] *5\r\n$4\r\n-nan\r\n$3\r\nnan\r\n$4\r\n-nan\r\n$3\r\nnan\r\n$4\r\n-nan\r\n
+=== arch/nan-prints-its-sign
+return {tostring(0/0), tostring(-(0/0)), tostring(math.huge - math.huge), tostring(5 % 0), string.format('%f|%5.1f|%g', 0/0, -(0/0), 0/0), tostring(tonumber('nan')), tostring(tonumber('-nan'))}
+=> *7\r\n$3\r\nnan\r\n$4\r\n-nan\r\n$3\r\nnan\r\n$3\r\nnan\r\n$13\r\nnan| -nan|nan\r\n$3\r\nnan\r\n$4\r\n-nan\r\n
+=>[x86_64] *7\r\n$4\r\n-nan\r\n$3\r\nnan\r\n$4\r\n-nan\r\n$4\r\n-nan\r\n$15\r\n-nan|  nan|-nan\r\n$3\r\nnan\r\n$4\r\n-nan\r\n
+=== arch/modulo-last-bits
+local function m(a, b) return string.format('%.17g', a % b) end
+return {m(1, 0.3), m(2.1, 0.3), m(133512382121586334, 7), string.format('%.17g', 1 % 0.3), m(5.5, -2), m(-1, 3)}
+=> *6\r\n$19\r\n0.10000000000000003\r\n$22\r\n1.6653345369377348e-16\r\n$1\r\n8\r\n$19\r\n0.10000000000000003\r\n$4\r\n-0.5\r\n$1\r\n2\r\n
+=>[x86_64] *6\r\n$19\r\n0.10000000000000009\r\n$1\r\n0\r\n$1\r\n0\r\n$19\r\n0.10000000000000009\r\n$4\r\n-0.5\r\n$1\r\n2\r\n
+=== arch/format-integers
+return {string.format('%d %d %d', 2^63, 0/0, -1e30), string.format('%x %x %x %x', -1, 2^64, 0/0, -1/0), string.format('%u|%o', -1, 1e30), #string.format('%c%c', 2^31 + 65, 0/0)}
+=> *4\r\n$42\r\n9223372036854775807 0 -9223372036854775808\r\n$22\r\n0 ffffffffffffffff 0 0\r\n$24\r\n0|1777777777777777777777\r\n:1\r\n
+=>[x86_64] *4\r\n$62\r\n-9223372036854775808 -9223372036854775808 -9223372036854775808\r\n$52\r\nffffffffffffffff 0 8000000000000000 8000000000000000\r\n$22\r\n18446744073709551615|0\r\n:0\r\n
+=== arch/checkint-arguments
+return {#string.rep('x', 1e30 + 2), select('#', select(2^32 + 2, 'a', 'b', 'c')), {pcall(string.char, 1e30)}, {pcall(select, 1e30, 'a', 'b')}, string.sub('abcdef', 1e30), string.sub('abcdef', 0/0), string.sub('abcdef', 1, 0/0), string.sub('abcdef', 2, 1e30)}
+=> *8\r\n:0\r\n:2\r\n*2\r\n$-1\r\n$38\r\nbad argument #1 to '?' (invalid value)\r\n*2\r\n:1\r\n$1\r\nb\r\n$0\r\n\r\n$6\r\nabcdef\r\n$0\r\n\r\n$5\r\nbcdef\r\n
+=>[x86_64] *8\r\n:0\r\n:2\r\n*2\r\n:1\r\n$1\r\n\x00\r\n*2\r\n$-1\r\n$43\r\nbad argument #1 to '?' (index out of range)\r\n$6\r\nabcdef\r\n$6\r\nabcdef\r\n$0\r\n\r\n$0\r\n\r\n
+=== arch/struct-integers
+return {struct.pack('L', -1), struct.pack('L', 2^64), struct.pack('l', 0/0), struct.pack('I', 1/0), {pcall(struct.unpack, 'bc0', '\255abc')}, {pcall(struct.unpack, 'b', 'abc', 0/0)}}
+=> *6\r\n$8\r\n\xff\xff\xff\xff\xff\xff\xff\xff\r\n$8\r\n\xff\xff\xff\xff\xff\xff\xff\xff\r\n$8\r\n\x00\x00\x00\x00\x00\x00\x00\x00\r\n$4\r\n\xff\xff\xff\xff\r\n*3\r\n:1\r\n$0\r\n\r\n:2\r\n*2\r\n$-1\r\n$52\r\nbad argument #3 to '?' (offset must be 1 or greater)\r\n
+=>[x86_64] *6\r\n$8\r\n\xff\xff\xff\xff\xff\xff\xff\xff\r\n$8\r\n\x00\x00\x00\x00\x00\x00\x00\x00\r\n$8\r\n\x00\x00\x00\x00\x00\x00\x00\x80\r\n$4\r\n\x00\x00\x00\x00\r\n*2\r\n$-1\r\n$46\r\nbad argument #2 to '?' (data string too short)\r\n*2\r\n$-1\r\n$46\r\nbad argument #2 to '?' (data string too short)\r\n
+=== arch/cmsgpack-two-to-the-63
+return {cmsgpack.pack(2^63), cmsgpack.pack(-2^63), cmsgpack.pack(2^63 - 1024), {pcall(cmsgpack.unpack_one, cmsgpack.pack(1), 0/0)}, {pcall(cmsgpack.unpack_one, cmsgpack.pack(1), 1e30)}}
+=> *5\r\n$9\r\n\xcf\x7f\xff\xff\xff\xff\xff\xff\xff\r\n$9\r\n\xd3\x80\x00\x00\x00\x00\x00\x00\x00\r\n$9\r\n\xcf\x7f\xff\xff\xff\xff\xff\xfc\x00\r\n*3\r\n:1\r\n:-1\r\n:1\r\n*2\r\n$-1\r\n$44\r\nStart offset -1 greater than input length 1.\r\n
+=>[x86_64] *5\r\n$5\r\n\xca_\x00\x00\x00\r\n$9\r\n\xd3\x80\x00\x00\x00\x00\x00\x00\x00\r\n$9\r\n\xcf\x7f\xff\xff\xff\xff\xff\xfc\x00\r\n*2\r\n$-1\r\n$58\r\nInvalid request to unpack with offset of 0 and limit of 1.\r\n*2\r\n$-1\r\n$58\r\nInvalid request to unpack with offset of 0 and limit of 1.\r\n
+=== arch/cjson-key-too-large-for-an-int
+return {pcall(cjson.encode, {[2^31] = 1}), pcall(cjson.encode, {[2^31 - 1] = 1})}
+=> *3\r\n$-1\r\n$-1\r\n$48\r\nCannot serialise table: excessively sparse array\r\n
+=>[x86_64] *3\r\n:1\r\n$-1\r\n$48\r\nCannot serialise table: excessively sparse array\r\n

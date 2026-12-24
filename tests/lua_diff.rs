@@ -25,6 +25,28 @@
 //! Cachyon answers and, before it, a `#` comment saying why; the test fails
 //! if that case starts to agree, so the note cannot outlive the difference.
 //!
+//! Some replies follow the processor the reference was built for: what a C
+//! cast makes of a NaN or of a number too large for the integer, the sign
+//! of a NaN the processor produced, the last bits of `%`. A build of
+//! Cachyon for an architecture is to answer as Redis built for that
+//! architecture does, so such a case carries a reply for each:
+//!
+//! ```text
+//! return {tostring(0/0), 0/0}
+//! => [$nan, :0]
+//! =>[x86_64] [$-nan, :-9223372036854775808]
+//! ```
+//!
+//! The `=> ` line is the reply on AArch64, where the corpora were first
+//! recorded, and on every architecture without a line of its own; a line
+//! `=>[arch] reply` after it is the reply on that architecture, named as
+//! `std::env::consts::ARCH` names it. The test uses the reply of the
+//! architecture it was built for, with and without a reference (which is
+//! taken to be of that architecture too). Recording on AArch64 rewrites
+//! the `=> ` lines and keeps the others; recording elsewhere keeps the
+//! `=> ` lines and writes, or removes, that architecture's line according
+//! to whether the reference's reply differs from the `=> ` one.
+//!
 //! Every snippet must be bounded: no loop that can run long and no huge
 //! reply. The reference is a shared server.
 
@@ -36,10 +58,48 @@ struct Case {
     /// Line of the corpus the case starts on.
     line: usize,
     code: String,
+    /// The `=> ` reply: AArch64's, and that of every architecture without
+    /// one of its own.
     expected: String,
+    /// The `=>[arch] ` replies, in the order they are written.
+    per_arch: Vec<(String, String)>,
     ours: Option<String>,
     /// Comment lines before the case, kept when the corpus is rewritten.
     comments: Vec<String>,
+}
+
+/// The architecture whose replies the `=> ` lines hold.
+const RECORDED_ON: &str = "aarch64";
+
+impl Case {
+    /// The recorded reply for `arch`.
+    fn expected_on(&self, arch: &str) -> &str {
+        match self.per_arch.iter().find(|(a, _)| a == arch) {
+            Some((_, reply)) => reply,
+            None => &self.expected,
+        }
+    }
+
+    /// The recorded reply for the architecture this test was built for.
+    fn wanted(&self) -> &str {
+        self.expected_on(std::env::consts::ARCH)
+    }
+
+    /// Takes `live` as the reference's reply on `arch`.
+    fn record(&mut self, arch: &str, live: &str) {
+        self.per_arch.retain(|(a, _)| a != arch);
+        if arch == RECORDED_ON {
+            self.expected = live.to_string();
+        } else if live != self.expected {
+            self.per_arch.push((arch.to_string(), live.to_string()));
+        }
+    }
+}
+
+/// Splits a line `=>[arch] reply` into the architecture and the reply.
+fn tagged_reply(line: &str) -> Option<(&str, &str)> {
+    let (arch, reply) = line.strip_prefix("=>[")?.split_once(']')?;
+    Some((arch, reply.strip_prefix(' ').unwrap_or(reply)))
 }
 
 fn parse_corpus(text: &str) -> Vec<Case> {
@@ -54,10 +114,17 @@ fn parse_corpus(text: &str) -> Vec<Case> {
                 line: start,
                 code: code.join("\n"),
                 expected: rest.to_string(),
+                per_arch: Vec::new(),
                 ours: None,
                 comments: std::mem::take(&mut comments),
             });
             code.clear();
+        } else if let Some((arch, reply)) = if code.is_empty() { tagged_reply(line) } else { None } {
+            let last = cases.last_mut().expect("a `=>[arch]` line follows a case");
+            assert!(last.ours.is_none() && comments.is_empty(), "corpus line {}: `=>[{}]` must follow `=>`", n + 1, arch);
+            assert!(last.per_arch.iter().all(|(a, _)| a != arch), "corpus line {}: a second reply for {}", n + 1, arch);
+            assert!(arch != RECORDED_ON, "corpus line {}: the reply for {} is the `=>` line", n + 1, arch);
+            last.per_arch.push((arch.to_string(), reply.to_string()));
         } else if let Some(rest) = line.strip_prefix("=! ") {
             let last = cases.last_mut().expect("a `=!` line follows a case");
             assert!(code.is_empty(), "corpus line {}: `=!` must follow `=>`", n + 1);
@@ -76,6 +143,11 @@ fn parse_corpus(text: &str) -> Vec<Case> {
 }
 
 fn write_corpus(path: &str, cases: &[Case]) {
+    std::fs::write(path, corpus_text(cases)).expect("write the corpus");
+}
+
+/// The cases as a corpus file holds them.
+fn corpus_text(cases: &[Case]) -> String {
     let mut out = String::new();
     for c in cases {
         for l in &c.comments {
@@ -87,13 +159,63 @@ fn write_corpus(path: &str, cases: &[Case]) {
         out.push_str("=> ");
         out.push_str(&c.expected);
         out.push('\n');
+        for (arch, reply) in &c.per_arch {
+            out.push_str(&format!("=>[{}] {}\n", arch, reply));
+        }
         if let Some(o) = &c.ours {
             out.push_str("=! ");
             out.push_str(o);
             out.push('\n');
         }
     }
-    std::fs::write(path, out).expect("write the corpus");
+    out
+}
+
+/// A case holds the reply of each architecture that answers in a way of
+/// its own; recording writes only the lines of the architecture recorded
+/// on.
+#[test]
+fn a_case_carries_a_reply_for_each_architecture() {
+    let text = "# A comment.\nreturn 0/0\n=> :0\n=>[x86_64] :-9223372036854775808\nreturn 1\n=> :1\n=! :2\n";
+    let mut cases = parse_corpus(text);
+    assert_eq!(cases.len(), 2);
+    assert_eq!(cases[0].expected_on("aarch64"), ":0");
+    assert_eq!(cases[0].expected_on("x86_64"), ":-9223372036854775808");
+    assert_eq!(cases[0].expected_on("riscv64"), ":0");
+    assert_eq!(cases[0].wanted(), cases[0].expected_on(std::env::consts::ARCH));
+    assert_eq!(cases[1].expected_on("x86_64"), ":1");
+    assert_eq!(cases[1].ours.as_deref(), Some(":2"));
+    assert_eq!(corpus_text(&cases), text);
+
+    // What is there already, recorded again, changes nothing.
+    cases[0].record("aarch64", ":0");
+    cases[0].record("x86_64", ":-9223372036854775808");
+    cases[1].record("x86_64", ":1");
+    assert_eq!(corpus_text(&cases), text);
+    // On the architecture of the `=> ` lines those are rewritten and the
+    // others kept.
+    cases[0].record("aarch64", ":7");
+    assert_eq!(corpus_text(&cases), text.replace("=> :0", "=> :7"));
+    // On another one the `=> ` lines are kept; a reply that is the `=> `
+    // one loses its line and one that is not gains it.
+    cases[0].record("x86_64", ":7");
+    cases[1].record("x86_64", ":3");
+    assert_eq!(corpus_text(&cases), "# A comment.\nreturn 0/0\n=> :7\nreturn 1\n=> :1\n=>[x86_64] :3\n=! :2\n");
+}
+
+/// No case says twice what one line says: a reply for an architecture is
+/// there only where it is not the `=> ` one.
+#[test]
+fn no_architecture_repeats_the_general_reply() {
+    for file in corpus_files() {
+        let text = std::fs::read_to_string(format!("{}/tests/lua/{}", env!("CARGO_MANIFEST_DIR"), file)).expect("read the corpus");
+        for c in parse_corpus(&text) {
+            for (arch, reply) in &c.per_arch {
+                assert!(arch != RECORDED_ON, "{} line {}: the reply for {} is the `=> ` line", file, c.line, arch);
+                assert!(reply != &c.expected, "{} line {}: the reply for {} is the `=> ` one", file, c.line, arch);
+            }
+        }
+    }
 }
 
 fn run_corpus(file: &str, gc_stress: bool) {
@@ -120,34 +242,38 @@ fn run_corpus(file: &str, gc_stress: bool) {
         if let Some(r) = reference.as_mut() {
             let live = r.eval(c.code.as_bytes(), &[], &[]).text();
             if record {
-                c.expected = live.clone();
-            } else if live != c.expected {
+                c.record(std::env::consts::ARCH, &live);
+            } else if live != c.wanted() {
                 failures.push(format!(
                     "line {}: the recorded reply is not the reference's\n  code:     {}\n  recorded: {}\n  live:     {}",
-                    c.line, c.code, c.expected, live
+                    c.line,
+                    c.code,
+                    c.wanted(),
+                    live
                 ));
                 continue;
             }
         }
         if record {
             // A known difference is kept only while it is one.
-            c.ours = if got != c.expected { c.ours.clone() } else { None };
+            c.ours = if got != c.wanted() { c.ours.clone() } else { None };
         }
+        let wanted = c.wanted();
         match &c.ours {
             Some(o) => {
                 known += 1;
-                if got == c.expected {
+                if got == wanted {
                     failures.push(format!("line {}: marked as a known difference but now agrees\n  code: {}", c.line, c.code));
                 } else if &got != o {
                     failures.push(format!(
                         "line {}: known difference changed\n  code:      {}\n  reference: {}\n  noted:     {}\n  got:       {}",
-                        c.line, c.code, c.expected, o, got
+                        c.line, c.code, wanted, o, got
                     ));
                 }
             }
             None => {
-                if got != c.expected {
-                    failures.push(format!("line {}:\n  code:     {}\n  expected: {}\n  got:      {}", c.line, c.code, c.expected, got));
+                if got != wanted {
+                    failures.push(format!("line {}:\n  code:     {}\n  expected: {}\n  got:      {}", c.line, c.code, wanted, got));
                 }
             }
         }
@@ -224,8 +350,8 @@ fn run_corpus_offline(file: &str) {
     let mut failures = Vec::new();
     for c in &cases {
         let got = run_local(&mut lua, c.code.as_bytes(), &[], &[]).text();
-        let want = c.ours.as_ref().unwrap_or(&c.expected);
-        if &got != want {
+        let want = c.ours.as_deref().unwrap_or(c.wanted());
+        if got != want {
             failures.push(format!("line {}:\n  code:     {}\n  expected: {}\n  got:      {}", c.line, c.code, want, got));
         }
     }

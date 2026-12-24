@@ -147,6 +147,7 @@ return {tostring(cjson.decode('1E400')), tostring(cjson.decode('-1e400')), tostr
 => [$inf, $-inf, $0, $1.2345678901235e+29, $-0]
 return {pcall(cjson.decode, 'nan(abc)')}
 => [:1, :0]
+=>[x86_64] [:1, :-9223372036854775808]
 return {pcall(cjson.decode, 'infinit')}
 => [_, $Expected the end but found invalid token at character 4]
 return {pcall(cjson.decode, 'NULL')}
@@ -213,6 +214,7 @@ return {pcall(cjson.encode, {a = -1/0})}
 => [_, $Cannot serialise number: must not be NaN or Inf]
 return {pcall(cjson.encode, {[1/0] = 1})}
 => [_, $Cannot serialise table: excessively sparse array]
+=>[x86_64] [_, $Cannot serialise number: must not be NaN or Inf]
 return {pcall(cjson.encode, function() end)}
 => [_, $Cannot serialise function: type not supported]
 return {pcall(cjson.encode, {function() end})}
@@ -229,8 +231,10 @@ return cjson.encode({[3] = 'c'})
 => $[null,null,"c"]
 return cjson.encode({[2^31] = 1})
 => -ERR user_script:1: Cannot serialise table: excessively sparse array script: SHA, on @user_script:1.
+=>[x86_64] ${"2147483648":1}
 return {pcall(cjson.encode, {[2^40] = 1})}
 => [_, $Cannot serialise table: excessively sparse array]
+=>[x86_64] [:1, ${"1099511627776":1}]
 return cjson.encode({[1] = 'a', [2] = 'b', n = 2})
 => ${"1":"a","2":"b","n":2}
 return cjson.encode({10, 20, [4] = 40})
@@ -303,6 +307,7 @@ return {pcall(cjson.decode, 'Infinit')}
 => [_, $Expected the end but found invalid token at character 4]
 return {pcall(cjson.decode, 'nan(1)')}
 => [:1, :0]
+=>[x86_64] [:1, :-9223372036854775808]
 return {pcall(cjson.decode, '0x1p4')}
 => [:1, :16]
 return {pcall(cjson.decode, '1.')}
@@ -491,8 +496,10 @@ local c = cjson.new() c.decode_invalid_numbers(false) return {c.decode('0'), c.d
 => [:0, :0, :10, $0.5, :0, $inf]
 local c = cjson.new() return {tostring(c.encode_invalid_numbers(true)), c.encode(0/0), c.encode(1/0), c.encode(-1/0), c.encode({[1/0] = 0/0})}
 => -ERR user_script:1: Cannot serialise table: excessively sparse array script: SHA, on @user_script:1.
+=>[x86_64] [$true, $nan, $inf, $-inf, ${"inf":nan}]
 local c = cjson.new() return {tostring(c.encode_invalid_numbers('null')), tostring(c.encode_invalid_numbers()), c.encode(0/0), c.encode(-1/0), c.encode({[1/0] = 1})}
 => -ERR user_script:1: Cannot serialise table: excessively sparse array script: SHA, on @user_script:1.
+=>[x86_64] [$null, $null, $null, $null, ${"null":1}]
 local c = cjson.new() return {tostring(c.encode_invalid_numbers('off')), tostring(c.encode_invalid_numbers('on')), tostring(c.encode_invalid_numbers(nil))}
 => [$false, $true, $true]
 local c = cjson.new() return {pcall(c.encode_invalid_numbers, 'on', 'x')}

@@ -20,6 +20,32 @@
 //!   replies into the corpus instead of comparing.
 //! * `CACHYON_LUA_ONLY=text` — run only the cases whose name contains `text`.
 //!
+//! # One reply for each architecture
+//!
+//! Some replies follow the processor the reference was built for: what a C
+//! cast makes of a NaN or of a number too large for the integer, the sign of
+//! a NaN the processor produced, the last bits of `%`. A build of Cachyon for
+//! an architecture is to answer as Redis built for that architecture does,
+//! so such a case carries more than one reply:
+//!
+//! ```text
+//! === conv/nan-is-zero
+//! return 0/0
+//! => :0\r\n
+//! =>[x86_64] :-9223372036854775808\r\n
+//! ```
+//!
+//! The `=> ` line is the reply on AArch64, where the corpus was first
+//! recorded, and on every architecture without a line of its own. A line
+//! `=>[arch] ` after it is the reply on that architecture, named as
+//! `std::env::consts::ARCH` names it. A test uses the reply of the
+//! architecture it was built for, in both modes: with a reference, the
+//! reference is taken to be of that architecture too and must give that
+//! reply. Recording on AArch64 rewrites the `=> ` lines and leaves the
+//! others alone; recording elsewhere leaves the `=> ` lines alone and
+//! writes, or removes, that architecture's line according to whether the
+//! reference's reply differs from the `=> ` one.
+//!
 //! Differences that are known and accepted are listed, each with its reason,
 //! in `tests/lua/known_<implementation>.list`, one `name | reason` per line.
 //! The run fails on a difference that is not listed and on a listed case
@@ -51,8 +77,24 @@ pub struct Case {
     /// Whether the reply depends on C Lua's table traversal order.
     pub order: bool,
     pub script: Vec<u8>,
-    /// The recorded reply, as RESP bytes.
+    /// The recorded reply, as RESP bytes: the one for the architecture this
+    /// test was built for.
     pub expected: Vec<u8>,
+}
+
+/// The architecture whose replies the untagged `=> ` lines hold.
+pub const RECORDED_ON: &str = "aarch64";
+
+/// The architecture this test was built for, as the `=>[arch] ` lines name
+/// it.
+pub fn architecture() -> &'static str {
+    std::env::consts::ARCH
+}
+
+/// Splits a line `=>[arch] reply` into the architecture and the reply.
+pub fn tagged_reply(line: &str) -> Option<(&str, &str)> {
+    let (arch, reply) = line.strip_prefix("=>[")?.split_once(']')?;
+    Some((arch, reply.strip_prefix(' ').unwrap_or(reply)))
 }
 
 pub fn directory() -> PathBuf {
@@ -104,8 +146,14 @@ pub fn unescape(text: &str) -> Vec<u8> {
     out
 }
 
-/// Read the cases of a corpus file.
+/// Read the cases of a corpus file, each with the reply recorded for the
+/// architecture this test was built for.
 pub fn parse_corpus(text: &str) -> Vec<Case> {
+    parse_corpus_for(text, architecture())
+}
+
+/// Read the cases of a corpus file, each with the reply recorded for `arch`.
+pub fn parse_corpus_for(text: &str, arch: &str) -> Vec<Case> {
     let mut cases = Vec::new();
     let mut lines = text.lines().enumerate().peekable();
     while let Some((number, line)) = lines.next() {
@@ -151,6 +199,18 @@ pub fn parse_corpus(text: &str) -> Vec<Case> {
             }
             assert!(!next.starts_with("=== "), "corpus line {}: case `{name}` has no `=> ` line", number + 1);
             script.push(next);
+        }
+        // The replies of particular architectures; this one's replaces the
+        // general one.
+        let mut tagged: Vec<&str> = Vec::new();
+        while let Some((of, reply)) = lines.peek().and_then(|(_, next)| tagged_reply(next)) {
+            assert!(!tagged.contains(&of), "case `{name}` has two replies for {of}");
+            assert!(of != RECORDED_ON, "case `{name}`: the reply for {of} is the `=> ` line");
+            tagged.push(of);
+            if of == arch {
+                case.expected = unescape(reply);
+            }
+            lines.next();
         }
         case.script = script.join("\n").into_bytes();
         cases.push(case);
@@ -490,23 +550,48 @@ fn known_mismatches(implementation: &str) -> BTreeMap<String, String> {
 }
 
 /// Rewrite a file written like the corpus with the replies given, by case
-/// name.
+/// name, as replies of the architecture this test was built for.
 pub fn record(file: &str, replies: &HashMap<String, Vec<u8>>) {
     let path = directory().join(file);
     let text = std::fs::read_to_string(&path).expect("reading the corpus");
+    std::fs::write(&path, recorded(&text, replies, architecture())).expect("writing the corpus");
+}
+
+/// The text of a corpus with the replies given, by case name, written in as
+/// the replies of `arch`: into the `=> ` lines when that is the architecture
+/// those hold, into `=>[arch] ` lines where they differ from the `=> ` ones
+/// otherwise. The lines of other architectures stay as they are.
+pub fn recorded(text: &str, replies: &HashMap<String, Vec<u8>>, arch: &str) -> String {
     let mut out = String::new();
     let mut current: Option<&str> = None;
+    // Whether the line before was one of the current case's replies.
+    let mut in_replies = false;
     for line in text.lines() {
         if let Some(name) = line.strip_prefix("=== ") {
             current = Some(name);
         }
-        match (line.starts_with("=> "), current.and_then(|name| replies.get(name))) {
-            (true, Some(reply)) => out.push_str(&format!("=> {}", escape(reply))),
-            _ => out.push_str(line),
+        let reply = current.and_then(|name| replies.get(name));
+        let general = line.strip_prefix("=> ");
+        let tag = if in_replies { tagged_reply(line).map(|(tag, _)| tag) } else { None };
+        in_replies = general.is_some() || tag.is_some();
+        match (reply, general, tag) {
+            (Some(reply), Some(_), _) if arch == RECORDED_ON => out.push_str(&format!("=> {}\n", escape(reply))),
+            (Some(reply), Some(general), _) => {
+                out.push_str(line);
+                out.push('\n');
+                if unescape(general) != *reply {
+                    out.push_str(&format!("=>[{arch}] {}\n", escape(reply)));
+                }
+            }
+            // Replaced by the line written after the `=> ` one, if any.
+            (Some(_), None, Some(tag)) if tag == arch => {}
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
         }
-        out.push('\n');
     }
-    std::fs::write(&path, out).expect("writing the corpus");
+    out
 }
 
 /// Run the corpus through `eval` and compare, as the module's documentation

@@ -187,14 +187,18 @@ return {math.ceil(1.2), math.ceil(-1.2), math.ceil(5), math.floor(1.8), math.flo
 => [:2, :-1, :5, :1, :-2, :5]
 return {tostring(math.floor(-0.0)), tostring(math.ceil(-0.5)), tostring(math.floor(1/0)), tostring(math.ceil(0/0))}
 => [$-0, $-0, $-inf, $nan]
+=>[x86_64] [$-0, $-0, $-inf, $-nan]
 return {tostring(math.sqrt(16)), tostring(math.sqrt(2)), tostring(math.sqrt(-1)), tostring(math.sqrt(0))}
 => [$4, $1.4142135623731, $nan, $0]
+=>[x86_64] [$4, $1.4142135623731, $-nan, $0]
 return {tostring(math.sin(0)), tostring(math.cos(0)), tostring(math.tan(0)), tostring(math.sin(1)), tostring(math.cos(1)), tostring(math.tan(1))}
 => [$0, $1, $0, $0.8414709848079, $0.54030230586814, $1.5574077246549]
 return {tostring(math.sin(math.pi)), tostring(math.cos(math.pi)), tostring(math.sin(1e10)), tostring(math.cos(-7.5))}
 => [$1.2246467991474e-16, $-1, $-0.48750602508751, $0.34663531783503]
-return {tostring(math.asin(1)), tostring(math.acos(1)), tostring(math.atan(1)), tostring(math.asin(2)), tostring(math.acos(0.5)), tostring(math.atan(1/0))}
-=> [$1.5707963267949, $0, $0.78539816339745, $nan, $1.0471975511966, $1.5707963267949]
+# asin(2) is a NaN whose sign is the C library's, not the processor's: it is
+# compared, not printed.
+return {tostring(math.asin(1)), tostring(math.acos(1)), tostring(math.atan(1)), math.asin(2) ~= math.asin(2), tostring(math.acos(0.5)), tostring(math.atan(1/0))}
+=> [$1.5707963267949, $0, $0.78539816339745, :1, $1.0471975511966, $1.5707963267949]
 return {tostring(math.atan2(1, 1)), tostring(math.atan2(-1, -1)), tostring(math.atan2(0, -1)), tostring(math.atan2(0, 0)), tostring(math.atan2(1, 0))}
 => [$0.78539816339745, $-2.3561944901923, $3.1415926535898, $0, $1.5707963267949]
 return {tostring(math.sinh(1)), tostring(math.cosh(1)), tostring(math.tanh(1)), tostring(math.sinh(0)), tostring(math.tanh(100))}
@@ -203,24 +207,29 @@ return {tostring(math.exp(0)), tostring(math.exp(1)), tostring(math.exp(-1)), to
 => [$1, $2.718281828459, $0.36787944117144, $inf, $0]
 return {tostring(math.log(1)), tostring(math.log(10)), tostring(math.log(0)), tostring(math.log(-1)), tostring(math.log(2.718281828459045))}
 => [$0, $2.302585092994, $-inf, $nan, $1]
+=>[x86_64] [$0, $2.302585092994, $-inf, $-nan, $1]
 return {tostring(math.log10(100)), tostring(math.log10(1000)), tostring(math.log10(2)), tostring(math.log10(0))}
 => [$2, $3, $0.30102999566398, $-inf]
 return {pcall(math.log, 8, 2)}
 => [:1, :2]
 return {tostring(math.pow(2, 10)), tostring(math.pow(2, 0.5)), tostring(math.pow(-8, 1/3)), tostring(math.pow(0, 0)), tostring(math.pow(2, -1))}
 => [$1024, $1.4142135623731, $nan, $1, $0.5]
+=>[x86_64] [$1024, $1.4142135623731, $-nan, $1, $0.5]
 return {tostring(2 ^ 10), tostring(2 ^ 0.5), tostring((-2) ^ 2), tostring(10 ^ -2), tostring(0 ^ 0), tostring(2 ^ 1024)}
 => [$1024, $1.4142135623731, $4, $0.01, $1, $inf]
-return {tostring(math.fmod(7, 3)), tostring(math.fmod(-7, 3)), tostring(math.fmod(7, -3)), tostring(math.fmod(7.5, 2)), tostring(math.fmod(1, 0)), tostring(math.fmod(1, 1/0))}
-=> [$1, $-1, $1, $1.5, $nan, $1]
+# fmod(1, 0) is a NaN whose sign is the C library's too.
+return {tostring(math.fmod(7, 3)), tostring(math.fmod(-7, 3)), tostring(math.fmod(7, -3)), tostring(math.fmod(7.5, 2)), math.fmod(1, 0) ~= math.fmod(1, 0), tostring(math.fmod(1, 1/0))}
+=> [$1, $-1, $1, $1.5, :1, $1]
 return {tostring(math.mod(7, 3)), tostring(math.mod(-7, 3)), math.mod == math.fmod}
 => [$1, $-1, :1]
 return {tostring(7 % 3), tostring(-7 % 3), tostring(7 % -3), tostring(7.5 % 2), tostring(1 % 0), tostring(5 % 1/0), tostring(-5 % (1/0))}
 => [$1, $2, $-2, $1.5, $nan, $nan, $nan]
+=>[x86_64] [$1, $2, $-2, $1.5, $-nan, $-nan, $-nan]
 local a, b = math.modf(3.7) local c, d = math.modf(-3.7) local e, f = math.modf(5) return {tostring(a), tostring(b), tostring(c), tostring(d), tostring(e), tostring(f)}
 => [$3, $0.7, $-3, $-0.7, $5, $0]
 local a, b = math.modf(1/0) local c, d = math.modf(-1/0) local e, f = math.modf(0/0) local g, h = math.modf(-0.5) return {tostring(a), tostring(b), tostring(c), tostring(d), tostring(e), tostring(f), tostring(g), tostring(h)}
 => [$inf, $0, $-inf, $-0, $nan, $nan, $-0, $-0.5]
+=>[x86_64] [$inf, $0, $-inf, $-0, $-nan, $-nan, $-0, $-0.5]
 local a, b = math.frexp(8) local c, d = math.frexp(0.3) local e, f = math.frexp(0) local g, h = math.frexp(-5) return {tostring(a), b, tostring(c), d, tostring(e), f, tostring(g), h}
 => [$0.5, :4, $0.6, :-1, $0, :0, $-0.625, :3]
 local a, b = math.frexp(1/0) local c, d = math.frexp(5e-324) return {tostring(a), b, tostring(c), d}
@@ -233,6 +242,7 @@ return {math.min(1), math.min(3, 1, 2), math.max(1), math.max(3, 1, 2), math.max
 => [:1, :1, :1, :3, :-1, $1.5]
 return {tostring(math.max(0/0, 1)), tostring(math.max(1, 0/0)), tostring(math.min(0/0, 1)), tostring(math.min(1, 0/0))}
 => [$nan, $1, $nan, $1]
+=>[x86_64] [$-nan, $1, $-nan, $1]
 return {pcall(math.min)}
 => [_, $bad argument #1 to '?' (number expected, got no value)]
 return {pcall(math.max)}

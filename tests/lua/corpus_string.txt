@@ -506,12 +506,15 @@ return string.format('%d', 2^53)
 => $9007199254740992
 return string.format('%d', 2^63)
 => $9223372036854775807
+=>[x86_64] $-9223372036854775808
 return string.format('%d', -2^63)
 => $-9223372036854775808
 return string.format('%d', 1e100)
 => $9223372036854775807
+=>[x86_64] $-9223372036854775808
 return string.format('%d', 0/0)
 => $0
+=>[x86_64] $-9223372036854775808
 return string.format('%d', '10')
 => $10
 return string.format('%x %X %o', 255, 255, 8)
@@ -520,12 +523,15 @@ return string.format('%#x %#X %#o', 255, 255, 8)
 => $0xff 0XFF 010
 return string.format('%x', -1)
 => $0
+=>[x86_64] $ffffffffffffffff
 return string.format('%u', -1)
 => $0
+=>[x86_64] $18446744073709551615
 return string.format('%x', 2^63)
 => $8000000000000000
 return string.format('%x', 2^64)
 => $ffffffffffffffff
+=>[x86_64] $0
 return string.format('%x', 3.7)
 => $3
 return string.format('%08x|%-8x|%8X|', 48879, 48879, 48879)
@@ -602,10 +608,12 @@ return string.format('%G %E', 1e-20, 12345.678)
 => $1E-20 1.234568E+04
 return string.format('%f %f %f', 1/0, -1/0, 0/0)
 => $inf -inf nan
+=>[x86_64] $inf -inf -nan
 return string.format('%g %e %G %E %F', 1/0, -1/0, 0/0, 1/0, 1/0)
 => -ERR user_script:1: invalid option '%F' to 'format' script: SHA, on @user_script:1.
 return string.format('%5.1f|%05.1f|%-8g|', 1/0, 1/0, 0/0)
 => $  inf|  inf|nan     |
+=>[x86_64] $  inf|  inf|-nan    |
 return string.format('%.14g %.17g %.3g', 0.1, 0.1, 2/3)
 => $0.1 0.10000000000000001 0.667
 return string.format('%.99f', 1/3)
