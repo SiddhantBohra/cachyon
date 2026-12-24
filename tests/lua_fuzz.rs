@@ -41,11 +41,20 @@
 //! * `multi` — argument lists, multiple results, varargs and assignment.
 //! * `syntax` — token soup and mutated programs, compiled only.
 //! * `bit`, `cjson`, `struct`, `cmsgpack` — the libraries of the sandbox.
+//! * `meta` — operators, indexing and calls on tables with random sets of
+//!   metamethods that log how they are called.
+//! * `coro` — coroutine bodies put together from yields, errors, nested
+//!   coroutines and yields across calls that cannot be yielded across.
+//! * `closure` — nested blocks, loops and functions whose closures share
+//!   or do not share the locals they capture.
+//! * `errors` — failing chunks with line breaks anywhere: what a message
+//!   calls the value at fault, and the line it names.
 
 use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use cachyon::lua::script::ScriptEnv;
+use cachyon::lua::script::{Limits, ScriptEnv};
 use cachyon::resp::Resp;
 
 #[path = "lua/harness.rs"]
@@ -1320,6 +1329,480 @@ local function all(...) local s = select('#', ...) .. ':' for i = 1, select('#',
 }
 
 // ---------------------------------------------------------------------------
+// metatables
+// ---------------------------------------------------------------------------
+
+/// A metamethod: mostly a function that logs what it was called with, now
+/// and then something that cannot be called.
+fn meta_handler(r: &mut Rng, event: &str) -> String {
+    if r.chance(8) {
+        return r.pick(&["5", "'str'", "{}", "true", "c"]).to_string();
+    }
+    let ret = r.pick(&["1", "'r'", "nil", "true", "false", "x", "y", "1, 2", "{}", "K(x) .. K(y)", "", "0", "'10'"]);
+    format!("function(x, y, z) L('{event}:' .. K(x) .. ',' .. K(y) .. ',' .. K(z)) return {ret} end")
+}
+
+fn metatable(r: &mut Rng) -> String {
+    let mut fields = Vec::new();
+    for event in ["add", "sub", "mul", "div", "mod", "pow", "unm", "concat", "len", "call"] {
+        if r.chance(35) {
+            fields.push(format!("__{event} = {}", meta_handler(r, event)));
+        }
+    }
+    // `__eq` only applies when both operands have the same function.
+    for (event, shared) in [("eq", "EQ"), ("lt", "LT"), ("le", "LE")] {
+        match r.below(5) {
+            0 | 1 => fields.push(format!("__{event} = {shared}")),
+            2 => fields.push(format!("__{event} = {}", meta_handler(r, event))),
+            _ => {}
+        }
+    }
+    match r.below(8) {
+        0..=2 => fields.push(format!("__index = {}", meta_handler(r, "index"))),
+        3 => fields.push("__index = {k = 1, method = function(self, x) L('method:' .. K(self)) return x end}".to_string()),
+        4 => fields.push("__index = c".to_string()),
+        _ => {}
+    }
+    match r.below(8) {
+        0..=2 => fields.push(format!("__newindex = {}", meta_handler(r, "newindex"))),
+        3 => fields.push("__newindex = c".to_string()),
+        _ => {}
+    }
+    if r.chance(20) {
+        let f = r.pick(&["function(x) L('tostring') return 'S' end", "function(x) return 5 end", "function(x) end", "'str'", "function(x) return K(x) end"]);
+        fields.push(format!("__tostring = {f}"));
+    }
+    if r.chance(12) {
+        fields.push(format!("__metatable = {}", r.pick(&["'locked'", "false", "c", "0"])));
+    }
+    format!("{{{}}}", fields.join(", "))
+}
+
+const META_OPS: &[&str] = &[
+    "a + b", "a + 1", "1 + a", "a - c", "c * a", "a / 'x'", "a % nil", "a ^ b", "-a", "a + b + c", "-(-a)", "'10' + a", "a - a",
+    "a .. b", "a .. 'x'", "'x' .. a", "1 .. a", "a .. c", "'x' .. 'y' .. a", "a .. 'x' .. 'y'", "'p' .. a .. 'q' .. b", "a .. b .. c", "(a + b) .. (a .. b)",
+    "a == b", "a ~= b", "a == c", "a == a", "a == 1", "b == a", "not (a == b)", "c ~= b",
+    "a < b", "a <= b", "a > b", "a >= b", "a < c", "a < 1", "1 <= a", "a < 'x'", "c <= a", "a < a", "a <= a", "(a < b) == (b > a)",
+    "#a", "#a + #b", "not a", "a and b == a", "type(a)",
+    "a.k", "a[1]", "a.name", "a.k.z", "a[a]", "b.k", "c.k", "a.method", "a[nil]",
+    "a(1, 2)", "a()", "a:method(3)", "b.k(4)", "select('#', a(1))", "a(a)", "c()", "a(1)(2)",
+    "tostring(a):sub(1, 6)", "tostring(b) == tostring(b)", "tostring(c):sub(1, 6)",
+    "getmetatable(a) == m1", "getmetatable(a)", "getmetatable(b) == m2", "setmetatable(a, nil) == a", "setmetatable(a, m2) == a", "setmetatable(b, {}) == b", "getmetatable(c)",
+    "rawequal(a, b)", "rawequal(a, a)", "rawget(a, 'k')", "rawset(a, 'k', 1) == a",
+    "(function() a.k = 5 return rawget(a, 'k'), rawget(c, 'k') end)()",
+    "(function() a[1] = 5 a.name = 'z' return rawget(a, 1), a.name end)()",
+    "(function() b.q = 7 return rawget(b, 'q'), rawget(c, 'q') end)()",
+    "(function() a.k = nil a.k = 1 a.k = 2 return rawget(a, 'k') end)()",
+    "(function() c.z = 1 return rawget(c, 'z') end)()",
+    "next(a)", "unpack(a)", "table.concat({a, b})", "math.max(a, 1)", "string.len(a)", "tonumber(a)", "#tostring(a) > 0", "table.getn(a)", "string.rep(a, 2)", "a.name .. b.name",
+    "(function() local n = 0 for k, v in pairs(a) do n = n + 1 end return n end)()",
+    "(function() local n = 0 for i, v in ipairs(a) do n = n + 1 end return n end)()",
+    "(function() table.insert(a, 'v') return rawget(a, 1), #a end)()",
+    "(function() table.sort({a, b, c}) return 'sorted' end)()",
+    "(function() table.sort({a, b}, function(x, y) return x < y end) return 'sorted' end)()",
+];
+
+fn gen_meta(r: &mut Rng) -> Script {
+    let mut b = Batch::new(
+        "local LOG = '' local function L(s) LOG = LOG .. s .. ' ' end local function K(v) local ty = type(v) if ty == 'table' then return tostring(rawget(v, 'name') or 'tbl') elseif ty == 'function' then return 'fn' end return tostring(v) end",
+    );
+    for _ in 0..40 {
+        let shared = |r: &mut Rng, event: &str| {
+            let ret = r.pick(&["true", "false", "nil", "1", "'s'", "x", "0"]);
+            format!("function(x, y) L('{event}:' .. K(x) .. ',' .. K(y)) return {ret} end")
+        };
+        let mut before = format!(
+            "LOG = '' local c = {{name = 'c'}} local EQ = {} local LT = {} local LE = {} local m1 = {} local m2 = {}",
+            shared(r, "EQ"),
+            shared(r, "LT"),
+            shared(r, "LE"),
+            metatable(r),
+            metatable(r)
+        );
+        write!(before, " local a = setmetatable({{name = 'a'}}, m1) local b = setmetatable({{name = 'b'}}, {})", if r.chance(50) { "m1" } else { "m2" }).unwrap();
+        if r.chance(20) {
+            before.push_str(" setmetatable(c, m2)");
+        }
+        let op = r.pick(META_OPS);
+        b.case_with(&before, format!("local r = P(pcall(function() return {op} end)) return r, LOG"));
+    }
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// coroutines
+// ---------------------------------------------------------------------------
+
+/// What the body of a coroutine is put together from. `p` and `q` are what
+/// it was last resumed with, `co` the coroutine itself.
+const CORO_STEPS: &[&str] = &[
+    "L('in:' .. R(p) .. R(q))",
+    "p = coroutine.yield()",
+    "p, q = coroutine.yield(p)",
+    "p, q = coroutine.yield(1, 'two', nil)",
+    "L(P(true, coroutine.yield(q, p)))",
+    "L(coroutine.status(co))",
+    "L(R(coroutine.running() == co))",
+    "L(P(coroutine.resume(co)))",
+    "L(P(pcall(coroutine.yield, 'in pcall')))",
+    "L(P(pcall(function() return coroutine.yield(5) end)))",
+    "L(P(pcall(string.gsub, 'ab', '.', function(ch) coroutine.yield(ch) end)))",
+    "L(P(pcall(table.sort, {3, 1, 2}, function(x, y) coroutine.yield('s') return x < y end)))",
+    "do local inner = coroutine.wrap(function(x) local y = coroutine.yield(x * 2) return y + 1 end) L(R(inner(3))) L(R(inner(4))) L(P(pcall(inner))) end",
+    "do local t = setmetatable({}, {__index = function(t, k) return coroutine.yield(k) end}) L(P(pcall(function() return t.x end))) end",
+    "p = coroutine.yield(coroutine.yield('nested'))",
+    "L(P(coroutine.resume(coroutine.create(function() return coroutine.resume(co) end))))",
+    "L(P(coroutine.resume(coroutine.create(function() return coroutine.status(co), coroutine.yield(coroutine.status(co)) end))))",
+    "for i = 1, 3 do q = coroutine.yield(i, q) end",
+    "do local function rec(n) if n == 0 then return coroutine.yield('deep') end return 1 + (rec(n - 1) or 0) end L(R(rec(20))) end",
+    "(function(...) p = coroutine.yield(...) end)(1, 2, 3)",
+    "error('boom')",
+    "error({code = 1})",
+    "error('lvl', 2)",
+    "error()",
+    "do local x = nil + p end",
+    "do return 1, 2, 3 end",
+    "do return coroutine.yield('tail') end",
+    "do return end",
+    "if p == 2 then return 'early' end",
+    "L(P(pcall(coroutine.resume, coroutine.wrap(function() end))))",
+    "L(P(pcall(coroutine.wrap(function() error('w') end))))",
+    "L(P(pcall(coroutine.wrap(function() error({}) end))))",
+    "L(coroutine.status(coroutine.create(function() end)))",
+    "while true do p = coroutine.yield(p) if p == nil or p > 3 then break end end",
+    "L(P(pcall(coroutine.wrap(function() return coroutine.status(co), coroutine.resume(co) end))))",
+    "L(select('#', coroutine.yield()))",
+    "do local w = coroutine.wrap(function(...) return select('#', ...), coroutine.yield(...) end) L(P(pcall(w, 1, nil))) L(P(pcall(w))) L(P(pcall(w))) end",
+];
+
+const CORO_CALLS: &[&str] = &[
+    "coroutine.create(1)", "coroutine.create(string.len)", "coroutine.create()", "coroutine.resume(1)", "coroutine.resume()", "coroutine.status(nil)", "coroutine.wrap(nil)", "coroutine.wrap(string.len)",
+    "coroutine.yield(1)", "coroutine.yield()", "coroutine.running()", "coroutine.resume(coroutine.create(function() end), 1, 2)", "coroutine.status(coroutine.create(function() end))",
+    "select('#', coroutine.resume(coroutine.create(function(...) return ... end), 1, nil, nil))", "coroutine.wrap(function() return 1 end)()", "type(coroutine.create(function() end))",
+    "coroutine.resume(coroutine.create(function() return coroutine.yield(coroutine.yield()) end))", "coroutine.wrap(function(...) return ... end)(1, 2, 3)",
+    "coroutine.resume(coroutine.create(function() return coroutine.running() == nil, coroutine.status(coroutine.running()) end))",
+    "coroutine.wrap(function() return pcall(coroutine.yield) end)()", "coroutine.wrap(coroutine.yield)(1, 2)", "coroutine.resume(coroutine.create(coroutine.yield), 1, 2)",
+    "(function() local co = coroutine.create(function() end) coroutine.resume(co) return coroutine.resume(co) end)()",
+    "(function() local co = coroutine.create(function() error('x') end) coroutine.resume(co) return coroutine.status(co), coroutine.resume(co) end)()",
+    "(function() local co = coroutine.wrap(function() end) co() return co() end)()",
+    "(function() local co = coroutine.wrap(function() error('x', 0) end) pcall(co) return co() end)()",
+    "(function() local co co = coroutine.wrap(function() return co() end) return co() end)()",
+    "(function() local co co = coroutine.create(function() return coroutine.resume(co) end) return coroutine.resume(co) end)()",
+    "(function() local n = 0 for v in coroutine.wrap(function() for i = 1, 4 do coroutine.yield(i) end end) do n = n + v end return n end)()",
+    "(function() local gen = coroutine.wrap(function() for i = 1, 3 do coroutine.yield(i, i * 2) end return 'done' end) return gen(), gen(), gen(), gen() end)()",
+];
+
+fn gen_coro(r: &mut Rng) -> Script {
+    let mut b = Batch::new("local LOG = '' local function L(s) LOG = LOG .. tostring(s) .. ' ' end");
+    for _ in 0..30 {
+        if r.chance(25) {
+            b.case(format!("return {}", r.pick(CORO_CALLS)));
+            continue;
+        }
+        let steps = (0..r.range(1, 5)).map(|_| r.pick(CORO_STEPS)).collect::<Vec<_>>().join(" ");
+        let body = format!("function(...) local p, q = ... {steps} end");
+        let n = r.range(1, 6);
+        let arg = r.pick(&[", i, 'a' .. i", ", i", "", ", 's'", ", i, nil, i", ", nil"]);
+        let script = match r.below(4) {
+            0 | 1 => format!("LOG = '' local co co = coroutine.create({body}) for i = 1, {n} do L(P(coroutine.resume(co{arg}))) L(coroutine.status(co)) end return LOG"),
+            2 => format!("LOG = '' local co = coroutine.create(function() end) local f = coroutine.wrap({body}) for i = 1, {n} do L(P(pcall(f{arg}))) end return LOG"),
+            _ => format!("LOG = '' local co co = coroutine.create({body}) local outer = coroutine.wrap(function() for i = 1, {n} do L(P(coroutine.resume(co{arg}))) L(coroutine.status(co)) coroutine.yield() end end) for i = 1, {n} do outer() end return LOG"),
+        };
+        b.case(script);
+    }
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// closures
+// ---------------------------------------------------------------------------
+
+/// A random program of nested blocks, loops and functions whose closures
+/// read and write the locals in scope: which closures share a variable and
+/// when a loop gives each round its own.
+struct Closures {
+    budget: i32,
+    names: usize,
+}
+
+impl Closures {
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.names += 1;
+        format!("{prefix}{}", self.names)
+    }
+
+    fn block(&mut self, r: &mut Rng, depth: u32, mut visible: Vec<String>, out: &mut String) {
+        for _ in 0..r.range(2, 5) {
+            if self.budget <= 0 {
+                break;
+            }
+            self.budget -= 1;
+            let v = visible[r.below(visible.len())].clone();
+            let w = visible[r.below(visible.len())].clone();
+            match r.below(if depth >= 3 { 7 } else { 14 }) {
+                0 => {
+                    let n = self.fresh("v");
+                    write!(out, "local {n} = {} ", r.range(0, 9)).unwrap();
+                    visible.push(n);
+                }
+                1 => write!(out, "{v} = {v} + {} ", r.range(1, 3)).unwrap(),
+                2 | 3 => write!(out, "fs[#fs + 1] = function() {v} = {v} + {} return {v} end ", r.range(1, 3)).unwrap(),
+                4 => write!(out, "fs[#fs + 1] = function(d) {v} = {w} + (d or 1) return {v} + {w} end ").unwrap(),
+                5 => write!(out, "L({v}) ").unwrap(),
+                6 => write!(out, "if #fs > 0 then L(fs[{} % #fs + 1]()) end ", r.range(0, 30)).unwrap(),
+                7 => {
+                    out.push_str("do ");
+                    self.block(r, depth + 1, visible.clone(), out);
+                    out.push_str("end ");
+                }
+                8 => {
+                    let i = self.fresh("i");
+                    write!(out, "for {i} = 1, {} do ", r.range(2, 3)).unwrap();
+                    let mut inner = visible.clone();
+                    inner.push(i.clone());
+                    self.block(r, depth + 1, inner, out);
+                    if r.chance(30) {
+                        write!(out, "if {i} == 2 then break end ").unwrap();
+                    }
+                    out.push_str("end ");
+                }
+                9 => {
+                    let n = self.fresh("n");
+                    // The counter is not among the variables the block may
+                    // assign to: the loop must end.
+                    write!(out, "local {n} = 0 while {n} < {} do {n} = {n} + 1 ", r.range(1, 3)).unwrap();
+                    self.block(r, depth + 1, visible.clone(), out);
+                    out.push_str("end ");
+                }
+                10 => {
+                    let n = self.fresh("v");
+                    write!(out, "repeat local {n} = {} ", r.range(0, 9)).unwrap();
+                    let mut inner = visible.clone();
+                    inner.push(n.clone());
+                    self.block(r, depth + 1, inner, out);
+                    write!(out, "until {n} > -100 ").unwrap();
+                }
+                11 => {
+                    write!(out, "if {v} % 2 == 0 then ").unwrap();
+                    self.block(r, depth + 1, visible.clone(), out);
+                    out.push_str("else ");
+                    self.block(r, depth + 1, visible.clone(), out);
+                    out.push_str("end ");
+                }
+                12 => {
+                    let g = self.fresh("g");
+                    let p = self.fresh("p");
+                    write!(out, "local function {g}({p}) ").unwrap();
+                    let mut inner = visible.clone();
+                    inner.push(p.clone());
+                    self.block(r, depth + 1, inner, out);
+                    write!(out, "return {p} end L({g}({})) ", r.range(0, 9)).unwrap();
+                    if r.chance(50) {
+                        write!(out, "L({g}({v})) ").unwrap();
+                    }
+                }
+                _ => {
+                    let k = self.fresh("k");
+                    let e = self.fresh("e");
+                    write!(out, "for {k}, {e} in ipairs({{10, 20, 30}}) do ").unwrap();
+                    let mut inner = visible.clone();
+                    inner.push(k);
+                    inner.push(e);
+                    self.block(r, depth + 1, inner, out);
+                    out.push_str("end ");
+                }
+            }
+        }
+    }
+}
+
+fn gen_closure(r: &mut Rng) -> Script {
+    let mut b = Batch::new("local LOG = '' local function L(s) LOG = LOG .. tostring(s) .. ' ' end");
+    for _ in 0..12 {
+        let mut c = Closures { budget: r.range(8, 40) as i32, names: 0 };
+        let mut body = String::from("LOG = '' local fs = {} local v0 = 1 ");
+        c.block(r, 0, vec!["v0".to_string()], &mut body);
+        c.budget += 6;
+        c.block(r, 0, vec!["v0".to_string()], &mut body);
+        body.push_str("local s = 0 for i = 1, #fs do local x = fs[i]() s = s + x * i if i <= 30 then L(x) end end for i = #fs, 1, -1 do s = s + fs[i](i) end return LOG .. '#' .. #fs .. ' ' .. s");
+        b.case(body);
+    }
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// runtime errors
+// ---------------------------------------------------------------------------
+
+/// Chunks that fail, written with a space between any two tokens so that
+/// line breaks can be put anywhere: what a message calls the value at
+/// fault, and which line it names.
+const FAILING: &[&str] = &[
+    "local t = { } return t . a . b",
+    "local t = { a = { } } return t . a . b . c",
+    "local a , b = 1 return a + b",
+    "local a = { } return a .. 'x'",
+    "local function f ( x ) return x . y end return f ( nil )",
+    "local u local function f ( ) return u ( ) end return f ( )",
+    "return undefinedglobal ( 1 , 2 )",
+    "undefinedglobal = 1",
+    "local s = 'x' return s : nomethod ( 1 , 2 )",
+    "local t = { } t . x . y = 1",
+    "local t = { } return t . f ( 1 , 2 )",
+    "local t = { } return t : m ( 1 , 2 )",
+    "local a , b = { } , 2 return a < b",
+    "local a , b = { } , { } return a <= b",
+    "local a = 'x' return a < 1",
+    "local a = 'x' return 1 >= a",
+    "for i = 1 , 'x' do end",
+    "for i = { } , 2 do end",
+    "for i = 1 , 2 , 'z' do end",
+    "for i = 1 , 2 , 0 do return i end",
+    "for k in nil do end",
+    "for k in 5 do end",
+    "for k , v in pairs ( nil ) do end",
+    "local function f ( ) error ( 'm' ) end f ( )",
+    "local function f ( ) error ( 'm' , 2 ) end f ( )",
+    "local function f ( ) error ( 'm' , 2 ) end return f ( )",
+    "local function f ( ) error ( 'm' , 3 ) end local function g ( ) f ( ) end g ( )",
+    "local function f ( ) error ( 'm' , 3 ) end local function g ( ) return f ( ) end g ( )",
+    "local function f ( ) local x = nil + 1 end local function g ( ) return f ( ) end return ( g ( ) )",
+    "local function f ( ... ) return ... + 1 end return f ( )",
+    "local function f ( ... ) local a , b = ... return a .. b end return f ( 1 )",
+    "return # nil",
+    "return - { }",
+    "return nil .. 'x'",
+    "return 1 .. { }",
+    "return ( 1 ) ( )",
+    "return ( 'x' ) ( )",
+    "return ( nil ) . x",
+    "return ( 'abc' ) . x . y",
+    "return ( 5 ) . x",
+    "return ( { } ) . x . y",
+    "local t = setmetatable ( { } , { __index = function ( t , k ) return k . z . w end } ) return t . q",
+    "local t = setmetatable ( { } , { __add = function ( a , b ) return a . x . y end } ) return t + 1",
+    "local t = setmetatable ( { } , { __call = function ( self , a ) return a . x end } ) return t ( 1 )",
+    "local t = setmetatable ( { } , { __index = function ( t , k ) error ( 'idx' , 2 ) end } ) return t . q",
+    "string . rep ( )",
+    "local s = string s . rep ( { } , 1 )",
+    "( 'x' ) : rep ( { } )",
+    "( 'x' ) : bad ( )",
+    "string . format ( '%d' , 'x' )",
+    "math . floor ( { } )",
+    "tostring ( )",
+    "setmetatable ( 1 , { } )",
+    "ipairs ( )",
+    "table . concat ( { { } } )",
+    "table . insert ( 1 , 2 )",
+    "table . insert ( { } , 1 , 2 , 3 )",
+    "select ( 0 )",
+    "unpack ( )",
+    "tonumber ( )",
+    "tonumber ( 1 , 99 )",
+    "next ( { } , 'nokey' )",
+    "assert ( false )",
+    "assert ( nil , 'msg' )",
+    "assert ( false , { } )",
+    "assert ( 1 == 2 , 'a' .. 'b' )",
+    "error ( )",
+    "error ( nil )",
+    "error ( { } )",
+    "error ( 'm' , 0 )",
+    "error ( 'm' , 1 )",
+    "error ( 'm' , 2 )",
+    "error ( 12 )",
+    "local a = 1 a . b = 2",
+    "local a = 1 return a . b . c",
+    "local a = true return a [ 1 ]",
+    "upv . x = 1",
+    "return upv . x",
+    "return upv ( )",
+    "return upv + 1",
+    "return 1 + uptab . x",
+    "return uptab . x . y",
+    "return uptab : m ( )",
+    "uptab . x ( )",
+    "local t = { 1 , 2 } t [ nil ] = 1",
+    "local t = { } t [ 0 / 0 ] = 1",
+    "local a = { } local b = a . x + a . y",
+    "local a = { x = 1 } return a . x + a . y * 2",
+    "local a = { } return a . x . y . z",
+    "local a , b , c = 1 , nil , 3 return a + b + c",
+    "local a , b , c = 1 , 2 return a * b - c",
+    "local a = { } return - a . x",
+    "local a = { } return # a . x",
+    "local a = { } return a . x .. 'k'",
+    "local a = { } return 'k' .. a . x .. 'j'",
+    "local a = { } return a [ 1 ] [ 2 ]",
+    "local a , k = { } , 'key' return a [ k ] [ k ]",
+    "local a , k = { } , 'key' return a [ k ] . z + 1",
+    "local a = { } return a [ 'not_an_id' ] ( )",
+    "local a = { } return a [ 1.5 ] ( )",
+    "local a = { } return a [ true ] ( )",
+    "local a = { } a . b . c . d = 1",
+    "local a = { } a . b ( ) . c = 1",
+    "local a = { } return a . b ( a . c , a . d . e )",
+    "local a = { } return { a . x . y }",
+    "local a = { } return { k = a . x . y , 1 , 2 }",
+    "local a = { } local b = { a . x ( ) }",
+    "local a = { } if a . x . y then end",
+    "local a = { } while a . x > 1 do end",
+    "local a = { } repeat until a . x . y",
+    "local a = { } if a . x < a . y then end",
+    "local a = { } if not a . x . y then end",
+    "local a = { } return a . x and a . y . z",
+    "local a = { } return a . x or a . y . z",
+    "local a = { } return a . x == a . y . z",
+    "local a , b = { } local c = a . x , b . y",
+    "local a = 'str' return a . x . y",
+    "local a = 'str' return a + 1",
+    "local a = 'str' return a ( )",
+    "local a = 'str' return # a . len . x",
+    "local a = 5 return a : x ( )",
+    "local a = 5 return a ( )",
+    "local function f ( ) end return f ( ) . x",
+    "local function f ( ) end return f ( ) ( )",
+    "local function f ( ) end return f . x . y",
+    "local function f ( ) end return f + 1",
+    "local function f ( ) return f < f end return f ( )",
+    "return math . nofunc ( 1 )",
+    "return math . pi ( )",
+    "return math . floor . x . y",
+    "return string . x . y",
+    "math . x = 1",
+    "string . len = nil",
+    "return # math . floor",
+    "return math . huge .. { }",
+    "return KEYS . x . y",
+    "return ARGV [ 1 ] . x",
+    "return redis . nofunc ( )",
+];
+
+fn gen_errors(r: &mut Rng) -> Script {
+    let mut b = Batch::new("local upv local uptab = {}");
+    for _ in 0..50 {
+        let toks: Vec<&str> = r.pick(FAILING).split(' ').collect();
+        let breaks = *[0u64, 10, 30, 60].get(r.below(4)).unwrap();
+        let mut body = String::new();
+        if r.chance(20) {
+            body.push_str("\n\n");
+        }
+        for (i, t) in toks.iter().enumerate() {
+            if i > 0 {
+                // A line may not start with the parenthesis of a call.
+                body.push(if *t != "(" && r.chance(breaks) { '\n' } else { ' ' });
+            }
+            body.push_str(t);
+        }
+        if r.chance(20) {
+            body.push('\n');
+        }
+        b.case(body);
+    }
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
 // Running
 // ---------------------------------------------------------------------------
 
@@ -1340,6 +1823,10 @@ const GENERATORS: &[(&str, Generator)] = &[
     ("cjson", gen_cjson),
     ("struct", gen_struct),
     ("cmsgpack", gen_cmsgpack),
+    ("meta", gen_meta),
+    ("coro", gen_coro),
+    ("closure", gen_closure),
+    ("errors", gen_errors),
 ];
 
 /// The elements of a reply that is an array of bulk strings.
@@ -1374,6 +1861,18 @@ fn seeds() -> (u64, u64) {
     }
 }
 
+/// An environment that stops a script the generators got wrong, one that
+/// does not end, before it is sent anywhere.
+fn bounded_env() -> ScriptEnv {
+    let mut env = ScriptEnv::new();
+    env.set_limits(Limits { time: Some(TOO_LONG * 4), memory: Some(512 << 20), check_every: Some(10_000) });
+    env
+}
+
+/// Longer than any generated script should run here. One that does is not
+/// sent to the reference, which is a shared server.
+const TOO_LONG: Duration = Duration::from_millis(500);
+
 fn run_ours(env: &mut ScriptEnv, script: &[u8]) -> Vec<u8> {
     let none: &[&[u8]] = &[];
     let reply = env.eval(script, none, none, false, &mut |_| Resp::Null);
@@ -1400,12 +1899,14 @@ fn generators_are_deterministic() {
 #[test]
 fn generated_scripts_run() {
     run_on_big_stack(|| {
-        let mut env = ScriptEnv::new();
+        let mut env = bounded_env();
         for seed in 0..25 {
             for (index, (name, generate)) in GENERATORS.iter().enumerate() {
                 let script = generate(&mut Rng::new(seed, index as u64));
+                let started = Instant::now();
                 let first = run_ours(&mut env, script.source.as_bytes());
-                let again = run_ours(&mut ScriptEnv::new(), script.source.as_bytes());
+                assert!(started.elapsed() < TOO_LONG, "{name} seed {seed} runs for {:?}", started.elapsed());
+                let again = run_ours(&mut bounded_env(), script.source.as_bytes());
                 assert_eq!(harness::escape(&first), harness::escape(&again), "{name} seed {seed}");
                 assert!(elements(&first).is_some(), "{name} seed {seed} does not return its array: {}", harness::escape(&first));
             }
@@ -1420,19 +1921,35 @@ fn run_on_big_stack(f: impl FnOnce() + Send + 'static) {
 
 /// A tool for looking into a difference: runs the script in the file
 /// `CACHYON_LUA_PROBE` names, here and on the reference, and prints both
-/// replies.
+/// replies. `generator:seed` in place of a file name stands for the script
+/// that generator writes for that seed, which is printed too.
 #[test]
 #[ignore = "a tool: CACHYON_LUA_PROBE=file cargo test --test lua_fuzz probe -- --ignored --nocapture"]
 fn probe() {
     let path = std::env::var("CACHYON_LUA_PROBE").expect("CACHYON_LUA_PROBE names a file");
-    let source = std::fs::read(&path).expect("read the script");
+    let generated = path.split_once(':').and_then(|(name, seed)| {
+        let index = GENERATORS.iter().position(|(n, _)| *n == name)?;
+        Some(GENERATORS[index].1(&mut Rng::new(seed.parse().ok()?, index as u64)).source.into_bytes())
+    });
+    let source = match generated {
+        Some(source) => {
+            println!("{}", String::from_utf8_lossy(&source));
+            source
+        }
+        None => std::fs::read(&path).expect("read the script"),
+    };
     run_on_big_stack(move || {
         let show = |reply: &[u8]| match elements(reply) {
             Some(items) => items.iter().enumerate().map(|(i, item)| format!("  {i}: {}", harness::escape(item))).collect::<Vec<_>>().join("\n"),
             None => format!("  {}", harness::escape(reply)),
         };
-        let ours = run_ours(&mut ScriptEnv::new(), &source);
+        let started = Instant::now();
+        let ours = run_ours(&mut bounded_env(), &source);
         println!("here:\n{}", show(&ours));
+        if started.elapsed() >= TOO_LONG {
+            println!("runs for {:?} here: not sent to the reference", started.elapsed());
+            return;
+        }
         if let Some(address) = harness::reference_address() {
             let theirs = Reference::connect(&address, false).command(&[b"EVAL", &source, b"0"]);
             println!("reference:\n{}", show(&theirs));
@@ -1455,7 +1972,7 @@ fn fuzz(address: &str) {
     let only = std::env::var("CACHYON_LUA_FUZZ_ONLY").ok();
     let mut reference = Reference::connect(address, false);
     let mut second = std::env::var("CACHYON_LUA_FUZZ_REDIS2").ok().map(|a| Reference::connect(&a, false));
-    let mut env = ScriptEnv::new();
+    let mut env = bounded_env();
     let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("lua_fuzz");
     let mut failures: Vec<String> = Vec::new();
     let (mut scripts, mut cases, mut differing, mut platform) = (0u64, 0u64, 0u64, 0u64);
@@ -1467,7 +1984,12 @@ fn fuzz(address: &str) {
             }
             let script = generate(&mut Rng::new(seed, index as u64));
             let source = script.source.as_bytes();
+            let started = Instant::now();
             let ours = run_ours(&mut env, source);
+            if started.elapsed() >= TOO_LONG {
+                failures.push(format!("{name} seed {seed}: runs for {:?} here and was not sent to the reference", started.elapsed()));
+                continue;
+            }
             let theirs = reference.command(&[b"EVAL", source, b"0"]);
             scripts += 1;
             let Some(want) = elements(&theirs) else {
