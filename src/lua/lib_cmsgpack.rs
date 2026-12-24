@@ -9,6 +9,7 @@
 //! formats only (no bin or ext).
 
 use super::lib_base::{install, make_lib};
+use super::number;
 use super::state::Lua;
 use super::value::{TableId, Value};
 use super::vm::{NativeFn, Vm, R};
@@ -87,9 +88,12 @@ fn encode_int(out: &mut Vec<u8>, n: i64) {
 }
 
 fn encode_number(out: &mut Vec<u8>, n: f64) {
-    // The cast saturates, as it does on the reference's processor.
-    if !n.is_infinite() && (n as i64) as f64 == n {
-        encode_int(out, n as i64);
+    // A whole number is one that survives a cast to `int64_t` and back.
+    // The cast is the processor's: 2^63 comes back as itself on AArch64,
+    // where it was held to the largest integer, and is packed as that
+    // integer; on x86-64 it comes back as -2^63 and is packed as a float.
+    if !n.is_infinite() && number::to_i64(n) as f64 == n {
+        encode_int(out, number::to_i64(n));
     } else {
         let f = n as f32;
         if f as f64 == n {
@@ -110,9 +114,12 @@ fn table_is_an_array(l: &Lua, t: TableId) -> bool {
     while let Ok(Some((k, _))) = l.t(t).next(key) {
         key = k;
         match k {
-            Value::Num(n) if n > 0.0 && (n as i32) as f64 == n => {
-                if n as i64 > max {
-                    max = n as i64;
+            // A cast to `int` and back; whichever way the processor
+            // answers for a number too large, it is not that number.
+            Value::Num(n) if n > 0.0 && number::to_i32(n) as f64 == n => {
+                let n = number::to_i32(n) as i64;
+                if n > max {
+                    max = n;
                 }
                 count += 1;
             }

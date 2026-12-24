@@ -244,11 +244,16 @@ pub fn hex(sha: &[u8; 20]) -> String {
 
 /// A number as a command argument: a whole number that fits is written as
 /// an integer, any other the way the reference's shortest-digits routine
-/// writes it.
+/// writes it. That routine writes a NaN with its sign, which is the
+/// processor's when the processor made the NaN.
 fn number_argument(n: f64) -> Vec<u8> {
     const LIMIT: f64 = 4_611_686_018_427_387_904.0;
     if (-LIMIT..=LIMIT).contains(&n) && n == n.trunc() {
+        // Within the range every cast agrees.
         return (n as i64).to_string().into_bytes();
+    }
+    if n.is_nan() {
+        return if n.is_sign_negative() { b"-nan".to_vec() } else { b"nan".to_vec() };
     }
     crate::commands::zsets::format_score(n).into_bytes()
 }
@@ -410,7 +415,7 @@ fn str_field(lua: &mut Lua, t: TableId, name: &str) -> Option<Bytes> {
 fn lua_to_resp(lua: &mut Lua, v: Value, script3: bool, caller3: bool, depth: usize) -> Result<Resp, Resp> {
     Ok(match v {
         Value::Str(_) => Resp::Bulk(lua.to_bytes(v).unwrap_or_default()),
-        Value::Num(n) => Resp::Integer(n as i64),
+        Value::Num(n) => Resp::Integer(number::to_i64(n)),
         Value::Bool(b) => {
             if !script3 {
                 if b {
@@ -582,7 +587,8 @@ impl Host for Run<'_> {
                     },
                     _ => return Err(error_table(lua, b"ERR First argument must be a number (log level).")),
                 };
-                if !(0.0..=3.0).contains(&level) {
+                // The level is kept in a C `int` and that is what is checked.
+                if !(0..=3).contains(&number::to_i32(level)) {
                     return Err(error_table(lua, b"ERR Invalid log level."));
                 }
                 let mut line = Vec::new();
@@ -602,10 +608,12 @@ impl Host for Run<'_> {
                     Value::Str(_) => lua.as_bytes(args[0]).and_then(number::str2d).unwrap_or(0.0),
                     _ => 0.0,
                 };
-                if n != 2.0 && n != 3.0 {
+                // The version is kept in a C `int`: 2.5 is 2.
+                let n = number::to_i32(n);
+                if n != 2 && n != 3 {
                     return Err(error_table(lua, b"ERR RESP version must be 2 or 3."));
                 }
-                self.resp3 = n == 3.0;
+                self.resp3 = n == 3;
             }
             F_SET_REPL => {
                 if args.len() != 1 {
@@ -616,7 +624,9 @@ impl Host for Run<'_> {
                     Value::Str(_) => lua.as_bytes(args[0]).and_then(number::str2d).unwrap_or(0.0),
                     _ => 0.0,
                 };
-                if !(0.0..=3.0).contains(&n) {
+                // The flags are kept in a C `int` of which only the two
+                // lowest bits may be set.
+                if number::to_i32(n) & !3 != 0 {
                     return Err(error_table(lua, b"ERR Invalid replication flags. Use REPL_AOF, REPL_REPLICA, REPL_ALL or REPL_NONE."));
                 }
             }

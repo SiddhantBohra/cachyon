@@ -297,9 +297,9 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// A number argument as a C `ptrdiff_t`.
+    /// A number argument as a C `lua_Integer` (`luaL_checkinteger`).
     pub(crate) fn check_int(&mut self, i: usize) -> R<i64> {
-        Ok(self.check_num(i)? as i64)
+        Ok(number::to_i64(self.check_num(i)?))
     }
 
     pub(crate) fn opt_int(&mut self, i: usize, def: i64) -> R<i64> {
@@ -310,9 +310,11 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// A number argument as a C `int`.
+    /// A number argument as a C `int` the way `luaL_checkint` makes one:
+    /// the `lua_Integer` cut to its low 32 bits, which is not what a cast
+    /// of the number to `int` would give.
     pub(crate) fn check_i32(&mut self, i: usize) -> R<i32> {
-        Ok(self.check_num(i)? as i64 as i32)
+        Ok(self.check_int(i)? as i32)
     }
 
     /// A string argument; a number is converted (and replaced in place).

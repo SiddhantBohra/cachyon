@@ -91,6 +91,10 @@ fn ceillog2(x: u32) -> u32 {
 #[inline]
 fn arrayindex(key: Value) -> i32 {
     if let Value::Num(n) = key {
+        // `lua_number2int`, a cast to `int`, whose answer is used only if
+        // it converts back to the number. A number that is not an `int`
+        // never does, whatever the processor makes of it, so the plain
+        // cast serves every architecture.
         let k = n as i32;
         if k as f64 == n {
             return k;
@@ -276,6 +280,7 @@ impl Table {
         match key {
             Value::Nil => None,
             Value::Num(n) => {
+                // As in `arrayindex`: compared back, so the plain cast.
                 let k = n as i32;
                 if k as f64 == n {
                     if (k.wrapping_sub(1) as u32 as usize) < self.arr.len() {

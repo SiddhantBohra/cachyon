@@ -128,6 +128,16 @@ use vm::{Ctl, Vm};
 /// script runs on a thread of this size). This is that with room to spare.
 pub const STACK_NEEDED: usize = if cfg!(debug_assertions) { 16 << 20 } else { 4 << 20 };
 
+/// The integer the reference makes of a script's number when it replies
+/// with it: a C cast to `long long`. The number is truncated; what a NaN
+/// or a number too large becomes is the processor's choice, and this gives
+/// the choice of the architecture it is built for (see `number.rs`): on
+/// AArch64 the nearest integer there is and 0 for a NaN, on x86-64 -2^63
+/// for all of them.
+pub fn reply_integer(n: f64) -> i64 {
+    number::to_i64(n)
+}
+
 /// Why a script stopped.
 #[derive(Debug, Clone)]
 pub struct ScriptError {

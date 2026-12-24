@@ -101,12 +101,13 @@ impl Reply {
 }
 
 /// Redis's conversion of a script's return value to a RESP2 reply: a number
-/// is truncated to an integer, `true` is 1, `false` and `nil` are null, a
-/// table with a string `err` or `ok` field is an error or status, any other
-/// table is the array of its elements up to the first nil.
+/// is truncated to an integer (by a C cast, so a NaN or a number too large
+/// becomes what the processor makes of it), `true` is 1, `false` and `nil`
+/// are null, a table with a string `err` or `ok` field is an error or
+/// status, any other table is the array of its elements up to the first nil.
 pub fn to_reply(lua: &Lua, v: Value, depth: usize) -> Reply {
     match v {
-        Value::Num(n) => Reply::Int(n as i64),
+        Value::Num(n) => Reply::Int(cachyon::lua::reply_integer(n)),
         Value::Str(_) => Reply::Bulk(lua.as_bytes(v).unwrap_or_default().to_vec()),
         Value::Bool(true) => Reply::Int(1),
         Value::Bool(false) | Value::Nil => Reply::Null,

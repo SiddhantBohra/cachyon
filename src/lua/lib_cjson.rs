@@ -109,6 +109,7 @@ fn is_marked_array(l: &mut Lua, t: TableId) -> bool {
 
 fn cfg_get(vm: &Vm, slot: i32) -> i64 {
     match vm.l.t(cfg_table(vm)).get_int(slot) {
+        // A setting: a whole number this library stored.
         Value::Num(n) => n as i64,
         _ => 0,
     }
@@ -139,7 +140,9 @@ fn arg_init(vm: &mut Vm, args: usize) -> R<()> {
 /// An integer setting: sets it when an argument is given, returns it.
 fn integer_option(vm: &mut Vm, idx: usize, slot: i32, min: i64, max: i64) -> R<()> {
     if !vm.arg(idx).is_nil() {
-        let v = vm.check_int(idx)?;
+        // The reference keeps the integer in an `int` before it looks at
+        // the range: only the low 32 bits count.
+        let v = vm.check_i32(idx)? as i64;
         if !(min <= v && v <= max) {
             // The reference blames the first argument whichever it was.
             let m = format!("expected integer between {} and {}", min, max);
@@ -308,7 +311,10 @@ impl Encoder {
             if let Value::Num(n) = k {
                 if n.floor() == n && n >= 1.0 {
                     if n > max as f64 {
-                        max = n as i32 as i64;
+                        // Stored in an `int`: a key too large for one is
+                        // the largest `int` on AArch64 and the smallest,
+                        // a negative length, on x86-64.
+                        max = number::to_i32(n) as i64;
                     }
                     items += 1;
                     continue;

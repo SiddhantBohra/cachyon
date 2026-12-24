@@ -335,6 +335,7 @@ fn set_upvalue(vm: &mut Vm, i: usize, v: Value) {
 
 fn gmatch_aux(vm: &mut Vm) -> R<usize> {
     let (s, p, pos) = match (upvalue(vm, 0), upvalue(vm, 1), upvalue(vm, 2)) {
+        // The position is one this function stored: a small whole number.
         (Value::Str(s), Value::Str(p), Value::Num(n)) => (s, p, n as usize),
         _ => return Ok(0),
     };
@@ -567,8 +568,9 @@ fn str_format(vm: &mut Vm) -> R<usize> {
         i += 1;
         match conv {
             b'c' => {
-                // The reference converts to a C `int` first.
-                let c = vm.check_num(arg)? as i32 as u8;
+                // The reference casts the number to a C `int`, and `%c`
+                // keeps the low byte of that.
+                let c = number::to_i32(vm.check_num(arg)?) as u8;
                 let item = number::format_bytes(&Spec { prec: None, zero: false, ..spec }, &[c]);
                 out.extend_from_slice(cstr(&item));
             }
@@ -577,7 +579,7 @@ fn str_format(vm: &mut Vm) -> R<usize> {
                 out.extend_from_slice(&number::format_signed(&spec, v));
             }
             b'o' | b'u' | b'x' | b'X' => {
-                let v = vm.check_num(arg)? as u64;
+                let v = number::to_u64(vm.check_num(arg)?);
                 out.extend_from_slice(&number::format_unsigned(&spec, conv, v));
             }
             b'e' | b'E' | b'f' | b'g' | b'G' => {

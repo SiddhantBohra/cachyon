@@ -149,10 +149,21 @@ pub(crate) fn strtod(s: &[u8]) -> (f64, usize) {
 /// compiled. On AArch64 the C compiler fuses the multiplication and the
 /// subtraction into one instruction that rounds once, so the references
 /// this is checked against answer `1 % 0.3` with 0.10000000000000003 and
-/// `133512382121586334 % 7` with 8. On x86-64, where the baseline has no
-/// such instruction, the product is rounded first and the same expressions
-/// give 0.10000000000000009 and 0. Each build follows the reference of its
-/// own architecture; only the AArch64 one could be checked.
+/// `133512382121586334 % 7` with 8. On x86-64 the reference is built for
+/// the baseline of the architecture (`-O2`, no `-march`), which has no such
+/// instruction and does its arithmetic in SSE2 doubles: the product is
+/// rounded first and the same expressions give 0.10000000000000009 and 0.
+/// Each build follows the reference of its own architecture. The AArch64
+/// answers were seen on a reference; the x86-64 ones follow from the
+/// arithmetic and have not been seen on one. Any other architecture gets the
+/// separate product, which is what C gives where the compiler does not fuse.
+///
+/// The sign of a NaN follows too. With a NaN operand both forms hand that
+/// NaN on. Without one (`5 % 0`, `5 % math.huge`) the NaN is made by the
+/// processor, inside the fused instruction on AArch64 and in the product on
+/// x86-64, with the sign that processor gives the NaNs it makes: `nan` and
+/// `-nan`. `0 % 0` is `-nan` on both: the NaN of `0 / 0` is negated on its
+/// way into the fused instruction, and is the processor's own on x86-64.
 #[inline(always)]
 pub(crate) fn nummod(x: f64, y: f64) -> f64 {
     let q = (x / y).floor();
@@ -467,11 +478,109 @@ pub(crate) fn format_bytes(spec: &Spec, s: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A double as a C `long long`: truncated, saturating, NaN as 0 (what the
-/// reference's 64-bit ARM build does).
+// ----- doubles to C integers -----
+//
+// The reference converts a number to an integer with a C cast, and what a
+// cast gives for a NaN or a value the integer type cannot hold is left to
+// the processor. A build for an architecture answers as the reference built
+// for that architecture does:
+//
+// * AArch64 (`fcvtzs`, `fcvtzu`): the value is truncated and then held to
+//   the range of the destination type; a NaN is 0. This is what Rust's `as`
+//   does everywhere.
+// * x86-64 (`cvttsd2si`, as gcc uses it): the instruction converts to a
+//   signed 32-bit or 64-bit integer and answers with the most negative one,
+//   the "integer indefinite", for a NaN and for anything out of range. The
+//   unsigned types have no instruction of their own and are built from the
+//   signed 64-bit one.
+//
+// Any other architecture is given the AArch64 rule; none was checked.
+//
+// There is one function for each type the reference casts a double to. It
+// never casts one straight to `unsigned int` or to a type narrower than
+// `int`; gcc would convert to 64 bits (x86-64, `unsigned int`) or to an
+// `int` (the narrower ones) and keep the low bits. `luaL_checkint` and
+// `luaL_optint` are `(int)` of a `lua_Integer`, so they are `to_i64` and
+// then the low 32 bits, not `to_i32`.
+
+/// What `cvttsd2si` leaves in a 64-bit register.
+#[inline]
+fn x86_i64(x: f64) -> i64 {
+    // No double lies between -2^63 - 1 and -2^63, so these bounds are the
+    // values whose truncation fits. A NaN fails both comparisons.
+    if (-9223372036854775808.0..9223372036854775808.0).contains(&x) {
+        x as i64
+    } else {
+        i64::MIN
+    }
+}
+
+/// What `cvttsd2si` leaves in a 32-bit register.
+#[inline]
+fn x86_i32(x: f64) -> i32 {
+    if x > -2147483649.0 && x < 2147483648.0 {
+        x as i32
+    } else {
+        i32::MIN
+    }
+}
+
+/// gcc's sequence for a 64-bit unsigned destination: below 2^63 the signed
+/// conversion, whose bits are taken as they are; from 2^63 up, 2^63 is
+/// subtracted, the rest converted and the top bit flipped. A NaN is not
+/// "2^63 or more", so it takes the first way.
+#[inline]
+fn x86_u64(x: f64) -> u64 {
+    const TWO63: f64 = 9223372036854775808.0;
+    if x >= TWO63 {
+        (x86_i64(x - TWO63) as u64) ^ (1 << 63)
+    } else {
+        x86_i64(x) as u64
+    }
+}
+
+/// A double as a C `long long`, `ptrdiff_t` or `lua_Integer` (64 bits all):
+/// the reply a script's number becomes, `lua_tointeger`, `%d`.
+///
+/// AArch64: truncated, held to the range, NaN as 0. x86-64: truncated, and
+/// -2^63 for a NaN and for anything outside the range, large or small.
 #[inline]
 pub(crate) fn to_i64(x: f64) -> i64 {
-    x as i64
+    if cfg!(target_arch = "x86_64") {
+        x86_i64(x)
+    } else {
+        x as i64
+    }
+}
+
+/// A double as a C `int`: `lua_number2int`, `%c`, and the places where the
+/// reference stores a number in an `int` variable.
+///
+/// AArch64: truncated, held to the range, NaN as 0. x86-64: truncated, and
+/// -2^31 for a NaN and for anything outside the range.
+#[inline]
+pub(crate) fn to_i32(x: f64) -> i32 {
+    if cfg!(target_arch = "x86_64") {
+        x86_i32(x)
+    } else {
+        x as i32
+    }
+}
+
+/// A double as a C `unsigned long long`, `unsigned long` or `size_t`:
+/// `%u %o %x %X`, the integers `struct.pack` writes.
+///
+/// AArch64: truncated, held to the range (so 0 for anything negative), NaN
+/// as 0. x86-64: below 2^63 the bits of the signed conversion, so -1 is
+/// 2^64 - 1, and 2^63 for a NaN and for anything below -2^63; from 2^63 to
+/// below 2^64 the value; 0 from 2^64 up.
+#[inline]
+pub(crate) fn to_u64(x: f64) -> u64 {
+    if cfg!(target_arch = "x86_64") {
+        x86_u64(x)
+    } else {
+        x as u64
+    }
 }
 
 #[cfg(test)]
@@ -491,8 +600,9 @@ mod tests {
         assert_eq!(fmt_number(1.5e-7), "1.5e-07");
     }
 
-    /// The answers of the AArch64 references; an x86-64 one is expected to
-    /// give the others, which no reference at hand could confirm.
+    /// The answers of the AArch64 references, and on any other architecture
+    /// what the separate product and subtraction of an x86-64 reference
+    /// come to, which is arithmetic and has not been seen on a reference.
     #[test]
     fn modulo_rounds_like_the_reference_of_this_architecture() {
         let fused = cfg!(target_arch = "aarch64");
@@ -503,6 +613,180 @@ mod tests {
         assert_eq!(nummod(-1.0, 3.0), 2.0);
         assert!(nummod(1.0, f64::INFINITY).is_nan());
         assert!(nummod(1.0, 0.0).is_nan());
+    }
+
+    const NAN: f64 = f64::NAN;
+    const INF: f64 = f64::INFINITY;
+    const P31: f64 = 2147483648.0;
+    const P32: f64 = 4294967296.0;
+    const P63: f64 = 9223372036854775808.0;
+    const P64: f64 = 18446744073709551616.0;
+
+    /// The x86-64 rules, which are plain arithmetic and so can be checked
+    /// on any machine.
+    #[test]
+    fn casts_follow_the_x86_instruction() {
+        for (x, want) in [
+            (0.0, 0),
+            (-0.0, 0),
+            (3.99, 3),
+            (-3.99, -3),
+            (-1.0, -1),
+            (P31, 1 << 31),
+            (P32 + 5.0, (1 << 32) + 5),
+            (-P32, -(1 << 32)),
+            (9223372036854774784.0, i64::MAX - 1023),
+            (-P63, i64::MIN),
+            (P63, i64::MIN),
+            (-9223372036854777856.0, i64::MIN),
+            (P64, i64::MIN),
+            (1e30, i64::MIN),
+            (-1e30, i64::MIN),
+            (INF, i64::MIN),
+            (-INF, i64::MIN),
+            (NAN, i64::MIN),
+            (-NAN, i64::MIN),
+        ] {
+            assert_eq!(x86_i64(x), want, "i64 of {x}");
+        }
+        for (x, want) in [
+            (0.0, 0),
+            (3.99, 3),
+            (-3.99, -3),
+            (-1.0, -1),
+            (2147483647.0, i32::MAX),
+            (2147483647.5, i32::MAX),
+            (-P31, i32::MIN),
+            (-2147483648.5, i32::MIN),
+            (P31, i32::MIN),
+            (-2147483649.0, i32::MIN),
+            (P32, i32::MIN),
+            (P32 + 5.0, i32::MIN),
+            (-P32, i32::MIN),
+            (P63, i32::MIN),
+            (-P63, i32::MIN),
+            (P64, i32::MIN),
+            (INF, i32::MIN),
+            (-INF, i32::MIN),
+            (NAN, i32::MIN),
+        ] {
+            assert_eq!(x86_i32(x), want, "i32 of {x}");
+        }
+        for (x, want) in [
+            (0.0, 0),
+            (3.99, 3),
+            (-0.5, 0),
+            (-1.0, u64::MAX),
+            (-3.99, u64::MAX - 2),
+            (-P31, 0xffff_ffff_8000_0000),
+            (P32 + 5.0, (1 << 32) + 5),
+            (9223372036854774784.0, (1 << 63) - 1024),
+            (P63, 1 << 63),
+            (P63 + 2048.0, (1 << 63) + 2048),
+            (18446744073709549568.0, u64::MAX - 2047),
+            (P64, 0),
+            (1e30, 0),
+            (INF, 0),
+            (-P63, 1 << 63),
+            (-1e30, 1 << 63),
+            (-INF, 1 << 63),
+            (NAN, 1 << 63),
+            (-NAN, 1 << 63),
+        ] {
+            assert_eq!(x86_u64(x), want, "u64 of {x}");
+        }
+    }
+
+    /// What this build answers: the x86-64 rule there, the AArch64 rule
+    /// anywhere else. Where the two agree there is one number.
+    #[test]
+    fn casts_follow_the_reference_of_this_architecture() {
+        let x86 = cfg!(target_arch = "x86_64");
+        let pick = |on_x86: i128, elsewhere: i128| if x86 { on_x86 } else { elsewhere };
+        let min64 = i64::MIN as i128;
+        let max64 = i64::MAX as i128;
+        for (x, on_x86, elsewhere) in [
+            (3.99, 3, 3),
+            (-3.99, -3, -3),
+            (P32 + 5.0, (1 << 32) + 5, (1 << 32) + 5),
+            (-P63, min64, min64),
+            (P63, min64, max64),
+            (P64, min64, max64),
+            (1e30, min64, max64),
+            (-1e30, min64, min64),
+            (INF, min64, max64),
+            (-INF, min64, min64),
+            (NAN, min64, 0),
+        ] {
+            assert_eq!(to_i64(x) as i128, pick(on_x86, elsewhere), "i64 of {x}");
+        }
+        let min32 = i32::MIN as i128;
+        let max32 = i32::MAX as i128;
+        for (x, on_x86, elsewhere) in [
+            (3.99, 3, 3),
+            (-3.99, -3, -3),
+            (2147483647.5, max32, max32),
+            (-P31, min32, min32),
+            (-2147483648.5, min32, min32),
+            (P31, min32, max32),
+            (-2147483649.0, min32, min32),
+            (P32 + 5.0, min32, max32),
+            (-P32, min32, min32),
+            (P63, min32, max32),
+            (INF, min32, max32),
+            (-INF, min32, min32),
+            (NAN, min32, 0),
+        ] {
+            assert_eq!(to_i32(x) as i128, pick(on_x86, elsewhere), "i32 of {x}");
+        }
+        let top = 1i128 << 63;
+        let all = u64::MAX as i128;
+        for (x, on_x86, elsewhere) in [
+            (3.99, 3, 3),
+            (-0.5, 0, 0),
+            (-1.0, all, 0),
+            (-P31, 0xffff_ffff_8000_0000, 0),
+            (P32 + 5.0, (1 << 32) + 5, (1 << 32) + 5),
+            (P63, top, top),
+            (18446744073709549568.0, all - 2047, all - 2047),
+            (P64, 0, all),
+            (1e30, 0, all),
+            (INF, 0, all),
+            (-P63, top, 0),
+            (-INF, top, 0),
+            (NAN, top, 0),
+        ] {
+            assert_eq!(to_u64(x) as i128, pick(on_x86, elsewhere), "u64 of {x}");
+        }
+        // `luaL_checkint`: a `lua_Integer` cut to its low 32 bits.
+        for (x, on_x86, elsewhere) in [(P32 + 5.0, 5, 5), (P31, min32, min32), (1e30, 0, -1), (INF, 0, -1), (-INF, 0, 0), (NAN, 0, 0)] {
+            assert_eq!(to_i64(x) as i32 as i128, pick(on_x86, elsewhere), "int of the integer of {x}");
+        }
+    }
+
+    /// A NaN the processor makes carries the sign the processor gives it,
+    /// and that sign is what a script sees printed: set on x86-64, clear
+    /// on AArch64. A NaN read from text is positive on both.
+    #[test]
+    fn a_nan_has_the_sign_of_the_processor() {
+        let zero = std::hint::black_box(0.0f64);
+        let inf = std::hint::black_box(f64::INFINITY);
+        let negative = cfg!(target_arch = "x86_64");
+        assert_eq!((zero / zero).is_sign_negative(), negative);
+        assert_eq!((inf - inf).is_sign_negative(), negative);
+        assert_eq!((inf * zero).is_sign_negative(), negative);
+        assert_eq!(std::hint::black_box(-1.0f64).sqrt().is_sign_negative(), negative);
+        assert_eq!(nummod(std::hint::black_box(5.0), inf).is_sign_negative(), negative);
+        assert_eq!(nummod(std::hint::black_box(1.0), zero).is_sign_negative(), negative);
+        // The NaN of `0 / 0` goes through `%`: as it is on x86-64, negated
+        // by the fused instruction on AArch64.
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            assert!(nummod(zero, zero).is_sign_negative());
+        }
+        assert_eq!(fmt_number(zero / zero), if negative { "-nan" } else { "nan" });
+        assert_eq!(fmt_number(-(zero / zero)), if negative { "nan" } else { "-nan" });
+        assert_eq!(fmt_number(str2d(b"nan").unwrap()), "nan");
+        assert_eq!(fmt_number(str2d(b"-nan").unwrap()), "-nan");
     }
 
     #[test]

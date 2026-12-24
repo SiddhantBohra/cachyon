@@ -14,6 +14,7 @@
 //! of such an integer is found with a shift whose count wraps at 64.
 
 use super::lib_base::{install, make_lib};
+use super::number;
 use super::state::Lua;
 use super::value::Value;
 use super::vm::{NativeFn, Vm, MAXCSTACK, R};
@@ -152,7 +153,9 @@ fn st_pack(vm: &mut Vm) -> R<usize> {
                 let n = pack_num(vm, arg, nargs)?;
                 arg += 1;
                 // Only 64 bits of the value exist, however wide the field.
-                let mut value: u64 = if n < 0.0 { n as i64 as u64 } else { n as u64 };
+                // A negative number is cast to `long`, any other (a NaN is
+                // not negative) to `unsigned long`.
+                let mut value: u64 = if n < 0.0 { number::to_i64(n) as u64 } else { number::to_u64(n) };
                 let start = out.len();
                 for _ in 0..size {
                     out.push(value as u8);
@@ -289,7 +292,8 @@ fn st_unpack(vm: &mut Vm) -> R<usize> {
                         Some(x) => x,
                         None => return Err(vm.lib_err("format 'c0' needs a previous size")),
                     };
-                    size = len as u64;
+                    // A number stored in a `size_t`.
+                    size = number::to_u64(len);
                     vm.pop();
                     n -= 1;
                     if !(size <= ld && pos <= ld - size) {
