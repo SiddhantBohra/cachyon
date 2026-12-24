@@ -9,7 +9,9 @@
 //! Prints nanoseconds per operation (best of several rounds, which is the
 //! figure least disturbed by whatever else the machine is doing) for a
 //! single-shard lock, a read through it, a write through it, a two-key
-//! lock and a lock of every shard.
+//! lock and a lock of every shard, all in database 0; then for a read in
+//! another database, and for reads that take turns between two databases,
+//! so that every lock finds the other one open and has to exchange them.
 
 use bytes::Bytes;
 use cachyon::store::Store;
@@ -74,9 +76,33 @@ fn main() {
         }
         OPS / 64
     });
+    // Another database: the same once it is the open one, and what it
+    // costs to open it on every lock.
+    let one = store.database(1);
+    for key in &keys {
+        one.lock(key).set(key, Value::String(Bytes::from_static(b"value")), None);
+    }
+    let get_one = best(|| {
+        for i in 0..OPS {
+            let key = &keys[i % KEYS];
+            black_box(one.lock(key).get(key, 0).is_some());
+        }
+        OPS
+    });
+    let views = [&store, &one];
+    let get_turns = best(|| {
+        for i in 0..OPS {
+            // Each key is read in one database and then in the other.
+            let key = &keys[(i / 2) % KEYS];
+            black_box(views[i % 2].lock(key).get(key, 0).is_some());
+        }
+        OPS
+    });
     println!("lock + unlock one shard   {lock:7.2} ns");
     println!("lock + GET                {get:7.2} ns");
     println!("lock + SET                {set:7.2} ns");
     println!("lock two keys             {two:7.2} ns");
     println!("lock all 64 shards        {all:7.2} ns");
+    println!("lock + GET, database 1    {get_one:7.2} ns");
+    println!("lock + GET, two in turns  {get_turns:7.2} ns");
 }

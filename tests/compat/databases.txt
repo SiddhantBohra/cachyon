@@ -1,0 +1,1215 @@
+# Logical databases: SELECT, MOVE, SWAPDB, COPY ... DB, FLUSHDB and FLUSHALL,
+# and what having sixteen databases means for everything else: every command
+# runs in its connection's database, a WATCH and a blocked command belong to
+# the database they were sent in, and pub/sub belongs to none.
+#
+# Connection 1 is the one that looks; the others are opened where a second
+# client is needed. Every connection starts in database 0. A part that leaves
+# keys behind says so, or ends with FLUSHALL.
+#
+# A line that blocks is written as in blocking.txt: sent with `@replies=0`,
+# followed by `@sleep`, and read later with `@read 1`.
+
+# ------------------------------------------------------------- SELECT ---
+CONFIG GET databases
+SELECT 0
+select 1
+SELECT 15
+SELECT 16
+SELECT -1
+SELECT -0
+SELECT 00
+SELECT 01
+SELECT +1
+SELECT " 1"
+SELECT "1 "
+SELECT ""
+SELECT abc
+SELECT 1.0
+SELECT 1e0
+SELECT 0x1
+SELECT 2147483647
+SELECT 2147483648
+SELECT -2147483648
+SELECT -2147483649
+SELECT 99999999999
+SELECT 9223372036854775807
+SELECT 9223372036854775808
+SELECT -9223372036854775808
+SELECT
+SELECT 0 1
+# A refused index leaves the connection where it was: database 15.
+SET db:where fifteen
+SELECT 16
+GET db:where
+SELECT 0
+GET db:where
+SELECT 15
+GET db:where
+DEL db:where
+SELECT 0
+
+# ------------------------------------- a database is a key space of its own ---
+SET db:k zero
+SELECT 1
+GET db:k
+EXISTS db:k
+DBSIZE
+TYPE db:k
+TTL db:k
+@unordered KEYS *
+SCAN 0
+RANDOMKEY
+SET db:k one
+SET db:only1 x
+DBSIZE
+@unordered KEYS *
+@unordered KEYS db:o*
+@unordered SCAN 0 COUNT 100
+@unordered SCAN 0 COUNT 100 MATCH db:k
+@unordered SCAN 0 COUNT 100 TYPE string
+SELECT 0
+GET db:k
+EXISTS db:only1
+DBSIZE
+@unordered KEYS *
+@unordered SCAN 0 COUNT 100
+RANDOMKEY
+SELECT 2
+DBSIZE
+RANDOMKEY
+SET db:two 2
+RANDOMKEY
+SELECT 1
+DEL db:only1
+RANDOMKEY
+DEL db:k
+RANDOMKEY
+DBSIZE
+SELECT 0
+GET db:k
+# Two connections, each in its own database.
+@conn=2 SELECT 1
+@conn=2 SET db:k "from two"
+GET db:k
+@conn=2 GET db:k
+@conn=3 GET db:k
+@conn=3 SELECT 2
+@conn=3 GET db:two
+@conn=3 GET db:k
+@conn=2 APPEND db:k !
+@conn=2 GET db:k
+GET db:k
+FLUSHALL
+
+# ----------------------------------------- every kind of value, away from 0 ---
+SELECT 3
+SET db:s str
+APPEND db:s ing
+INCR db:n
+INCRBYFLOAT db:f 1.5
+SETRANGE db:s 0 S
+GETRANGE db:s 0 2
+MSET db:m1 a db:m2 b
+MGET db:m1 db:m2 db:s db:missing
+RPUSH db:l a b c
+LPOP db:l
+LRANGE db:l 0 -1
+HSET db:h f1 v1 f2 v2
+HGET db:h f2
+HLEN db:h
+SADD db:set x y z
+SCARD db:set
+SISMEMBER db:set y
+SADD db:set2 y z w
+SINTERSTORE db:set3 db:set db:set2
+SCARD db:set3
+ZADD db:z 1 a 2 b 3 c
+ZRANGE db:z 0 -1 WITHSCORES
+ZINCRBY db:z 10 a
+ZRANGESTORE db:z2 db:z 0 0
+ZRANGE db:z2 0 -1
+XADD db:x 1-1 a 1
+XADD db:x 2-1 b 2
+XLEN db:x
+XRANGE db:x - +
+XGROUP CREATE db:x g 0
+XREADGROUP GROUP g c1 COUNT 1 STREAMS db:x >
+XPENDING db:x g
+SETBIT db:bits 7 1
+BITCOUNT db:bits
+PFADD db:hll a b c
+PFCOUNT db:hll
+GEOADD db:geo 13.361389 38.115556 Palermo
+GEOPOS db:geo Palermo
+RENAME db:m1 db:renamed
+RENAMENX db:m2 db:renamed
+GET db:renamed
+COPY db:renamed db:copied
+GET db:copied
+SORT db:l ALPHA STORE db:sorted
+LRANGE db:sorted 0 -1
+LMOVE db:l db:l2 LEFT RIGHT
+LRANGE db:l2 0 -1
+OBJECT ENCODING db:n
+TOUCH db:s db:n db:missing
+UNLINK db:copied
+DBSIZE
+@unordered KEYS db:*
+@unordered SCAN 0 COUNT 1000 TYPE list
+@unordered SCAN 0 COUNT 1000 TYPE zset
+# None of it is in database 0, or next door.
+SELECT 0
+DBSIZE
+EXISTS db:s db:n db:l db:h db:set db:z db:x
+XLEN db:x
+SELECT 4
+DBSIZE
+SELECT 2
+DBSIZE
+# DUMP and RESTORE work in the connection's database.
+SELECT 3
+SET db:dumped hello
+DUMP db:dumped
+RESTORE db:restored 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+GET db:restored
+SELECT 0
+DUMP db:dumped
+EXISTS db:restored
+RESTORE db:restored 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+GET db:restored
+FLUSHALL
+
+# ---------------------------------------------------- expiry, per database ---
+SELECT 5
+SET db:e five PX 80
+SET db:keep five
+PEXPIREAT db:keep 4102444800000
+HSET db:he f1 v1 f2 v2
+HPEXPIRE db:he 80 FIELDS 1 f1
+SELECT 0
+SET db:e zero
+HSET db:he f1 zero
+TTL db:e
+PEXPIRETIME db:keep
+@sleep 160
+GET db:e
+HGET db:he f1
+SELECT 5
+GET db:e
+EXISTS db:e
+HGET db:he f1
+HGET db:he f2
+HLEN db:he
+PEXPIRETIME db:keep
+PERSIST db:keep
+TTL db:keep
+DBSIZE
+SELECT 0
+DBSIZE
+FLUSHALL
+
+# ------------------------------------------------ FLUSHDB and FLUSHALL ---
+SET db:f0 0
+SELECT 1
+SET db:f1 1
+SELECT 2
+SET db:f2 2
+FLUSHDB
+DBSIZE
+SELECT 1
+DBSIZE
+GET db:f1
+SELECT 0
+GET db:f0
+FLUSHDB
+DBSIZE
+SELECT 1
+GET db:f1
+FLUSHDB SYNC
+DBSIZE
+SET db:f1 1
+SELECT 9
+SET db:f9 9
+FLUSHDB ASYNC
+DBSIZE
+SET db:f9 9
+FLUSHDB BOGUS
+FLUSHDB SYNC ASYNC
+DBSIZE
+# FLUSHALL, from a third database, empties them all.
+SELECT 4
+FLUSHALL
+SELECT 1
+DBSIZE
+SELECT 9
+DBSIZE
+SELECT 0
+DBSIZE
+SELECT 9
+SET db:f9 9
+FLUSHALL SYNC
+DBSIZE
+SELECT 0
+
+# --------------------------------------------------------------- MOVE ---
+MOVE
+MOVE db:mv
+MOVE db:mv 1 2
+# The index is checked before the key is looked at, and so is "the same".
+MOVE db:nokey 0
+MOVE db:nokey 1
+MOVE db:nokey 16
+MOVE db:nokey -1
+MOVE db:nokey abc
+MOVE db:nokey ""
+MOVE db:nokey 1.0
+MOVE db:nokey +1
+MOVE db:nokey 01
+MOVE db:nokey 2147483648
+MOVE db:nokey 99999999999
+MOVE db:nokey 9223372036854775807
+MOVE db:nokey 9223372036854775808
+SET db:mv moved
+MOVE db:mv 0
+MOVE db:mv 16
+MOVE db:mv -1
+MOVE db:mv abc
+MOVE db:mv 99999999999
+GET db:mv
+move db:mv 1
+GET db:mv
+EXISTS db:mv
+DBSIZE
+MOVE db:mv 1
+SELECT 1
+GET db:mv
+DBSIZE
+MOVE db:mv 1
+# A key of that name in the way: nothing moves.
+SELECT 0
+SET db:mv "in the way"
+SELECT 1
+MOVE db:mv 0
+GET db:mv
+SELECT 0
+GET db:mv
+DEL db:mv
+SELECT 1
+MOVE db:mv 0
+GET db:mv
+SELECT 0
+GET db:mv
+# The expiry goes along.
+PEXPIREAT db:mv 4102444800000
+MOVE db:mv 7
+PEXPIRETIME db:mv
+SELECT 7
+PEXPIRETIME db:mv
+GET db:mv
+PERSIST db:mv
+MOVE db:mv 0
+SELECT 0
+TTL db:mv
+# A key that has expired is not there to move, nor is it in the way.
+SET db:gone soon PX 60
+SELECT 7
+SET db:gone "takes its place"
+SET db:there soon PX 60
+@sleep 140
+SELECT 0
+MOVE db:gone 7
+SELECT 7
+GET db:gone
+MOVE db:gone 0
+MOVE db:there 0
+SELECT 0
+GET db:gone
+SET db:there "moves in"
+MOVE db:there 7
+SELECT 7
+GET db:there
+SELECT 0
+FLUSHALL
+# Every kind of value moves whole.
+RPUSH db:ml a b c
+HSET db:mh f1 v1 f2 v2
+HPEXPIREAT db:mh 4102444800000 FIELDS 1 f1
+SADD db:ms x
+ZADD db:mz 1 a 2 b
+XADD db:mx 1-1 a 1
+XGROUP CREATE db:mx g 0
+XREADGROUP GROUP g c1 STREAMS db:mx >
+MOVE db:ml 2
+MOVE db:mh 2
+MOVE db:ms 2
+MOVE db:mz 2
+MOVE db:mx 2
+DBSIZE
+SELECT 2
+DBSIZE
+LRANGE db:ml 0 -1
+@pairs HGETALL db:mh
+HPEXPIRETIME db:mh FIELDS 2 f1 f2
+SMEMBERS db:ms
+ZRANGE db:mz 0 -1 WITHSCORES
+XRANGE db:mx - +
+XPENDING db:mx g
+XINFO GROUPS db:mx
+SELECT 0
+FLUSHALL
+
+# ---------------------------------------------------------- COPY ... DB ---
+SET db:c source
+PEXPIREAT db:c 4102444800000
+COPY db:c db:c
+COPY db:c db:c DB 0
+COPY db:c db:c DB 1
+COPY db:c db:c DB 1
+COPY db:c db:c DB 1 REPLACE
+COPY db:c db:other DB 2
+COPY db:c db:other DB 2
+COPY db:c db:other REPLACE DB 2
+COPY db:c db:other db 3 replace
+COPY db:nokey db:other DB 2
+COPY db:nokey db:nokey DB 2
+COPY db:nokey db:nokey DB 0
+COPY db:c db:d DB
+COPY db:c db:d DB 16
+COPY db:c db:d DB -1
+COPY db:c db:d DB abc
+COPY db:c db:d DB 99999999999
+COPY db:c db:d DB 2 DB 16
+COPY db:c db:d DB 16 DB 2
+COPY db:nokey db:d DB 16
+COPY db:c db:d DB 4 DB 5
+EXISTS db:d
+DBSIZE
+SELECT 1
+GET db:c
+PEXPIRETIME db:c
+DBSIZE
+SELECT 2
+GET db:other
+PEXPIRETIME db:other
+DBSIZE
+SELECT 3
+GET db:other
+SELECT 4
+EXISTS db:d
+SELECT 5
+GET db:d
+# From another database, DB 0 is somewhere else and its own index is not.
+COPY db:d db:d DB 5
+COPY db:d db:d DB 0
+COPY db:d db:back DB 0
+COPY db:d db:d
+SELECT 0
+GET db:d
+GET db:back
+# The copy is a value of its own.
+RPUSH db:cl a b
+COPY db:cl db:cl DB 6
+RPUSH db:cl c
+SELECT 6
+LRANGE db:cl 0 -1
+RPUSH db:cl z
+SELECT 0
+LRANGE db:cl 0 -1
+# A copy onto an expired key needs no REPLACE.
+SET db:cx fresh
+SELECT 6
+SET db:cx stale PX 60
+@sleep 140
+SELECT 0
+COPY db:cx db:cx DB 6
+SELECT 6
+GET db:cx
+TTL db:cx
+SELECT 0
+FLUSHALL
+
+# ------------------------------------------------------------- SWAPDB ---
+SWAPDB
+SWAPDB 0
+SWAPDB 0 1 2
+SWAPDB 0 16
+SWAPDB 16 0
+SWAPDB -1 0
+SWAPDB 0 -1
+SWAPDB 16 16
+SWAPDB a 0
+SWAPDB 0 b
+SWAPDB a b
+SWAPDB "" 0
+SWAPDB 0 ""
+SWAPDB 1.0 0
+SWAPDB +1 0
+SWAPDB 01 0
+SWAPDB 99999999999 0
+SWAPDB 0 99999999999
+SWAPDB 2147483648 0
+SWAPDB 9223372036854775808 0
+SWAPDB 16 a
+SWAPDB a 16
+SWAPDB 0 0
+SWAPDB 7 7
+SET db:sw zero
+PEXPIREAT db:sw 4102444800000
+RPUSH db:swl a b
+SELECT 1
+SET db:sw one
+HSET db:swh f v
+SELECT 0
+SWAPDB 0 1
+GET db:sw
+TTL db:sw
+EXISTS db:swl
+HGET db:swh f
+DBSIZE
+SELECT 1
+GET db:sw
+PEXPIRETIME db:sw
+LRANGE db:swl 0 -1
+DBSIZE
+swapdb 1 0
+GET db:sw
+SELECT 0
+GET db:sw
+PEXPIRETIME db:sw
+# With an empty database, and between two that the connection is not in.
+SWAPDB 0 9
+DBSIZE
+SELECT 9
+DBSIZE
+GET db:sw
+SWAPDB 1 0
+SELECT 0
+GET db:sw
+SELECT 1
+DBSIZE
+SWAPDB 9 1
+GET db:sw
+SELECT 9
+DBSIZE
+# Another connection is carried along: it stays in database 1 and finds new
+# keys there.
+@conn=2 SELECT 1
+@conn=2 GET db:sw
+@conn=2 SET db:mine 1
+SELECT 0
+SWAPDB 1 0
+@conn=2 GET db:sw
+@conn=2 GET db:mine
+GET db:mine
+SELECT 0
+FLUSHALL
+
+# ------------------------------------------- SELECT inside a transaction ---
+SET db:t zero
+MULTI
+SELECT 1
+SET db:t one
+GET db:t
+SELECT 2
+SET db:t two
+DBSIZE
+EXEC
+# The connection is left where the transaction took it.
+GET db:t
+DBSIZE
+SELECT 1
+GET db:t
+SELECT 0
+GET db:t
+# A transaction that is discarded selects nothing.
+MULTI
+SELECT 3
+SET db:t three
+DISCARD
+GET db:t
+SELECT 3
+DBSIZE
+SELECT 0
+# Nor does one that a WATCH aborts.
+WATCH db:t
+@conn=2 SET db:t "zero again"
+MULTI
+SELECT 3
+SET db:t three
+EXEC
+GET db:t
+SELECT 3
+DBSIZE
+SELECT 0
+# Nor one aborted by a command that could not be queued.
+MULTI
+SELECT 3
+NOSUCHCOMMAND
+EXEC
+GET db:t
+# A bad index is found out by EXEC, and the commands after it run where the
+# connection was.
+MULTI
+SELECT 16
+SET db:t16 here
+SELECT abc
+SELECT 2
+GET db:t
+SELECT
+EXEC
+MULTI
+SELECT 16
+SET db:t16 here
+SELECT abc
+GET db:t16
+SELECT 4
+SET db:t4 four
+EXEC
+GET db:t4
+SELECT 0
+GET db:t16
+# MOVE, COPY ... DB, SWAPDB and the flushes inside a transaction.
+MULTI
+SET db:tm m
+MOVE db:tm 6
+GET db:tm
+SELECT 6
+GET db:tm
+COPY db:tm db:tc DB 0
+SWAPDB 0 6
+GET db:tm
+GET db:tc
+FLUSHDB
+DBSIZE
+SELECT 0
+DBSIZE
+GET db:tm
+FLUSHALL
+DBSIZE
+EXEC
+DBSIZE
+# A transaction started in another database, and one that only reads.
+SELECT 8
+MULTI
+SET db:t8 eight
+INCR db:n8
+SELECT 0
+GET db:t8
+EXEC
+SELECT 8
+MGET db:t8 db:n8
+SELECT 0
+FLUSHALL
+
+# ------------------------------------------------ WATCH, per database ---
+# A write to a key of the same name in another database is no change.
+SELECT 1
+SET db:w one
+WATCH db:w
+@conn=2 SET db:w zero
+@conn=2 DEL db:w
+MULTI
+GET db:w
+EXEC
+# A write in the watched database is.
+WATCH db:w
+@conn=2 SELECT 1
+@conn=2 SET db:w changed
+MULTI
+GET db:w
+EXEC
+@conn=2 SELECT 0
+# The watch stays in the database it was made in when the connection moves on.
+WATCH db:w
+SELECT 0
+@conn=2 SET db:w zero
+MULTI
+GET db:w
+EXEC
+SELECT 1
+WATCH db:w
+SELECT 0
+@conn=2 SELECT 1
+@conn=2 APPEND db:w !
+@conn=2 SELECT 0
+MULTI
+GET db:w
+EXEC
+# The same name watched in two databases: either write is enough.
+SELECT 1
+WATCH db:w
+SELECT 0
+WATCH db:w
+@conn=2 SET db:w "zero again"
+MULTI
+PING
+EXEC
+SELECT 1
+WATCH db:w
+SELECT 0
+WATCH db:w
+@conn=2 SELECT 1
+@conn=2 SET db:w "one again"
+@conn=2 SELECT 0
+MULTI
+PING
+EXEC
+# A watched key that is missing, created next door and then at home.
+SELECT 2
+WATCH db:wm
+@conn=2 SET db:wm zero
+MULTI
+PING
+EXEC
+WATCH db:wm
+@conn=2 SELECT 2
+@conn=2 SET db:wm two
+@conn=2 SELECT 0
+MULTI
+PING
+EXEC
+SELECT 0
+FLUSHALL
+
+# --- WATCH and MOVE: the key goes from one database and comes into another
+SET db:wv v
+WATCH db:wv
+@conn=2 MOVE db:wv 1
+MULTI
+PING
+EXEC
+# Watched where it arrives.
+SELECT 0
+WATCH db:wv
+@conn=2 SELECT 1
+@conn=2 MOVE db:wv 0
+@conn=2 SELECT 0
+MULTI
+PING
+EXEC
+# A MOVE that moves nothing changes nothing.
+WATCH db:wv db:nokey
+@conn=2 MOVE db:nokey 1
+@conn=2 SELECT 1
+@conn=2 SET db:wv "in the way"
+@conn=2 SELECT 0
+@conn=2 MOVE db:wv 1
+MULTI
+PING
+EXEC
+# Watched in a third database, a MOVE between two others is nothing.
+SELECT 2
+WATCH db:wv
+@conn=2 DEL db:wv
+@conn=2 SELECT 1
+@conn=2 MOVE db:wv 0
+@conn=2 SELECT 0
+MULTI
+PING
+EXEC
+SELECT 0
+# COPY ... DB into the watched database.
+SELECT 1
+WATCH db:wc
+@conn=2 COPY db:wv db:wc DB 1
+MULTI
+PING
+EXEC
+WATCH db:wc
+@conn=2 COPY db:wv db:wc DB 2
+@conn=2 COPY db:wv db:wc DB 1
+MULTI
+PING
+EXEC
+WATCH db:wc db:wv
+@conn=2 COPY db:wv db:wc DB 1 REPLACE
+MULTI
+PING
+EXEC
+SELECT 0
+FLUSHALL
+
+# --- WATCH and the flushes
+SET db:wf zero
+SELECT 1
+SET db:wf one
+# FLUSHDB of another database.
+WATCH db:wf
+@conn=2 FLUSHDB
+MULTI
+PING
+EXEC
+# FLUSHDB of the watched database, with the key there.
+WATCH db:wf
+@conn=2 SELECT 1
+@conn=2 FLUSHDB
+MULTI
+PING
+EXEC
+# ... and with the key missing.
+WATCH db:wf
+@conn=2 FLUSHDB
+MULTI
+PING
+EXEC
+@conn=2 SET db:other x
+WATCH db:wf
+@conn=2 FLUSHDB
+MULTI
+PING
+EXEC
+# FLUSHALL, key there and key missing.
+SET db:wf one
+WATCH db:wf
+@conn=2 FLUSHALL
+MULTI
+PING
+EXEC
+WATCH db:wf
+@conn=2 FLUSHALL
+MULTI
+PING
+EXEC
+@conn=2 SELECT 0
+@conn=2 SET db:other x
+WATCH db:wf
+@conn=2 FLUSHALL
+MULTI
+PING
+EXEC
+SELECT 0
+
+# --- WATCH and SWAPDB
+# The key is in the watched database and not in the other.
+SET db:ws zero
+WATCH db:ws
+@conn=2 SWAPDB 0 1
+MULTI
+GET db:ws
+EXEC
+# Now it is in the other (database 1) and not in the watched one.
+WATCH db:ws
+@conn=2 SWAPDB 0 1
+MULTI
+GET db:ws
+EXEC
+# In both.
+SELECT 1
+SET db:ws one
+SELECT 0
+WATCH db:ws
+@conn=2 SWAPDB 1 0
+MULTI
+GET db:ws
+EXEC
+# In neither: no change.
+WATCH db:wnone
+@conn=2 SWAPDB 0 1
+MULTI
+GET db:ws
+EXEC
+# A swap of two other databases, and of a database with itself.
+WATCH db:ws
+@conn=2 SWAPDB 2 3
+@conn=2 SWAPDB 0 0
+MULTI
+GET db:ws
+EXEC
+# A swap with an empty database takes the key away.
+WATCH db:ws
+@conn=2 SWAPDB 0 5
+MULTI
+GET db:ws
+EXEC
+@conn=2 SWAPDB 5 0
+# Watched in the other database of the swap.
+SELECT 1
+WATCH db:ws
+SELECT 0
+@conn=2 SWAPDB 0 1
+MULTI
+PING
+EXEC
+# A SWAPDB of the connection's own, before WATCH and inside MULTI.
+WATCH db:ws
+MULTI
+SWAPDB 0 1
+GET db:ws
+EXEC
+SWAPDB 0 1
+WATCH db:ws
+MULTI
+PING
+EXEC
+# A key that had expired before it was watched is a missing key: a swap
+# with a database that has none of that name is no change, and one that
+# brings a key of that name is.
+SET db:wx v PX 60
+@sleep 400
+WATCH db:wx
+@conn=2 SWAPDB 0 5
+@conn=2 SWAPDB 5 0
+MULTI
+PING
+EXEC
+SET db:wx v PX 60
+SELECT 1
+SET db:wx other
+SELECT 0
+@sleep 400
+WATCH db:wx
+@conn=2 SWAPDB 0 1
+MULTI
+GET db:wx
+EXEC
+SWAPDB 1 0
+# UNWATCH forgets the watches of every database.
+SELECT 1
+WATCH db:ws
+SELECT 0
+WATCH db:ws
+UNWATCH
+@conn=2 SET db:ws changed
+@conn=2 SELECT 1
+@conn=2 SET db:ws changed
+@conn=2 SELECT 0
+MULTI
+PING
+EXEC
+FLUSHALL
+
+# -------------------------------------- blocking commands, per database ---
+# A push to the same name in another database serves nobody.
+@conn=2 SELECT 1
+@conn=2 @replies=0 BLPOP db:b 0
+@sleep 60
+RPUSH db:b "from zero"
+LRANGE db:b 0 -1
+SELECT 2
+RPUSH db:b "from two"
+SELECT 1
+RPUSH db:b "from one"
+@conn=2 @read 1
+LRANGE db:b 0 -1
+SELECT 0
+LRANGE db:b 0 -1
+DEL db:b
+SELECT 2
+DEL db:b
+SELECT 0
+# Waiters for one name in two databases; each gets its own.
+@conn=2 @replies=0 BRPOP db:b 0
+@sleep 60
+@conn=3 SELECT 4
+@conn=3 @replies=0 BRPOP db:b 0
+@sleep 60
+SELECT 4
+RPUSH db:b four
+@conn=3 @read 1
+SELECT 1
+RPUSH db:b one
+@conn=2 @read 1
+SELECT 0
+# The blocked connection's database is where a BLMOVE puts what it moved.
+@conn=2 @replies=0 BLMOVE db:b db:dst LEFT RIGHT 0
+@sleep 60
+RPUSH db:b "not this"
+SELECT 1
+RPUSH db:b this
+@conn=2 @read 1
+LRANGE db:dst 0 -1
+SELECT 0
+EXISTS db:dst
+DEL db:b
+# Sorted sets and streams.
+@conn=2 @replies=0 BZPOPMIN db:bz 0
+@sleep 60
+ZADD db:bz 1 zero
+SELECT 1
+ZADD db:bz 2 one
+@conn=2 @read 1
+SELECT 0
+ZRANGE db:bz 0 -1
+DEL db:bz
+@conn=2 @replies=0 XREAD BLOCK 0 STREAMS db:bx $
+@sleep 60
+XADD db:bx 1-1 from zero
+SELECT 1
+XADD db:bx 2-1 from one
+@conn=2 @read 1
+SELECT 0
+FLUSHALL
+
+# --- MOVE brings a key to those waiting for it
+@conn=2 @replies=0 BLPOP db:b 0
+@sleep 60
+RPUSH db:b moved in
+MOVE db:b 2
+SELECT 2
+MOVE db:b 1
+@conn=2 @read 1
+LRANGE db:b 0 -1
+SELECT 1
+LRANGE db:b 0 -1
+DEL db:b
+SELECT 0
+# A waiter where the key leaves is not served by its going.
+@conn=2 @replies=0 BLPOP db:b 0.3
+@sleep 60
+RPUSH db:b gone elsewhere
+MOVE db:b 3
+@conn=2 @read 1
+SELECT 3
+LRANGE db:b 0 -1
+SELECT 0
+# COPY ... DB too.
+@conn=2 @replies=0 BRPOP db:b 0
+@sleep 60
+RPUSH db:src a b
+COPY db:src db:b DB 1
+@conn=2 @read 1
+SELECT 1
+LRANGE db:b 0 -1
+SELECT 0
+# A key of the wrong kind moved in serves nobody; the right kind after it does.
+@conn=2 @replies=0 BLPOP db:bw 0
+@sleep 60
+SET db:bw string
+MOVE db:bw 1
+SELECT 1
+TYPE db:bw
+DEL db:bw
+RPUSH db:bw list
+@conn=2 @read 1
+SELECT 0
+FLUSHALL
+
+# --- SWAPDB brings keys to those waiting for them
+@conn=2 @replies=0 BLPOP db:b 0
+@sleep 60
+RPUSH db:b swapped in
+SWAPDB 0 1
+@conn=2 @read 1
+LRANGE db:b 0 -1
+SELECT 1
+LRANGE db:b 0 -1
+DEL db:b
+SELECT 0
+# Two waiters in the two databases of one swap, each waiting for what the
+# other database has.
+RPUSH db:b0 "was in zero"
+SELECT 2
+RPUSH db:b2 "was in two"
+SELECT 0
+@conn=3 SELECT 2
+@conn=3 @replies=0 BLPOP db:b0 0
+@sleep 60
+@conn=4 @replies=0 BLPOP db:b2 0
+@sleep 60
+SWAPDB 0 2
+@conn=3 @read 1
+@conn=4 @read 1
+DBSIZE
+SELECT 2
+DBSIZE
+SELECT 0
+# A swap of two other databases, and one that brings nothing, serve nobody.
+@conn=2 @replies=0 BLPOP db:b 0.4
+@sleep 60
+RPUSH db:b "stays in zero"
+SWAPDB 0 5
+SWAPDB 5 0
+SWAPDB 1 6
+SWAPDB 6 1
+@conn=2 @read 1
+LRANGE db:b 0 -1
+DEL db:b
+# Streams and sorted sets.
+@conn=2 @replies=0 BZPOPMAX db:bz 0
+@sleep 60
+ZADD db:bz 1 a 2 b
+SWAPDB 1 0
+@conn=2 @read 1
+SWAPDB 1 0
+ZRANGE db:bz 0 -1
+DEL db:bz
+SELECT 1
+XADD db:bx 1-1 old entry
+SELECT 0
+XADD db:bx 5-1 new entry
+@conn=2 @replies=0 XREAD BLOCK 0 STREAMS db:bx $
+@sleep 60
+SWAPDB 0 1
+@conn=2 @read 1
+# Inside a transaction: the waiter is served when it is done.
+@conn=2 @replies=0 BLPOP db:bt 0
+@sleep 60
+MULTI
+RPUSH db:bt a b
+SWAPDB 0 1
+LLEN db:bt
+SELECT 1
+LLEN db:bt
+EXEC
+@conn=2 @read 1
+LRANGE db:bt 0 -1
+SELECT 0
+# A blocked XREADGROUP is told when its stream leaves its database: moved
+# away, swapped away, flushed. The same going on next door is nothing to it.
+SELECT 1
+XGROUP CREATE db:bg g $ MKSTREAM
+SELECT 0
+XGROUP CREATE db:bg g $ MKSTREAM
+@conn=2 @replies=0 XREADGROUP GROUP g c BLOCK 0 STREAMS db:bg >
+@sleep 60
+MOVE db:bg 4
+SELECT 4
+MOVE db:bg 0
+SELECT 1
+MOVE db:bg 5
+@conn=2 @read 1
+SELECT 5
+MOVE db:bg 1
+@conn=2 @replies=0 XREADGROUP GROUP g c BLOCK 0 STREAMS db:bg >
+@sleep 60
+SWAPDB 0 6
+SWAPDB 6 0
+SWAPDB 1 6
+@conn=2 @read 1
+SWAPDB 6 1
+@conn=2 @replies=0 XREADGROUP GROUP g c BLOCK 0 STREAMS db:bg >
+@sleep 60
+SELECT 0
+FLUSHDB
+SELECT 1
+XLEN db:bg
+FLUSHDB
+@conn=2 @read 1
+XGROUP CREATE db:bg g $ MKSTREAM
+@conn=2 @replies=0 XREADGROUP GROUP g c BLOCK 0 STREAMS db:bg >
+@sleep 60
+FLUSHALL
+@conn=2 @read 1
+# A swap that brings a stream with the group and nothing new leaves it
+# waiting; an entry then serves it.
+XGROUP CREATE db:bg g $ MKSTREAM
+SELECT 7
+XGROUP CREATE db:bg g $ MKSTREAM
+@conn=2 @replies=0 XREADGROUP GROUP g c BLOCK 0 STREAMS db:bg >
+@sleep 60
+SWAPDB 1 7
+XADD db:bg 1-1 in seven
+SELECT 1
+XADD db:bg 2-1 in one
+@conn=2 @read 1
+SELECT 0
+FLUSHALL
+# FLUSHDB and FLUSHALL leave a waiter waiting.
+@conn=2 @replies=0 BLPOP db:bf 0
+@sleep 60
+FLUSHDB
+SELECT 1
+FLUSHDB
+FLUSHALL
+RPUSH db:bf "after the flushes"
+@conn=2 @read 1
+SELECT 0
+FLUSHALL
+
+# ------------------------------ HELLO, RESET and the connection's database ---
+@conn=5 SELECT 3
+@conn=5 SET db:conn three
+@conn=5 @type HELLO 2
+@conn=5 GET db:conn
+@conn=5 @type HELLO 3
+@conn=5 GET db:conn
+@conn=5 @type HELLO
+@conn=5 DBSIZE
+@conn=5 @type CLIENT INFO
+@conn=5 @type CLIENT LIST
+@conn=5 CLIENT SETNAME five
+@conn=5 GET db:conn
+# RESET goes back to database 0.
+@conn=5 RESET
+@conn=5 GET db:conn
+@conn=5 DBSIZE
+@conn=5 SELECT 3
+@conn=5 GET db:conn
+# ... also out of a transaction that had selected another.
+@conn=5 SELECT 0
+@conn=5 MULTI
+@conn=5 SELECT 3
+@conn=5 RESET
+@conn=5 DBSIZE
+@conn=5 EXEC
+# A new connection starts in database 0.
+@conn=6 DBSIZE
+@conn=6 SELECT 3
+@conn=6 DBSIZE
+FLUSHALL
+
+# --------------------------------------- pub/sub belongs to no database ---
+@conn=7 SELECT 7
+@conn=7 SUBSCRIBE db:ch
+@conn=8 SELECT 8
+@conn=8 PSUBSCRIBE db:c*
+PUBLISH db:ch "from zero"
+@conn=7 @read 1
+@conn=8 @read 1
+SELECT 12
+PUBLISH db:ch "from twelve"
+@conn=7 @read 1
+@conn=8 @read 1
+PUBSUB NUMSUB db:ch
+PUBSUB NUMPAT
+# SELECT while subscribed: a RESP2 connection may not, and stays where it
+# is; a RESP3 connection may, and goes on getting its messages.
+@conn=7 SELECT 9
+@conn=7 SELECT 16
+PUBLISH db:ch "after select"
+@conn=7 @read 1
+@conn=8 @read 1
+@conn=7 UNSUBSCRIBE db:ch
+@conn=8 PUNSUBSCRIBE db:c*
+PUBLISH db:ch nobody
+# (They are still in the databases they selected: 7, or 9 over RESP3.)
+@conn=7 SET db:seven 7
+@conn=8 EXISTS db:seven
+@conn=7 DBSIZE
+SELECT 7
+EXISTS db:seven
+SELECT 9
+EXISTS db:seven
+SELECT 0
+FLUSHALL
+
+# ------------------------------------------------- INFO and the rest ---
+INFO keyspace
+SET db:i0 0
+SELECT 3
+SET db:i3a 3
+SET db:i3b 3
+SELECT 15
+HSET db:i15 f v
+SELECT 0
+INFO keyspace
+info KEYSPACE
+SELECT 3
+FLUSHDB
+INFO keyspace
+SWAPDB 15 2
+INFO keyspace
+SELECT 2
+MOVE db:i15 11
+INFO keyspace
+FLUSHALL
+INFO keyspace
+SELECT 0
+# What takes no database still takes none.
+@type CLIENT INFO
+@type CLIENT LIST
+CLIENT GETNAME
+PING
+ECHO hello
+DBSIZE

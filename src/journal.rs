@@ -75,6 +75,27 @@
 //! ([`set_effect`]), since which fields they changed is not in their
 //! arguments.
 //!
+//! # Databases
+//!
+//! A record says which database it is about, because nothing else can: the
+//! records of different shards may land in the file in either order, and
+//! connections in different databases write side by side, so there is no
+//! "current database" for a reader of the log to follow. A record about
+//! database 0 is the effect itself, as it was before there were other
+//! databases (and so an older log, which knows only database 0, reads as it
+//! always did). One about another database is the effect behind two more
+//! elements, [`DATABASE`] and the database's number: `SELECT 3 SET k v`.
+//! Only the replayer understands that; as a command `SELECT` takes one
+//! argument. This holds for every kind of record: a command's effect, the
+//! `DEL` and `HDEL` of what was found expired, each effect inside a
+//! transaction's record (a transaction that `SELECT`s has effects in
+//! several databases, and each says its own), and a snapshot's records.
+//!
+//! The commands that reach across databases are deterministic and logged
+//! as themselves, in the database they were sent in: `MOVE key db`,
+//! `COPY ... DB db`, `SWAPDB a b`, and `FLUSHDB` (which the tag makes the
+//! flush of that database) next to `FLUSHALL`.
+//!
 //! # Ordering and durability
 //!
 //! The store calls [`Hooks::unlocking`] before releasing a command's locks,
@@ -143,7 +164,7 @@ use crate::commands::owned;
 use crate::engine::Engine;
 use crate::persist::{DataDir, FsyncPolicy, Recovery, Snapshot, Source, Ticket};
 use crate::resp::Resp;
-use crate::store::{Hold, Hooks, Shard, Store};
+use crate::store::{Hold, Hooks, Shard, Store, DATABASES};
 use crate::value::{Hash, Set, Value, ValueRef, ZSet};
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -209,6 +230,8 @@ pub fn fail_stop(what: &str, error: &io::Error) -> ! {
 struct Current {
     /// The command's arguments (see the invariant above).
     args: *const [Bytes],
+    /// The database the command runs in.
+    db: u32,
     now: u64,
     /// Records to log instead of the rewritten command (see [`set_effect`]).
     effect: Option<Vec<Vec<Bytes>>>,
@@ -302,7 +325,7 @@ impl Journal {
     ) -> io::Result<(Arc<Journal>, Recovery)> {
         let store = engine.store();
         let (dir, recovery) = DataDir::open(dir, policy, |source, record| match source {
-            Source::Snapshot => load_record(store, &record),
+            Source::Snapshot => load_record(engine, &record),
             Source::Wal => {
                 // Only commands that changed something are logged, and a
                 // command that fails changes nothing: replayed against the
@@ -342,11 +365,13 @@ impl Journal {
         &self.dir
     }
 
-    /// Run `execute` (one command, `args`, at time `now`) with its changes
-    /// logged. Returns its reply and the ticket to [`wait`](Journal::wait)
-    /// for before sending the reply, if it logged anything.
+    /// Run `execute` (one command, `args`, in database `db` at time `now`)
+    /// with its changes logged. Returns its reply and the ticket to
+    /// [`wait`](Journal::wait) for before sending the reply, if it logged
+    /// anything.
     pub fn record(
         &self,
+        db: u32,
         args: &[Bytes],
         now: u64,
         execute: impl FnOnce() -> Resp,
@@ -356,6 +381,7 @@ impl Journal {
             debug_assert!(current.is_none(), "Journal::record is not re-entrant");
             *current = Some(Current {
                 args: args as *const [Bytes],
+                db,
                 now,
                 effect: None,
                 logged: false,
@@ -370,8 +396,8 @@ impl Journal {
     }
 
     /// [`record`](Journal::record) for one command of a transaction: run
-    /// `execute` (the command `args`, at the transaction's time `now`) under
-    /// `hold`, and add what it changed to `log`. Nothing is submitted until
+    /// `execute` (the command `args`, in database `db` at the transaction's
+    /// time `now`) under `hold`, and add what it changed to `log`. Nothing is submitted until
     /// [`commit`](Journal::commit).
     ///
     /// The command's locks are borrowed from `hold`, so no unlock hook runs
@@ -387,6 +413,7 @@ impl Journal {
         &self,
         log: &mut TransactionLog,
         hold: &mut Hold<'_>,
+        db: u32,
         args: &[Bytes],
         now: u64,
         execute: impl FnOnce() -> Resp,
@@ -398,6 +425,7 @@ impl Journal {
             // clears the pointer on every way out.
             *current = Some(Current {
                 args: args as *const [Bytes],
+                db,
                 now,
                 effect: None,
                 logged: false,
@@ -421,19 +449,20 @@ impl Journal {
         for record in field_deletes(&expired_fields) {
             log.push(&record);
         }
-        for keys in expired.chunks(CHUNK) {
-            log.push(std::iter::once(&Bytes::from_static(b"DEL")).chain(keys));
+        for record in key_deletes(&expired) {
+            log.push(&record);
         }
         if changed {
             match effect {
                 Some(records) => {
-                    for record in &records {
-                        log.push(record);
+                    for record in records {
+                        log.push(&in_database(db, record));
                     }
                 }
                 None => match effect_of(args, now) {
-                    Some(rewritten) => log.push(&rewritten),
-                    None => log.push(args),
+                    Some(rewritten) => log.push(&in_database(db, rewritten)),
+                    None if db == 0 => log.push(args),
+                    None => log.push(&in_database(db, args.to_vec())),
                 },
             }
         }
@@ -662,7 +691,8 @@ impl Hooks for Journal {
         if !self.pending[index].swap(false, Ordering::AcqRel) {
             return;
         }
-        let records = dump_shard(shard);
+        let mut records = Vec::new();
+        shard.each_database(|db, shard| dump_database(shard, db, &mut records));
         if let Some(dumps) = &*self.dumps.lock() {
             let _ = dumps.send(records);
         }
@@ -686,10 +716,7 @@ impl Hooks for Journal {
         for record in field_deletes(&expired_fields) {
             ticket = self.submit(lane, &record).or(ticket);
         }
-        for keys in expired.chunks(CHUNK) {
-            let mut record = Vec::with_capacity(keys.len() + 1);
-            record.push(Bytes::from_static(b"DEL"));
-            record.extend_from_slice(keys);
+        for record in key_deletes(&expired) {
             ticket = self.submit(lane, &record).or(ticket);
         }
         CURRENT.with(|current| {
@@ -705,16 +732,21 @@ impl Hooks for Journal {
                 // SAFETY: `args` is valid while `CURRENT` is set; see
                 // `Journal::record`.
                 let args = unsafe { &*current.args };
+                let db = current.db;
                 match current.effect.take() {
                     Some(records) => {
                         for record in records {
-                            ticket = self.submit(lane, &record).or(ticket);
+                            ticket = self.submit(lane, &in_database(db, record)).or(ticket);
                         }
                     }
                     None => {
                         let rewritten = effect_of(args, current.now);
-                        let record = rewritten.as_deref().unwrap_or(args);
-                        ticket = self.submit(lane, record).or(ticket);
+                        ticket = match (rewritten, db) {
+                            (None, 0) => self.submit(lane, args),
+                            (None, _) => self.submit(lane, &in_database(db, args.to_vec())),
+                            (Some(record), _) => self.submit(lane, &in_database(db, record)),
+                        }
+                        .or(ticket);
                     }
                 }
             } else if changed {
@@ -727,19 +759,73 @@ impl Hooks for Journal {
 
 /// The records that remove `expired`, the fields a shard took out of their
 /// hashes because they had expired (see [`Shard::take_expired_fields`]):
-/// `HDEL key field...`, at most [`CHUNK`] fields to a record.
-fn field_deletes(expired: &[(Bytes, Vec<Bytes>)]) -> Vec<Vec<Bytes>> {
+/// `HDEL key field...`, at most [`CHUNK`] fields to a record, each in its
+/// database.
+fn field_deletes(expired: &[(u32, Bytes, Vec<Bytes>)]) -> Vec<Vec<Bytes>> {
     let mut records = Vec::new();
-    for (key, fields) in expired {
+    for (db, key, fields) in expired {
         for fields in fields.chunks(CHUNK) {
             let mut record = Vec::with_capacity(fields.len() + 2);
             record.push(Bytes::from_static(b"HDEL"));
             record.push(key.clone());
             record.extend_from_slice(fields);
-            records.push(record);
+            records.push(in_database(*db, record));
         }
     }
     records
+}
+
+/// The records that remove `expired`, the keys a shard removed because they
+/// had expired (see [`Shard::take_expired`]): `DEL key...`, at most
+/// [`CHUNK`] keys to a record, each in its database.
+fn key_deletes(expired: &[(u32, Bytes)]) -> Vec<Vec<Bytes>> {
+    let mut records = Vec::new();
+    for run in expired.chunk_by(|a, b| a.0 == b.0) {
+        for keys in run.chunks(CHUNK) {
+            let mut record = Vec::with_capacity(keys.len() + 1);
+            record.push(Bytes::from_static(b"DEL"));
+            record.extend(keys.iter().map(|(_, key)| key.clone()));
+            records.push(in_database(run[0].0, record));
+        }
+    }
+    records
+}
+
+// ---------------------------------------------------------------------------
+// Databases
+// ---------------------------------------------------------------------------
+
+/// The first element of a record about a database other than 0; the
+/// second is the database's number, and the rest is the record. See
+/// "Databases" in the module docs.
+pub const DATABASE: &[u8] = b"SELECT";
+
+/// How many elements [`in_database`] puts before a record.
+const DATABASE_TAG: usize = 2;
+
+/// `record` as it is logged for database `db`: itself for database 0.
+fn in_database(db: u32, record: Vec<Bytes>) -> Vec<Bytes> {
+    if db == 0 {
+        return record;
+    }
+    let mut tagged = Vec::with_capacity(record.len() + DATABASE_TAG);
+    tagged.push(Bytes::from_static(DATABASE));
+    tagged.push(bytes(&db.to_string()));
+    tagged.extend(record);
+    tagged
+}
+
+/// The database `record` is about and the record itself, undoing
+/// [`in_database`]. `None` if it names a database there is not, or nothing
+/// after it.
+fn database_of(record: &[Bytes]) -> Option<(u32, &[Bytes])> {
+    match record {
+        [name, db, rest @ ..] if name.as_ref() == DATABASE => {
+            let db = std::str::from_utf8(db).ok()?.parse::<u32>().ok()?;
+            ((db as usize) < DATABASES && !rest.is_empty()).then_some((db, rest))
+        }
+        _ => Some((0, record)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -779,9 +865,12 @@ impl TransactionLog {
 /// Whether a transaction of these queued commands can be logged as one
 /// record if every one of them is logged as itself: the record has one
 /// element per argument, one more per command, and its name, and may hold
-/// at most [`crate::resp::MAX_COMMAND_ARGS`] of them.
-pub fn transaction_fits(queue: &[Vec<Bytes>]) -> bool {
-    fits(queue.iter().map(Vec::len), crate::resp::MAX_COMMAND_ARGS)
+/// at most [`crate::resp::MAX_COMMAND_ARGS`] of them. `elsewhere` says
+/// that some of the commands may run in a database other than 0; each is
+/// then counted with the two elements that name its database.
+pub fn transaction_fits(queue: &[Vec<Bytes>], elsewhere: bool) -> bool {
+    let tag = if elsewhere { DATABASE_TAG } else { 0 };
+    fits(queue.iter().map(|command| command.len() + tag), crate::resp::MAX_COMMAND_ARGS)
 }
 
 fn fits(commands: impl Iterator<Item = usize>, limit: u64) -> bool {
@@ -1093,18 +1182,20 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
             return replay_transaction(engine, effects);
         }
     }
+    let Some((db, record)) = database_of(record) else {
+        return Resp::error("ERR bad record (no such database, or nothing in it)");
+    };
     if let [name, key, at] = record {
         if name.as_ref() == b"PEXPIREAT" {
             let at = std::str::from_utf8(at).ok().and_then(|at| at.parse::<u64>().ok());
+            let store = engine.database(db);
             return match at {
-                Some(at) if engine.store().lock(key).set_expiry(key, Some(at), REPLAY_NOW) => {
-                    Resp::ok()
-                }
+                Some(at) if store.lock(key).set_expiry(key, Some(at), REPLAY_NOW) => Resp::ok(),
                 _ => Resp::error("ERR bad PEXPIREAT record (bad time or missing key)"),
             };
         }
     }
-    engine.execute_at(record, REPLAY_NOW)
+    engine.execute_in(db, record, REPLAY_NOW)
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,15 +1217,24 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
 //   SET    key expiry member...
 //   ZSET   key expiry member score-bits...  (f64::to_bits, in decimal)
 //   STREAM key expiry kind ...           (see `commands::streams::dump`)
+//
+// A record of a database other than 0 has `SELECT db` before all that (see
+// "Databases" in the module docs).
 
-/// The records that rebuild everything in `shard`, expired keys included.
-fn dump_shard(shard: &Shard) -> Vec<Vec<Bytes>> {
-    let mut records = Vec::new();
+/// Add to `records` those that rebuild everything `shard` holds of database
+/// `db`, which is open, expired keys included.
+fn dump_database(shard: &Shard, db: u32, records: &mut Vec<Vec<Bytes>>) {
+    // Where a record's data starts.
+    let data = if db == 0 { 3 } else { 3 + DATABASE_TAG };
     for (key, value, expiry) in shard.iter_all() {
         let key = Bytes::copy_from_slice(key);
         let expiry = expiry.map_or_else(Bytes::new, |at| bytes(&at.to_string()));
         let head = |kind: &'static [u8]| {
-            let mut record = Vec::with_capacity(CHUNK + 3);
+            let mut record = Vec::with_capacity(CHUNK + data);
+            if db != 0 {
+                record.push(Bytes::from_static(DATABASE));
+                record.push(bytes(&db.to_string()));
+            }
             record.push(Bytes::from_static(kind));
             record.push(key.clone());
             record.push(expiry.clone());
@@ -1145,11 +1245,11 @@ fn dump_shard(shard: &Shard) -> Vec<Vec<Bytes>> {
             let mut record = head(kind);
             for element in elements {
                 record.push(element);
-                if record.len() >= CHUNK + 3 {
+                if record.len() >= CHUNK + data {
                     records.push(std::mem::replace(&mut record, head(kind)));
                 }
             }
-            if record.len() > 3 {
+            if record.len() > data {
                 records.push(record);
             }
         };
@@ -1170,11 +1270,11 @@ fn dump_shard(shard: &Shard) -> Vec<Vec<Bytes>> {
                         value.clone(),
                         at.map_or_else(Bytes::new, |at| bytes(&at.to_string())),
                     ]);
-                    if record.len() > CHUNK {
+                    if record.len() - data + 3 > CHUNK {
                         records.push(std::mem::replace(&mut record, head(b"HASHX")));
                     }
                 }
-                if record.len() > 3 {
+                if record.len() > data {
                     records.push(record);
                 }
             }
@@ -1196,11 +1296,12 @@ fn dump_shard(shard: &Shard) -> Vec<Vec<Bytes>> {
             }),
         }
     }
-    records
 }
 
-/// Apply one snapshot record to `store` (not yet journaled).
-fn load_record(store: &Store, record: &[Bytes]) -> io::Result<()> {
+/// Apply one snapshot record to `engine`'s store (not yet journaled).
+fn load_record(engine: &Engine, record: &[Bytes]) -> io::Result<()> {
+    let (db, record) = database_of(record).ok_or_else(|| corrupt_record("no such database"))?;
+    let store = engine.database(db);
     let [kind, key, expiry, data @ ..] = record else {
         return Err(corrupt_record("too short"));
     };
@@ -1323,7 +1424,7 @@ mod tests {
 
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let args = args("SET k v");
-            journal.record(&args, 0, || {
+            journal.record(0, &args, 0, || {
                 assert!(recording());
                 panic!("a command panics");
             })
@@ -1389,7 +1490,59 @@ mod tests {
         assert!(fits(std::iter::empty(), 1));
         assert!(!fits([usize::MAX, usize::MAX].into_iter(), u64::MAX - 1));
         let queue = vec![args("SET k v"); 1_000];
-        assert!(transaction_fits(&queue));
+        assert!(transaction_fits(&queue, false));
+        assert!(transaction_fits(&queue, true));
+    }
+
+    #[test]
+    fn a_record_names_its_database_unless_it_is_database_0() {
+        // Database 0 is logged as it was before there were others.
+        assert_eq!(in_database(0, args("SET k v")), args("SET k v"));
+        assert_eq!(in_database(3, args("SET k v")), args("SELECT 3 SET k v"));
+        assert_eq!(in_database(15, args("DEL a b")), args("SELECT 15 DEL a b"));
+        for (record, db, rest) in [
+            ("SET k v", 0, "SET k v"),
+            ("SELECT 3 SET k v", 3, "SET k v"),
+            ("SELECT 0 SET k v", 0, "SET k v"),
+            ("SELECT 15 FLUSHDB", 15, "FLUSHDB"),
+        ] {
+            let record = args(record);
+            assert_eq!(database_of(&record), Some((db, &args(rest)[..])), "{record:?}");
+        }
+        for bad in ["SELECT 16 SET k v", "SELECT x SET k v", "SELECT -1 SET k v", "SELECT 3"] {
+            assert_eq!(database_of(&args(bad)), None, "{bad}");
+        }
+
+        // Replay puts each record where it says, in or out of a transaction.
+        let engine = Engine::new(Store::new(2));
+        for record in [
+            "SET k zero",
+            "SELECT 3 SET k three",
+            "SELECT 3 PEXPIREAT k 5",
+            "EXEC 3 SET t zero 5 SELECT 4 SET t four 4 SELECT 4 DEL k",
+        ] {
+            assert_eq!(replay(&engine, &args(record)), Resp::ok(), "{record}");
+        }
+        assert_eq!(engine.execute_in(0, &args("MGET k t"), 0), Resp::Array(vec![
+            Resp::bulk("zero"),
+            Resp::bulk("zero"),
+        ]));
+        assert_eq!(engine.execute_in(3, &args("PEXPIRETIME k"), 0), Resp::Integer(5));
+        assert_eq!(engine.execute_in(4, &args("MGET k t"), 0), Resp::Array(vec![
+            Resp::Null,
+            Resp::bulk("four"),
+        ]));
+        // A transaction's record is not itself in a database: its effects
+        // are, one by one.
+        for bad in [
+            "SELECT 16 SET k v",
+            "SELECT 3",
+            "SELECT",
+            "EXEC 5 SELECT 99 SET k v",
+            "SELECT 5 EXEC 3 SET inner five",
+        ] {
+            assert!(matches!(replay(&engine, &args(bad)), Resp::Error(_)), "{bad}");
+        }
     }
 
     fn effect(line: &str, now: u64) -> String {

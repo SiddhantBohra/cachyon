@@ -1,8 +1,8 @@
 //! Remaining string, key-space and server commands.
 //!
 //! Strings: APPEND, GETSET, SETNX, SETEX, MGET, MSET, DIGEST.
-//! Key space: TYPE, RENAME, RENAMENX, COPY, RANDOMKEY, OBJECT, KEYS, SCAN,
-//! FLUSHDB, FLUSHALL, UNLINK, TOUCH.
+//! Key space: TYPE, RENAME, RENAMENX, COPY, MOVE, SWAPDB, RANDOMKEY, OBJECT,
+//! KEYS, SCAN, FLUSHDB, FLUSHALL, UNLINK, TOUCH.
 //! Expiry: EXPIREAT, PEXPIREAT, EXPIRETIME, PEXPIRETIME.
 //! Server: SELECT, INFO, CLIENT.
 
@@ -11,7 +11,7 @@ use crate::engine::{
     SYNTAX, WRONG_TYPE,
 };
 use crate::resp::Resp;
-use crate::store::Store;
+use crate::store::{Store, DATABASES};
 use crate::value::{Value, ValueRef};
 use bytes::{Bytes, BytesMut};
 use rand::Rng;
@@ -42,7 +42,10 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"OBJECT" => object(store, args, now),
         b"KEYS" => keys(store, args, now),
         b"SCAN" => scan(store, args, now),
-        b"FLUSHDB" | b"FLUSHALL" => flush(store, args),
+        b"MOVE" => move_key(store, args, now),
+        b"SWAPDB" => swapdb(store, args, now),
+        b"FLUSHDB" => flush(store, args, false),
+        b"FLUSHALL" => flush(store, args, true),
         b"UNLINK" => unlink(store, args, now),
         b"TOUCH" => touch(store, args, now),
         b"EXPIREAT" => expireat("expireat", store, args, 1000, now),
@@ -266,11 +269,11 @@ fn renamenx(store: &Store, args: &[Bytes], now: u64) -> Reply {
 /// exists and `REPLACE` was not given. `REPLACE` replaces the destination's
 /// value and expiry both.
 ///
-/// The options are read in order and may be repeated, and all of them before
-/// the keys are compared or looked at. `DB` names the database to copy into;
-/// there is only database 0 (see [`only_database`]), so `DB 0` is accepted
-/// and means nothing, and any other index is refused the way Redis refuses an
-/// index it does not have. A Redis with more databases would copy into them.
+/// The options are read in order and may be repeated (the last `DB` wins,
+/// but each is checked as it is read), and all of them before the keys are
+/// compared or looked at. `DB` names the database to copy into, which is
+/// the connection's own without it; a key may be copied to its own name in
+/// another database, and not in its own.
 ///
 /// The copy shares nothing a client can see with the original. (The elements
 /// of a collection share their allocations until one side replaces them,
@@ -280,36 +283,101 @@ fn copy(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Err(wrong_arity("copy"));
     };
     let mut replace = false;
+    let mut db = store.index();
     let mut options = options.iter();
     while let Some(option) = options.next() {
         let option = c_str(option);
         if option.eq_ignore_ascii_case(b"REPLACE") {
             replace = true;
         } else if option.eq_ignore_ascii_case(b"DB") {
-            only_database(options.next().ok_or_else(|| Resp::error(SYNTAX))?)?;
+            db = database_index(options.next().ok_or_else(|| Resp::error(SYNTAX))?)?;
         } else {
             return Err(Resp::error(SYNTAX));
         }
     }
-    if source == destination {
+    if db == store.index() && source == destination {
         return Err(Resp::error(
             "ERR source and destination objects are the same",
         ));
     }
+    // A key has the same shard in every database, so these are the locks
+    // of both keys wherever the copy goes.
     let mut locked = store.lock_many(&[source, destination]);
     let Some(expires_at) = locked.shard(source).expiry(source, now) else {
         return Ok(Resp::Integer(0));
     };
     // Looking the destination up also reclaims it if it has expired, which
     // is logged, so a replay finds it as free as this command did.
-    if !replace && locked.shard(destination).contains(destination, now) {
+    if !replace && locked.shard_in(db, destination).contains(destination, now) {
         return Ok(Resp::Integer(0));
     }
     let Some(value) = locked.shard(source).get(source, now).map(|value| value.to_value()) else {
         return Ok(Resp::Integer(0));
     };
-    locked.shard(destination).set(destination, value, expires_at);
+    locked.shard_in(db, destination).set(destination, value, expires_at);
     Ok(Resp::Integer(1))
+}
+
+/// `MOVE key db`: take the key, with its expiry, out of the connection's
+/// database and put it in database `db`; 1 if it was moved, and 0 if it was
+/// not, because the key is missing or because `db` already has a key of
+/// that name. Moving a key to the database it is in is an error, whether
+/// or not the key exists.
+///
+/// Both databases' halves of this are under the one lock of the key's
+/// shard, which is the same in every database. To those who watch the key
+/// or wait for it, it is deleted in one database and created in the other.
+fn move_key(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, db] = args else {
+        return Err(wrong_arity("move"));
+    };
+    let db = database_index(db)?;
+    if db == store.index() {
+        return Err(Resp::error(
+            "ERR source and destination objects are the same",
+        ));
+    }
+    let mut shard = store.lock(key);
+    let Some(expires_at) = shard.expiry(key, now) else {
+        return Ok(Resp::Integer(0));
+    };
+    // (This reclaims a key of that name that has expired there, which is
+    // logged: a replay finds the place as free as this command did.)
+    if shard.in_database(db, |shard| shard.contains(key, now)) {
+        return Ok(Resp::Integer(0));
+    }
+    let Some(value) = shard.remove(key, now) else {
+        return Ok(Resp::Integer(0));
+    };
+    shard.in_database(db, |shard| shard.set(key, value, expires_at));
+    Ok(Resp::Integer(1))
+}
+
+/// `SWAPDB index1 index2`: exchange two databases, atomically. Every
+/// connection that has one of them selected sees the other's keys from
+/// then on; those watching a key or blocked on one stay with the database
+/// they are in (see [`crate::store::Shard::swap_databases`]). Exchanging a
+/// database with itself does nothing.
+fn swapdb(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [first, second] = args else {
+        return Err(wrong_arity("swapdb"));
+    };
+    // Unlike SELECT, a number that is no `int` is told only that it is no
+    // database index.
+    let index = |text: &Bytes, which: &str| {
+        parse_i64(text)
+            .and_then(|index| i32::try_from(index).ok())
+            .ok_or_else(|| Resp::error(format!("ERR invalid {which} DB index")))
+    };
+    let (first, second) = (index(first, "first")?, index(second, "second")?);
+    let in_range = |index: i32| u32::try_from(index).ok().filter(|&db| (db as usize) < DATABASES);
+    let (Some(first), Some(second)) = (in_range(first), in_range(second)) else {
+        return Err(Resp::error("ERR DB index is out of range"));
+    };
+    if first != second {
+        store.swap_databases(first, second, now);
+    }
+    Ok(Resp::ok())
 }
 
 /// `RANDOMKEY`: a live key picked at random, or null if there is none.
@@ -698,10 +766,11 @@ fn parse_cursor(text: &[u8]) -> Option<u64> {
     Some(if negative { magnitude.wrapping_neg() } else { magnitude })
 }
 
-/// `FLUSHDB [ASYNC|SYNC]` and `FLUSHALL [ASYNC|SYNC]`. There is one database
-/// and clearing it is always synchronous, so both commands and both modes do
-/// the same thing.
-fn flush(store: &Store, args: &[Bytes]) -> Reply {
+/// `FLUSHDB [ASYNC|SYNC]`, which removes every key of the connection's
+/// database, and `FLUSHALL [ASYNC|SYNC]`, which removes every key of every
+/// database (`all`). Clearing is always synchronous, so both modes do the
+/// same thing.
+fn flush(store: &Store, args: &[Bytes], all: bool) -> Reply {
     match args {
         [] => {}
         [mode]
@@ -709,7 +778,11 @@ fn flush(store: &Store, args: &[Bytes]) -> Reply {
                 || c_str(mode).eq_ignore_ascii_case(b"SYNC") => {}
         _ => return Err(Resp::error(SYNTAX)),
     }
-    store.clear();
+    if all {
+        store.clear_all();
+    } else {
+        store.clear();
+    }
     Ok(Resp::ok())
 }
 
@@ -828,25 +901,30 @@ fn expiretime(name: &str, store: &Store, args: &[Bytes], scale: u64, now: u64) -
 
 // ----------------------------------------------------------------- server
 
-/// `SELECT index`: only database 0 exists.
+/// `SELECT index` as an engine with no connection behind it can answer it:
+/// the index is checked and nothing is selected, since the database a
+/// command runs in belongs to its connection. The server answers `SELECT`
+/// itself (see [`crate::server`]).
 fn select(args: &[Bytes]) -> Reply {
     let [index] = args else {
         return Err(wrong_arity("select"));
     };
-    only_database(index)?;
+    database_index(index)?;
     Ok(Resp::ok())
 }
 
-/// Check that `index` names database 0, the only one there is. Any other
-/// number is refused as Redis refuses an index past its last database, and
-/// text that is not a number as Redis refuses it.
-fn only_database(index: &[u8]) -> Result<(), Resp> {
+/// The database `index` names (`SELECT`, `MOVE`, `COPY ... DB`). A number
+/// that names none is refused as Redis refuses it, and so is text that is
+/// not a number, or not one an `int` holds.
+pub(crate) fn database_index(index: &[u8]) -> Result<u32, Resp> {
     match parse_i64(index) {
-        Some(0) => Ok(()),
         Some(index) if i32::try_from(index).is_err() => Err(Resp::error(
             "ERR value is out of range, value must between -2147483648 and 2147483647",
         )),
-        Some(_) => Err(Resp::error("ERR DB index is out of range")),
+        Some(index) => u32::try_from(index)
+            .ok()
+            .filter(|&db| (db as usize) < DATABASES)
+            .ok_or_else(|| Resp::error("ERR DB index is out of range")),
         None => Err(Resp::error("ERR value is not an integer or out of range")),
     }
 }
@@ -880,11 +958,15 @@ fn info(store: &Store, args: &[Bytes], now: u64) -> Reply {
         ));
     }
     if wants("keyspace") {
+        // A line for each database that holds a key.
         let mut section = String::from("# Keyspace\r\n");
-        let (keys, expires) = store.key_counts(now);
-        if keys > 0 {
-            let subexpiry = store.field_expiring_keys(now);
-            section.push_str(&format!("db0:keys={keys},expires={expires},avg_ttl=0,subexpiry={subexpiry}\r\n"));
+        for (db, counts) in store.database_counts(now).iter().enumerate() {
+            let [keys, expires, subexpiry] = counts;
+            if *keys > 0 {
+                section.push_str(&format!(
+                    "db{db}:keys={keys},expires={expires},avg_ttl=0,subexpiry={subexpiry}\r\n"
+                ));
+            }
         }
         sections.push(section);
     }
@@ -1552,6 +1634,12 @@ mod tests {
         e.execute_at(&args, NOW)
     }
 
+    /// Run `line` in database `db` at [`NOW`].
+    fn run_in(e: &Engine, db: u32, line: &str) -> Resp {
+        let args: Vec<Bytes> = line.split(' ').map(|arg| Bytes::copy_from_slice(arg.as_bytes())).collect();
+        e.execute_in(db, &args, NOW)
+    }
+
     #[test]
     fn append_never_changes_a_value_held_by_a_reply() {
         let e = engine();
@@ -2087,7 +2175,7 @@ mod tests {
             assert_eq!(run(&e, line), Resp::error(expected), "{line}");
         }
         assert_eq!(run(&e, "DBSIZE"), Resp::Integer(1));
-        // Database 0 is the one there is.
+        // Database 0 is the one an engine without a connection runs in.
         assert_eq!(run(&e, "COPY s d DB 0"), Resp::Integer(1));
         assert_eq!(run(&e, "COPY s d db 0"), Resp::Integer(0));
         assert_eq!(run(&e, "COPY s d DB 0 REPLACE"), Resp::Integer(1));
@@ -2095,10 +2183,21 @@ mod tests {
         // Option names are read as C strings.
         assert_eq!(raw(&e, &[b"COPY", b"s", b"d", b"REPLACE\0x"]), Resp::Integer(1));
         assert_eq!(raw(&e, &[b"COPY", b"s", b"d2", b"DB\0x", b"0"]), Resp::Integer(1));
-        // Only database 0 exists, so no other index names one (Redis, with
-        // its sixteen, copies into them).
-        assert_eq!(run(&e, "COPY s d DB 1"), Resp::error(range));
-        assert_eq!(run(&e, "COPY s s DB 15"), Resp::error(range));
+        // Another database takes a copy, under the same name too, and
+        // database 0 does not see it.
+        assert_eq!(run(&e, "COPY s d3 DB 1"), Resp::Integer(1));
+        assert_eq!(run(&e, "COPY s d3 DB 1"), Resp::Integer(0));
+        assert_eq!(run(&e, "COPY s d3 DB 1 REPLACE"), Resp::Integer(1));
+        assert_eq!(run(&e, "COPY s s DB 15"), Resp::Integer(1));
+        assert_eq!(run(&e, "COPY missing missing DB 15"), Resp::Integer(0));
+        assert_eq!(run(&e, "EXISTS d3"), Resp::Integer(0));
+        assert_eq!(run_in(&e, 1, "GET d3"), run(&e, "GET s"));
+        assert_eq!(run_in(&e, 15, "GET s"), run(&e, "GET s"));
+        // From there, database 15 is the one a key cannot be copied onto
+        // itself in.
+        assert_eq!(run_in(&e, 15, "COPY s s DB 15"), Resp::error(same));
+        assert_eq!(run_in(&e, 15, "COPY s s DB 0"), Resp::Integer(0));
+        assert_eq!(run_in(&e, 15, "COPY s s DB 0 REPLACE"), Resp::Integer(1));
     }
 
     #[test]
@@ -2582,7 +2681,8 @@ mod tests {
             "COPY missing x",
             "COPY plain s2",
             "COPY plain plain",
-            "COPY plain x DB 3",
+            "COPY plain x DB 16",
+            "COPY missing x DB 3",
             "RENAMENX plain s2",
             "RENAMENX plain plain",
             "RENAMENX missing x",
@@ -3081,7 +3181,12 @@ mod tests {
                 "{index}"
             );
         }
-        for index in ["1", "15", "16", "-1", "2147483647"] {
+        // (Which database a connection is in is the server's to keep: here
+        // the index is only checked.)
+        for index in ["1", "15"] {
+            assert_eq!(run(&e, &format!("SELECT {index}")), Resp::ok(), "{index}");
+        }
+        for index in ["16", "-1", "2147483647"] {
             assert_eq!(
                 run(&e, &format!("SELECT {index}")),
                 Resp::error("ERR DB index is out of range"),
@@ -3123,6 +3228,139 @@ mod tests {
         // The version must parse as dotted integers, as clients expect.
         let version = text.lines().find_map(|line| line.strip_prefix("redis_version:")).unwrap();
         assert_eq!(version.split('.').filter(|part| part.parse::<u32>().is_ok()).count(), 3);
+    }
+
+    #[test]
+    fn info_keyspace_has_a_line_for_each_database_that_holds_a_key() {
+        let e = engine();
+        run_in(&e, 3, "MSET a 1 b 2");
+        run_in(&e, 3, "PEXPIRE a 50");
+        run_in(&e, 15, "HSET h f 1 g 2");
+        run_in(&e, 15, "HPEXPIRE h 50 FIELDS 1 f");
+        run_in(&e, 15, "SET gone v PX 10");
+        run(&e, "SET zero 0");
+        let keyspace = |now: u64, db: u32| {
+            let args = [Bytes::from("INFO"), Bytes::from("keyspace")];
+            match e.execute_in(db, &args, now) {
+                Resp::Bulk(text) => String::from_utf8(text.to_vec()).unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        // The same from whichever database it is asked in, lowest first.
+        for db in [0, 3, 9] {
+            assert_eq!(
+                keyspace(NOW, db),
+                "# Keyspace\r\n\
+                 db0:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n\
+                 db3:keys=2,expires=1,avg_ttl=0,subexpiry=0\r\n\
+                 db15:keys=2,expires=1,avg_ttl=0,subexpiry=1\r\n"
+            );
+        }
+        // What has expired counts in no database. (The hash is listed under
+        // `subexpiry` until its expired field has been taken out of it.)
+        assert_eq!(
+            keyspace(NOW + 60, 0),
+            "# Keyspace\r\n\
+             db0:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n\
+             db3:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n\
+             db15:keys=1,expires=0,avg_ttl=0,subexpiry=1\r\n"
+        );
+        run_in(&e, 7, "SWAPDB 0 15");
+        run_in(&e, 3, "FLUSHDB");
+        assert_eq!(
+            keyspace(NOW, 0),
+            "# Keyspace\r\n\
+             db0:keys=2,expires=1,avg_ttl=0,subexpiry=1\r\n\
+             db15:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n"
+        );
+        run_in(&e, 15, "MOVE zero 4");
+        assert_eq!(run_in(&e, 15, "DBSIZE"), Resp::Integer(0));
+        assert_eq!(run_in(&e, 4, "DBSIZE"), Resp::Integer(1));
+        run_in(&e, 9, "FLUSHALL");
+        assert_eq!(keyspace(NOW, 0), "# Keyspace\r\n");
+    }
+
+    #[test]
+    fn move_takes_a_key_with_its_expiry_to_another_database() {
+        let e = engine();
+        let same = "ERR source and destination objects are the same";
+        let range = "ERR DB index is out of range";
+        let not_integer = "ERR value is not an integer or out of range";
+        let not_int = "ERR value is out of range, value must between -2147483648 and 2147483647";
+        // The index is read, and compared with the connection's database,
+        // before the key is looked at.
+        for (line, expected) in [
+            ("MOVE missing 0", same),
+            ("MOVE missing 16", range),
+            ("MOVE missing -1", range),
+            ("MOVE missing abc", not_integer),
+            ("MOVE missing 1.0", not_integer),
+            ("MOVE missing +1", not_integer),
+            ("MOVE missing 99999999999", not_int),
+            ("MOVE", "ERR wrong number of arguments for 'move' command"),
+            ("MOVE k", "ERR wrong number of arguments for 'move' command"),
+            ("MOVE k 1 2", "ERR wrong number of arguments for 'move' command"),
+        ] {
+            assert_eq!(run(&e, line), Resp::error(expected), "{line}");
+        }
+        assert_eq!(run_in(&e, 5, "MOVE missing 5"), Resp::error(same));
+        assert_eq!(run(&e, "MOVE missing 1"), Resp::Integer(0));
+        run(&e, "RPUSH l a b");
+        run(&e, "PEXPIRE l 500");
+        assert_eq!(run(&e, "MOVE l 2"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS l"), Resp::Integer(0));
+        assert_eq!(run_in(&e, 2, "LRANGE l 0 -1"), Resp::Array(vec![bulk("a"), bulk("b")]));
+        assert_eq!(run_in(&e, 2, "PTTL l"), Resp::Integer(500));
+        // A key of that name in the way: nothing moves, either way.
+        run(&e, "SET l other");
+        assert_eq!(run(&e, "MOVE l 2"), Resp::Integer(0));
+        assert_eq!(run_in(&e, 2, "MOVE l 0"), Resp::Integer(0));
+        assert_eq!(run(&e, "GET l"), bulk("other"));
+        // Unless it has expired; and an expired key is not there to move.
+        assert_eq!(run_at(&e, NOW + 500, "MOVE l 2"), Resp::Integer(1));
+        assert_eq!(run_in(&e, 2, "GET l"), bulk("other"));
+        run_in(&e, 2, "PEXPIRE l 100");
+        let args = [Bytes::from("MOVE"), Bytes::from("l"), Bytes::from("0")];
+        assert_eq!(e.execute_in(2, &args, NOW + 100), Resp::Integer(0));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(0));
+        assert_eq!(e.execute_in(2, &[Bytes::from("DBSIZE")], NOW + 100), Resp::Integer(0));
+    }
+
+    #[test]
+    fn swapdb_exchanges_two_databases() {
+        let e = engine();
+        for (line, expected) in [
+            ("SWAPDB", "ERR wrong number of arguments for 'swapdb' command"),
+            ("SWAPDB 0", "ERR wrong number of arguments for 'swapdb' command"),
+            ("SWAPDB 0 1 2", "ERR wrong number of arguments for 'swapdb' command"),
+            ("SWAPDB a 0", "ERR invalid first DB index"),
+            ("SWAPDB a b", "ERR invalid first DB index"),
+            ("SWAPDB 99999999999 0", "ERR invalid first DB index"),
+            ("SWAPDB 0 b", "ERR invalid second DB index"),
+            ("SWAPDB 0 99999999999", "ERR invalid second DB index"),
+            ("SWAPDB 16 b", "ERR invalid second DB index"),
+            ("SWAPDB 0 16", "ERR DB index is out of range"),
+            ("SWAPDB 16 0", "ERR DB index is out of range"),
+            ("SWAPDB -1 0", "ERR DB index is out of range"),
+            ("SWAPDB 16 16", "ERR DB index is out of range"),
+        ] {
+            assert_eq!(run(&e, line), Resp::error(expected), "{line}");
+        }
+        run(&e, "SET k zero");
+        run(&e, "SET only0 x PX 500");
+        run_in(&e, 1, "SET k one");
+        assert_eq!(run(&e, "SWAPDB 0 0"), Resp::ok());
+        assert_eq!(run(&e, "GET k"), bulk("zero"));
+        // From a database that is neither.
+        assert_eq!(run_in(&e, 9, "SWAPDB 1 0"), Resp::ok());
+        assert_eq!(run(&e, "GET k"), bulk("one"));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(1));
+        assert_eq!(run_in(&e, 1, "GET k"), bulk("zero"));
+        assert_eq!(run_in(&e, 1, "PTTL only0"), Resp::Integer(500));
+        // With an empty database.
+        assert_eq!(run(&e, "SWAPDB 1 8"), Resp::ok());
+        assert_eq!(run_in(&e, 1, "DBSIZE"), Resp::Integer(0));
+        assert_eq!(run_in(&e, 8, "DBSIZE"), Resp::Integer(2));
     }
 
     #[test]

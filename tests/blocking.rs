@@ -13,7 +13,7 @@ use cachyon::journal::Journal;
 use cachyon::persist::FsyncPolicy;
 use cachyon::resp::{parse, ParseError, Resp};
 use cachyon::server::{self, Options};
-use cachyon::store::Store;
+use cachyon::store::{Store, DATABASES};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::{BTreeMap, HashMap};
@@ -218,14 +218,19 @@ async fn blocked(asker: &mut Client, id: i64) {
     }
 }
 
-/// Everything the store holds, in a comparable form.
+/// Everything the store holds in every database, in a comparable form: by
+/// the database's number and the key.
 fn contents(engine: &Engine) -> BTreeMap<Vec<u8>, (String, Option<u64>)> {
-    let store = engine.store();
     let mut all = BTreeMap::new();
-    for index in 0..store.shard_count() {
-        let shard = store.lock_shard(index);
-        for (key, value, expiry) in shard.iter_all() {
-            all.insert(key.to_vec(), (format!("{value:?}"), expiry));
+    for db in 0..DATABASES as u32 {
+        let store = engine.database(db);
+        for index in 0..store.shard_count() {
+            let shard = store.lock_shard(index);
+            for (key, value, expiry) in shard.iter_all() {
+                let mut name = format!("{db}/").into_bytes();
+                name.extend_from_slice(key);
+                all.insert(name, (format!("{value:?}"), expiry));
+            }
         }
     }
     all
@@ -455,6 +460,94 @@ async fn what_a_served_waiter_did_is_replayed_from_the_journal() {
     assert_eq!(strings(&pusher.run("LRANGE bk:y 0 -1").await), ["other"]);
     assert_eq!(pusher.run("EXISTS bk:z").await, Resp::Integer(0));
     assert_eq!(pusher.run("XLEN bk:s").await, Resp::Integer(3));
+
+    let (engine, journal) = server.stop().await;
+    replay_matches(dir.path(), engine, journal.unwrap());
+}
+
+/// A waiter waits in the database its connection had selected: a push to
+/// the same name elsewhere passes it by, and what brings the key into its
+/// database serves it, be that a push, a `MOVE`, a `COPY ... DB`, a
+/// `SWAPDB` or a transaction that selects it. What it then does is logged
+/// in its database, whoever served it, and replays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiters_in_other_databases_are_served_and_replayed() {
+    let dir = TempDir::new("journal-databases");
+    let server = Server::start(Some(dir.path())).await;
+    let mut pusher = Client::connect(server.addr).await;
+    let mut waiter = Client::connect(server.addr).await;
+    let id = waiter.id().await;
+    assert_eq!(waiter.run("SELECT 1").await, Resp::ok());
+    assert_eq!(field(&client_line(&mut pusher, id).await, "db"), "1");
+    assert_eq!(field(&client_line(&mut waiter, id).await, "db"), "1");
+
+    // A push in database 0, and then one in database 1.
+    assert!(waiter.send("BLPOP bd:a 0").await);
+    blocked(&mut pusher, id).await;
+    assert_eq!(pusher.run("RPUSH bd:a zero").await, Resp::Integer(1));
+    if let Ok(early) = tokio::time::timeout(Duration::from_millis(100), waiter.read()).await {
+        panic!("a push in database 0 served a waiter in database 1: {early:?}");
+    }
+    assert_eq!(field(&client_line(&mut pusher, id).await, "flags"), "b");
+    assert_eq!(pusher.run("SELECT 1").await, Resp::ok());
+    assert_eq!(pusher.run("RPUSH bd:a one").await, Resp::Integer(1));
+    assert_eq!(waiter.read().await, Some(Resp::Array(vec![bulk("bd:a"), bulk("one")])));
+    assert_eq!(pusher.run("SELECT 0").await, Resp::ok());
+    assert_eq!(strings(&pusher.run("LRANGE bd:a 0 -1").await), ["zero"]);
+
+    // MOVE brings the list; the waiter moves an element on, in database 1.
+    assert!(waiter.send("BLMOVE bd:b bd:c LEFT RIGHT 0").await);
+    blocked(&mut pusher, id).await;
+    assert_eq!(pusher.run("RPUSH bd:b m1 m2").await, Resp::Integer(2));
+    assert_eq!(pusher.run("MOVE bd:b 1").await, Resp::Integer(1));
+    assert_eq!(waiter.read().await, Some(bulk("m1")));
+    assert_eq!(pusher.run("EXISTS bd:b bd:c").await, Resp::Integer(0));
+
+    // COPY ... DB.
+    assert!(waiter.send("BRPOP bd:d 0").await);
+    blocked(&mut pusher, id).await;
+    assert_eq!(pusher.run("RPUSH bd:src c1 c2").await, Resp::Integer(2));
+    assert_eq!(pusher.run("COPY bd:src bd:d DB 1").await, Resp::Integer(1));
+    assert_eq!(waiter.read().await, Some(Resp::Array(vec![bulk("bd:d"), bulk("c2")])));
+
+    // SWAPDB: the waiter stays in database 1 and finds database 0's keys.
+    assert!(waiter.send("BZPOPMIN bd:z 0").await);
+    blocked(&mut pusher, id).await;
+    assert_eq!(pusher.run("ZADD bd:z 1 a 2 b").await, Resp::Integer(2));
+    assert_eq!(pusher.run("SWAPDB 0 1").await, Resp::ok());
+    assert_eq!(waiter.read().await, Some(Resp::Array(vec![bulk("bd:z"), bulk("a"), bulk("1")])));
+    assert_eq!(pusher.run("SWAPDB 1 0").await, Resp::ok());
+    assert_eq!(strings(&pusher.run("ZRANGE bd:z 0 -1").await), ["b"]);
+
+    // A transaction that selects the waiter's database on its way.
+    assert_eq!(waiter.run("SELECT 2").await, Resp::ok());
+    pusher.run("XGROUP CREATE bd:s grp $ MKSTREAM").await;
+    assert_eq!(pusher.run("MOVE bd:s 2").await, Resp::Integer(1));
+    assert!(waiter.send("XREADGROUP GROUP grp one BLOCK 0 STREAMS bd:s >").await);
+    blocked(&mut pusher, id).await;
+    assert_eq!(pusher.run("MULTI").await, Resp::ok());
+    for line in ["XADD bd:s 1-1 f zero", "SELECT 2", "XADD bd:s 2-1 f two", "SELECT 3", "SET bd:three 3"] {
+        assert_eq!(text(&pusher.run(line).await), "QUEUED", "{line}");
+    }
+    let reply = pusher.run("EXEC").await;
+    assert!(matches!(reply, Resp::Array(ref replies) if replies.len() == 5), "{reply:?}");
+    let reply = waiter.read().await.unwrap();
+    let Resp::Array(streams) = &reply else { panic!("{reply:?}") };
+    assert_eq!(streams.len(), 1, "{reply:?}");
+    // The pusher is left in database 3, where its transaction ended.
+    assert_eq!(pusher.run("GET bd:three").await, bulk("3"));
+    assert_eq!(field(&client_line(&mut waiter, pusher.id().await).await, "db"), "3");
+
+    // What is where, before the server stops.
+    assert_eq!(waiter.run("SELECT 1").await, Resp::ok());
+    assert_eq!(strings(&waiter.run("LRANGE bd:b 0 -1").await), ["m2"]);
+    assert_eq!(strings(&waiter.run("LRANGE bd:c 0 -1").await), ["m1"]);
+    assert_eq!(strings(&waiter.run("LRANGE bd:d 0 -1").await), ["c1"]);
+    assert_eq!(waiter.run("SELECT 2").await, Resp::ok());
+    let pending = waiter.run("XPENDING bd:s grp").await;
+    assert!(matches!(pending, Resp::Array(ref summary) if summary[0] == Resp::Integer(1)), "{pending:?}");
+    assert_eq!(waiter.run("SELECT 0").await, Resp::ok());
+    assert_eq!(waiter.run("XLEN bd:s").await, Resp::Integer(1));
 
     let (engine, journal) = server.stop().await;
     replay_matches(dir.path(), engine, journal.unwrap());

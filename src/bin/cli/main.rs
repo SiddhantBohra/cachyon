@@ -295,7 +295,7 @@ fn parse_url(url: &str) -> Result<(String, u16), String> {
     }
     if let Some(db) = rest.split_once('/').map(|(_, db)| db) {
         if !db.is_empty() && db != "0" {
-            return Err(format!("only database 0 exists, not {db}"));
+            return Err(format!("a URL cannot choose database {db} yet; connect and send SELECT {db}"));
         }
     }
     let (host, port) = if let Some(inner) = authority.strip_prefix('[') {

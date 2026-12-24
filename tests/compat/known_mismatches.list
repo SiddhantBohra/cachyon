@@ -13,13 +13,3 @@
 fuzz_regressions.txt:24 ZSCORE fz:z LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL
 fuzz_regressions.txt:25 ZRANGE fz:z 0 -1 WITHSCORES
 fuzz_regressions.txt:27 ZRANGE fz:z 0 -1 WITHSCORES
-
-# Not yet implemented: only database 0 exists, so SELECT of any other index
-# fails and the commands after it see database 0.
-server.txt:88 SELECT 1
-server.txt:89 GET in0
-server.txt:90 DBSIZE
-server.txt:93 GET in1
-server.txt:95 DBSIZE
-server.txt:96 SELECT 15
-server.txt:109 DBSIZE

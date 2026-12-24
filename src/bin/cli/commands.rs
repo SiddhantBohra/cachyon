@@ -68,8 +68,8 @@ pub const COMMANDS: &[Command] = &[
     c("PTTL", "key", "keyspace", "Time to live in milliseconds (-1 none, -2 no key)"),
     c("PERSIST", "key", "keyspace", "Remove a key's expiry"),
     c("DBSIZE", "", "keyspace", "Number of keys"),
-    c("FLUSHDB", "[ASYNC|SYNC]", "keyspace", "Delete every key"),
-    c("FLUSHALL", "[ASYNC|SYNC]", "keyspace", "Delete every key"),
+    c("FLUSHDB", "[ASYNC|SYNC]", "keyspace", "Delete every key of the selected database"),
+    c("FLUSHALL", "[ASYNC|SYNC]", "keyspace", "Delete every key of every database"),
     // Hashes
     c("HSET", "key field value [field value ...]", "hash", "Set fields of a hash"),
     c("HMSET", "key field value [field value ...]", "hash", "Set fields of a hash (replies OK)"),
@@ -117,7 +117,7 @@ pub const COMMANDS: &[Command] = &[
     c("PING", "[message]", "server", "Check the connection"),
     c("ECHO", "message", "server", "Return the message"),
     c("INFO", "[section ...]", "server", "Server information and statistics"),
-    c("SELECT", "index", "server", "Select a database (only 0 exists)"),
+    c("SELECT", "index", "server", "Select the database the connection uses (0 to 15)"),
     c("CLIENT", "SETNAME name|GETNAME|ID|SETINFO attr value", "server", "Connection details"),
     c("COMMAND", "", "server", "Command list (empty for now)"),
 ];

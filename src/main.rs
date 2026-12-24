@@ -182,7 +182,7 @@ async fn main() -> Result<()> {
                 snapshot_records = recovery.snapshot_records,
                 log_records = recovery.wal_records,
                 truncated_bytes = recovery.truncated_bytes,
-                keys = engine.store().len(),
+                keys = engine.store().len_of_all(),
                 ms = started.elapsed().as_millis() as u64,
                 "recovered"
             );

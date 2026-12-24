@@ -49,6 +49,16 @@
 //! also tried when the key is gone or holds something else, and fails
 //! then.
 //!
+//! # Databases
+//!
+//! A waiter waits in the database its connection had selected when it sent
+//! the command, and is queued under its keys in that database alone
+//! (`Waiter::db`): a push to a key of the same name in another
+//! database does not signal it, and whoever serves it runs its command in
+//! its database, whichever database the server's own connection is in. A
+//! key that `MOVE` or `SWAPDB` brings into a database is signalled there
+//! like one that is created, and those waiting for it are served.
+//!
 //! # Locks
 //!
 //! The order is: **the shards of the waiter's keys, ascending; then the
@@ -162,6 +172,8 @@ pub(crate) fn may_block(name: &[u8]) -> bool {
 
 /// A connection blocked in a command. See the module documentation.
 pub(crate) struct Waiter {
+    /// The database the command was sent in, and waits in.
+    db: u32,
     /// The command, name and all, in allocations of its own.
     args: Vec<Bytes>,
     /// The keys of the command, each once, in the command's order: what is
@@ -286,6 +298,8 @@ fn timeout_millis(text: &[u8], clock: u64) -> Result<u64, Resp> {
 
 /// One try at a command that may wait.
 struct Job<'a> {
+    /// The database the command runs in.
+    db: u32,
     args: &'a [Bytes],
     request: Option<&'a mut ReadRequest>,
     resp3: bool,
@@ -315,8 +329,8 @@ fn distinct(keys: impl Iterator<Item = Bytes>) -> Vec<Bytes> {
 }
 
 impl Engine {
-    /// Run `args` for a connection that can wait: if it is a blocking
-    /// command and finds nothing, the connection is listed as waiting on
+    /// Run `args`, in database `db`, for a connection that can wait: if it
+    /// is a blocking command and finds nothing, the connection is listed as waiting on
     /// its keys, with the `wake` that `make_wake` returns (not called
     /// otherwise), and stays so until it is served (`wake` is then called,
     /// once, from another thread) or [`Engine::unblock`] takes it out.
@@ -329,6 +343,7 @@ impl Engine {
     /// does not wait.
     pub(crate) fn block(
         &self,
+        db: u32,
         args: &[Bytes],
         resp3: bool,
         make_wake: impl FnOnce() -> Wake,
@@ -336,7 +351,7 @@ impl Engine {
     ) -> Attempt {
         let now = now_ms();
         let plain = || {
-            let (reply, ticket) = self.execute_deferred(args);
+            let (reply, ticket) = self.execute_deferred_in(db, args);
             Attempt::Done(reply, ticket)
         };
         let Some(Waits { kind, on_missing, source_only }) = args.first().and_then(|name| Kind::of(name))
@@ -374,13 +389,14 @@ impl Engine {
         };
 
         let mut running = self.hold_keys(&keys);
-        let mut job = Job { args, request: request.as_mut(), resp3, ready: None };
+        let mut job = Job { db, args, request: request.as_mut(), resp3, ready: None };
         let attempt = match self.run_held(&mut running, &mut job, now) {
             Outcome::Reply(reply) => Attempt::Done(reply, running.commit()),
             // (Only a waiter that is served is ever skipped.)
             Outcome::Skipped => Attempt::Done(Resp::NullArray, running.commit()),
             Outcome::WouldBlock(timeout) => {
                 let waiter = Arc::new(Waiter {
+                    db,
                     args: owned_args
                         .unwrap_or_else(|| args.iter().map(|arg| owned(arg)).collect()),
                     waited: if source_only { 1 } else { keys.len() },
@@ -394,10 +410,10 @@ impl Engine {
                     wake: make_wake(),
                 });
                 listed(&waiter);
-                // Before the shards know: see `Store::blocked`.
+                // Before the shards know: see `Store::count_blocked`.
                 self.store().count_blocked(true);
                 for key in waiter.waited_keys() {
-                    if let Some(shard) = running.hold.shard(key) {
+                    if let Some(shard) = running.hold.shard(db, key) {
                         shard.wait(key, &waiter);
                     }
                 }
@@ -421,7 +437,7 @@ impl Engine {
     /// Must not be called by a thread that holds shards (inside `EXEC`):
     /// see [`Waiter::revoke`].
     pub(crate) fn unblock(&self, waiter: &Arc<Waiter>) -> bool {
-        let mut locked = self.store().lock_many(&waiter.keys);
+        let mut locked = self.database(waiter.db).lock_many(&waiter.keys);
         if waiter.done.swap(true, Ordering::AcqRel) {
             return false;
         }
@@ -429,7 +445,7 @@ impl Engine {
             locked.shard(key).stop_waiting(key, waiter);
         }
         drop(locked);
-        // After the shards have forgotten it: see `Store::blocked`.
+        // After the shards have forgotten it: see `Store::count_blocked`.
         self.store().count_blocked(false);
         true
     }
@@ -449,7 +465,7 @@ impl Engine {
     #[inline(never)]
     fn serve_ready(&self) {
         // Serving may signal further keys, which join the end of the list.
-        while let Some(key) = take_ready() {
+        while let Some((db, key)) = take_ready() {
             // Those tried for this signal and waiting still, in their
             // places: each waiter gets one try.
             let mut tried: Vec<Arc<Waiter>> = Vec::new();
@@ -459,7 +475,7 @@ impl Engine {
                 // one push to a list with a thousand waiters looks at the
                 // first of them, and at nobody once the list is empty.
                 let next = {
-                    let mut shard = self.store().lock(&key);
+                    let mut shard = self.database(db).lock(&key);
                     let holds = shard.get(&key, now_ms()).and_then(|value| Kind::held_by(&value));
                     shard.first_waiter(&key, holds.is_none(), |waiter| {
                         (waiter.on_missing || Some(waiter.kind) == holds)
@@ -490,6 +506,7 @@ impl Engine {
         }
         let mut request = waiter.request.lock();
         let mut job = Job {
+            db: waiter.db,
             args: &waiter.args,
             request: request.as_mut(),
             resp3: waiter.resp3,
@@ -502,7 +519,7 @@ impl Engine {
             return false;
         };
         for key in waiter.waited_keys() {
-            if let Some(shard) = running.hold.shard(key) {
+            if let Some(shard) = running.hold.shard(waiter.db, key) {
                 shard.stop_waiting(key, waiter);
             }
         }
@@ -527,6 +544,7 @@ impl Engine {
         // The thread may be serving for a connection of the other protocol.
         let _protocol = ProtocolScope::set(job.resp3);
         WOULD_BLOCK.set(None);
+        let db = job.db;
         let args = job.args;
         let request = &mut job.request;
         let ready = job.ready;
@@ -535,7 +553,7 @@ impl Engine {
             if let Some((key, kind, on_missing)) = ready {
                 // Looked at inside the step, so that a key found expired
                 // here is logged as gone.
-                let worth_a_try = match self.store().lock(key).get(key, now) {
+                let worth_a_try = match self.database(db).lock(key).get(key, now) {
                     Some(value) => on_missing || Kind::held_by(&value) == Some(kind),
                     None => on_missing,
                 };
@@ -545,12 +563,12 @@ impl Engine {
                 }
             }
             match request {
-                Some(request) => streams::read_or_wait(self.store(), request, now),
-                None => self.dispatch_held(args, now),
+                Some(request) => streams::read_or_wait(self.database(db), request, now),
+                None => self.dispatch_held(db, args, now),
             }
         };
         let reply = match running.log.as_mut() {
-            Some((journal, log)) => journal.step(log, &mut running.hold, args, now, run),
+            Some((journal, log)) => journal.step(log, &mut running.hold, db, args, now, run),
             None => run(),
         };
         if skipped.get() {

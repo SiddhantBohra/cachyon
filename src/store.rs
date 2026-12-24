@@ -17,6 +17,31 @@
 //! sweep; a hash that loses its last field this way goes with it. So a
 //! command never sees an expired field, and never a hash made of nothing
 //! else.
+//!
+//! # Databases
+//!
+//! There are [`DATABASES`] logical databases, and a database is part of what
+//! a shard is: a key hashes to the same shard whatever database it is in,
+//! and that shard's mutex guards the key's place in every one of them. A
+//! [`Store`] value is the key space *as one database sees it* (database 0
+//! unless it came from [`Store::database`]): every lock taken through it
+//! finds the shard with that database open ([`Shard::open`]), so the
+//! commands, which are handed the `Store` of their connection's database,
+//! need know nothing about databases at all.
+//!
+//! This was chosen over sixteen stores because everything else is keyed by
+//! shard and stays as it was: the locking order, a transaction's hold, the
+//! journal's lanes, the snapshot's per-shard copy and the sweep. `MOVE` and
+//! `COPY ... DB` need no lock a command on the same key would not take,
+//! `SWAPDB` is one exchange per shard under the locks `FLUSHALL` takes, and
+//! a transaction that `SELECT`s holds the same shards it always would.
+//!
+//! A shard keeps the open database in its own fields and the others set
+//! aside ([`Parked`]), so no method of [`Shard`] pays for there being more
+//! than one; a lock compares the database it wants with the one that is
+//! open, and that is all a server whose connections never leave database 0
+//! ever does. A database that holds nothing in a shard takes no memory
+//! there.
 
 mod packed;
 mod table;
@@ -54,6 +79,10 @@ pub const SWEEP_TIME_BUDGET: Duration = Duration::from_millis(25);
 /// rising to the last core. Extra shards cost little: a few hundred bytes
 /// each, and one more lock for commands that lock every shard.
 pub const SHARDS_PER_CORE: usize = 8;
+
+/// How many logical databases there are (`SELECT 0` to `SELECT 15`), as in
+/// a Redis started with its default `databases 16`.
+pub const DATABASES: usize = 16;
 
 /// Wall-clock milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
@@ -303,8 +332,21 @@ fn expiry_entry(block: &Block) -> Option<(u64, BlockAddr)> {
 /// Each key lives in one [`Block`] (key, expiry and value, with strings of
 /// up to [`INLINE_MAX`] bytes inline) filed in a [`Table`]; see the `table`
 /// module for the layout.
+///
+/// A shard holds its slice of every database, one of them *open*: `table`,
+/// `expiries`, `fields`, `watched` and `waiting` are the open database's,
+/// and every method works on it. The others are set aside in `parked` until
+/// [`Shard::open`] exchanges them. A lock taken through a [`Store`] opens
+/// that store's database before it hands the shard out.
 #[derive(Default)]
 pub struct Shard {
+    /// The database the fields below belong to.
+    open: u32,
+    /// The other databases, by index: `None` for one that holds nothing
+    /// here (and for the open one), so a database costs nothing in a shard
+    /// until it has a key, a watcher or a waiter there. Empty until a
+    /// second database is first opened on this shard.
+    parked: Vec<Option<Box<Parked>>>,
     table: Table,
     /// Every key that has an expiry. Kept in step with `table` by the
     /// methods below: every block in `table` with an expiry is listed here,
@@ -325,12 +367,12 @@ pub struct Shard {
     /// are noted in `expired`.
     journaled: bool,
     /// Keys removed because they had expired since the lock was taken (only
-    /// when `journaled`), for the [`Hooks`] to log.
-    expired: Vec<Bytes>,
+    /// when `journaled`), each with its database, for the [`Hooks`] to log.
+    expired: Vec<(u32, Bytes)>,
     /// Fields taken out of their hash because they had expired since the
-    /// lock was taken (only when `journaled`), each list with its key, for
-    /// the [`Hooks`] to log.
-    expired_fields: Vec<(Bytes, Vec<Bytes>)>,
+    /// lock was taken (only when `journaled`), each list with its database
+    /// and key, for the [`Hooks`] to log.
+    expired_fields: Vec<(u32, Bytes, Vec<Bytes>)>,
     /// The keys some connection is watching (see [`Shard::watch`]), each
     /// with a version that every change to the key moves on. Empty unless a
     /// `WATCH` is pending on this shard, so every change pays for one
@@ -348,6 +390,17 @@ pub struct Shard {
     /// [`crate::blocking`]. Empty unless someone is blocked here, so what
     /// makes a key worth another look pays for one `is_empty` and nothing
     /// else.
+    waiting: HashMap<Box<[u8]>, Queue>,
+}
+
+/// A shard's slice of a database that is not the open one: what
+/// [`Shard::open`] exchanges with the shard's own fields of the same names.
+#[derive(Default)]
+struct Parked {
+    table: Table,
+    expiries: Expiries,
+    fields: FieldExpiries,
+    watched: HashMap<Box<[u8]>, Watched>,
     waiting: HashMap<Box<[u8]>, Queue>,
 }
 
@@ -398,6 +451,173 @@ impl Shard {
             hasher,
             ..Shard::default()
         }
+    }
+
+    // ---- databases ---------------------------------------------------------
+
+    /// The database that is open: the one every method works on.
+    pub fn database(&self) -> u32 {
+        self.open
+    }
+
+    /// Make `db` the open database. One comparison when it already is,
+    /// which is always for a server whose connections stay in database 0.
+    #[inline]
+    pub(crate) fn open(&mut self, db: u32) {
+        if self.open != db {
+            self.switch(db);
+        }
+    }
+
+    /// The shard with `db` open.
+    fn opened(&mut self, db: u32) -> &mut Shard {
+        self.open(db);
+        self
+    }
+
+    /// Set the open database aside and take out `db`.
+    #[cold]
+    #[inline(never)]
+    fn switch(&mut self, db: u32) {
+        // A value lent in one database is not marked changed in another.
+        self.lent.clear();
+        let incoming = self.parked.get_mut(db as usize).and_then(Option::take);
+        // A database with nothing here is not kept.
+        let keep = !self.vacant();
+        let outgoing = match incoming {
+            Some(mut parked) => {
+                self.exchange(&mut parked);
+                keep.then_some(parked)
+            }
+            None if keep => {
+                let mut parked = Box::<Parked>::default();
+                self.exchange(&mut parked);
+                Some(parked)
+            }
+            None => None,
+        };
+        if let Some(parked) = outgoing {
+            let at = self.open as usize;
+            if self.parked.len() <= at {
+                self.parked.resize_with(at + 1, || None);
+            }
+            self.parked[at] = Some(parked);
+        }
+        self.open = db;
+    }
+
+    /// Exchange the open database's fields with `parked`.
+    fn exchange(&mut self, parked: &mut Parked) {
+        std::mem::swap(&mut self.table, &mut parked.table);
+        std::mem::swap(&mut self.expiries, &mut parked.expiries);
+        std::mem::swap(&mut self.fields, &mut parked.fields);
+        std::mem::swap(&mut self.watched, &mut parked.watched);
+        std::mem::swap(&mut self.waiting, &mut parked.waiting);
+    }
+
+    /// Whether the open database has nothing in this shard: no key, and
+    /// nobody watching or waiting for one.
+    fn vacant(&self) -> bool {
+        self.table.len() == 0 && self.watched.is_empty() && self.waiting.is_empty()
+    }
+
+    /// Run `f` with `db` open, and open the database that was open again:
+    /// how a command reaches a second database under the lock it has
+    /// (`MOVE`, `COPY ... DB`). Every key hashes to the same shard in every
+    /// database, so the key it looks at there is one this lock covers.
+    pub fn in_database<R>(&mut self, db: u32, f: impl FnOnce(&mut Shard) -> R) -> R {
+        let back = self.open;
+        self.open(db);
+        let result = f(self);
+        self.open(back);
+        result
+    }
+
+    /// Run `f` with each database open in turn that has anything in this
+    /// shard (and with the open one, whatever it has), then open the
+    /// database that was open again. `f` must leave open what it finds
+    /// open.
+    pub fn each_database(&mut self, mut f: impl FnMut(u32, &mut Shard)) {
+        let back = self.open;
+        f(back, self);
+        // Opening one parks another, but only at an index already passed
+        // or at `back`, so each database is visited once.
+        for db in 0..self.parked.len() as u32 {
+            if db != back && self.parked[db as usize].is_some() {
+                self.open(db);
+                f(db, self);
+            }
+        }
+        self.open(back);
+    }
+
+    /// Whether any database but the open one has anything in this shard.
+    #[inline]
+    fn has_parked(&self) -> bool {
+        !self.parked.is_empty()
+    }
+
+    /// Exchange what databases `a` and `b` hold in this shard (`SWAPDB`):
+    /// the keys with their expiries change places; those who watch a key or
+    /// wait for one stay with the database they chose, as on Redis.
+    ///
+    /// A watcher of a key that either database held is told the key
+    /// changed (a key that had expired by `now` is removed first, and
+    /// counts as that removal and no more). Every key someone waits for in
+    /// either database is signalled.
+    pub fn swap_databases(&mut self, a: u32, b: u32, now: u64) {
+        if a == b {
+            return;
+        }
+        let back = self.open;
+        for (this, other) in [(a, b), (b, a)] {
+            self.open(this);
+            if self.watched.is_empty() {
+                continue;
+            }
+            let keys: Vec<Box<[u8]>> = self.watched.keys().cloned().collect();
+            for key in keys {
+                let here = self.find_live(&key, now).is_some();
+                let there = self.in_database(other, |shard| shard.find_live(&key, now).is_some());
+                if here || there {
+                    self.touch_watched(&key);
+                }
+            }
+        }
+        self.open(a);
+        let mut data = (
+            std::mem::take(&mut self.table),
+            std::mem::take(&mut self.expiries),
+            std::mem::take(&mut self.fields),
+        );
+        self.open(b);
+        std::mem::swap(&mut self.table, &mut data.0);
+        std::mem::swap(&mut self.expiries, &mut data.1);
+        std::mem::swap(&mut self.fields, &mut data.2);
+        if !self.waiting.is_empty() {
+            self.signal_all();
+        }
+        self.open(a);
+        self.table = data.0;
+        self.expiries = data.1;
+        self.fields = data.2;
+        if !self.waiting.is_empty() {
+            self.signal_all();
+        }
+        self.changed = true;
+        self.open(back);
+    }
+
+    /// Remove every key of every database ([`Shard::clear`] for each).
+    pub fn clear_all(&mut self) {
+        self.each_database(|_, shard| shard.clear());
+    }
+
+    /// Number of keys held in every database together, including expired
+    /// keys not yet reclaimed.
+    pub fn len_of_all(&self) -> usize {
+        let parked: usize = self.parked.iter().flatten().map(|parked| parked.table.len()).sum();
+        self.table.len() + parked
     }
 
     /// Note that `key`, which hashes to `hash` under this shard's hasher, is
@@ -473,7 +693,7 @@ impl Shard {
         }
         let count = fields.len();
         if self.journaled {
-            self.expired_fields.push((key, fields));
+            self.expired_fields.push((self.open, key, fields));
         }
         (count, emptied)
     }
@@ -559,7 +779,7 @@ impl Shard {
         self.touch(key);
         self.signal(key);
         if self.journaled {
-            self.expired.push(Bytes::copy_from_slice(key));
+            self.expired.push((self.open, Bytes::copy_from_slice(key)));
         }
     }
 
@@ -868,15 +1088,31 @@ impl Shard {
         self.fields.clear();
     }
 
-    /// Reclaim up to `limit` expired keys and expired fields of hashes.
-    /// Returns how many were removed.
+    /// Reclaim up to `limit` expired keys and expired fields of hashes, of
+    /// every database. Returns how many were removed.
     pub fn sweep(&mut self, now: u64, limit: usize) -> usize {
         let mut garbage = Vec::new();
-        self.sweep_into(now, limit, &mut garbage)
+        self.sweep_all_into(now, limit, &mut garbage)
     }
 
-    /// Like [`Shard::sweep`], but moves the removed entries into `garbage`
-    /// so the caller can free them after releasing the lock.
+    /// [`Shard::sweep_into`] for every database, the open one first, up to
+    /// `limit` together.
+    fn sweep_all_into(&mut self, now: u64, limit: usize, garbage: &mut Vec<Block>) -> usize {
+        if !self.has_parked() {
+            return self.sweep_into(now, limit, garbage);
+        }
+        let mut removed = 0;
+        self.each_database(|_, shard| {
+            if removed < limit {
+                removed += shard.sweep_into(now, limit - removed, garbage);
+            }
+        });
+        removed
+    }
+
+    /// Like [`Shard::sweep`], for the open database alone, and moves the
+    /// removed entries into `garbage` so the caller can free them after
+    /// releasing the lock.
     fn sweep_into(&mut self, now: u64, limit: usize, garbage: &mut Vec<Block>) -> usize {
         let mut removed = 0;
         while removed < limit {
@@ -940,16 +1176,17 @@ impl Shard {
         std::mem::take(&mut self.changed)
     }
 
-    /// The keys removed because they had expired since this was last called
-    /// (collected only while [`Hooks`] are installed).
-    pub fn take_expired(&mut self) -> Vec<Bytes> {
+    /// The keys removed because they had expired since this was last called,
+    /// each with its database (collected only while [`Hooks`] are
+    /// installed).
+    pub fn take_expired(&mut self) -> Vec<(u32, Bytes)> {
         std::mem::take(&mut self.expired)
     }
 
     /// The fields taken out of their hashes because they had expired since
-    /// this was last called, each list with its key (collected only while
-    /// [`Hooks`] are installed).
-    pub fn take_expired_fields(&mut self) -> Vec<(Bytes, Vec<Bytes>)> {
+    /// this was last called, each list with its database and key (collected
+    /// only while [`Hooks`] are installed).
+    pub fn take_expired_fields(&mut self) -> Vec<(u32, Bytes, Vec<Bytes>)> {
         std::mem::take(&mut self.expired_fields)
     }
 
@@ -1114,7 +1351,8 @@ impl Shard {
     #[cold]
     fn signal_waited(&mut self, key: &[u8]) {
         if self.waiting.contains_key(key) {
-            READY.with(|ready| ready.borrow_mut().push_back(Bytes::copy_from_slice(key)));
+            let ready = (self.open, Bytes::copy_from_slice(key));
+            READY.with(|list| list.borrow_mut().push_back(ready));
         }
     }
 
@@ -1123,7 +1361,7 @@ impl Shard {
     fn signal_all(&mut self) {
         READY.with(|ready| {
             let mut ready = ready.borrow_mut();
-            ready.extend(self.waiting.keys().map(|key| Bytes::copy_from_slice(key)));
+            ready.extend(self.waiting.keys().map(|key| (self.open, Bytes::copy_from_slice(key))));
         });
     }
 
@@ -1235,14 +1473,27 @@ pub trait Hooks: Send + Sync {
     fn unlocking(&self, indexes: &[usize], shards: &mut [&mut Shard]);
 }
 
-/// The whole key space.
+/// The whole key space, as one database sees it.
+///
+/// The shards are shared by the stores of every database (see "Databases"
+/// in the module documentation); `db` says which database a lock taken
+/// through this store opens. [`Store::new`] makes database 0, and
+/// [`Store::database`] the store of another database over the same shards.
 pub struct Store {
-    shards: Box<[PaddedShard]>,
+    shards: Arc<[PaddedShard]>,
     hasher: RandomState,
+    /// The database this store opens in every shard it locks.
+    db: u32,
+    hooks: Option<Arc<dyn Hooks>>,
+    counters: Arc<Counters>,
+}
+
+/// What the stores of every database share besides the shards.
+#[derive(Default)]
+struct Counters {
     /// The shard the next [`Store::sweep`] starts from: where the last one
     /// ran out of time, so every shard gets its turn.
     sweep_start: AtomicUsize,
-    hooks: Option<Arc<dyn Hooks>>,
     /// How many [`Watch`]es are out. Raised before a shard is told of a
     /// watch and lowered only after it has been told the watch is over, so
     /// a shard with any watched key implies this is not zero; a lock of
@@ -1266,18 +1517,40 @@ impl Store {
                 .map(|_| PaddedShard(Mutex::new(Shard::with_hasher(hasher.clone()))))
                 .collect(),
             hasher,
-            sweep_start: AtomicUsize::new(0),
+            db: 0,
             hooks: None,
-            watches: AtomicUsize::new(0),
-            blocked: AtomicUsize::new(0),
+            counters: Arc::default(),
         }
     }
 
-    /// Install `hooks`; from now on every change made under a lock is
-    /// reported to them. Any change made before is forgotten.
+    /// The store of database `db` (below [`DATABASES`]) over the same
+    /// shards: what a connection that has `SELECT`ed it is given.
+    ///
+    /// # Panics
+    /// If there is no such database.
+    pub fn database(&self, db: u32) -> Store {
+        assert!((db as usize) < DATABASES, "there is no database {db}");
+        Store {
+            shards: Arc::clone(&self.shards),
+            hasher: self.hasher.clone(),
+            db,
+            hooks: self.hooks.clone(),
+            counters: Arc::clone(&self.counters),
+        }
+    }
+
+    /// The database this store is the key space of.
+    pub fn index(&self) -> u32 {
+        self.db
+    }
+
+    /// Install `hooks`; from now on every change made under a lock taken
+    /// through this store is reported to them. Any change made before is
+    /// forgotten. Stores of other databases made from this one earlier do
+    /// not report; make them again.
     pub fn set_hooks(&mut self, hooks: Arc<dyn Hooks>) {
-        for shard in self.shards.iter_mut() {
-            let shard = shard.0.get_mut();
+        for shard in self.shards.iter() {
+            let mut shard = shard.0.lock();
             shard.journaled = true;
             shard.changed = false;
             shard.expired.clear();
@@ -1288,6 +1561,12 @@ impl Store {
 
     fn hooks(&self) -> Option<&dyn Hooks> {
         self.hooks.as_deref()
+    }
+
+    /// What tells this key space from another: its shards, which the
+    /// stores of all its databases share.
+    fn identity(&self) -> *const PaddedShard {
+        self.shards.as_ptr()
     }
 
     /// A store with [`SHARDS_PER_CORE`] shards per available CPU core.
@@ -1320,7 +1599,9 @@ impl Store {
     pub fn lock_shard(&self, index: usize) -> ShardGuard<'_> {
         if HOLDING.get() {
             if let Some(shard) = self.borrow_held(index) {
-                return ShardGuard::borrowed(shard, index);
+                let mut guard = ShardGuard::borrowed(shard, index);
+                guard.open(self.db);
+                return guard;
             }
         }
         let mut shard = self.shards[index].lock();
@@ -1328,6 +1609,7 @@ impl Store {
         if let Some(hooks) = hooks {
             hooks.locked(index, &mut shard);
         }
+        shard.open(self.db);
         ShardGuard::owned(shard, &self.shards[index], index, hooks)
     }
 
@@ -1337,10 +1619,14 @@ impl Store {
     fn read_shard(&self, index: usize) -> ShardGuard<'_> {
         if HOLDING.get() {
             if let Some(shard) = self.borrow_held(index) {
-                return ShardGuard::borrowed(shard, index);
+                let mut guard = ShardGuard::borrowed(shard, index);
+                guard.open(self.db);
+                return guard;
             }
         }
-        ShardGuard::owned(self.shards[index].lock(), &self.shards[index], index, None)
+        let mut shard = self.shards[index].lock();
+        shard.open(self.db);
+        ShardGuard::owned(shard, &self.shards[index], index, None)
     }
 
     /// Lock every shard that owns one of `keys`, for an atomic multi-key
@@ -1398,55 +1684,58 @@ impl Store {
     /// Whether any connection is blocked on a key of this store.
     #[inline]
     pub(crate) fn has_blocked(&self) -> bool {
-        self.blocked.load(Ordering::Relaxed) != 0
+        self.counters.blocked.load(Ordering::Relaxed) != 0
     }
 
     /// One more connection is about to be listed as blocked in the shards
     /// (`true`), or one has just been taken out of them.
     pub(crate) fn count_blocked(&self, more: bool) {
         if more {
-            self.blocked.fetch_add(1, Ordering::Relaxed);
+            self.counters.blocked.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.blocked.fetch_sub(1, Ordering::Relaxed);
+            self.counters.blocked.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
     // ---- watching -----------------------------------------------------------
 
-    /// Start watching `keys` for a connection whose watches so far are
-    /// `watches` (a key it already watches keeps the version it has: asking
-    /// again does not forgive a change made since). `now` decides which
+    /// Start watching `keys`, in this store's database, for a connection
+    /// whose watches so far are `watches` (a key it already watches there
+    /// keeps the version it has: asking again does not forgive a change
+    /// made since). `now` decides which
     /// keys have already expired; see [`Shard::watch`].
     pub fn watch<K: AsRef<[u8]>>(&self, keys: &[K], now: u64, watches: &mut Vec<Watch>) {
         let mut locked = self.lock_many(keys);
         for key in keys {
             let key = key.as_ref();
-            if watches.iter().any(|watch| watch.key == key) {
+            if watches.iter().any(|watch| watch.db == self.db && watch.key == key) {
                 continue;
             }
-            // Before the shard knows: see `Store::watches`.
-            self.watches.fetch_add(1, Ordering::Relaxed);
+            // Before the shard knows: see `Counters::watches`.
+            self.counters.watches.fetch_add(1, Ordering::Relaxed);
             let version = locked.shard(key).watch(key, now);
             watches.push(Watch {
                 key: Bytes::copy_from_slice(key),
                 version,
+                db: self.db,
             });
         }
     }
 
-    /// Stop watching everything in `watches`, and empty it.
+    /// Stop watching everything in `watches`, in whichever databases, and
+    /// empty it.
     pub fn unwatch(&self, watches: &mut Vec<Watch>) {
         if watches.is_empty() {
             return;
         }
         let keys: Vec<&Bytes> = watches.iter().map(|watch| &watch.key).collect();
         let mut locked = self.lock_many(&keys);
-        for key in keys {
-            locked.shard(key).unwatch(key);
+        for watch in watches.iter() {
+            locked.shard_in(watch.db, &watch.key).unwatch(&watch.key);
         }
         drop(locked);
-        // After the shards have forgotten them: see `Store::watches`.
-        self.watches.fetch_sub(watches.len(), Ordering::Relaxed);
+        // After the shards have forgotten them: see `Counters::watches`.
+        self.counters.watches.fetch_sub(watches.len(), Ordering::Relaxed);
         watches.clear();
     }
 
@@ -1489,7 +1778,7 @@ impl Store {
             .collect();
         HELD.with(|held| {
             *held.borrow_mut() = Holding {
-                store: self as *const Store,
+                store: self.identity(),
                 shards,
                 borrows: 0,
                 unheld: 0,
@@ -1515,7 +1804,7 @@ impl Store {
     fn borrow_held(&self, index: usize) -> Option<NonNull<Shard>> {
         HELD.with(|held| {
             let mut held = held.borrow_mut();
-            if !std::ptr::eq(held.store, self) {
+            if !std::ptr::eq(held.store, self.identity()) {
                 return None;
             }
             held.borrows += 1;
@@ -1576,17 +1865,23 @@ impl Store {
         Some(locked)
     }
 
-    /// Total keys held, including expired keys not yet reclaimed. Each shard
-    /// is read in turn, so the total is not a single point-in-time snapshot.
+    /// Total keys held in this database, including expired keys not yet
+    /// reclaimed. Each shard is read in turn, so the total is not a single
+    /// point-in-time snapshot.
     pub fn len(&self) -> usize {
         (0..self.shards.len()).map(|index| self.read_shard(index).len()).sum()
+    }
+
+    /// [`Store::len`] of every database together.
+    pub fn len_of_all(&self) -> usize {
+        (0..self.shards.len()).map(|index| self.read_shard(index).len_of_all()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Remove every key, atomically.
+    /// Remove every key of this database, atomically (`FLUSHDB`).
     pub fn clear(&self) {
         let mut all = self.lock_all();
         for shard in all.shards_mut() {
@@ -1594,8 +1889,25 @@ impl Store {
         }
     }
 
-    /// Reclaim expired keys, `batch` at a time per shard, until none are
-    /// left or [`SWEEP_TIME_BUDGET`] has been spent. Returns how many were
+    /// Remove every key of every database, atomically (`FLUSHALL`).
+    pub fn clear_all(&self) {
+        let mut all = self.lock_all();
+        for shard in all.shards_mut() {
+            shard.clear_all();
+        }
+    }
+
+    /// Exchange databases `a` and `b`, atomically (`SWAPDB`): see
+    /// [`Shard::swap_databases`].
+    pub fn swap_databases(&self, a: u32, b: u32, now: u64) {
+        let mut all = self.lock_all();
+        for shard in all.shards_mut() {
+            shard.swap_databases(a, b, now);
+        }
+    }
+
+    /// Reclaim expired keys of every database, `batch` at a time per shard,
+    /// until none are left or [`SWEEP_TIME_BUDGET`] has been spent. Returns how many were
     /// removed.
     ///
     /// A shard's lock is held for one batch at a time and released fairly
@@ -1611,7 +1923,7 @@ impl Store {
         }
         let deadline = Instant::now() + SWEEP_TIME_BUDGET;
         let count = self.shards.len();
-        let start = self.sweep_start.load(Ordering::Relaxed) % count;
+        let start = self.counters.sweep_start.load(Ordering::Relaxed) % count;
         // Shards that may still hold expired keys, in visiting order.
         let mut pending: VecDeque<usize> = (0..count).map(|i| (start + i) % count).collect();
         let mut garbage = Vec::with_capacity(batch.min(4_096));
@@ -1621,7 +1933,7 @@ impl Store {
             if let Some(hooks) = self.hooks() {
                 hooks.locked(index, &mut shard);
             }
-            let swept = shard.sweep_into(now, batch, &mut garbage);
+            let swept = shard.sweep_all_into(now, batch, &mut garbage);
             if let Some(hooks) = self.hooks() {
                 if shard.needs_unlock_hook() {
                     hooks.unlocking(&[index], &mut [&mut shard]);
@@ -1635,11 +1947,11 @@ impl Store {
             }
             if Instant::now() >= deadline {
                 let next = pending.front().copied().unwrap_or((index + 1) % count);
-                self.sweep_start.store(next, Ordering::Relaxed);
+                self.counters.sweep_start.store(next, Ordering::Relaxed);
                 return removed;
             }
         }
-        self.sweep_start
+        self.counters.sweep_start
             .store((start + 1) % count, Ordering::Relaxed);
         removed
     }
@@ -1677,6 +1989,24 @@ impl Store {
     pub fn field_expiring_keys(&self, now: u64) -> usize {
         let mut all = self.lock_all_to_read();
         all.shards_mut().map(|shard| shard.field_expiring_len(now)).sum()
+    }
+
+    /// For each database, by index: its live keys, how many of them have an
+    /// expiry, and how many are hashes that have a field with an expiry
+    /// (what `INFO` reports as `keys`, `expires` and `subexpiry`), all as
+    /// one point-in-time snapshot.
+    pub fn database_counts(&self, now: u64) -> [[usize; 3]; DATABASES] {
+        let mut counts = [[0; 3]; DATABASES];
+        let mut all = self.lock_all_to_read();
+        for shard in all.shards_mut() {
+            shard.each_database(|db, shard| {
+                let counts = &mut counts[db as usize];
+                counts[0] += shard.live_len(now);
+                counts[1] += shard.expiring_len(now);
+                counts[2] += shard.field_expiring_len(now);
+            });
+        }
+        counts
     }
 
     /// Number of low cursor bits that hold the position within a shard; the
@@ -1811,6 +2141,8 @@ impl Store {
 pub struct Watch {
     key: Bytes,
     version: u64,
+    /// The database the key is watched in.
+    db: u32,
 }
 
 impl Watch {
@@ -1818,8 +2150,14 @@ impl Watch {
         &self.key
     }
 
+    /// The database the key is watched in.
+    pub fn database(&self) -> u32 {
+        self.db
+    }
+
     /// Whether the key was touched since it was watched; `shard` is the
-    /// one that owns it. See [`Shard::watch_touched`].
+    /// one that owns it, with the watch's database open. See
+    /// [`Shard::watch_touched`].
     pub fn touched(&self, shard: &Shard, now: u64) -> bool {
         shard.watch_touched(&self.key, self.version, now)
     }
@@ -1940,16 +2278,26 @@ impl<'a> Locked<'a> {
         debug_assert!(self.owned);
         let mut shard = NonNull::from(MutexGuard::leak(guard));
         self.shards.push((index, shard));
-        // SAFETY: as in `shard` below. (Made from the pointer that was kept,
+        // SAFETY: as in `shard_in` below. (Made from the pointer that was kept,
         // so that using it does not end that pointer's right to the shard.)
         unsafe { shard.as_mut() }
     }
 
-    /// The shard that owns `key`.
+    /// The shard that owns `key`, with the store's database open.
     ///
     /// # Panics
     /// If `key` was not among the keys this lock was taken for.
     pub fn shard(&mut self, key: &[u8]) -> &mut Shard {
+        self.shard_in(self.store.db, key)
+    }
+
+    /// The shard that owns `key`, with database `db` open: for a command
+    /// that names a database of its own (`COPY ... DB`), since a key's
+    /// shard is the same in every database.
+    ///
+    /// # Panics
+    /// If `key` was not among the keys this lock was taken for.
+    pub fn shard_in(&mut self, db: u32, key: &[u8]) -> &mut Shard {
         let hash = self.store.hasher.hash_one(key);
         let index = self.store.index_of(hash);
         let slot = self
@@ -1961,14 +2309,22 @@ impl<'a> Locked<'a> {
         // it marked as borrowed: see `ShardGuard::deref`), and `&mut self`
         // makes this the only reference to it.
         let shard = unsafe { self.shards[slot].1.as_mut() };
+        shard.open(db);
         shard.remember(key, hash);
         shard
     }
 
-    /// Every locked shard.
+    /// Every locked shard, with the store's database open.
     pub fn shards_mut<'s>(&'s mut self) -> impl Iterator<Item = &'s mut Shard> + use<'s, 'a> {
-        // SAFETY: as in `shard`; the indexes are distinct, so no shard is
-        // handed out twice.
+        let db = self.store.db;
+        self.shards_as_they_are().map(move |shard| shard.opened(db))
+    }
+
+    /// Every locked shard, with whichever database open that was left
+    /// open.
+    fn shards_as_they_are<'s>(&'s mut self) -> impl Iterator<Item = &'s mut Shard> + use<'s, 'a> {
+        // SAFETY: as in `shard_in`; the indexes are distinct, so no shard
+        // is handed out twice.
         self.shards.iter_mut().map(|(_, shard)| unsafe { shard.as_mut() })
     }
 }
@@ -1976,10 +2332,10 @@ impl<'a> Locked<'a> {
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
         // Only a shard with a watched key notes what it lends, and then
-        // the store has a watch out (`Store::watches`; the watch was
+        // the store has a watch out (`Counters::watches`; the watch was
         // counted before this thread could lock the shard and see it).
-        if self.store.watches.load(Ordering::Relaxed) != 0 {
-            for shard in self.shards_mut() {
+        if self.store.counters.watches.load(Ordering::Relaxed) != 0 {
+            for shard in self.shards_as_they_are() {
                 shard.end_hold();
             }
         }
@@ -1991,9 +2347,9 @@ impl Drop for Locked<'_> {
         }
         // Before the locks are released, so every one is still held.
         if let Some(hooks) = self.store.hooks() {
-            if self.shards_mut().any(|shard| shard.needs_unlock_hook()) {
+            if self.shards_as_they_are().any(|shard| shard.needs_unlock_hook()) {
                 let indexes: Vec<usize> = self.shards.iter().map(|(index, _)| *index).collect();
-                let mut shards: Vec<&mut Shard> = self.shards_mut().collect();
+                let mut shards: Vec<&mut Shard> = self.shards_as_they_are().collect();
                 hooks.unlocking(&indexes, &mut shards);
             }
         }
@@ -2022,8 +2378,9 @@ struct HeldShard {
 /// What this thread holds for its [`Hold`], where the store's lock methods
 /// find it.
 struct Holding {
-    /// The store the hold is on; null when there is none.
-    store: *const Store,
+    /// The store the hold is on, by [`Store::identity`]; null when there
+    /// is none.
+    store: *const PaddedShard,
     /// Ascending by index.
     shards: Vec<HeldShard>,
     /// Locks answered from the hold since it began.
@@ -2048,15 +2405,16 @@ thread_local! {
 
 thread_local! {
     /// The keys this thread's commands have signalled ([`Shard::signal`])
-    /// and nobody has looked at yet, oldest first. They are kept per thread
+    /// and nobody has looked at yet, each with its database, oldest first. They are kept per thread
     /// because the thread that made a key ready is the one that serves
     /// those blocked on it, before it answers its own client: see
     /// `crate::blocking`.
-    static READY: RefCell<VecDeque<Bytes>> = const { RefCell::new(VecDeque::new()) };
+    static READY: RefCell<VecDeque<(u32, Bytes)>> = const { RefCell::new(VecDeque::new()) };
 }
 
-/// The oldest key this thread has signalled and not yet taken.
-pub(crate) fn take_ready() -> Option<Bytes> {
+/// The oldest key this thread has signalled and not yet taken, with its
+/// database.
+pub(crate) fn take_ready() -> Option<(u32, Bytes)> {
     READY.with(|ready| ready.borrow_mut().pop_front())
 }
 
@@ -2123,7 +2481,8 @@ impl Hold<'_> {
         })
     }
 
-    /// Call `f` with every held shard and its index, ascending. `f` must not
+    /// Call `f` with every held shard and its index, ascending, with
+    /// whichever database open that the last command left. `f` must not
     /// lock anything.
     ///
     /// # Panics
@@ -2148,21 +2507,24 @@ impl Hold<'_> {
     pub fn end_watches(&mut self, watches: &mut Vec<Watch>, now: u64) -> bool {
         let mut touched = false;
         for watch in watches.iter() {
-            let shard = self.shard(&watch.key).expect("the shards of the watched keys are held");
+            let shard = self
+                .shard(watch.db, &watch.key)
+                .expect("the shards of the watched keys are held");
             touched |= watch.touched(shard, now);
             shard.unwatch(&watch.key);
         }
-        // After the shards have forgotten them: see `Store::watches`.
-        self.store.watches.fetch_sub(watches.len(), Ordering::Relaxed);
+        // After the shards have forgotten them: see `Counters::watches`.
+        self.store.counters.watches.fetch_sub(watches.len(), Ordering::Relaxed);
         watches.clear();
         touched
     }
 
-    /// The held shard that owns `key`, or `None` if it is not held.
+    /// The held shard that owns `key`, with database `db` open, or `None`
+    /// if it is not held.
     ///
     /// # Panics
     /// If a guard for one of the shards is alive.
-    pub fn shard(&mut self, key: &[u8]) -> Option<&mut Shard> {
+    pub fn shard(&mut self, db: u32, key: &[u8]) -> Option<&mut Shard> {
         let hash = self.store.hasher.hash_one(key);
         let index = self.store.index_of(hash);
         let shards = self.free_shards();
@@ -2171,6 +2533,7 @@ impl Hold<'_> {
         // SAFETY: as in `each`; the reference lives no longer than the
         // `&mut self` it was made from.
         let shard = unsafe { shard.as_mut() };
+        shard.open(db);
         shard.remember(key, hash);
         Some(shard)
     }
@@ -3219,5 +3582,278 @@ mod tests {
         for writer in writers {
             writer.join().unwrap();
         }
+    }
+
+    // ---- databases ----------------------------------------------------------
+
+    #[test]
+    fn a_store_of_another_database_sees_its_own_keys() {
+        let store = Store::new(4);
+        let one = store.database(1);
+        let nine = store.database(9);
+        assert_eq!((store.index(), one.index(), nine.index()), (0, 1, 9));
+        store.lock(b"k").set(b"k", s("zero"), None);
+        one.lock(b"k").set(b"k", s("one"), Some(500));
+        one.lock(b"only").set(b"only", s("x"), None);
+        assert_eq!(store.lock(b"k").get(b"k", 0), Some(ValueRef::String(b"zero")));
+        assert_eq!(one.lock(b"k").get(b"k", 0), Some(ValueRef::String(b"one")));
+        assert_eq!(nine.lock(b"k").get(b"k", 0), None);
+        assert_eq!(one.lock(b"k").expiry(b"k", 0), Some(Some(500)));
+        assert_eq!(store.lock(b"k").expiry(b"k", 0), Some(None));
+        assert_eq!((store.len(), one.len(), nine.len(), store.len_of_all()), (1, 2, 0, 3));
+        assert_eq!(store.key_counts(0), (1, 0));
+        assert_eq!(one.key_counts(0), (2, 1));
+        let counts = nine.database_counts(0);
+        assert_eq!((counts[0], counts[1], counts[9]), ([1, 0, 0], [2, 1, 0], [0, 0, 0]));
+        assert_eq!(one.keys(0, |_, _| true).len(), 2);
+        assert_eq!(nine.keys(0, |_, _| true).len(), 0);
+        // Many keys under one lock, each in the lock's database or the one
+        // asked for; a key's shard is the same in all of them.
+        {
+            let mut locked = one.lock_many(&[k("k"), k("only")]);
+            assert!(locked.shard(b"k").contains(b"k", 0));
+            assert!(locked.shard(b"only").contains(b"only", 0));
+            assert!(!locked.shard_in(0, b"only").contains(b"only", 0));
+            assert!(locked.shard_in(0, b"k").contains(b"k", 0));
+            assert_eq!(locked.shard(b"k").database(), 1);
+        }
+        assert_eq!(store.shard_index(b"k"), one.shard_index(b"k"));
+        // Expiry is each database's own: the sweep finds what is due
+        // wherever it is.
+        nine.lock(b"due").set(b"due", s("x"), Some(100));
+        assert_eq!(one.lock(b"k").get(b"k", 600), None);
+        assert_eq!(store.sweep(600, 10), 1);
+        assert_eq!((store.len(), one.len(), nine.len()), (1, 1, 0));
+        // Clearing one database, and all of them.
+        one.clear();
+        assert_eq!((store.len(), one.len()), (1, 0));
+        nine.lock(b"k").set(b"k", s("nine"), None);
+        store.clear_all();
+        assert_eq!(store.len_of_all(), 0);
+    }
+
+    #[test]
+    fn a_database_that_holds_nothing_in_a_shard_takes_nothing_there() {
+        let store = Store::new(1);
+        let parked = |store: &Store| {
+            let shard = store.shards[0].lock();
+            (shard.open, shard.parked.iter().filter(|parked| parked.is_some()).count())
+        };
+        // Nothing is set aside until a second database is opened with the
+        // first holding something.
+        store.lock(b"a").set(b"a", s("0"), None);
+        assert_eq!(parked(&store), (0, 0));
+        assert!(store.shards[0].lock().parked.is_empty());
+        // Looking into empty databases parks only database 0, and parks
+        // nothing of theirs when they are left.
+        for db in 1..DATABASES as u32 {
+            assert_eq!(store.database(db).lock(b"a").get(b"a", 0), None);
+            assert_eq!(parked(&store), (db, 1));
+        }
+        assert!(store.lock(b"a").contains(b"a", 0));
+        assert_eq!(parked(&store), (0, 0));
+        // A database with a key, a watcher or a waiter is kept, and let go
+        // of when the last of them is gone.
+        let seven = store.database(7);
+        seven.lock(b"b").set(b"b", s("7"), None);
+        let mut watches = Vec::new();
+        store.database(3).watch(&[k("w")], 0, &mut watches);
+        assert_eq!(parked(&store), (3, 2));
+        assert!(store.lock(b"a").contains(b"a", 0));
+        assert_eq!(parked(&store), (0, 2));
+        seven.lock(b"b").remove(b"b", 0);
+        store.unwatch(&mut watches);
+        assert!(store.lock(b"a").contains(b"a", 0));
+        assert_eq!(parked(&store), (0, 0));
+        assert_eq!(store.counters.watches.load(Ordering::Relaxed), 0);
+    }
+
+    /// Several databases of one shard against a map per database, through
+    /// sets, removals, expiry, moves between databases, swaps and flushes,
+    /// with the database that is open changing all the time.
+    #[test]
+    fn the_databases_of_a_shard_match_a_model() {
+        use rand::{Rng, SeedableRng};
+        use std::collections::BTreeMap;
+        const DBS: u32 = 5;
+        type Model = BTreeMap<Vec<u8>, (Vec<u8>, Option<u64>)>;
+        for seed in 0..8u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let store = Store::new(2);
+            let views: Vec<Store> = (0..DBS).map(|db| store.database(db)).collect();
+            let mut model: Vec<Model> = vec![Model::new(); DBS as usize];
+            let mut now = 1_000u64;
+            for _ in 0..6_000 {
+                let db = rng.gen_range(0..DBS) as usize;
+                let other = rng.gen_range(0..DBS) as usize;
+                let key = format!("k{}", rng.gen_range(0..12)).into_bytes();
+                // Lazily: what has expired is gone from the model too.
+                for model in &mut model {
+                    model.retain(|_, (_, at)| at.is_none_or(|at| at > now));
+                }
+                match rng.gen_range(0..100) {
+                    0..=39 => {
+                        let value = format!("v{}", rng.gen_range(0..1_000)).into_bytes();
+                        let at = rng.gen_bool(0.3).then(|| now + rng.gen_range(1..300));
+                        views[db].lock(&key).set(&key, Value::String(Bytes::from(value.clone())), at);
+                        model[db].insert(key, (value, at));
+                    }
+                    40..=54 => {
+                        let removed = views[db].lock(&key).remove(&key, now).is_some();
+                        assert_eq!(removed, model[db].remove(&key).is_some());
+                    }
+                    55..=74 => {
+                        let mut shard = views[db].lock(&key);
+                        let got = shard.get(&key, now).map(|value| match value {
+                            ValueRef::String(text) => text.to_vec(),
+                            other => panic!("{other:?}"),
+                        });
+                        assert_eq!(got, model[db].get(&key).map(|(value, _)| value.clone()));
+                        assert_eq!(shard.database(), db as u32);
+                    }
+                    // As MOVE does it.
+                    75..=86 => {
+                        let mut shard = views[db].lock(&key);
+                        let expected = db != other && model[db].contains_key(&key) && !model[other].contains_key(&key);
+                        let moved = db != other
+                            && shard.contains(&key, now)
+                            && !shard.in_database(other as u32, |shard| shard.contains(&key, now));
+                        assert_eq!(moved, expected);
+                        if moved {
+                            let at = shard.expiry(&key, now).unwrap();
+                            let value = shard.remove(&key, now).unwrap();
+                            shard.in_database(other as u32, |shard| shard.set(&key, value, at));
+                            let entry = model[db].remove(&key).unwrap();
+                            model[other].insert(key, entry);
+                        }
+                        assert_eq!(shard.database(), db as u32);
+                    }
+                    87..=92 => {
+                        views[db].swap_databases(db as u32, other as u32, now);
+                        model.swap(db, other);
+                    }
+                    93..=94 => {
+                        views[db].clear();
+                        model[db].clear();
+                    }
+                    95 => {
+                        views[db].clear_all();
+                        model.iter_mut().for_each(Model::clear);
+                    }
+                    _ => {
+                        views[db].sweep(now, 3);
+                    }
+                }
+                now += rng.gen_range(0..25);
+            }
+            for model in &mut model {
+                model.retain(|_, (_, at)| at.is_none_or(|at| at > now));
+            }
+            for (db, view) in views.iter().enumerate() {
+                let mut held = Model::new();
+                let mut all = view.lock_all();
+                for shard in all.shards_mut() {
+                    assert_eq!(shard.database(), db as u32);
+                    shard.check_expiries();
+                    for (key, value, at) in shard.iter_all() {
+                        if at.is_none_or(|at| at > now) {
+                            let ValueRef::String(text) = value else { panic!("{value:?}") };
+                            held.insert(key.to_vec(), (text.to_vec(), at));
+                        }
+                    }
+                }
+                drop(all);
+                assert_eq!(held, model[db], "seed {seed}, database {db}");
+                assert_eq!(view.key_counts(now).0, model[db].len());
+            }
+            let total: usize = model.iter().map(Model::len).sum();
+            store.sweep(now, usize::MAX);
+            assert_eq!(store.len_of_all(), total, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn a_watch_is_of_one_database_and_a_swap_leaves_it_there() {
+        let store = Store::new(4);
+        let one = store.database(1);
+        let two = store.database(2);
+        let watch_in = |view: &Store, key: &'static str| {
+            let mut watches = Vec::new();
+            view.watch(&[k(key)], 0, &mut watches);
+            watches
+        };
+        let touched_and_unwatch = |mut watches: Vec<Watch>| {
+            let touched = watches.iter().any(|watch| {
+                let view = store.database(watch.database());
+                let shard = view.lock(watch.key());
+                watch.touched(&shard, 0)
+            });
+            store.unwatch(&mut watches);
+            touched
+        };
+        // A write in another database is not seen; one at home is.
+        let watches = watch_in(&one, "k");
+        assert_eq!(watches[0].database(), 1);
+        store.lock(b"k").set(b"k", s("zero"), None);
+        two.lock(b"k").set(b"k", s("two"), None);
+        assert!(!touched_and_unwatch(watches));
+        let watches = watch_in(&one, "k");
+        one.lock(b"k").set(b"k", s("one"), None);
+        assert!(touched_and_unwatch(watches));
+        // The same key watched in two databases is two watches; asked for
+        // again in one of them, it is still two.
+        let mut watches = Vec::new();
+        one.watch(&[k("k")], 0, &mut watches);
+        two.watch(&[k("k")], 0, &mut watches);
+        one.watch(&[k("k")], 0, &mut watches);
+        assert_eq!(watches.len(), 2);
+        assert_eq!(store.counters.watches.load(Ordering::Relaxed), 2);
+        store.unwatch(&mut watches);
+        assert_eq!(store.counters.watches.load(Ordering::Relaxed), 0);
+        // A swap touches the watchers of a key that either database held,
+        // in both, and the watch stays with its database.
+        store.clear_all();
+        one.lock(b"k").set(b"k", s("one"), None);
+        let in_one = watch_in(&one, "k");
+        let in_two = watch_in(&two, "k");
+        let missing = watch_in(&two, "missing");
+        let elsewhere = watch_in(&store.database(3), "k");
+        store.swap_databases(1, 2, 0);
+        assert_eq!(two.lock(b"k").get(b"k", 0), Some(ValueRef::String(b"one")));
+        assert_eq!(one.lock(b"k").get(b"k", 0), None);
+        assert!(touched_and_unwatch(in_one));
+        assert!(touched_and_unwatch(in_two));
+        assert!(!touched_and_unwatch(missing));
+        assert!(!touched_and_unwatch(elsewhere));
+        // After the swap a write is seen by the watcher of the database the
+        // key is in now.
+        let in_one = watch_in(&one, "k");
+        let in_two = watch_in(&two, "k");
+        two.lock(b"k").set(b"k", s("changed"), None);
+        assert!(!touched_and_unwatch(in_one));
+        assert!(touched_and_unwatch(in_two));
+        assert_eq!(store.counters.watches.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_hold_serves_the_stores_of_every_database() {
+        let store = Store::new(4);
+        let one = store.database(1);
+        let other = Store::new(4);
+        let hold = one.hold(vec![store.shard_index(b"k")]);
+        // Under the hold, a lock through any database's store borrows the
+        // held shard and opens its own database.
+        store.lock(b"k").set(b"k", s("zero"), None);
+        one.lock(b"k").set(b"k", s("one"), None);
+        assert_eq!(store.lock(b"k").get(b"k", 0), Some(ValueRef::String(b"zero")));
+        assert_eq!(one.lock(b"k").get(b"k", 0), Some(ValueRef::String(b"one")));
+        {
+            let mut locked = one.lock_many(&[k("k")]);
+            assert!(locked.shard_in(0, b"k").contains(b"k", 0));
+        }
+        // Another key space is not the held one.
+        other.lock(b"k").set(b"k", s("else"), None);
+        drop(hold);
+        assert_eq!((store.len(), one.len(), other.len()), (1, 1, 1));
     }
 }
