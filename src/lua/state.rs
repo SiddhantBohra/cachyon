@@ -250,6 +250,8 @@ pub struct Lua {
     /// Chunk source and line of the Lua function that raised the last
     /// error.
     pub(crate) err_pos: Option<(LStr, i32)>,
+    /// How deep in nested calls from built-ins the last error was raised.
+    pub(crate) err_ccalls: u32,
     pub(crate) started: std::time::Instant,
 }
 
@@ -307,6 +309,7 @@ impl Lua {
             hook_left: i64::MAX,
             rng: Rand48::new(),
             err_pos: None,
+            err_ccalls: 0,
             started: std::time::Instant::now(),
         };
         // Thread 0 is the main coroutine; its stack is `cur` while it runs.

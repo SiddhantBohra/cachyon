@@ -183,7 +183,14 @@ fn table_key(r: &mut Rng) -> String {
         65..=69 => r.pick(&["6/2", "2^3", "10.0", "1e1", "4/4", "2^4", "0.5+0.5", "100/10"]).to_string(),
         70..=84 => quote(&letters(r, b"abcxyz_", 1, 3)),
         85..=88 => quote(r.pick(&["1", "2", "10", "0", "-1", "1.0"]).as_bytes()),
-        89..=94 => quote(&letters(r, b"abcdefghijklmnopqrstuvwxyz0123456789", 30, 90)),
+        89..=92 => quote(&letters(r, b"abcdefghijklmnopqrstuvwxyz0123456789", 30, 90)),
+        // Long keys that differ in a few bytes only: the reference hashes
+        // every byte of a string, stock Lua 5.1 only some.
+        93..=94 => {
+            let unit = quote(&letters(r, b"ab", 1, 3));
+            let tail = quote(&letters(r, b"abc", 0, 2));
+            format!("string.rep({unit}, {}) .. {tail} .. string.rep('z', {})", r.range(15, 200), r.range(0, 60))
+        }
         95..=97 => "true".to_string(),
         _ => "false".to_string(),
     }
@@ -1067,6 +1074,34 @@ fn gen_syntax(r: &mut Rng) -> Script {
             _ => String::new(),
         };
         b.case(format!("return C({}{name})", quote(src.as_bytes())));
+    }
+    // A chunk's name in a runtime error, which has less room than in a
+    // compile error. Only these fixed chunks are run: all of them fail at
+    // once.
+    for _ in 0..8 {
+        let src = r.pick(&[
+            "error('m')",
+            "\n\nerror('m', 1)",
+            "local function f() error('m', 2) end\nf()",
+            "local x = nil + 1",
+            "local t\nt.x = 1",
+            "return #nil",
+            "string.rep()",
+            "return {} .. 'x'",
+            "return 1 < 'x'",
+            "undeclared()",
+        ]);
+        let name = match r.below(8) {
+            0 => quote(&letters(r, b"abc =@", 40, 100)),
+            1 => quote(&[b"=".as_slice(), &letters(r, b"abc ", 40, 100)].concat()),
+            2 => quote(&[b"@".as_slice(), &letters(r, b"abc/.", 40, 100)].concat()),
+            3 => quote(&letters(r, b"abc\n\r\0 =@[]\".", 0, 70)),
+            4 => quote(&[letters(r, b"ab", 30, 60), b"\n".to_vec(), letters(r, b"cd", 0, 30)].concat()),
+            5 => "'=name'".to_string(),
+            6 => "'@file.lua'".to_string(),
+            _ => "nil".to_string(),
+        };
+        b.case(format!("return select(2, pcall(loadstring({}, {name})))", quote(src.as_bytes())));
     }
     b.finish()
 }

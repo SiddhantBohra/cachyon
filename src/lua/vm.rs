@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use super::lex::chunkid;
+use super::lex::{chunkid, SRC_RUNTIME};
 use super::number;
 use super::opcode::*;
 use super::parse::{Proto, VARARG_NEEDSARG};
@@ -159,6 +159,7 @@ impl<'a> Vm<'a> {
     /// Raises `v` as an error.
     pub(crate) fn throw(&mut self, v: Value) -> Ctl {
         self.note_err_pos();
+        self.l.err_ccalls = self.l.cur.n_ccalls;
         Ctl::Error(v)
     }
 
@@ -200,7 +201,7 @@ impl<'a> Vm<'a> {
             if let Some(p) = self.proto_of(ci) {
                 let line = self.current_line_in(&p, ci);
                 if line > 0 {
-                    let mut out = chunkid(self.l.s(p.source));
+                    let mut out = chunkid::<SRC_RUNTIME>(self.l.s(p.source));
                     out.extend_from_slice(format!(":{}: ", line).as_bytes());
                     return out;
                 }
@@ -215,7 +216,7 @@ impl<'a> Vm<'a> {
         let ci = self.l.cur.ci.len() - 1;
         let mut out = Vec::new();
         if let Some(p) = self.proto_of(ci) {
-            out = chunkid(self.l.s(p.source));
+            out = chunkid::<SRC_RUNTIME>(self.l.s(p.source));
             out.extend_from_slice(format!(":{}: ", self.current_line_in(&p, ci)).as_bytes());
         }
         out.extend_from_slice(msg);
@@ -463,7 +464,10 @@ impl<'a> Vm<'a> {
     fn kname(&self, p: &Proto, c: usize) -> Vec<u8> {
         if isk(c) {
             if let Some(Value::Str(s)) = p.k.get(c & 0xff) {
-                return self.l.s(*s).to_vec();
+                // The reference prints the name as a C string: a NUL in
+                // the key ends it.
+                let s = self.l.s(*s);
+                return s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())].to_vec();
             }
         }
         b"?".to_vec()
@@ -735,11 +739,26 @@ impl<'a> Vm<'a> {
     pub(crate) fn call(&mut self, func: usize, nresults: i32) -> R<()> {
         self.l.cur.n_ccalls += 1;
         self.l.rust_depth += 1;
-        if self.l.cur.n_ccalls >= MAXCCALLS || self.l.rust_depth >= MAXCCALLS {
-            let e = self.rt_error(b"C stack overflow");
-            self.l.cur.n_ccalls -= 1;
-            self.l.rust_depth -= 1;
-            return Err(e);
+        let depth = self.l.cur.n_ccalls;
+        if depth >= MAXCCALLS || self.l.rust_depth >= MAXCCALLS {
+            // Like the reference, the limit itself is an error and the
+            // levels just past it are not: an `xpcall` handler that runs
+            // because of the overflow needs them. Past that slack nothing
+            // more is called.
+            let slack = MAXCCALLS + (MAXCCALLS >> 3);
+            let e = if depth == MAXCCALLS || self.l.rust_depth >= MAXCCALLS {
+                Some(self.rt_error(b"C stack overflow"))
+            } else if depth >= slack {
+                let v = Value::Str(self.l.intern(b"error in error handling"));
+                Some(self.throw(v))
+            } else {
+                None
+            };
+            if let Some(e) = e {
+                self.l.cur.n_ccalls -= 1;
+                self.l.rust_depth -= 1;
+                return Err(e);
+            }
         }
         let r = match self.precall(func, nresults) {
             Ok(true) => {

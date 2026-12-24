@@ -145,13 +145,14 @@ pub(crate) fn strtod(s: &[u8]) -> (f64, usize) {
 
 /// `x % y`, which Lua defines as `x - floor(x / y) * y`.
 ///
-/// What that gives for large operands depends on how the reference was
+/// What that gives in the last bits depends on how the reference was
 /// compiled. On AArch64 the C compiler fuses the multiplication and the
 /// subtraction into one instruction that rounds once, so the references
-/// this is checked against answer `133512382121586334 % 7` with 8. On
-/// x86-64, where the baseline has no such instruction, the product is
-/// rounded first and the same expression gives 0. Each build follows the
-/// reference of its own architecture.
+/// this is checked against answer `1 % 0.3` with 0.10000000000000003 and
+/// `133512382121586334 % 7` with 8. On x86-64, where the baseline has no
+/// such instruction, the product is rounded first and the same expressions
+/// give 0.10000000000000009 and 0. Each build follows the reference of its
+/// own architecture; only the AArch64 one could be checked.
 #[inline(always)]
 pub(crate) fn nummod(x: f64, y: f64) -> f64 {
     let q = (x / y).floor();
@@ -488,6 +489,20 @@ mod tests {
         assert_eq!(fmt_number(1e14), "1e+14");
         assert_eq!(fmt_number(123456789012345.0), "1.2345678901234e+14");
         assert_eq!(fmt_number(1.5e-7), "1.5e-07");
+    }
+
+    /// The answers of the AArch64 references; an x86-64 one is expected to
+    /// give the others, which no reference at hand could confirm.
+    #[test]
+    fn modulo_rounds_like_the_reference_of_this_architecture() {
+        let fused = cfg!(target_arch = "aarch64");
+        assert_eq!(nummod(1.0, 0.3), if fused { 0.10000000000000003 } else { 0.10000000000000009 });
+        assert_eq!(nummod(2.1, 0.3), if fused { 1.6653345369377348e-16 } else { 0.0 });
+        assert_eq!(nummod(133512382121586334.0, 7.0), if fused { 8.0 } else { 0.0 });
+        assert_eq!(nummod(5.5, -2.0), -0.5);
+        assert_eq!(nummod(-1.0, 3.0), 2.0);
+        assert!(nummod(1.0, f64::INFINITY).is_nan());
+        assert!(nummod(1.0, 0.0).is_nan());
     }
 
     #[test]

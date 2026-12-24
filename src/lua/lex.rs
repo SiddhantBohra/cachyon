@@ -102,10 +102,12 @@ pub(crate) struct SyntaxError(pub(crate) Vec<u8>);
 
 /// What a chunk is called in messages: `@name` is a file name and shows as
 /// `name`, `=name` shows as `name`, anything else is source text and shows
-/// as `[string "first line..."]`. All are cut to fit 80 bytes (the Lua
-/// inside Redis is built with that, not stock Lua's 60).
-pub(crate) fn chunkid(source: &[u8]) -> Vec<u8> {
-    const IDSIZE: usize = 80;
+/// as `[string "first line..."]`. All are cut to fit `IDSIZE` bytes: the
+/// reference gives a compile error [`SRC_COMPILE`] bytes of room and a
+/// runtime error [`SRC_RUNTIME`].
+pub(crate) fn chunkid<const IDSIZE: usize>(source: &[u8]) -> Vec<u8> {
+    // A NUL ends the name, as it would a C string.
+    let source = &source[..source.iter().position(|&c| c == 0).unwrap_or(source.len())];
     let mut out = Vec::new();
     if source.first() == Some(&b'=') {
         let s = &source[1..];
@@ -121,8 +123,7 @@ pub(crate) fn chunkid(source: &[u8]) -> Vec<u8> {
             out.extend_from_slice(s);
         }
     } else {
-        // A NUL ends the text, as it would a C string.
-        let cstr = &source[..source.iter().position(|&c| c == 0).unwrap_or(source.len())];
+        let cstr = source;
         let mut len = cstr.iter().position(|&c| c == b'\n' || c == b'\r').unwrap_or(cstr.len());
         let bufflen = IDSIZE - (" [string \"...\"] ".len() + 1);
         if len > bufflen {
@@ -137,6 +138,11 @@ pub(crate) fn chunkid(source: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+/// Room for a chunk's name in a compile error.
+pub(crate) const SRC_COMPILE: usize = 80;
+/// Room for a chunk's name in a runtime error.
+pub(crate) const SRC_RUNTIME: usize = 60;
 
 pub(crate) struct Lexer<'a> {
     src: &'a [u8],
@@ -170,7 +176,7 @@ fn is_space(c: i32) -> bool {
 
 impl<'a> Lexer<'a> {
     pub(crate) fn new(src: &'a [u8], source: LStr, strs: &'a mut StrPool) -> Lexer<'a> {
-        let chunk = chunkid(strs.get(source));
+        let chunk = chunkid::<SRC_COMPILE>(strs.get(source));
         let mut l = Lexer {
             src,
             pos: 0,
@@ -207,6 +213,9 @@ impl<'a> Lexer<'a> {
     fn txt_token(&self, t: Tok) -> Vec<u8> {
         match t {
             Tok::Name(_) | Tok::Str(_) | Tok::Number(_) => self.buf.clone(),
+            // A byte that is no token of its own is quoted as it is, not
+            // as text.
+            Tok::Ch(c) if c >= 0x80 => vec![c],
             _ => tok2str(t).into_bytes(),
         }
     }
@@ -226,6 +235,9 @@ impl<'a> Lexer<'a> {
 
     /// An error found while scanning; `t` says what to quote.
     fn lex_error(&self, msg: &str, t: Option<Tok>) -> SyntaxError {
+        // The reference numbers a one-byte token by its byte and takes
+        // token 0 to mean "none": at a NUL it quotes nothing.
+        let t = t.filter(|t| *t != Tok::Ch(0));
         self.error_at(msg, t.map(|t| self.txt_token(t)))
     }
 
@@ -267,6 +279,17 @@ impl<'a> Lexer<'a> {
         Ok(t)
     }
 
+    /// Takes the current byte if it is one of `set`. The reference looks
+    /// the byte up in a C string, where the terminator is found too: a NUL
+    /// in the source passes for any of the set.
+    fn check_next(&mut self, set: &[u8]) -> bool {
+        if self.cur != 0 && !(self.cur > 0 && set.contains(&(self.cur as u8))) {
+            return false;
+        }
+        self.save_and_next();
+        true
+    }
+
     fn read_numeral(&mut self) -> Result<Tok, SyntaxError> {
         loop {
             self.save_and_next();
@@ -274,16 +297,15 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        if self.cur == b'E' as i32 || self.cur == b'e' as i32 {
-            self.save_and_next();
-            if self.cur == b'+' as i32 || self.cur == b'-' as i32 {
-                self.save_and_next();
-            }
+        if self.check_next(b"Ee") {
+            self.check_next(b"+-");
         }
         while is_alnum(self.cur) || self.cur == b'_' as i32 {
             self.save_and_next();
         }
-        match number::str2d(&self.buf) {
+        // The text is converted as a C string: a NUL taken above ends it.
+        let end = self.buf.iter().position(|&c| c == 0).unwrap_or(self.buf.len());
+        match number::str2d(&self.buf[..end]) {
             Some(n) => Ok(Tok::Number(n)),
             None => Err(self.lex_error("malformed number", Some(Tok::Number(0.0)))),
         }
@@ -317,14 +339,9 @@ impl<'a> Lexer<'a> {
                     let what = if is_string { "unfinished long string" } else { "unfinished long comment" };
                     return Err(self.lex_error(what, Some(Tok::Eos)));
                 }
-                c if c == b'[' as i32 => {
-                    if self.skip_sep() == sep {
-                        self.save_and_next();
-                        if sep == 0 {
-                            return Err(self.lex_error("nesting of [[...]] is deprecated", Some(Tok::Ch(b'['))));
-                        }
-                    }
-                }
+                // An opening bracket inside is ordinary text: the Lua
+                // inside Redis is built without stock 5.1's complaint
+                // about nested `[[`.
                 c if c == b']' as i32 => {
                     if self.skip_sep() == sep {
                         self.save_and_next();
@@ -492,10 +509,8 @@ impl<'a> Lexer<'a> {
                 }
                 b'.' => {
                     self.save_and_next();
-                    if self.cur == b'.' as i32 {
-                        self.advance();
-                        if self.cur == b'.' as i32 {
-                            self.advance();
+                    if self.check_next(b".") {
+                        if self.check_next(b".") {
                             return Ok(Tok::Dots);
                         }
                         return Ok(Tok::Concat);

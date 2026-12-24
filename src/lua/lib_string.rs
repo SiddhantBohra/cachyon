@@ -567,7 +567,8 @@ fn str_format(vm: &mut Vm) -> R<usize> {
         i += 1;
         match conv {
             b'c' => {
-                let c = vm.check_num(arg)? as i64 as u8;
+                // The reference converts to a C `int` first.
+                let c = vm.check_num(arg)? as i32 as u8;
                 let item = number::format_bytes(&Spec { prec: None, zero: false, ..spec }, &[c]);
                 out.extend_from_slice(cstr(&item));
             }

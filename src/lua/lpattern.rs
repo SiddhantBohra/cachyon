@@ -260,7 +260,12 @@ impl<'a> MatchState<'a> {
     fn match_capture(&self, s: usize, l: u8) -> MResult {
         let l = self.check_capture(l)?;
         let c = self.capture[l];
-        let len = c.len.max(0) as usize;
+        if c.len < 0 {
+            // A position capture has no text: the reference takes its
+            // marker for an enormous length, which nothing can match.
+            return Ok(None);
+        }
+        let len = c.len as usize;
         if self.src.len() - s >= len && self.src[c.init..c.init + len] == self.src[s..s + len] {
             Ok(Some(s + len))
         } else {

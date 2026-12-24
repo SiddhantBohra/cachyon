@@ -4,7 +4,7 @@ use super::number;
 use super::state::{Closure, Lua};
 use super::table::Table;
 use super::value::{TableId, Value};
-use super::vm::{Ctl, NativeFn, Vm, R};
+use super::vm::{Ctl, NativeFn, Vm, MAXCCALLS, R};
 
 /// Builds a read-only library table: `funcs` are its functions, `order` is
 /// the order the reference's `pairs` walks all of its keys in.
@@ -161,7 +161,8 @@ fn base_gcinfo(vm: &mut Vm) -> R<usize> {
 }
 
 fn base_error(vm: &mut Vm) -> R<usize> {
-    let level = vm.opt_int(2, 1)?;
+    // The level is a C `int`: a number too large for one wraps around.
+    let level = vm.opt_int(2, 1)? as i32;
     let v = vm.arg(1);
     let v = match v {
         Value::Str(_) | Value::Num(_) if level > 0 => {
@@ -215,7 +216,8 @@ fn base_setmetatable(vm: &mut Vm) -> R<usize> {
 /// Compiles a chunk for `load`/`loadstring` and pushes the function, or
 /// nil and the message.
 fn load_aux(vm: &mut Vm, code: &[u8], name: &[u8]) -> R<usize> {
-    match vm.l.load(code, name) {
+    let depth = vm.l.cur.n_ccalls;
+    match vm.l.load_at(code, name, depth) {
         Ok(f) => {
             vm.push(f);
             Ok(1)
@@ -384,15 +386,35 @@ fn base_xpcall(vm: &mut Vm) -> R<usize> {
             Ok(vm.l.cur.top - base)
         }
         Err(Ctl::Error(v)) => {
-            // The reference runs the handler where the error was raised;
-            // here it runs once the failed call has been unwound.
-            let func = vm.l.cur.top;
-            vm.push(handler);
-            vm.push(v);
-            let r = match vm.pcall(func, 1) {
-                Ok(()) => vm.pop(),
-                Err(Ctl::Error(_)) => Value::Str(vm.l.intern(b"error in error handling")),
-                Err(e) => return Err(e),
+            // The reference runs the handler where the error was raised,
+            // on top of the frames that failed; here it runs once they have
+            // been unwound. What a script can tell of the difference is how
+            // deep in nested calls the handler finds itself, so it is run
+            // at the depth of the raise. A handler that fails is, like
+            // there, called again with its own error, one level deeper each
+            // time, until the nesting limit and its slack are used up.
+            let entry = vm.l.cur.n_ccalls;
+            let slack = MAXCCALLS + (MAXCCALLS >> 3);
+            let mut err = v;
+            let mut depth = vm.l.err_ccalls.max(entry);
+            let r = loop {
+                if !matches!(handler, Value::Func(_)) || depth + 1 >= slack {
+                    break Value::Str(vm.l.intern(b"error in error handling"));
+                }
+                let func = vm.l.cur.top;
+                vm.push(handler);
+                vm.push(err);
+                vm.l.cur.n_ccalls = depth;
+                let r = vm.pcall(func, 1);
+                vm.l.cur.n_ccalls = entry;
+                match r {
+                    Ok(()) => break vm.pop(),
+                    Err(Ctl::Error(e)) => {
+                        err = e;
+                        depth = vm.l.err_ccalls.max(depth + 1);
+                    }
+                    Err(e) => return Err(e),
+                }
             };
             vm.l.cur.stack[base] = Value::Bool(false);
             vm.l.cur.top = base + 1;

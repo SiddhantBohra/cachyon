@@ -133,8 +133,14 @@ impl Lua {
     /// leading `@` it reads as a file name. On a syntax error the message
     /// comes back as the `Err`.
     pub fn load(&mut self, code: &[u8], chunkname: &[u8]) -> Result<Value, Bytes> {
+        self.load_at(code, chunkname, 0)
+    }
+
+    /// [`Lua::load`] for a chunk compiled from inside a running script,
+    /// `depth` nested calls from built-ins down.
+    pub(crate) fn load_at(&mut self, code: &[u8], chunkname: &[u8], depth: u32) -> Result<Value, Bytes> {
         let before = self.strs.bytes;
-        let r = parse::compile(code, chunkname, &mut self.strs);
+        let r = parse::compile(code, chunkname, &mut self.strs, depth);
         self.mem += self.strs.bytes.saturating_sub(before);
         match r {
             Ok(proto) => {

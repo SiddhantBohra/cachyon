@@ -257,10 +257,14 @@ struct Parser<'a> {
 
 /// Compiles a chunk. `name` is the chunk name as given to `load` (with its
 /// `@` or `=` prefix, if any).
-pub(crate) fn compile(src: &[u8], name: &[u8], strs: &mut StrPool) -> Result<Arc<Proto>, Vec<u8>> {
+/// Compiles a chunk. `depth` is how deep the caller already is in nested
+/// calls from built-ins: the reference counts syntax levels on the same
+/// counter, so a chunk compiled by `loadstring` inside a `pcall` may nest
+/// less than one compiled at the top.
+pub(crate) fn compile(src: &[u8], name: &[u8], strs: &mut StrPool, depth: u32) -> Result<Arc<Proto>, Vec<u8>> {
     let source = strs.intern(name);
     let lx = Lexer::new(src, source, strs);
-    let mut p = Parser { lx, fs: Vec::new(), nccalls: 0, pending: None };
+    let mut p = Parser { lx, fs: Vec::new(), nccalls: depth, pending: None };
     match p.main() {
         Ok(proto) => Ok(proto),
         Err(e) => Err(e.0),
@@ -886,9 +890,10 @@ impl<'a> Parser<'a> {
 
     fn goiftrue(&mut self, e: &mut Exp) {
         self.dischargevars(e);
+        // A constant `false` gets no jump of its own: Lua 5.1.5 dropped it
+        // (5.1.4 compiled `((1 or false) and true) or false` to 1).
         let pc = match e.k {
             K::Const | K::Num | K::True => NO_JUMP,
-            K::False => self.jump(),
             K::Jmp => {
                 self.invertjump(e);
                 e.info
@@ -906,7 +911,6 @@ impl<'a> Parser<'a> {
         self.dischargevars(e);
         let pc = match e.k {
             K::Nil | K::False => NO_JUMP,
-            K::True => self.jump(),
             K::Jmp => e.info,
             _ => self.jumponcond(e, true),
         };
@@ -1610,8 +1614,9 @@ impl<'a> Parser<'a> {
             if nv.k == K::Local {
                 self.check_conflict(lhs, &nv);
             }
-            if nvars as u32 > MAXCCALLS - self.nccalls {
-                return Err(self.errorlimit((MAXCCALLS - self.nccalls) as usize, "variables in assignment"));
+            let room = MAXCCALLS.saturating_sub(self.nccalls);
+            if nvars as u32 > room {
+                return Err(self.errorlimit(room as usize, "variables in assignment"));
             }
             lhs.push(nv);
             self.restassign(lhs)?;
