@@ -1,0 +1,196 @@
+# ---- the bit library: its table ----
+local r = {} for k, v in pairs(bit) do r[#r + 1] = k .. ':' .. type(v) end return r
+=> [$band:function, $rshift:function, $bor:function, $bnot:function, $bswap:function, $bxor:function, $tobit:function, $ror:function, $lshift:function, $tohex:function, $rol:function, $arshift:function]
+return {pcall(function() bit.foo = 1 end)}
+=> [_, $user_script:1: Attempt to modify a readonly table]
+return {pcall(function() bit.band = nil end)}
+=> [_, $user_script:1: Attempt to modify a readonly table]
+return {pcall(function() rawset(bit, 'x', 1) end)}
+=> [_, $Attempt to modify a readonly table]
+return {pcall(function() return getmetatable(bit) == nil, type(bit) end)}
+=> [:1, :1, $table]
+# ---- tobit: the number to 32 bits conversion ----
+return {pcall(function() return bit.tobit(0), bit.tobit(1), bit.tobit(-1), bit.tobit(2147483647), bit.tobit(-2147483648) end)}
+=> [:1, :0, :1, :-1, :2147483647, :-2147483648]
+return {pcall(function() return bit.tobit(0.5), bit.tobit(1.5), bit.tobit(2.5), bit.tobit(-0.5), bit.tobit(-1.5), bit.tobit(3.7), bit.tobit(-3.7) end)}
+=> [:1, :0, :2, :2, :0, :-2, :4, :-4]
+return {pcall(function() return bit.tobit(0.49999), bit.tobit(0.50001), bit.tobit(-2.5), bit.tobit(-2.50001), bit.tobit(1e-300), bit.tobit(-1e-300) end)}
+=> [:1, :0, :1, :-2, :-3, :0, :0]
+return {pcall(function() return bit.tobit(2^31), bit.tobit(2^32), bit.tobit(2^32+1), bit.tobit(2^32-1), bit.tobit(-2^31-1), bit.tobit(-2^32), bit.tobit(-2^32-5) end)}
+=> [:1, :-2147483648, :0, :1, :-1, :2147483647, :0, :-5]
+return {pcall(function() return bit.tobit(2^53), bit.tobit(2^53+2), bit.tobit(2^53-1), bit.tobit(-2^53), bit.tobit(-2^53+1) end)}
+=> [:1, :0, :1, :0, :0, :-4]
+return {pcall(function() return bit.tobit(1e20), bit.tobit(-1e20), bit.tobit(1e300), bit.tobit(-1e300), bit.tobit(1e15), bit.tobit(1e16), bit.tobit(1e17) end)}
+=> [:1, :2025163840, :2025163840, :-2013235812, :-2013235812, :-1530494976, :937459712, :-2049400832]
+return {pcall(function() return bit.tobit(1/0), bit.tobit(-1/0), bit.tobit(0/0), bit.tobit(-(0/0)) end)}
+=> [:1, :0, :0, :0, :0]
+return {pcall(function() return bit.tobit(2^52+0.5), bit.tobit(2^51+1.5), bit.tobit(2^51+2.5), bit.tobit(-2^51-1.5), bit.tobit(2^52+3), bit.tobit(-2^52-3) end)}
+=> [:1, :0, :1, :1, :-3, :2, :-12]
+return {pcall(function() return bit.tobit(2^63), bit.tobit(-2^63), bit.tobit(2^64+2^33), bit.tobit(1e15+0.5), bit.tobit(4503599627370497.5), bit.tobit(2^51-0.5), bit.tobit(2^51), bit.tobit(2^51+0.5) end)}
+=> [:1, :0, :0, :2097152, :-1530494976, :1, :0, :0, :0]
+return {pcall(function() return bit.tobit(2^52-1), bit.tobit(2^52), bit.tobit(2^52+1), bit.tobit(-2^51), bit.tobit(-2^51-1), bit.tobit(-2^52), bit.tobit(-2^52-1), bit.tobit(-2^52-2^51), bit.tobit(-2^52-2^51-2) end)}
+=> [:1, :0, :0, :0, :0, :-2, :0, :-4, :0, :0]
+return {pcall(function() return bit.tobit(0xffffffff), bit.tobit(0x80000000), bit.tobit(0x7fffffff), bit.tobit(0x100000000), bit.tobit(-0) end)}
+=> [:1, :-1, :-2147483648, :2147483647, :0, :0]
+return {pcall(function() return bit.tobit("10"), bit.tobit("0x10"), bit.tobit(" 5 "), bit.tobit("1e2"), bit.tobit("-7.5"), bit.tobit("0xffffffff") end)}
+=> [:1, :10, :16, :5, :100, :-8, :-1]
+return {pcall(function() return bit.tobit("abc") end)}
+=> [_, $user_script:1: bad argument #1 to 'tobit' (number expected, got string)]
+return {pcall(function() return bit.tobit("") end)}
+=> [_, $user_script:1: bad argument #1 to 'tobit' (number expected, got string)]
+return {pcall(function() return bit.tobit() end)}
+=> [_, $user_script:1: bad argument #1 to 'tobit' (number expected, got no value)]
+return {pcall(function() return bit.tobit(nil) end)}
+=> [_, $user_script:1: bad argument #1 to 'tobit' (number expected, got nil)]
+return {pcall(function() return bit.tobit({}) end)}
+=> [_, $user_script:1: bad argument #1 to 'tobit' (number expected, got table)]
+return {pcall(function() return bit.tobit(true) end)}
+=> [_, $user_script:1: bad argument #1 to 'tobit' (number expected, got boolean)]
+return {pcall(function() return bit.tobit(function() end) end)}
+=> [_, $user_script:1: bad argument #1 to 'tobit' (number expected, got function)]
+return {pcall(function() return bit.tobit(1, 2, 3) end)}
+=> [:1, :1]
+return {pcall(function() return bit.tobit(1, {}) end)}
+=> [:1, :1]
+# ---- bnot ----
+return {pcall(function() return bit.bnot(0), bit.bnot(-1), bit.bnot(0x7fffffff), bit.bnot(0x80000000), bit.bnot(1), bit.bnot(0xffffffff), bit.bnot(2.5), bit.bnot("3") end)}
+=> [:1, :-1, :0, :-2147483648, :2147483647, :-2, :0, :-3, :-4]
+return {pcall(function() return bit.bnot() end)}
+=> [_, $user_script:1: bad argument #1 to 'bnot' (number expected, got no value)]
+return {pcall(function() return bit.bnot({}) end)}
+=> [_, $user_script:1: bad argument #1 to 'bnot' (number expected, got table)]
+return {pcall(function() return bit.bnot(1, "zz") end)}
+=> [:1, :-2]
+# ---- band, bor, bxor ----
+return {pcall(function() return bit.band(0xff, 0x0f, 0x3c), bit.bor(1, 2, 4), bit.bxor(1, 3, 7), bit.bor(1), bit.bxor(5), bit.band(9) end)}
+=> [:1, :12, :7, :5, :1, :5, :9]
+return {pcall(function() return bit.band(-1, 0xffffffff), bit.band(0x80000000, -1), bit.bor(0x80000000, 1), bit.bxor(-1, 1), bit.bxor(0xffffffff, 0xffffffff), bit.bor(0, 0) end)}
+=> [:1, :-1, :-2147483648, :-2147483647, :-2, :0, :0]
+return {pcall(function() return bit.band("0xff", "15"), bit.bor("1", 2.5), bit.bxor(1.5, 2.5), bit.band(2^32+7, 5), bit.bor(1e20, 0), bit.bxor(1/0, 3) end)}
+=> [:1, :15, :3, :0, :5, :2025163840, :3]
+return {pcall(function() return bit.band(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), bit.bor(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), bit.bxor(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) end)}
+=> [:1, :0, :15, :12]
+return {pcall(function() return bit.band() end)}
+=> [_, $user_script:1: bad argument #1 to 'band' (number expected, got no value)]
+return {pcall(function() return bit.bor() end)}
+=> [_, $user_script:1: bad argument #1 to 'bor' (number expected, got no value)]
+return {pcall(function() return bit.bxor() end)}
+=> [_, $user_script:1: bad argument #1 to 'bxor' (number expected, got no value)]
+return {pcall(function() return bit.band(7, "x") end)}
+=> [_, $user_script:1: bad argument #2 to 'band' (number expected, got string)]
+return {pcall(function() return bit.band(7, 3, {}) end)}
+=> [_, $user_script:1: bad argument #3 to 'band' (number expected, got table)]
+return {pcall(function() return bit.band(1, nil) end)}
+=> [_, $user_script:1: bad argument #2 to 'band' (number expected, got nil)]
+return {pcall(function() return bit.band(nil, 1) end)}
+=> [_, $user_script:1: bad argument #1 to 'band' (number expected, got nil)]
+return {pcall(function() return bit.band(nil, {}) end)}
+=> [_, $user_script:1: bad argument #1 to 'band' (number expected, got nil)]
+return {pcall(function() return bit.bor(1, {}, "x") end)}
+=> [_, $user_script:1: bad argument #3 to 'bor' (number expected, got string)]
+return {pcall(function() return bit.bxor(1, "x", {}) end)}
+=> [_, $user_script:1: bad argument #3 to 'bxor' (number expected, got table)]
+return {pcall(function() return bit.bor(1, 2, nil) end)}
+=> [_, $user_script:1: bad argument #3 to 'bor' (number expected, got nil)]
+return {pcall(function() return bit.bxor(true) end)}
+=> [_, $user_script:1: bad argument #1 to 'bxor' (number expected, got boolean)]
+return {pcall(function() local b = bit.band return b(1, {}) end)}
+=> [_, $user_script:1: bad argument #2 to 'b' (number expected, got table)]
+return {pcall(function() local t = {f = bit.bor} return t.f(1, {}) end)}
+=> [_, $user_script:1: bad argument #2 to 'f' (number expected, got table)]
+# ---- shifts ----
+return {pcall(function() return bit.lshift(1, 0), bit.lshift(1, 1), bit.lshift(1, 31), bit.lshift(1, 32), bit.lshift(1, 33), bit.lshift(1, -1), bit.lshift(1, 63), bit.lshift(1, 64) end)}
+=> [:1, :1, :2, :-2147483648, :1, :2, :-2147483648, :-2147483648, :1]
+return {pcall(function() return bit.lshift(0xffffffff, 4), bit.lshift(0x7fffffff, 1), bit.lshift(-1, 31), bit.lshift(3, 30), bit.lshift(0x12345678, 8) end)}
+=> [:1, :-16, :-2, :-2147483648, :-1073741824, :878082048]
+return {pcall(function() return bit.rshift(-1, 1), bit.rshift(-1, 32), bit.rshift(-1, 31), bit.rshift(256, 8), bit.rshift(256, 40), bit.rshift(0x80000000, 0), bit.rshift(0x80000000, 1), bit.rshift(1, -1) end)}
+=> [:1, :2147483647, :-1, :1, :1, :1, :-2147483648, :1073741824, :0]
+return {pcall(function() return bit.arshift(-256, 4), bit.arshift(-1, 40), bit.arshift(0x80000000, 31), bit.arshift(256, 8), bit.arshift(0x7fffffff, 30), bit.arshift(-2, 1), bit.arshift(-2, 0), bit.arshift(-2, 32) end)}
+=> [:1, :-16, :-1, :-1, :1, :1, :-1, :-2, :-2]
+return {pcall(function() return bit.rol(0x12345678, 4), bit.ror(0x12345678, 4), bit.rol(0x12345678, 36), bit.ror(0x12345678, -4), bit.rol(1, 0), bit.ror(1, 0), bit.rol(1, 32), bit.ror(1, 1) end)}
+=> [:1, :591751041, :-2128394905, :591751041, :591751041, :1, :1, :1, :-2147483648]
+return {pcall(function() return bit.rol(0x80000000, 1), bit.ror(0x80000001, 1), bit.rol(-1, 13), bit.ror(-2, 31), bit.rol(0x12345678, 12), bit.ror(0x12345678, 12), bit.rol(0x12345678, -12) end)}
+=> [:1, :1, :-1073741824, :-1, :-3, :1164411171, :1736516421, :1736516421]
+return {pcall(function() return bit.lshift(1, 1.5), bit.lshift(1, 2.5), bit.lshift(1, "3"), bit.lshift(1, 2^32+1), bit.lshift(1, 0.5), bit.lshift(1, 3.5), bit.lshift(1, 1/0), bit.lshift(1, 0/0), bit.lshift(1, 1e20) end)}
+=> [:1, :4, :4, :8, :2, :1, :16, :1, :1, :1]
+return {pcall(function() return bit.rshift(-1, 1.5), bit.arshift(-1024, 2.5), bit.rol(1, 31.5), bit.ror(1, -0.5), bit.rshift("0x100", "4") end)}
+=> [:1, :1073741823, :-256, :1, :1, :16]
+return {pcall(function() return bit.lshift(1) end)}
+=> [_, $user_script:1: bad argument #2 to 'lshift' (number expected, got no value)]
+return {pcall(function() return bit.lshift(1, "x") end)}
+=> [_, $user_script:1: bad argument #2 to 'lshift' (number expected, got string)]
+return {pcall(function() return bit.lshift() end)}
+=> [_, $user_script:1: bad argument #1 to 'lshift' (number expected, got no value)]
+return {pcall(function() return bit.lshift({}, 1) end)}
+=> [_, $user_script:1: bad argument #1 to 'lshift' (number expected, got table)]
+return {pcall(function() return bit.lshift({}, {}) end)}
+=> [_, $user_script:1: bad argument #1 to 'lshift' (number expected, got table)]
+return {pcall(function() return bit.rshift(1) end)}
+=> [_, $user_script:1: bad argument #2 to 'rshift' (number expected, got no value)]
+return {pcall(function() return bit.rshift(nil, nil) end)}
+=> [_, $user_script:1: bad argument #1 to 'rshift' (number expected, got nil)]
+return {pcall(function() return bit.arshift(1) end)}
+=> [_, $user_script:1: bad argument #2 to 'arshift' (number expected, got no value)]
+return {pcall(function() return bit.arshift("q", 1) end)}
+=> [_, $user_script:1: bad argument #1 to 'arshift' (number expected, got string)]
+return {pcall(function() return bit.rol(1) end)}
+=> [_, $user_script:1: bad argument #2 to 'rol' (number expected, got no value)]
+return {pcall(function() return bit.rol(1, true) end)}
+=> [_, $user_script:1: bad argument #2 to 'rol' (number expected, got boolean)]
+return {pcall(function() return bit.ror(1) end)}
+=> [_, $user_script:1: bad argument #2 to 'ror' (number expected, got no value)]
+return {pcall(function() return bit.ror(1, {}) end)}
+=> [_, $user_script:1: bad argument #2 to 'ror' (number expected, got table)]
+return {pcall(function() return bit.lshift(1, 2, {}) end)}
+=> [:1, :4]
+# ---- bswap ----
+return {pcall(function() return bit.bswap(0x12345678), bit.bswap(0xff), bit.bswap(-1), bit.bswap(0x80), bit.bswap(0), bit.bswap(1), bit.bswap(0x01020304), bit.bswap(2^32+0x100) end)}
+=> [:1, :2018915346, :-16777216, :-1, :-2147483648, :0, :16777216, :67305985, :65536]
+return {pcall(function() return bit.bswap(bit.bswap(0x12345678)), bit.bswap("0x11223344"), bit.bswap(1.5) end)}
+=> [:1, :305419896, :1144201745, :33554432]
+return {pcall(function() return bit.bswap() end)}
+=> [_, $user_script:1: bad argument #1 to 'bswap' (number expected, got no value)]
+return {pcall(function() return bit.bswap("x") end)}
+=> [_, $user_script:1: bad argument #1 to 'bswap' (number expected, got string)]
+return {pcall(function() return bit.bswap(1, {}) end)}
+=> [:1, :16777216]
+# ---- tohex ----
+return {pcall(function() return bit.tohex(0), bit.tohex(-1), bit.tohex(255), bit.tohex(1), bit.tohex(0x12345678), bit.tohex(0xdeadbeef), bit.tohex(2^32+10), bit.tohex(1.5), bit.tohex("17") end)}
+=> [:1, $00000000, $ffffffff, $000000ff, $00000001, $12345678, $deadbeef, $0000000a, $00000002, $00000011]
+return {pcall(function() return bit.tohex(0x12345678, 4), bit.tohex(0xabcdef, -6), bit.tohex(0xabcdef, 0), bit.tohex(1, 9), bit.tohex(1, 100), bit.tohex(0xabcdef, -100) end)}
+=> [:1, $5678, $ABCDEF, $, $00000001, $00000001, $00ABCDEF]
+return {pcall(function() return bit.tohex(0xabcdef, 1), bit.tohex(0xabcdef, 2), bit.tohex(0xabcdef, 3), bit.tohex(0xabcdef, 5), bit.tohex(0xabcdef, 7), bit.tohex(0xabcdef, 8) end)}
+=> [:1, $f, $ef, $def, $bcdef, $0abcdef, $00abcdef]
+return {pcall(function() return bit.tohex(0xabcdef, -1), bit.tohex(0xabcdef, -2), bit.tohex(0xabcdef, -3), bit.tohex(0xabcdef, -5), bit.tohex(0xabcdef, -7), bit.tohex(0xabcdef, -8), bit.tohex(0xabcdef, -9) end)}
+=> [:1, $F, $EF, $DEF, $BCDEF, $0ABCDEF, $00ABCDEF, $00ABCDEF]
+return {pcall(function() return bit.tohex(0xabcdef, -2147483648), bit.tohex(0xabcdef, 2147483648), bit.tohex(0xabcdef, 2147483647), bit.tohex(0xabcdef, -2147483647), bit.tohex(0xabcdef, 2^32), bit.tohex(0xabcdef, 2^32+3), bit.tohex(0xabcdef, -2^32-3) end)}
+=> [:1, $00ABCDEF, $00ABCDEF, $00abcdef, $00ABCDEF, $, $def, $DEF]
+return {pcall(function() return bit.tohex(0xabcdef, 2.5), bit.tohex(0xabcdef, 3.5), bit.tohex(0xabcdef, "3"), bit.tohex(0xabcdef, -2.5), bit.tohex(0xabcdef, 0.5), bit.tohex(0xabcdef, 1/0), bit.tohex(0xabcdef, 0/0), bit.tohex(0xabcdef, -0) end)}
+=> [:1, $ef, $cdef, $def, $EF, $, $, $, $]
+return {pcall(function() return bit.tohex(-1, -8), bit.tohex(-1, -4), bit.tohex(-2, 2), bit.tohex(0x80000000), bit.tohex(-2147483648, -8), bit.tohex(10, -1), bit.tohex(10, 1) end)}
+=> [:1, $FFFFFFFF, $FFFF, $fe, $80000000, $80000000, $A, $a]
+return {pcall(function() return type(bit.tohex(1)), #bit.tohex(1), #bit.tohex(1, 0), type(bit.band(1, 2)) end)}
+=> [:1, $string, :8, :0, $number]
+return {pcall(function() return bit.tohex() end)}
+=> [_, $user_script:1: bad argument #1 to 'tohex' (number expected, got no value)]
+return {pcall(function() return bit.tohex(1, "x") end)}
+=> [_, $user_script:1: bad argument #2 to 'tohex' (number expected, got string)]
+return {pcall(function() return bit.tohex(1, nil) end)}
+=> [_, $user_script:1: bad argument #2 to 'tohex' (number expected, got nil)]
+return {pcall(function() return bit.tohex(1, {}) end)}
+=> [_, $user_script:1: bad argument #2 to 'tohex' (number expected, got table)]
+return {pcall(function() return bit.tohex(1, false) end)}
+=> [_, $user_script:1: bad argument #2 to 'tohex' (number expected, got boolean)]
+return {pcall(function() return bit.tohex({}, 4) end)}
+=> [_, $user_script:1: bad argument #1 to 'tohex' (number expected, got table)]
+return {pcall(function() return bit.tohex("zz") end)}
+=> [_, $user_script:1: bad argument #1 to 'tohex' (number expected, got string)]
+return {pcall(function() return bit.tohex(1, 2, {}) end)}
+=> [:1, $01]
+# ---- together ----
+return {pcall(function() return bit.tohex(bit.bor(bit.lshift(0xab, 24), bit.lshift(0xcd, 16), bit.lshift(0xef, 8), 0x01)), bit.band(bit.rshift(0xabcdef01, 16), 0xff), bit.bxor(bit.bnot(0), -1) end)}
+=> [:1, $abcdef01, :205, :0]
+return {pcall(function() local x = 0 for i = 0, 31 do x = bit.bor(x, bit.lshift(i % 2, i)) end return x, bit.tohex(x) end)}
+=> [:1, :-1431655766, $aaaaaaaa]
+return {pcall(function() local x = 1 for i = 1, 40 do x = bit.bxor(bit.rol(x, 5), i * 2654435761) end return x, bit.tohex(x, -8) end)}
+=> [:1, :832099626, $3198D52A]

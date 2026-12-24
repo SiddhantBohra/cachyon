@@ -1,0 +1,202 @@
+# What the fuzzer (tests/lua_fuzz.rs) and the probes written beside it found,
+# cut down to one case each so the fixes are guarded without a reference.
+
+# ---- strings are hashed whole, so long keys keep the reference's order ----
+local t = {} for i = 1, 12 do t[string.rep('k', 40) .. i .. string.rep('z', 40)] = i end local o = {} for k, v in pairs(t) do o[#o + 1] = v end return o
+=> [:6, :2, :5, :11, :3, :4, :8, :12, :7, :1, :9, :10]
+local t = {} for i = 1, 20 do t[string.rep('ab', 20 + i) .. i .. string.rep('-', 70)] = i end local o = {} for k, v in pairs(t) do o[#o + 1] = v end return o
+=> [:3, :7, :10, :9, :18, :12, :4, :20, :8, :2, :11, :19, :16, :17, :15, :5, :1, :6, :14, :13]
+local t = {} for i = 1, 9 do t[string.rep(tostring(i), 300)] = i end t[string.rep('x', 33)] = 10 t[string.rep('x', 64)] = 11 t[string.rep('x', 65)] = 12 local o = {} for k, v in pairs(t) do o[#o + 1] = v end return o
+=> [:2, :12, :11, :8, :6, :9, :1, :10, :3, :5, :4, :7]
+
+# ---- chunk names: 80 bytes of room in a compile error, 60 in a runtime one,
+# ---- and a NUL ends the name ----
+return select(2, loadstring('x x', string.rep('a', 100)))
+=> $[string "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..."]:1: '=' expected near 'x'
+return select(2, loadstring('x x', '=' .. string.rep('b', 100)))
+=> $bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:1: '=' expected near 'x'
+return select(2, loadstring('x x', '@' .. string.rep('c', 100)))
+=> $...cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc:1: '=' expected near 'x'
+return select(2, pcall(loadstring('error("m")', string.rep('d', 70))))
+=> $[string "ddddddddddddddddddddddddddddddddddddddddddd..."]:1: m
+return select(2, pcall(loadstring('error("m")', '=' .. string.rep('e', 70))))
+=> $eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee:1: m
+return select(2, pcall(loadstring('error("m")', '@' .. string.rep('f', 70))))
+=> $...ffffffffffffffffffffffffffffffffffffffffffffffffffff:1: m
+return select(2, pcall(loadstring('local x = nil + 1', string.rep('g', 70))))
+=> $[string "ggggggggggggggggggggggggggggggggggggggggggg..."]:1: attempt to perform arithmetic on a nil value
+return select(2, pcall(loadstring('local x = nil + 1', '@' .. string.rep('h', 70))))
+=> $...hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh:1: attempt to perform arithmetic on a nil value
+return select(2, pcall(loadstring('local x = {} .. 1', '=' .. string.rep('i', 59))))
+=> $iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii:1: attempt to concatenate a table value
+return select(2, pcall(loadstring('string.rep()', string.rep('j', 44) .. '\nk')))
+=> $[string "jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj..."]:1: bad argument #1 to 'rep' (string expected, got no value)
+return select(2, pcall(loadstring('error("m")', 'ab\0cd')))
+=> $[string "ab"]:1: m
+return select(2, loadstring('x x', 'ab\0cd'))
+=> $[string "ab"]:1: '=' expected near 'x'
+return select(2, loadstring('= ]] "q" \0 return'))
+=> $ ]] "q" :1: unexpected symbol near '='
+return select(2, loadstring('@ ) ` ! \0 0x1F'))
+=> $ ) ` ! :1: unexpected symbol near '@'
+
+# ---- string.format ----
+return select(2, pcall(string.format, '%\0'))
+=> $bad argument #2 to '?' (no value)
+return select(2, pcall(string.format, '%5\0d', 1))
+=> $invalid option '%' to 'format'
+return {string.byte(string.format('%c%c%c', -891669292099739e3, 2^31 + 65, 256 + 66), 1, -1)}
+=> [:255, :66]
+=>[x86_64] [:66]
+return string.format('x%11.16c %E', -891669292099739e3, 1e14)
+=> $x           1.000000E+14
+
+# ---- nesting limits are counted from where the chunk is compiled ----
+local v = {} for i = 1, 230 do v[i] = 'a' .. i end return select(2, loadstring(table.concat(v, ', ') .. ' = 1'))
+=> $[string "a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a1..."]:1: main function has more than 198 variables in assignment
+local v = {} for i = 1, 230 do v[i] = 'a' .. i end return select(2, pcall(function() return select(2, loadstring(table.concat(v, ', ') .. ' = 1')) end))
+=> $[string "a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a1..."]:1: main function has more than 197 variables in assignment
+local v = {} for i = 1, 230 do v[i] = 'a' .. i end return select(2, pcall(pcall, function() return select(2, loadstring(table.concat(v, ', ') .. ' = 1')) end))
+=> :1
+local o = {} for _, n in ipairs({196, 197, 198, 199}) do local f, e = loadstring('return ' .. string.rep('(', n) .. '1' .. string.rep(')', n)) o[#o + 1] = f and 'compiled' or e end return o
+=> [$compiled, $compiled, $[string "return ((((((((((((((((((((((((((((((((((((((((((((((((((((((((..."]:1: chunk has too many syntax levels, $[string "return ((((((((((((((((((((((((((((((((((((((((((((((((((((((((..."]:1: chunk has too many syntax levels]
+local o = {} for _, n in ipairs({190, 195, 196, 197}) do local f, e = select(2, pcall(loadstring, 'return ' .. string.rep('(', n) .. '1' .. string.rep(')', n))) o[#o + 1] = f and 'compiled' or e end return o
+=> [$compiled, $compiled, $compiled, $[string "return ((((((((((((((((((((((((((((((((((((((((((((((((((((((((..."]:1: chunk has too many syntax levels]
+
+# ---- an xpcall handler that fails is called again, deeper each time ----
+local n = 0 local ok, e = xpcall(function() error('x') end, function(m) n = n + 1 error('y') end) return {n, e}
+=> [:221, $error in error handling]
+local n = 0 local ok, e = xpcall(function() error('x') end, function(m) n = n + 1 if n < 5 then error('y' .. n, 0) end return m .. '!' end) return {n, e}
+=> [:5, $y4!]
+local n = 0 local ok, e = xpcall(function() string.gsub('a', 'a', function() string.gsub('a', 'a', function() error('x') end) end) end, function(m) n = n + 1 error('y') end) return {n, e}
+=> [:219, $error in error handling]
+local n = 0 local ok, e = pcall(function() return xpcall(function() error('x') end, function(m) n = n + 1 error('y') end) end) return {n, tostring(ok), tostring(e)}
+=> [:220, $true, $false]
+local n = 0 local ok, e = xpcall(function() error('x') end, function(m) n = n + 1 local t = setmetatable({}, {__index = function(t, k) return t[k] end}) return t.x end) return {n, e}
+=> [:2, $error in error handling]
+local ok, e = xpcall(function() error('x') end, 1) return {tostring(ok), e}
+=> [$false, $error in error handling]
+local ok, e = xpcall(function() error('x') end, function(m) local ok2, e2 = pcall(error, 'inner') return tostring(ok2) .. e2 .. m end) return {tostring(ok), e}
+=> [$false, $falseinneruser_script:1: x]
+
+# ---- the lexer ----
+return loadstring('return [[a[[b]]')()
+=> $a[[b
+return select(2, loadstring('return [[a[[b]] ]]'))
+=> $[string "return [[a[[b]] ]]"]:1: '<eof>' expected near ']'
+return loadstring('--[[ [[ ]] return 7')()
+=> :7
+return loadstring('return [==[a[[b]]]==]')()
+=> $a[[b]]
+return select(2, loadstring('return [=[a[=[b]=]'))
+=> _
+return select(2, loadstring('x = \255'))
+=> $[string "x = \xff"]:1: unexpected symbol near '\xff'
+return select(2, loadstring('x = \200\201'))
+=> $[string "x = \xc8\xc9"]:1: unexpected symbol near '\xc8'
+return select(2, loadstring('x = \1'))
+=> $[string "x = \x01"]:1: unexpected symbol near 'char(1)'
+return select(2, loadstring('x = \0'))
+=> $[string "x = "]:1: unexpected symbol
+return select(2, loadstring('.\0&'))
+=> $[string "."]:1: unexpected symbol near '..'
+return select(2, loadstring('.\0\0&'))
+=> $[string "."]:1: unexpected symbol near '...'
+return select(2, loadstring('..\0&'))
+=> $[string ".."]:1: unexpected symbol near '...'
+return select(2, loadstring('a:b.\0nil'))
+=> $[string "a:b."]:1: function arguments expected near '..'
+return select(2, loadstring('x = 1\0..f{}=='))
+=> $[string "x = 1"]:1: unexpected symbol near '<eof>'
+return loadstring('return 1\0')()
+=> :1
+return loadstring('return 2\0\0 + 1')()
+=> :3
+return select(2, loadstring('return 3\0\0\0'))
+=> $[string "return 3"]:1: '<eof>' expected
+return select(2, loadstring('return 3e\0'))
+=> $[string "return 3e"]:1: malformed number near '3e'
+
+# ---- error levels are C ints ----
+return select(2, pcall(error, 1e100, 1e100))
+=> :9223372036854775807
+=>[x86_64] :-9223372036854775808
+return select(2, pcall(error, 'm', 2^53))
+=> $m
+return select(2, pcall(error, 'm', -2^31))
+=> $m
+return select(2, pcall(error, 'm', 2^32 + 1))
+=> $m
+return select(2, pcall(error, 7, 50))
+=> $7
+
+# ---- a position capture has no text to match again ----
+return {string.find('Ab_1\na((c.a', '()%1.?')}
+=> []
+return {string.gsub(')b%1b.))\n((b', '.-()[a-c1-3]+%1$', '%%%2')}
+=> [$)b%1b.))\x0a((b, :0]
+return {string.find('abab', '(ab)()%2')}
+=> []
+return {string.match('abab', '()(ab)%2')}
+=> [:1, $ab]
+
+# ---- constants among `and`/`or` ----
+return tostring(((1 or false) and true) or false)
+=> $true
+local LOG = '' local function T(n) LOG = LOG .. n return true end local function F(n) LOG = LOG .. n return false end local function N(n) LOG = LOG .. n return nil end local r = (T('0')) == (F('1')) or ((N('2')) and true or (true) or N('3')) return {LOG, tostring(r)}
+=> [$012, $true]
+local LOG = '' local function F(n) LOG = LOG .. n return false end local function N(n) LOG = LOG .. n return nil end local function V(n) LOG = LOG .. 'v' .. n return n end local function g() return F('0') and F('1') or (N('2')) and V(3) or (false) and F('3') end local q = g() return {LOG, tostring(q)}
+=> [$02, $false]
+local LOG = '' local function T(n) LOG = LOG .. n return true end local function F(n) LOG = LOG .. n return false end local function N(n) LOG = LOG .. n return nil end local function V(n) LOG = LOG .. 'v' .. n return n end local x, y, z = true, true, false x = ((V(2)) or V(2) ~= (F('0')) and x or ((N('1')) or T('2')) or nil or nil) and (true or (N('3')) or (z) and not (T('4')) or F('5')) y = x and (T('6')) and F('7') or (T('8') or T('9')) return {LOG, tostring(x), tostring(y)}
+=> [$v2678, $true, $true]
+local a = nil return tostring((a and false) or (true and nil) or false)
+=> $false
+local a = 1 return tostring((a or true) and (false or nil))
+=> $nil
+local a = 1 return tostring(not ((a and true) or false))
+=> $false
+
+# ---- a key with a NUL in it, named in an error ----
+local b = {} return select(2, pcall(function() return 1 + b['a\0b'] end))
+=> $user_script:1: attempt to perform arithmetic on field 'a' (a nil value)
+local b = {} return select(2, pcall(function() return b['m\0n']() end))
+=> $user_script:1: attempt to call field 'm' (a nil value)
+local b = {} return select(2, pcall(function() return #b['\0'] end))
+=> $user_script:1: attempt to get length of field '' (a nil value)
+
+# ---- "pattern too complex": a match may nest 200 deep, and an item that
+# ---- matches nothing does not count ----
+return {pcall(string.find, string.rep('a', 199), string.rep('a?', 199))}
+=> [:1, :1, :199]
+return {pcall(string.find, string.rep('a', 200), string.rep('a?', 200))}
+=> [_, $pattern too complex]
+return {pcall(string.find, string.rep('a', 400), string.rep('a*', 400))}
+=> [:1, :1, :400]
+return {pcall(string.find, string.rep('ab', 99), string.rep('a?b?', 99))}
+=> [:1, :1, :198]
+return {pcall(string.find, string.rep('ab', 100), string.rep('a?b?', 100))}
+=> [_, $pattern too complex]
+return {pcall(string.find, string.rep('ab', 199), string.rep('a-b', 199))}
+=> [:1, :1, :398]
+return {pcall(string.find, string.rep('ab', 200), string.rep('a-b', 200))}
+=> [_, $pattern too complex]
+return {pcall(string.find, string.rep('a', 169), string.rep('()', 30) .. string.rep('a?', 169))}
+=> [:1, :1, :169, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1]
+return {pcall(string.find, string.rep('a', 170), string.rep('()', 30) .. string.rep('a?', 170))}
+=> [_, $pattern too complex]
+return {pcall(string.find, string.rep('a', 139), string.rep('(a?)', 30) .. string.rep('a?', 139))}
+=> [:1, :1, :139, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a]
+return {pcall(string.find, string.rep('a', 140), string.rep('(a?)', 30) .. string.rep('a?', 140))}
+=> [_, $pattern too complex]
+return {pcall(string.find, string.rep('x', 5) .. string.rep('a', 300), string.rep('a?', 300))}
+=> [:1, :1, :0]
+return {pcall(string.match, string.rep('a', 200), '^' .. string.rep('a?', 200) .. '$')}
+=> [_, $pattern too complex]
+return {pcall(string.gsub, string.rep('a', 199), string.rep('a?', 199), '<%0>')}
+=> [:1, $<aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa><>, :2]
+return {pcall(string.gsub, string.rep('a', 200), string.rep('a?', 200), '%0')}
+=> [_, $pattern too complex]
+local ok, e = pcall(function() for w in string.gmatch(string.rep('a', 200), string.rep('a?', 200)) do end end) return e
+=> $user_script:1: pattern too complex
+return {string.gsub(string.rep('a', 150) .. ' ' .. string.rep('a', 150), string.rep('a?', 150), 'x')}
+=> [$xx xx, :4]

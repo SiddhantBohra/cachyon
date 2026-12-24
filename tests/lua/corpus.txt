@@ -1,0 +1,2213 @@
+# Lua corpus: scripts and the reply Redis 8.12.2 gives to `EVAL` for each.
+#
+# The same file is meant to be run through every Lua implementation Cachyon
+# tries; see tests/lua_corpus.rs for the runner.
+#
+# Format
+# ------
+# A line starting with `#` before the first case is a comment. A case is
+#
+#     === name                 unique, no spaces needed but allowed
+#     @keys k1 k2              optional: the keys, separated by one space
+#     @args a1 a2              optional: the arguments, separated by one space
+#     @resp3                   optional: the calling connection said HELLO 3
+#     @order                   optional: the reply depends on the order in
+#                              which C Lua 5.1 walks a table with `next`; an
+#                              implementation with another order may skip it
+#     <the script, one or more lines, verbatim>
+#     => <the reply>
+#     =>[x86_64] <the reply>   optional: the reply of a reference built for
+#                              that architecture, where it is another
+#
+# The directives come right after the `===` line, in any order. The script is
+# every line up to the `=> ` line, joined with `\n`, without a final newline.
+# No script line starts with `=> ` or `=== `.
+#
+# The reply is the raw RESP bytes Redis sends, on one line: printable ASCII as
+# it is, and `\r`, `\n`, `\t`, `\\` and `\xHH` for the rest.
+#
+# Replies per architecture
+# ------------------------
+# A few replies are the processor's: what a C cast makes of a NaN or of a
+# number its integer type cannot hold, the sign of a NaN the processor makes,
+# the last bits of `%`. The `=> ` line is the reply of a reference built for
+# AArch64, which is where this file is recorded, and it is the reply expected
+# on every architecture that has no line of its own. A `=>[arch] ` line right
+# after it is the reply of a reference built for `arch`, named as Rust's
+# `std::env::consts::ARCH` names it; a case has one only where that reply is
+# not the `=> ` one. The runner expects the line of the architecture it was
+# built for, from an implementation and from a live reference alike.
+#
+# The `=>[x86_64] ` lines of `conv/huge-saturates`, `conv/infinity` and
+# `conv/nan-is-zero` are what an x86-64 reference was seen to answer. The
+# others were worked out from the C sources and from what gcc emits for
+# x86-64, on a machine with no x86-64 reference; recording on x86-64 replaces
+# them with what is seen.
+#
+# Rules for scripts
+# -----------------
+# * They end quickly and reply with little: no loop without a small bound, no
+#   table that contains itself.
+# * They do not depend on table addresses, on `os.clock`, on `math.random`
+#   without `math.randomseed` first, or (unless marked `@order`) on the order
+#   of `pairs`.
+# * They touch only the keys listed in `@keys`, all of which start with
+#   `luacorpus:`. The runner deletes those keys before the case, so a case
+#   starts without them.
+# * They use only these commands, which the runner's stand-in for the server
+#   answers: PING ECHO SET GET DEL EXISTS INCR INCRBY RPUSH LRANGE LLEN HSET
+#   HGET HGETALL SADD SMEMBERS ZADD ZSCORE (in their simplest forms), plus
+#   NOSUCHCOMMAND for the error a script gets for an unknown command.
+#
+# Recording
+# ---------
+# `CACHYON_COMPAT_REDIS=host:port CACHYON_LUA_RECORD=1 cargo test --test
+# lua_corpus` rewrites every `=> ` line from the reference when it is built
+# for AArch64. Built for another architecture it leaves the `=> ` lines alone
+# and writes that architecture's own lines: one for each case the reference
+# answers otherwise, none for the others. The runner and the reference must
+# be builds for the same architecture.
+
+=== conv/integer
+return 42
+=> :42\r\n
+=== conv/negative-integer
+return -7
+=> :-7\r\n
+=== conv/float-truncates
+return 3.99
+=> :3\r\n
+=== conv/negative-float-truncates
+return -3.99
+=> :-3\r\n
+=== conv/huge-saturates
+return 1e30
+=> :9223372036854775807\r\n
+=>[x86_64] :-9223372036854775808\r\n
+=== conv/negative-huge-saturates
+return -1e30
+=> :-9223372036854775808\r\n
+=== conv/infinity
+return {math.huge, -math.huge}
+=> *2\r\n:9223372036854775807\r\n:-9223372036854775808\r\n
+=>[x86_64] *2\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n
+=== conv/nan-is-zero
+return 0/0
+=> :0\r\n
+=>[x86_64] :-9223372036854775808\r\n
+=== conv/string
+return 'hello'
+=> $5\r\nhello\r\n
+=== conv/empty-string
+return ''
+=> $0\r\n\r\n
+=== conv/binary-string
+return 'a\0b\r\n\255'
+=> $6\r\na\x00b\r\n\xff\r\n
+=== conv/numeric-string-stays-string
+return '10'
+=> $2\r\n10\r\n
+=== conv/true
+return true
+=> :1\r\n
+=== conv/false
+return false
+=> $-1\r\n
+=== conv/nil
+return nil
+=> $-1\r\n
+=== conv/no-return
+local x = 1
+=> $-1\r\n
+=== conv/empty-return
+return
+=> $-1\r\n
+=== conv/only-first-value
+return 'a', 'b'
+=> $1\r\na\r\n
+=== conv/unpack-first-value
+return unpack({1, 2, 3})
+=> :1\r\n
+=== conv/array
+return {1, 2, 3}
+=> *3\r\n:1\r\n:2\r\n:3\r\n
+=== conv/empty-array
+return {}
+=> *0\r\n
+=== conv/nested-array
+return {1, {2, {3, 'x'}}, true, false, 2.7}
+=> *5\r\n:1\r\n*2\r\n:2\r\n*2\r\n:3\r\n$1\r\nx\r\n:1\r\n$-1\r\n:2\r\n
+=== conv/array-stops-at-nil
+return {1, 2, nil, 4}
+=> *2\r\n:1\r\n:2\r\n
+=== conv/array-ignores-hash-part
+return {1, 2, a = 3}
+=> *2\r\n:1\r\n:2\r\n
+=== conv/array-starting-at-two-is-empty
+return {[2] = 'x'}
+=> *0\r\n
+=== conv/status-table
+return {ok = 'fine'}
+=> +fine\r\n
+=== conv/error-table
+return {err = 'MY failure'}
+=> -MY failure\r\n
+=== conv/error-table-lowercase
+return {err = 'lowercase no code'}
+=> -lowercase no code\r\n
+=== conv/error-table-single-word
+return {err = 'bad'}
+=> -bad\r\n
+=== conv/error-wins-over-status
+return {ok = 'a', err = 'b'}
+=> -b\r\n
+=== conv/status-wins-over-array
+return {1, 2, ok = 'a'}
+=> +a\r\n
+=== conv/status-must-be-string
+return {ok = 5}
+=> *0\r\n
+=== conv/error-must-be-string
+return {err = 5}
+=> *0\r\n
+=== conv/error-newlines-become-spaces
+return {err = 'x\r\ny'}
+=> -x  y\r\n
+=== conv/status-newlines-become-spaces
+return {ok = 'x\r\ny'}
+=> +x  y\r\n
+=== conv/nested-error-table
+return {1, {err = 'INNER e'}, {ok = 'st'}}
+=> *3\r\n:1\r\n-INNER e\r\n+st\r\n
+=== conv/function-is-nil
+return function() end
+=> $-1\r\n
+=== conv/coroutine-is-nil
+return coroutine.create(function() end)
+=> $-1\r\n
+=== conv/array-with-function
+return {1, function() end, 3}
+=> *3\r\n:1\r\n$-1\r\n:3\r\n
+=== conv/metatable-index-not-used
+return setmetatable({}, {__index = function() return 1 end})
+=> *0\r\n
+=== conv/double-resp2-caller
+return {double = 1.5}
+=> $3\r\n1.5\r\n
+=== conv/double-resp3-caller
+@resp3
+return {double = 1.5}
+=> ,1.5\r\n
+=== conv/double-integral
+@resp3
+return {double = 3}
+=> ,3\r\n
+=== conv/double-big
+@resp3
+return {double = 1e100}
+=> ,1e+100\r\n
+=== conv/double-tenth
+@resp3
+return {double = 0.1}
+=> ,0.1\r\n
+=== conv/double-infinite
+@resp3
+return {{double = math.huge}, {double = -math.huge}}
+=> *2\r\n,inf\r\n,-inf\r\n
+=== conv/double-must-be-number
+@resp3
+return {double = 'x'}
+=> *0\r\n
+=== conv/map-resp2-caller
+return {map = {a = 1}}
+=> *2\r\n$1\r\na\r\n:1\r\n
+=== conv/map-resp3-caller
+@resp3
+return {map = {a = 1}}
+=> %1\r\n$1\r\na\r\n:1\r\n
+=== conv/map-must-be-table
+@resp3
+return {map = 5}
+=> *0\r\n
+=== conv/map-nested-values
+@resp3
+return {map = {k = {1, 2, {map = {x = 'y'}}}}}
+=> %1\r\n$1\r\nk\r\n*3\r\n:1\r\n:2\r\n%1\r\n$1\r\nx\r\n$1\r\ny\r\n
+=== conv/set-resp2-caller
+return {set = {a = true}}
+=> *1\r\n$1\r\na\r\n
+=== conv/set-resp3-caller
+@resp3
+return {set = {a = true}}
+=> ~1\r\n$1\r\na\r\n
+=== conv/set-value-ignored
+@resp3
+return {set = {a = false}}
+=> ~1\r\n$1\r\na\r\n
+=== conv/double-wins-over-map-and-set
+@resp3
+return {map = {a = 1}, set = {b = true}, double = 1}
+=> ,1\r\n
+=== conv/big-number-resp3-caller
+@resp3
+return {big_number = '123456789012345678901234567890'}
+=> (123456789012345678901234567890\r\n
+=== conv/big-number-resp2-caller
+return {big_number = '123456789012345678901234567890'}
+=> $30\r\n123456789012345678901234567890\r\n
+=== conv/verbatim-resp3-caller
+@resp3
+return {verbatim_string = {string = 'hello', format = 'txt'}}
+=> =9\r\ntxt:hello\r\n
+=== conv/verbatim-format-cut-to-three
+@resp3
+return {verbatim_string = {string = 'hello', format = 'markdown'}}
+=> =9\r\nmar:hello\r\n
+=== conv/verbatim-resp2-caller
+return {verbatim_string = {string = 'hello', format = 'txt'}}
+=> $5\r\nhello\r\n
+=== conv/booleans-resp2-script-resp3-caller
+@resp3
+return {true, false}
+=> *2\r\n:1\r\n_\r\n
+=== conv/booleans-resp3-script-resp3-caller
+@resp3
+redis.setresp(3)
+return {true, false}
+=> *2\r\n#t\r\n#f\r\n
+=== conv/booleans-resp3-script-resp2-caller
+redis.setresp(3)
+return {true, false}
+=> *2\r\n:1\r\n:0\r\n
+=== conv/true-resp3-script-resp2-caller
+redis.setresp(3)
+return true
+=> :1\r\n
+=== conv/false-resp3-script-resp2-caller
+redis.setresp(3)
+return false
+=> :0\r\n
+=== conv/nil-resp3-caller
+@resp3
+return nil
+=> _\r\n
+=== conv/nil-resp3-script
+redis.setresp(3)
+return nil
+=> $-1\r\n
+=== conv/array-resp3-script-stops-at-nil
+@resp3
+redis.setresp(3)
+return {1, nil, 3}
+=> *1\r\n:1\r\n
+=== conv/number-in-array-truncates
+return {1.9, -1.9, 2^31, 2^53}
+=> *4\r\n:1\r\n:-1\r\n:2147483648\r\n:9007199254740992\r\n
+=== conv/long-array
+local t = {}
+for i = 1, 100 do t[i] = i end
+return t
+=> *100\r\n:1\r\n:2\r\n:3\r\n:4\r\n:5\r\n:6\r\n:7\r\n:8\r\n:9\r\n:10\r\n:11\r\n:12\r\n:13\r\n:14\r\n:15\r\n:16\r\n:17\r\n:18\r\n:19\r\n:20\r\n:21\r\n:22\r\n:23\r\n:24\r\n:25\r\n:26\r\n:27\r\n:28\r\n:29\r\n:30\r\n:31\r\n:32\r\n:33\r\n:34\r\n:35\r\n:36\r\n:37\r\n:38\r\n:39\r\n:40\r\n:41\r\n:42\r\n:43\r\n:44\r\n:45\r\n:46\r\n:47\r\n:48\r\n:49\r\n:50\r\n:51\r\n:52\r\n:53\r\n:54\r\n:55\r\n:56\r\n:57\r\n:58\r\n:59\r\n:60\r\n:61\r\n:62\r\n:63\r\n:64\r\n:65\r\n:66\r\n:67\r\n:68\r\n:69\r\n:70\r\n:71\r\n:72\r\n:73\r\n:74\r\n:75\r\n:76\r\n:77\r\n:78\r\n:79\r\n:80\r\n:81\r\n:82\r\n:83\r\n:84\r\n:85\r\n:86\r\n:87\r\n:88\r\n:89\r\n:90\r\n:91\r\n:92\r\n:93\r\n:94\r\n:95\r\n:96\r\n:97\r\n:98\r\n:99\r\n:100\r\n
+
+=== args/keys-and-argv
+@keys luacorpus:a luacorpus:b
+@args one two
+return {KEYS[1], KEYS[2], ARGV[1], ARGV[2], #KEYS, #ARGV}
+=> *6\r\n$11\r\nluacorpus:a\r\n$11\r\nluacorpus:b\r\n$3\r\none\r\n$3\r\ntwo\r\n:2\r\n:2\r\n
+=== args/none
+return {#KEYS, #ARGV}
+=> *2\r\n:0\r\n:0\r\n
+=== args/are-strings
+@args 10 2.5
+return {type(ARGV[1]), type(ARGV[2]), ARGV[1] + ARGV[2] * 2}
+=> *3\r\n$6\r\nstring\r\n$6\r\nstring\r\n:15\r\n
+=== args/missing-is-nil
+@args a
+return {tostring(ARGV[2]), tostring(KEYS[1])}
+=> *2\r\n$3\r\nnil\r\n$3\r\nnil\r\n
+=== args/keys-table-is-writable
+@keys luacorpus:a
+table.insert(KEYS, 'x')
+KEYS[1] = 'changed'
+return KEYS
+=> *2\r\n$7\r\nchanged\r\n$1\r\nx\r\n
+=== args/varargs-are-empty
+return select('#', ...)
+=> :0\r\n
+=== args/arg-global-absent
+return #arg
+=> -ERR user_script:1: Script attempted to access nonexistent global variable 'arg' script: 00f3d90e42c567de3cd0966341a41de25a5dc72a, on @user_script:1.\r\n
+=== args/tonumber-of-argv
+@args 0x10 1e2 abc
+return {tonumber(ARGV[1]), tonumber(ARGV[2]), tostring(tonumber(ARGV[3]))}
+=> *3\r\n:16\r\n:100\r\n$3\r\nnil\r\n
+
+=== lang/arithmetic
+return {1 + 2, 7 - 10, 6 * 7, 7 / 2 * 2, 2 ^ 10, 7 % 3, -7 % 3, 7 % -3, -(-5)}
+=> *9\r\n:3\r\n:-3\r\n:42\r\n:7\r\n:1024\r\n:1\r\n:2\r\n:-2\r\n:5\r\n
+=== lang/precedence
+return {2 + 3 * 4 ^ 2 / 8, (2 + 3) * 4, 2 ^ 3 ^ 2, -2 ^ 2, not nil == true, 1 .. 2 == '12'}
+=> *6\r\n:8\r\n:20\r\n:512\r\n:-4\r\n:1\r\n:1\r\n
+=== lang/comparison
+return {1 < 2, 2 <= 2, 'a' < 'b', 'a' < 'B', 'abc' < 'abd', '' < 'a', 1 == 1.0, '1' == 1, 'Z' < 'a'}
+=> *9\r\n:1\r\n:1\r\n:1\r\n$-1\r\n:1\r\n:1\r\n:1\r\n$-1\r\n:1\r\n
+=== lang/logical-operators
+return {tostring(nil or 'd'), tostring(false and 1), tostring(0 and 'zero-is-true'), tostring(nil and nil), tostring(1 and 2 or 3), tostring(false or nil)}
+=> *6\r\n$1\r\nd\r\n$5\r\nfalse\r\n$12\r\nzero-is-true\r\n$3\r\nnil\r\n$1\r\n2\r\n$3\r\nnil\r\n
+=== lang/string-number-coercion
+return {'10' + 5, '3' * '4', 10 .. '', '0x10' + 0, ' 5 ' + 1, '1e1' * 1}
+=> *6\r\n:15\r\n:12\r\n$2\r\n10\r\n:16\r\n:6\r\n:10\r\n
+=== lang/concat-numbers
+return {1 .. '', 1.5 .. '', -0.0 .. '', 1e15 .. '', 1e14 .. '', 2^53 .. '', 0.1 .. ''}
+=> *7\r\n$1\r\n1\r\n$3\r\n1.5\r\n$2\r\n-0\r\n$5\r\n1e+15\r\n$5\r\n1e+14\r\n$18\r\n9.007199254741e+15\r\n$3\r\n0.1\r\n
+=== lang/number-formats
+return {tostring(1e100), tostring(-1e-100), tostring(123456789012345), tostring(2^63), tostring(1e14), tostring(0.1 + 0.2), tostring(100 / 3), tostring(1/0), tostring(-1/0)}
+=> *9\r\n$6\r\n1e+100\r\n$7\r\n-1e-100\r\n$19\r\n1.2345678901234e+14\r\n$19\r\n9.2233720368548e+18\r\n$5\r\n1e+14\r\n$3\r\n0.3\r\n$15\r\n33.333333333333\r\n$3\r\ninf\r\n$4\r\n-inf\r\n
+=== lang/number-literals
+return {0x10, 0xff, 1e2, .5 * 2, 3., 0xA + 0Xa}
+=> *6\r\n:16\r\n:255\r\n:100\r\n:1\r\n:3\r\n:20\r\n
+=== lang/length-operator
+return {#'abc', #{1, 2, 3}, #'', #{}, #{n = 1}, #'a\0b'}
+=> *6\r\n:3\r\n:3\r\n:0\r\n:0\r\n:0\r\n:3\r\n
+=== lang/while-and-break
+local i, s = 0, 0
+while true do
+  i = i + 1
+  if i > 10 then break end
+  s = s + i
+end
+return s
+=> :55\r\n
+=== lang/repeat-until-scope
+local i = 0
+repeat
+  local done = i >= 3
+  i = i + 1
+until done
+return i
+=> :4\r\n
+=== lang/numeric-for
+local t = {}
+for i = 10, 1, -3 do t[#t + 1] = i end
+for i = 1, 0 do t[#t + 1] = 'never' end
+for i = 1, 2, 0.5 do t[#t + 1] = i * 2 end
+return t
+=> *7\r\n:10\r\n:7\r\n:4\r\n:1\r\n:2\r\n:3\r\n:4\r\n
+=== lang/for-loop-variable-is-local
+local i = 'outer'
+for i = 1, 3 do end
+return i
+=> $5\r\nouter\r\n
+=== lang/ipairs-stops-at-nil
+local n = 0
+for i, v in ipairs({1, 2, nil, 4}) do n = n + v end
+return n
+=> :3\r\n
+=== lang/pairs-sum
+local s = 0
+for k, v in pairs({a = 1, b = 2, 10, 20}) do s = s + v end
+return s
+=> :33\r\n
+=== lang/next
+local t = {x = 1}
+local k, v = next(t)
+return {k, v, tostring(next(t, k)), tostring(next({}))}
+=> *4\r\n$1\r\nx\r\n:1\r\n$3\r\nnil\r\n$3\r\nnil\r\n
+=== lang/closures-counter
+local function counter()
+  local n = 0
+  return function() n = n + 1 return n end
+end
+local a, b = counter(), counter()
+return {a(), a(), a(), b()}
+=> *4\r\n:1\r\n:2\r\n:3\r\n:1\r\n
+=== lang/closures-in-loop
+local fs = {}
+for i = 1, 3 do fs[i] = function() return i end end
+return {fs[1](), fs[2](), fs[3]()}
+=> *3\r\n:1\r\n:2\r\n:3\r\n
+=== lang/shared-upvalue
+local n = 0
+local function inc() n = n + 1 end
+local function get() return n end
+inc() inc()
+return get()
+=> :2\r\n
+=== lang/recursion
+local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end
+return fib(20)
+=> :6765\r\n
+=== lang/mutual-recursion
+local even, odd
+function even(n) if n == 0 then return true end return odd(n - 1) end
+function odd(n) if n == 0 then return false end return even(n - 1) end
+return {even(10), odd(7), even(7)}
+=> *3\r\n:1\r\n:1\r\n$-1\r\n
+=== lang/tail-call-deep
+local function loop(n, acc) if n == 0 then return acc end return loop(n - 1, acc + 1) end
+return loop(100000, 0)
+=> :100000\r\n
+=== lang/varargs
+local function f(...)
+  local a, b = ...
+  return select('#', ...), a, b, select(2, ...)
+end
+return {f(1, nil, 3)}
+=> *2\r\n:3\r\n:1\r\n
+=== lang/varargs-in-table
+local function f(...) return {...} end
+return {#f(), #f(1, 2, 3), f('a', 'b')[2]}
+=> *3\r\n:0\r\n:3\r\n$1\r\nb\r\n
+=== lang/varargs-arg-table
+local function f(...) return arg.n, arg[2] end
+return {f('a', 'b', 'c')}
+=> *2\r\n:3\r\n$1\r\nb\r\n
+=== lang/multiple-assignment
+local a, b, c = 1, 2
+a, b = b, a
+local x, y = (function() return 1, 2, 3 end)()
+return {a, b, tostring(c), x, y}
+=> *5\r\n:2\r\n:1\r\n$3\r\nnil\r\n:1\r\n:2\r\n
+=== lang/multiple-returns-adjust
+local function mr() return 1, 2, 3 end
+return {mr(), mr(), (mr())}
+=> *3\r\n:1\r\n:1\r\n:1\r\n
+=== lang/method-call
+local obj = {n = 5}
+function obj:add(x) self.n = self.n + x return self end
+return obj:add(1):add(2).n
+=> :8\r\n
+=== lang/string-methods
+return {('abc'):upper(), ('%d-%s'):format(3, 'x'), ('x'):rep(3), #('abc'):reverse()}
+=> *4\r\n$3\r\nABC\r\n$3\r\n3-x\r\n$3\r\nxxx\r\n:3\r\n
+=== lang/metatable-index-table
+local base = {greet = function() return 'hi' end}
+local t = setmetatable({}, {__index = base})
+return {t.greet(), tostring(rawget(t, 'greet'))}
+=> *2\r\n$2\r\nhi\r\n$3\r\nnil\r\n
+=== lang/metatable-index-function
+local t = setmetatable({}, {__index = function(_, k) return k .. '!' end})
+return {t.a, t[1]}
+=> *2\r\n$2\r\na!\r\n$2\r\n1!\r\n
+=== lang/metatable-newindex
+local log = {}
+local t = setmetatable({}, {__newindex = function(t, k, v) rawset(t, k, v * 2) log[#log + 1] = k end})
+t.a = 1
+t.a = 5
+return {t.a, #log}
+=> *2\r\n:5\r\n:1\r\n
+=== lang/metatable-arithmetic
+local mt = {}
+mt.__add = function(a, b) return setmetatable({v = a.v + b.v}, mt) end
+mt.__eq = function(a, b) return a.v == b.v end
+mt.__lt = function(a, b) return a.v < b.v end
+mt.__le = function(a, b) return a.v <= b.v end
+mt.__unm = function(a) return setmetatable({v = -a.v}, mt) end
+mt.__concat = function(a, b) return 'cat' end
+mt.__len = function() return 99 end
+local a, b = setmetatable({v = 1}, mt), setmetatable({v = 2}, mt)
+return {(a + b).v, a == b, a < b, a <= b, (-a).v, a .. b, #a}
+=> *7\r\n:3\r\n$-1\r\n:1\r\n:1\r\n:-1\r\n$3\r\ncat\r\n:0\r\n
+=== lang/metatable-call
+local t = setmetatable({}, {__call = function(self, a, b) return a + b end})
+return t(2, 3)
+=> :5\r\n
+=== lang/metatable-tostring
+return tostring(setmetatable({}, {__tostring = function() return 'custom' end}))
+=> $6\r\ncustom\r\n
+=== lang/metatable-protected
+local t = setmetatable({}, {__metatable = 'locked'})
+return {getmetatable(t), pcall(setmetatable, t, {})}
+=> *3\r\n$6\r\nlocked\r\n$-1\r\n$35\r\ncannot change a protected metatable\r\n
+=== lang/rawequal-rawget-rawset
+local t = setmetatable({}, {__index = function() return 'm' end, __newindex = function() end})
+t.a = 1
+rawset(t, 'b', 2)
+return {tostring(rawget(t, 'a')), rawget(t, 'b'), t.zzz, rawequal(t, t), rawequal({}, {})}
+=> *5\r\n$3\r\nnil\r\n:2\r\n$1\r\nm\r\n:1\r\n$-1\r\n
+=== lang/long-strings-and-comments
+--[[ a
+long comment ]]
+local s = [[line1
+line2]] -- trailing comment
+local t = [==[a]]b]==]
+return {s, t, #s}
+=> *3\r\n$11\r\nline1\nline2\r\n$4\r\na]]b\r\n:11\r\n
+=== lang/string-escapes
+return {'\65\066\n', "tab\there", 'q\'q', "d\"d", '\\', #'\000\001'}
+=> *6\r\n$3\r\nAB\n\r\n$8\r\ntab\there\r\n$3\r\nq'q\r\n$3\r\nd"d\r\n$1\r\n\\\r\n:2\r\n
+=== lang/nested-tables
+local t = {a = {b = {c = {1, 2, {d = 'deep'}}}}}
+return t.a.b.c[3].d
+=> $4\r\ndeep\r\n
+=== lang/table-constructor-forms
+local k = 'key'
+local t = {1, 2; 3, [k] = 'v', ['a b'] = 1, x = 2, [10] = 'ten', (function() return 4, 5 end)()}
+return {#t, t.key, t['a b'], t.x, t[10], t[4], t[5]}
+=> *7\r\n:5\r\n$1\r\nv\r\n:1\r\n:2\r\n$3\r\nten\r\n:4\r\n:5\r\n
+=== lang/table-nil-assignment-removes
+local t = {a = 1, b = 2}
+t.a = nil
+local n = 0
+for _ in pairs(t) do n = n + 1 end
+return n
+=> :1\r\n
+=== lang/float-keys-normalize
+local t = {}
+t[1.0] = 'a'
+t[2^53] = 'b'
+return {t[1], #t, t[2^53]}
+=> *3\r\n$1\r\na\r\n:1\r\n$1\r\nb\r\n
+=== lang/scoping-do-blocks
+local x = 1
+do local x = 2 end
+do x = x + 10 end
+return x
+=> :11\r\n
+=== lang/local-function-shadowing
+local type = function() return 'shadowed' end
+return type(1)
+=> $8\r\nshadowed\r\n
+=== lang/numeric-for-float-accumulation
+local n = 0
+for x = 0, 1, 0.1 do n = n + 1 end
+return n
+=> :11\r\n
+=== lang/string-comparison-bytes
+return {'a\0b' < 'a\0c', 'a' < 'a\0', '\255' > 'a'}
+=> *3\r\n:1\r\n:1\r\n:1\r\n
+=== lang/integer-overflow-is-float
+return {2^53 + 1 == 2^53, tostring(2^1023 * 2), 9007199254740993 == 9007199254740992}
+=> *3\r\n:1\r\n$3\r\ninf\r\n:1\r\n
+=== lang/modulo-and-division-by-zero
+-- A NaN is compared, not printed: its sign, and so "nan" or "-nan", is the processor's.
+local nan = 5 % math.huge
+return {tostring(1 / 0), tostring(-1 / 0), nan ~= nan, 5.5 % 2, -5.5 % 2}
+=> *5\r\n$3\r\ninf\r\n$4\r\n-inf\r\n:1\r\n:1\r\n:0\r\n
+=== lang/select-negative
+return {select(-1, 'a', 'b', 'c'), select(2, 'a', 'b', 'c')}
+=> *3\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\nc\r\n
+=== lang/coroutine-basics
+local co = coroutine.create(function(a)
+  local b = coroutine.yield(a + 1)
+  local c = coroutine.yield(b * 2)
+  return c + 100
+end)
+local r = {}
+local ok, v = coroutine.resume(co, 1) r[#r + 1] = v
+ok, v = coroutine.resume(co, 10) r[#r + 1] = v
+ok, v = coroutine.resume(co, 5) r[#r + 1] = v
+r[#r + 1] = coroutine.status(co)
+r[#r + 1] = tostring(coroutine.resume(co))
+return r
+=> *5\r\n:2\r\n:20\r\n:105\r\n$4\r\ndead\r\n$5\r\nfalse\r\n
+=== lang/coroutine-wrap-generator
+local gen = coroutine.wrap(function() for i = 1, 3 do coroutine.yield(i * i) end end)
+return {gen(), gen(), gen()}
+=> *3\r\n:1\r\n:4\r\n:9\r\n
+=== lang/coroutine-status
+local co
+co = coroutine.create(function() return coroutine.status(co) end)
+local before = coroutine.status(co)
+local _, during = coroutine.resume(co)
+return {before, during, coroutine.status(co)}
+=> *3\r\n$9\r\nsuspended\r\n$7\r\nrunning\r\n$4\r\ndead\r\n
+=== lang/coroutine-running
+return {select('#', coroutine.running()), type(coroutine.wrap(function() return coroutine.running() end)())}
+=> *2\r\n:1\r\n$6\r\nthread\r\n
+=== lang/coroutine-error
+local co = coroutine.create(function() error('in co') end)
+return {coroutine.resume(co)}
+=> *2\r\n$-1\r\n$20\r\nuser_script:1: in co\r\n
+=== lang/coroutine-error-table
+local co = coroutine.create(function() error({code = 7}) end)
+local ok, e = coroutine.resume(co)
+return {tostring(ok), e.code, coroutine.status(co)}
+=> *3\r\n$5\r\nfalse\r\n:7\r\n$4\r\ndead\r\n
+=== lang/coroutine-resume-dead
+local co = coroutine.create(function() end)
+coroutine.resume(co)
+return {coroutine.resume(co)}
+=> *2\r\n$-1\r\n$28\r\ncannot resume dead coroutine\r\n
+=== lang/coroutine-yield-across-pcall
+local co = coroutine.wrap(function() pcall(function() coroutine.yield(1) end) return 2 end)
+return {pcall(co)}
+=> *2\r\n:1\r\n:2\r\n
+=== lang/yield-outside-coroutine
+return coroutine.yield(1)
+=> -ERR attempt to yield across metamethod/C-call boundary script: c0c3d8a4cbcee35be6b566d6fb3a7a74f0fdcc6f, on @user_script:1.\r\n
+=== lang/loadstring-runs
+local f = loadstring('return 1 + 1')
+return f()
+=> :2\r\n
+=== lang/loadstring-arguments
+local f = loadstring('local a, b = ... return a * b')
+return f(6, 7)
+=> :42\r\n
+=== lang/loadstring-syntax-error
+local f, e = loadstring('return +')
+return {type(f), e}
+=> *2\r\n$3\r\nnil\r\n$49\r\n[string "return +"]:1: unexpected symbol near '+'\r\n
+=== lang/loadstring-chunk-names
+local a = loadstring('error("e")', '=mychunk')
+local b = loadstring('error("e")', '@myfile')
+local c = loadstring('error("e")', 'plain')
+local d = loadstring('error("e")')
+return {select(2, pcall(a)), select(2, pcall(b)), select(2, pcall(c)), select(2, pcall(d))}
+=> *4\r\n$12\r\nmychunk:1: e\r\n$11\r\nmyfile:1: e\r\n$21\r\n[string "plain"]:1: e\r\n$26\r\n[string "error("e")"]:1: e\r\n
+=== lang/loadstring-long-chunk-name
+local f = loadstring('error("e") -- a very long chunk that does not fit in the sixty characters an id has')
+return {pcall(f)}
+=> *2\r\n$-1\r\n$62\r\n[string "error("e") -- a very long chunk that does n..."]:1: e\r\n
+=== lang/loadstring-multiline-chunk-name
+local f = loadstring('local x = 1\nerror("second line")')
+return {pcall(f)}
+=> *2\r\n$-1\r\n$40\r\n[string "local x = 1..."]:2: second line\r\n
+=== lang/loadstring-sees-globals-not-locals
+local hidden = 5
+local f = loadstring('return type(hidden_local_is_not_visible)')
+return {pcall(f)}
+=> *2\r\n$-1\r\n$139\r\n[string "return type(hidden_local_is_not_visible)"]:1: Script attempted to access nonexistent global variable 'hidden_local_is_not_visible'\r\n
+=== lang/loadstring-rejects-bytecode
+local f, e = loadstring(string.dump(function() return 7 end))
+return {type(f), e}
+=> *2\r\n$3\r\nnil\r\n$53\r\n[string "\x1bLuaQ"]:1: unexpected symbol near 'char(27)'\r\n
+=== lang/load-from-function
+local parts = {'return ', '4', '2'}
+local i = 0
+local f = load(function() i = i + 1 return parts[i] end)
+return f()
+=> :42\r\n
+=== lang/load-chunk-name
+local n = 0
+local f = load(function() n = n + 1 if n == 1 then return 'error("x")' end end)
+return {pcall(f)}
+=> *2\r\n$-1\r\n$11\r\n(load):1: x\r\n
+=== lang/load-syntax-error
+local n = 0
+local f, e = load(function() n = n + 1 if n == 1 then return 'return +' end end, 'nm')
+return {tostring(f), e}
+=> *2\r\n$3\r\nnil\r\n$43\r\n[string "nm"]:1: unexpected symbol near '+'\r\n
+=== lang/load-rejects-bytecode
+local n = 0
+local f, e = load(function() n = n + 1 if n == 1 then return string.dump(function() end) end end)
+return {tostring(f), e}
+=> *2\r\n$3\r\nnil\r\n$43\r\n(load):1: unexpected symbol near 'char(27)'\r\n
+=== lang/string-dump-works
+return #string.dump(function() end) > 0
+=> :1\r\n
+=== lang/assert
+return {pcall(assert, false), pcall(assert, nil, 'msg'), pcall(assert, 1, 2), pcall(assert, false, {code = 1})}
+=> *5\r\n$-1\r\n$-1\r\n:1\r\n$-1\r\n$51\r\nbad argument #2 to '?' (string expected, got table)\r\n
+=== lang/assert-no-argument
+assert()
+=> -ERR user_script:1: bad argument #1 to 'assert' (value expected) script: 63ae10d79f4a0c4781e4e9b2dacd5c9896a57556, on @user_script:1.\r\n
+=== lang/select-hash
+return {select('#'), select('#', nil), select('#', nil, nil)}
+=> *3\r\n:0\r\n:1\r\n:2\r\n
+=== lang/unpack-range
+return {unpack({1, 2, 3, 4, 5}, 2, 4)}
+=> *3\r\n:2\r\n:3\r\n:4\r\n
+=== lang/type-names
+return {type(nil), type(1), type('s'), type({}), type(type), type(true), type(coroutine.create(function() end)), type(cjson.null)}
+=> *8\r\n$3\r\nnil\r\n$6\r\nnumber\r\n$6\r\nstring\r\n$5\r\ntable\r\n$8\r\nfunction\r\n$7\r\nboolean\r\n$6\r\nthread\r\n$8\r\nuserdata\r\n
+=== lang/tostring-values
+return {tostring(nil), tostring(true), tostring(12), tostring(1.5), tostring('s'), tostring(-0.0)}
+=> *6\r\n$3\r\nnil\r\n$4\r\ntrue\r\n$2\r\n12\r\n$3\r\n1.5\r\n$1\r\ns\r\n$2\r\n-0\r\n
+=== lang/tostring-opaque-addresses
+return {tostring({}), tostring(tostring), tostring(function() end), tostring(coroutine.create(function() end)), tostring(cjson.null)}
+=> *5\r\n$15\r\ntable: <opaque>\r\n$18\r\nfunction: <opaque>\r\n$18\r\nfunction: <opaque>\r\n$16\r\nthread: <opaque>\r\n$18\r\nuserdata: <opaque>\r\n
+=== lang/tonumber
+return {tonumber('10', 2), tonumber('ff', 16), tonumber('zz', 36), tostring(tonumber('')), tostring(tonumber('1 2')), tostring(tonumber('0x')), tonumber('1e2'), tostring(tonumber(nil)), tonumber('  12  '), tonumber('0x10'), tostring(tonumber({}))}
+=> *11\r\n:2\r\n:255\r\n:1295\r\n$3\r\nnil\r\n$3\r\nnil\r\n$3\r\nnil\r\n:100\r\n$3\r\nnil\r\n:12\r\n:16\r\n$3\r\nnil\r\n
+=== lang/tonumber-bad-base
+tonumber('1', 99)
+=> -ERR user_script:1: bad argument #2 to 'tonumber' (base out of range) script: b827bcff83130d65906c554b4db3e132b8f2f62f, on @user_script:1.\r\n
+=== lang/gc-functions
+return {gcinfo() > 0, type(collectgarbage('count')), collectgarbage('collect'), collectgarbage(), type(collectgarbage('step'))}
+=> *5\r\n:1\r\n$6\r\nnumber\r\n:0\r\n:0\r\n$7\r\nboolean\r\n
+=== lang/os-clock
+return {type(os.clock()), os.clock() >= 0}
+=> *2\r\n$6\r\nnumber\r\n:1\r\n
+=== lang/version
+return _VERSION
+=> $7\r\nLua 5.1\r\n
+=== lang/global-table-reads
+return {_G.string == string, _G._G == _G, _G.KEYS == KEYS, type(_G)}
+=> *4\r\n:1\r\n:1\r\n:1\r\n$5\r\ntable\r\n
+=== lang/sort-stability-not-needed
+local t = {5, 2, 8, 1, 9, 3}
+table.sort(t)
+return t
+=> *6\r\n:1\r\n:2\r\n:3\r\n:5\r\n:8\r\n:9\r\n
+=== lang/quicksort-in-lua
+local function qs(t, lo, hi)
+  if lo >= hi then return end
+  local p, i = t[hi], lo
+  for j = lo, hi - 1 do
+    if t[j] < p then t[i], t[j] = t[j], t[i] i = i + 1 end
+  end
+  t[i], t[hi] = t[hi], t[i]
+  qs(t, lo, i - 1) qs(t, i + 1, hi)
+end
+local t = {9, 3, 7, 1, 8, 2, 5}
+qs(t, 1, #t)
+return t
+=> *7\r\n:1\r\n:2\r\n:3\r\n:5\r\n:7\r\n:8\r\n:9\r\n
+
+=== string/len-sub
+return {string.len('hello'), string.sub('hello', 2, 4), string.sub('hello', -3), string.sub('hello', 2), string.sub('hello', 0), string.sub('hello', 10), string.sub('hello', -100, 2), string.sub('hello', 3, 2)}
+=> *8\r\n:5\r\n$3\r\nell\r\n$3\r\nllo\r\n$4\r\nello\r\n$5\r\nhello\r\n$0\r\n\r\n$2\r\nhe\r\n$0\r\n\r\n
+=== string/upper-lower-reverse
+return {string.upper('aBc1'), string.lower('AbC1'), string.reverse('abc'), string.reverse('')}
+=> *4\r\n$4\r\nABC1\r\n$4\r\nabc1\r\n$3\r\ncba\r\n$0\r\n\r\n
+=== string/rep
+return {string.rep('ab', 3), string.rep('x', 0), string.rep('x', -1), string.rep('', 5)}
+=> *4\r\n$6\r\nababab\r\n$0\r\n\r\n$0\r\n\r\n$0\r\n\r\n
+=== string/byte-char
+return {string.byte('A'), string.byte('abc', 2), string.byte('abc', -1), string.char(72, 105), #string.char(), select('#', string.byte('abc', 1, 3)), select('#', string.byte('abc', 10))}
+=> *7\r\n:65\r\n:98\r\n:99\r\n$2\r\nHi\r\n:0\r\n:3\r\n:0\r\n
+=== string/char-out-of-range
+string.char(256)
+=> -ERR user_script:1: bad argument #1 to 'char' (invalid value) script: 629b069fd33a3ba3ca389835655b568b5662ee2b, on @user_script:1.\r\n
+=== string/find-plain
+return {string.find('hello world', 'wor'), string.find('hello', 'l', 1, true), string.find('a.b', '.', 1, true), string.find('a.b', '.', 2, true), tostring(string.find('abc', 'x'))}
+=> *5\r\n:7\r\n:3\r\n:2\r\n:2\r\n$3\r\nnil\r\n
+=== string/find-pattern
+return {string.find('hello world', 'o w'), string.find('key:123', '(%a+):(%d+)'), string.find('abc', 'b', -1), string.find('', ''), string.find('abc', '', 10)}
+=> *2\r\n:5\r\n:1\r\n
+=== string/find-anchors
+return {string.find('hello', '^he'), tostring(string.find('hello', '^el')), string.find('hello', 'lo$'), string.find('a^b', '^', 2, true)}
+=> *5\r\n:1\r\n$3\r\nnil\r\n:4\r\n:2\r\n:2\r\n
+=== string/match
+return {string.match('key:123', '%d+'), string.match('2024-01-15', '(%d+)-(%d+)-(%d+)'), tostring(string.match('abc', '%d')), string.match('  trim  ', '^%s*(.-)%s*$'), string.match('hello', '()ll()')}
+=> *6\r\n$3\r\n123\r\n$4\r\n2024\r\n$3\r\nnil\r\n$4\r\ntrim\r\n:3\r\n:5\r\n
+=== string/match-classes
+return {string.match('a1 B2_c', '%u%d'), string.match('x=10, y=20', 'y=(%d+)'), string.match('foo.bar', '%.(%a+)'), string.match('[tag]', '%[(.-)%]'), string.match('abc123', '%a+%d-'), string.match('f(a(b)c)d', '%b()'), string.match('THE (quick) fox', '%f[%a]%a+%f[%A]')}
+=> *7\r\n$2\r\nB2\r\n$2\r\n20\r\n$3\r\nbar\r\n$3\r\ntag\r\n$3\r\nabc\r\n$7\r\n(a(b)c)\r\n$3\r\nTHE\r\n
+=== string/match-sets
+return {string.match('hello123', '[a-z]+'), string.match('hello123', '[^a-z]+'), string.match('a-b', '[a%-]+'), string.match('x]y', '[]]'), string.match('abc', '[%a]+'), string.match('0x1F', '%x+', 3)}
+=> *6\r\n$5\r\nhello\r\n$3\r\n123\r\n$2\r\na-\r\n$1\r\n]\r\n$3\r\nabc\r\n$2\r\n1F\r\n
+=== string/match-quantifiers
+return {string.match('aaa', 'a-'), string.match('aaa', 'a*'), string.match('aaa', 'a+'), string.match('aaa', 'a?'), string.match('<<a>>', '<(.-)>'), string.match('<<a>>', '<(.*)>')}
+=> *6\r\n$0\r\n\r\n$3\r\naaa\r\n$3\r\naaa\r\n$1\r\na\r\n$2\r\n<a\r\n$3\r\n<a>\r\n
+=== string/match-backreference
+return {string.match('hello "world" end', '(["\'])(.-)%1'), string.match('abcabc', '(abc)%1')}
+=> *2\r\n$1\r\n"\r\n$3\r\nabc\r\n
+=== string/gmatch
+local t = {}
+for w in string.gmatch('one two  three', '%a+') do t[#t + 1] = w end
+for k, v in string.gmatch('a=1, b=2', '(%w+)=(%w+)') do t[#t + 1] = k .. v end
+return t
+=> *5\r\n$3\r\none\r\n$3\r\ntwo\r\n$5\r\nthree\r\n$2\r\na1\r\n$2\r\nb2\r\n
+=== string/gfind-is-gmatch
+local f = string.gfind('a b c', '%a')
+return {f(), f(), f()}
+=> *3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n
+=== string/gsub-string
+return {string.gsub('hello world', 'o', '0'), string.gsub('hello', 'l', 'L', 1), string.gsub('abc', '', '-'), string.gsub('hello', 'x', 'y')}
+=> *5\r\n$11\r\nhell0 w0rld\r\n$5\r\nheLlo\r\n$7\r\n-a-b-c-\r\n$5\r\nhello\r\n:0\r\n
+=== string/gsub-captures
+return {string.gsub('hello world', '(%w+) (%w+)', '%2 %1'), string.gsub('abc', '%w', '%0%0'), string.gsub('a b', '%s', '%%')}
+=> *4\r\n$11\r\nworld hello\r\n$6\r\naabbcc\r\n$3\r\na%b\r\n:1\r\n
+=== string/gsub-function
+return {string.gsub('a1b22', '%d+', function(d) return '<' .. d * 2 .. '>' end), string.gsub('abc', '%w', function(c) if c == 'b' then return false end return c:upper() end)}
+=> *3\r\n$9\r\na<2>b<44>\r\n$3\r\nAbC\r\n:3\r\n
+=== string/gsub-table
+return {string.gsub('$name is $age', '%$(%w+)', {name = 'bob', age = 30})}
+=> *2\r\n$9\r\nbob is 30\r\n:2\r\n
+=== string/gsub-anchored
+return {string.gsub('aaa', '^a', 'b'), string.gsub('hello', '', '-', 2)}
+=> *3\r\n$3\r\nbaa\r\n$7\r\n-h-ello\r\n:2\r\n
+=== string/gsub-invalid-replacement
+string.gsub('abc', 'b', '%2')
+=> -ERR user_script:1: invalid capture index script: 7b187372d60752030a264575dae7c80040893cd5, on @user_script:1.\r\n
+=== string/malformed-patterns
+return {pcall(string.find, 'a', '[a'), pcall(string.find, 'a', '%'), pcall(string.find, 'a', '(a'), pcall(string.find, 'a', 'a)'), pcall(string.match, 'a', '%b'), pcall(string.find, 'a', '%f')}
+=> *7\r\n$-1\r\n$-1\r\n$-1\r\n:1\r\n$-1\r\n$-1\r\n$33\r\nmissing '[' after '%f' in pattern\r\n
+=== string/format-integers
+return {string.format('%d', 42), string.format('%5d|', 42), string.format('%-5d|', 42), string.format('%05d', 42), string.format('%+d', 42), string.format('%d', -3.0), string.format('%i %u', 5, 6), string.format('%x %X %o', 255, 255, 8), string.format('%c%c', 72, 105)}
+=> *9\r\n$2\r\n42\r\n$6\r\n   42|\r\n$6\r\n42   |\r\n$5\r\n00042\r\n$3\r\n+42\r\n$2\r\n-3\r\n$3\r\n5 6\r\n$8\r\nff FF 10\r\n$2\r\nHi\r\n
+=== string/format-floats
+return {string.format('%f', 1.5), string.format('%.2f', 3.14159), string.format('%10.3f|', 2.5), string.format('%e', 12345.678), string.format('%g %g %g', 1e20, 0.1, 100), string.format('%.3g', 2 / 3), string.format('%.0f', 0.5), string.format('%5.1f', -0.05)}
+=> *8\r\n$8\r\n1.500000\r\n$4\r\n3.14\r\n$11\r\n     2.500|\r\n$12\r\n1.234568e+04\r\n$13\r\n1e+20 0.1 100\r\n$5\r\n0.667\r\n$1\r\n0\r\n$5\r\n -0.1\r\n
+=== string/format-strings
+return {string.format('%s', 'x'), string.format('%5s|%-5s|', 'a', 'b'), string.format('%.2s', 'abcdef'), string.format('%s %s', 1, true), string.format('%%'), string.format('%s', nil), string.format('no args')}
+=> -ERR user_script:1: bad argument #3 to 'format' (string expected, got boolean) script: 2039bc434ade48dd528ec80387b8f17bc3823ba8, on @user_script:1.\r\n
+=== string/format-q
+return string.format('%q', 'a\0b\r\n"\\')
+=> $16\r\n"a\\000b\\r\\\n\\"\\\\"\r\n
+=== string/format-errors
+return {pcall(string.format, '%d', 'x'), pcall(string.format, '%d'), pcall(string.format, '%y', 1), pcall(string.format, '%s')}
+=> *5\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$33\r\nbad argument #2 to '?' (no value)\r\n
+=== string/format-bad-direct
+string.format('%d', 'x')
+=> -ERR user_script:1: bad argument #2 to 'format' (number expected, got string) script: ddb4a4f2d42988ef5af039732cbd206b24acec43, on @user_script:1.\r\n
+=== string/concat-many
+local t = {}
+for i = 1, 50 do t[i] = i end
+return #table.concat(t, ',')
+=> :140\r\n
+=== string/building-with-concat-operator
+local s = ''
+for i = 1, 20 do s = s .. i .. ';' end
+return s
+=> $51\r\n1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20;\r\n
+=== string/tostring-tonumber-roundtrip
+local t = {}
+for _, v in ipairs({0, 1, -1, 0.5, 1e10, 123456.789, 1e-5, 2^40}) do t[#t + 1] = tostring(tonumber(tostring(v)) == v) end
+return table.concat(t, ' ')
+=> $39\r\ntrue true true true true true true true\r\n
+=== string/missing-argument
+string.rep()
+=> -ERR user_script:1: bad argument #1 to 'rep' (string expected, got no value) script: 2ec92a5bc2be10279b788c84861101755037b120, on @user_script:1.\r\n
+=== string/number-as-string-argument
+return {string.len(12345), string.upper(1.5), ('x'):rep('3')}
+=> *3\r\n:5\r\n$3\r\n1.5\r\n$3\r\nxxx\r\n
+=== string/index-via-metatable
+local s = 'hello'
+return {s:len(), s:sub(1, 1), tostring(s.nosuch), #s}
+=> *4\r\n:5\r\n$1\r\nh\r\n$3\r\nnil\r\n:5\r\n
+=== string/metatable-is-shared
+return {type(getmetatable('')), getmetatable('').__index == string, getmetatable('a') == getmetatable('b')}
+=> *3\r\n$5\r\ntable\r\n:1\r\n:1\r\n
+=== string/split-idiom
+local parts = {}
+for p in ('a,b,,c'):gmatch('([^,]*)') do parts[#parts + 1] = '[' .. p .. ']' end
+return table.concat(parts)
+=> $17\r\n[a][][b][][][c][]\r\n
+
+=== table/insert-remove
+local t = {}
+table.insert(t, 'a')
+table.insert(t, 'c')
+table.insert(t, 2, 'b')
+table.insert(t, 1, 'z')
+local last = table.remove(t)
+local first = table.remove(t, 1)
+return {last, first, #t, t[1], t[2], tostring(table.remove({}))}
+=> -ERR user_script:8: bad argument #1 to 'tostring' (value expected) script: 4237d864dd37e354879e7886ff836d4f12f8342a, on @user_script:8.\r\n
+=== table/insert-wrong-arguments
+table.insert({}, 1, 2, 3)
+=> -ERR user_script:1: wrong number of arguments to 'insert' script: bc556108a0eea9b424d1918ebc52dff0f4bb3ac3, on @user_script:1.\r\n
+=== table/concat
+return {table.concat({1, 2, 3}), table.concat({'a', 'b'}, ', '), table.concat({}, 'x'), table.concat({1, 2, 3}, '-', 2, 3), table.concat({'a'}, 'x', 2)}
+=> *5\r\n$3\r\n123\r\n$4\r\na, b\r\n$0\r\n\r\n$3\r\n2-3\r\n$0\r\n\r\n
+=== table/concat-invalid-value
+table.concat({1, {}, 3})
+=> -ERR user_script:1: invalid value (table) at index 2 in table for 'concat' script: 0ff210cf0d4c763ff89d60ed364aa3151fefa00a, on @user_script:1.\r\n
+=== table/sort-default
+local t = {'banana', 'apple', 'Cherry', '10', '9'}
+table.sort(t)
+return t
+=> *5\r\n$2\r\n10\r\n$1\r\n9\r\n$6\r\nCherry\r\n$5\r\napple\r\n$6\r\nbanana\r\n
+=== table/sort-comparator
+local t = {3, 1, 2}
+table.sort(t, function(a, b) return a > b end)
+return t
+=> *3\r\n:3\r\n:2\r\n:1\r\n
+=== table/sort-mixed-types-fails
+return {pcall(table.sort, {1, 'a', 2})}
+=> *2\r\n$-1\r\n$37\r\nattempt to compare string with number\r\n
+=== table/sort-invalid-order-function
+local t = {}
+for i = 1, 30 do t[i] = i % 5 end
+return {pcall(table.sort, t, function(a, b) return true end)}
+=> *2\r\n$-1\r\n$34\r\ninvalid order function for sorting\r\n
+=== table/getn-maxn
+return {table.getn({1, 2, 3}), table.maxn({[10] = 1, [3.5] = 2}), table.maxn({}), #{1, 2, 3, nil, 5}}
+=> *4\r\n:3\r\n:10\r\n:0\r\n:5\r\n
+=== table/setn-obsolete
+return {pcall(table.setn, {}, 1)}
+=> *2\r\n$-1\r\n$18\r\n'setn' is obsolete\r\n
+=== table/foreach-foreachi
+local t = {}
+table.foreach({a = 1}, function(k, v) t[#t + 1] = k .. v end)
+table.foreachi({'x', 'y'}, function(i, v) t[#t + 1] = i .. v end)
+return t
+=> *3\r\n$2\r\na1\r\n$2\r\n1x\r\n$2\r\n2y\r\n
+=== table/remove-shifts
+local t = {1, 2, 3, 4, 5}
+table.remove(t, 2)
+return t
+=> *4\r\n:1\r\n:3\r\n:4\r\n:5\r\n
+=== table/length-after-removals
+local t = {1, 2, 3}
+t[#t] = nil
+t[#t + 1] = 'x'
+return {#t, t[3]}
+=> *2\r\n:3\r\n$1\r\nx\r\n
+=== table/as-queue
+local q, head = {}, 1
+for i = 1, 5 do q[#q + 1] = i * 10 end
+local out = {}
+while q[head] do out[#out + 1] = q[head] head = head + 1 end
+return out
+=> *5\r\n:10\r\n:20\r\n:30\r\n:40\r\n:50\r\n
+=== table/pairs-order-of-array-part
+local t = {}
+for i, v in pairs({'a', 'b', 'c'}) do t[#t + 1] = i .. v end
+return t
+=> *3\r\n$2\r\n1a\r\n$2\r\n2b\r\n$2\r\n3c\r\n
+=== table/pairs-order-of-hash-part
+@order
+local t = {}
+for k in pairs({alpha = 1, beta = 2, gamma = 3, delta = 4, epsilon = 5}) do t[#t + 1] = k end
+return t
+=> *5\r\n$4\r\nbeta\r\n$7\r\nepsilon\r\n$5\r\ndelta\r\n$5\r\nalpha\r\n$5\r\ngamma\r\n
+
+=== math/basics
+return {math.abs(-5), math.floor(3.7), math.floor(-3.7), math.ceil(3.2), math.ceil(-3.2), math.max(1, 5, 3), math.min(1, 5, 3), math.sqrt(16), math.pow(2, 10), math.fmod(7, 3), math.fmod(-7, 3), math.mod(7, 3)}
+=> *12\r\n:5\r\n:3\r\n:-4\r\n:4\r\n:-3\r\n:5\r\n:1\r\n:4\r\n:1024\r\n:1\r\n:-1\r\n:1\r\n
+=== math/strings
+return {tostring(math.pi), tostring(math.sqrt(2)), tostring(math.exp(1)), tostring(math.log(10)), tostring(math.log10(1000)), tostring(math.huge), tostring(-math.huge)}
+=> *7\r\n$15\r\n3.1415926535898\r\n$15\r\n1.4142135623731\r\n$14\r\n2.718281828459\r\n$14\r\n2.302585092994\r\n$1\r\n3\r\n$3\r\ninf\r\n$4\r\n-inf\r\n
+=== math/trigonometry
+return {tostring(math.sin(0)), tostring(math.cos(0)), tostring(math.tan(0)), tostring(math.atan2(1, 1) * 4 == math.pi), tostring(math.deg(math.pi)), tostring(math.rad(180) == math.pi), tostring(math.asin(1) * 2 == math.pi), tostring(math.acos(1)), tostring(math.atan(0))}
+=> *9\r\n$1\r\n0\r\n$1\r\n1\r\n$1\r\n0\r\n$4\r\ntrue\r\n$3\r\n180\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$1\r\n0\r\n$1\r\n0\r\n
+=== math/hyperbolic
+return {tostring(math.sinh(0)), tostring(math.cosh(0)), tostring(math.tanh(0))}
+=> *3\r\n$1\r\n0\r\n$1\r\n1\r\n$1\r\n0\r\n
+=== math/modf-frexp-ldexp
+return {math.modf(3.7), tostring(select(2, math.modf(3.7))), math.modf(-3.7), tostring(select(1, math.frexp(8))), select(2, math.frexp(8)), math.ldexp(0.5, 4)}
+=> *6\r\n:3\r\n$3\r\n0.7\r\n:-3\r\n$3\r\n0.5\r\n:4\r\n:8\r\n
+=== math/max-min-no-arguments
+return {pcall(math.max), pcall(math.min)}
+=> *3\r\n$-1\r\n$-1\r\n$54\r\nbad argument #1 to '?' (number expected, got no value)\r\n
+=== math/floor-of-string
+return {math.floor('3.7'), pcall(math.floor, 'x')}
+=> *3\r\n:3\r\n$-1\r\n$52\r\nbad argument #1 to '?' (number expected, got string)\r\n
+=== math/randomseed-sequence
+math.randomseed(0)
+return {math.random(100), math.random(100), math.random(100)}
+=> *3\r\n:18\r\n:75\r\n:10\r\n
+=== math/randomseed-five
+math.randomseed(5)
+return {math.random(100), math.random(1, 6)}
+=> *2\r\n:53\r\n:2\r\n
+=== math/random-forms
+math.randomseed(7)
+return {tostring(math.random()), math.random(10), math.random(5, 7), math.random(1.9), math.random(-5, -1), math.random(3, 3)}
+=> *6\r\n$16\r\n0.26644419658298\r\n:7\r\n:5\r\n:1\r\n:-3\r\n:3\r\n
+=== math/random-float-text
+math.randomseed(12)
+return {tostring(math.random()), tostring(math.random())}
+=> *2\r\n$15\r\n0.6204557403086\r\n$16\r\n0.20498755118111\r\n
+=== math/randomseed-conversions
+local t = {}
+for _, seed in ipairs({-1, 2^32 + 5, 5.9, '12', 2^31}) do
+  math.randomseed(seed)
+  t[#t + 1] = math.random(1000)
+  t[#t + 1] = math.random(1000)
+end
+return t
+=> *10\r\n:301\r\n:46\r\n:525\r\n:273\r\n:525\r\n:273\r\n:621\r\n:205\r\n:671\r\n:250\r\n
+=== math/random-same-seed-same-numbers
+math.randomseed(42)
+local a = {math.random(1000), math.random(1000)}
+math.randomseed(42)
+return {a[1] == math.random(1000), a[2] == math.random(1000)}
+=> *2\r\n:1\r\n:1\r\n
+=== math/random-many
+math.randomseed(99)
+local s = 0
+for i = 1, 1000 do s = s + math.random(10) end
+return s
+=> :5562\r\n
+=== math/random-empty-interval
+math.random(0)
+=> -ERR user_script:1: bad argument #1 to 'random' (interval is empty) script: b8faef5f7621add0f8ef0d202b7e857f65286437, on @user_script:1.\r\n
+=== math/random-empty-interval-two
+math.random(3, 1)
+=> -ERR user_script:1: bad argument #2 to 'random' (interval is empty) script: d4070a80fba6d44b0a31a3fe7d8c92d9318bbf03, on @user_script:1.\r\n
+=== math/random-too-many
+math.random(1, 2, 3)
+=> -ERR user_script:1: wrong number of arguments script: 1c6dba8ce8d6fe19326dc3625552738102b55116, on @user_script:1.\r\n
+=== math/random-bad-type
+math.random('x')
+=> -ERR user_script:1: bad argument #1 to 'random' (number expected, got string) script: 617b6583d106e93ec26b8932640414962052ecb0, on @user_script:1.\r\n
+=== math/random-overflowing-bound
+return {pcall(math.random, 2^31)}
+=> *2\r\n$-1\r\n$42\r\nbad argument #1 to '?' (interval is empty)\r\n
+=== math/randomseed-bad-type
+math.randomseed('x')
+=> -ERR user_script:1: bad argument #1 to 'randomseed' (number expected, got string) script: bcf65134f093d2e23c2f641fdf4d943b542262d7, on @user_script:1.\r\n
+=== math/random-errors-through-pcall
+return {pcall(math.random, 0), pcall(math.random, 1, 2, 3), pcall(math.randomseed), pcall(math.random, 'x')}
+=> *5\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$52\r\nbad argument #1 to '?' (number expected, got string)\r\n
+
+=== error/error-string
+error('boom')
+=> -ERR user_script:1: boom script: 82903a0434f1503e152f89c03c9acd881a0e8150, on @user_script:1.\r\n
+=== error/error-string-level-zero
+error('x', 0)
+=> -ERR x script: a8325ab498c94f38b1b3e86862697a313b6dbe35, on @user_script:1.\r\n
+=== error/error-string-level-two
+local function f() error('lvl2', 2) end
+
+f()
+=> -ERR user_script:3: lvl2 script: 345ef0aec48873bd4226caf2ed77f0072214fbc5, on @user_script:1.\r\n
+=== error/error-in-function-on-line-two
+local function f()
+  error('deep')
+end
+return f()
+=> -ERR user_script:2: deep script: 1e3efbea6e3f54a43b6fca9f2e1315f0e9cafe89, on @user_script:2.\r\n
+=== error/error-table-with-err
+error({err = 'MY err'})
+=> -MY err script: 6ee05abd40daa4ea06887dc198847b400d3ab904, on @user_script:1.\r\n
+=== error/error-table-with-err-in-function
+local function f()
+  error({err = 'TBL deep'})
+end
+
+return f()
+=> -TBL deep script: d11acc6c704feeb1f7c474482bb85adf561a3e7c, on @user_script:2.\r\n
+=== error/error-table-without-err
+error({})
+=> -ERR unknown error script: 367bf7fe449ba40e54d99d9086aa3c2164008136, on @user_script:1.\r\n
+=== error/error-table-other-field
+error({foo = 'a'})
+=> -ERR unknown error script: 3cbac7bc16c605c8b5bdb103cb0bb13f7065edd6, on @user_script:1.\r\n
+=== error/error-table-numeric-err
+error({err = 5})
+=> -5 script: 5b58da5aac37f577795929f6bbece8db9dc8cefc, on @user_script:1.\r\n
+=== error/error-nil
+error(nil)
+=> -ERR nil script: c402aa49952c86c38f35fb311d54977d08f3bf01, on @user_script:1.\r\n
+=== error/error-no-argument
+error()
+=> -ERR nil script: aca90d914519fdb9825352bdc0befb59f7c8510f, on @user_script:1.\r\n
+=== error/error-number
+error(42)
+=> -ERR user_script:1: 42 script: acc7142a53d840846449a0a8c6055f5a674809fd, on @user_script:1.\r\n
+=== error/error-boolean
+error(true)
+=> -ERR true script: 4fafe2149f68a1618a3eef40aeef55f5af6951da, on @user_script:1.\r\n
+=== error/error-function
+error(function() end)
+=> -ERR function: <opaque> script: fa438f8670e3932b4fe4dfd4fcdffd0456e89d7b, on @user_script:1.\r\n
+=== error/error-with-newline
+error('two\nlines')
+=> -ERR user_script:1: two lines script: 199cbb503d91d452468243a70eb8b77578e5ee5e, on @user_script:1.\r\n
+=== error/error-reply-raised
+error(redis.error_reply('MY custom'))
+=> -MY custom script: bc9623883cfd585547f6b7ba68e31493c0fe8173, on @user_script:1.\r\n
+=== error/index-nil-local
+local a = nil
+return a.b
+=> -ERR user_script:2: attempt to index local 'a' (a nil value) script: c9a9ec9a0b824a266ad481d5af6db2f46211f18c, on @user_script:2.\r\n
+=== error/index-nil-on-line-two
+local x = nil
+return x.y
+=> -ERR user_script:2: attempt to index local 'x' (a nil value) script: d4bb16f4f8d843879eecd8fc9b3c6527879baef0, on @user_script:2.\r\n
+=== error/index-nil-field
+local t = {}
+t.x.y = 1
+=> -ERR user_script:2: attempt to index field 'x' (a nil value) script: 306a696328c140bf5a3451c161ece35b82410fd2, on @user_script:2.\r\n
+=== error/index-nil-upvalue
+local up
+local function f() return up.x end
+return f()
+=> -ERR user_script:2: attempt to index upvalue 'up' (a nil value) script: dd4498cd486c94abde6cca078536c9fc5291b1a0, on @user_script:2.\r\n
+=== error/call-nil-field
+local t = {}
+t.f()
+=> -ERR user_script:2: attempt to call field 'f' (a nil value) script: 3256577b8225021b70cdcead7cc237f110e9a0af, on @user_script:2.\r\n
+=== error/call-nil-method
+return ('x'):bad()
+=> -ERR user_script:1: attempt to call method 'bad' (a nil value) script: 60af801ca8aafcf91936a9a510ab2ceb6df30acc, on @user_script:1.\r\n
+=== error/call-nil-local
+local f
+f()
+=> -ERR user_script:2: attempt to call local 'f' (a nil value) script: 3403e39f81f64fd17d88e421e57aa59423af9a37, on @user_script:2.\r\n
+=== error/call-number
+local n = 5
+n()
+=> -ERR user_script:2: attempt to call local 'n' (a number value) script: 0141d8bb31c167967f96d1dbffe7faaf759c7850, on @user_script:2.\r\n
+=== error/arithmetic-on-nil
+local a
+return a + 1
+=> -ERR user_script:2: attempt to perform arithmetic on local 'a' (a nil value) script: c7734728d5acdad23fbcfc76e5823eaae9cefca0, on @user_script:2.\r\n
+=== error/arithmetic-on-table
+return -{}
+=> -ERR user_script:1: attempt to perform arithmetic on a table value script: 95c805f07fef0f190a24e3197cab48b4e80c185b, on @user_script:1.\r\n
+=== error/arithmetic-on-string
+local a = 'x' + 1
+=> -ERR user_script:1: attempt to perform arithmetic on a string value script: 4c40cb24d1a58fe65bf9406c55d0dfb73a5ce66c, on @user_script:1.\r\n
+=== error/arithmetic-on-nil-field
+local t = {}
+return t.count + 1
+=> -ERR user_script:2: attempt to perform arithmetic on field 'count' (a nil value) script: f085062f4dc7cf14763b4c3e4d36f0cc0c8ad259, on @user_script:2.\r\n
+=== error/concat-table
+return {} .. 'x'
+=> -ERR user_script:1: attempt to concatenate a table value script: bd7fed2b307ec6d6b2ab70b695be1da1b8c86eca, on @user_script:1.\r\n
+=== error/concat-nil-local
+local s
+return 'a' .. s
+=> -ERR user_script:2: attempt to concatenate local 's' (a nil value) script: f4216faa44d710b0c1e15dc7cc862d0728b31109, on @user_script:2.\r\n
+=== error/concat-boolean
+return 'a' .. true
+=> -ERR user_script:1: attempt to concatenate a boolean value script: 523ffaf379abfc2d03f89320ed20f7a17c3bbf1a, on @user_script:1.\r\n
+=== error/compare-number-string
+return 1 < 'x'
+=> -ERR user_script:1: attempt to compare number with string script: 6eb39b93a508ef218c3d802c1e5162ad876dfecf, on @user_script:1.\r\n
+=== error/compare-tables
+return {} < {}
+=> -ERR user_script:1: attempt to compare two table values script: fe12717409b91d7c0c64c39528a098f1c423fefe, on @user_script:1.\r\n
+=== error/compare-nil
+return nil < 1
+=> -ERR user_script:1: attempt to compare nil with number script: dbad123b805f8a6a8242554ec4302e164def5411, on @user_script:1.\r\n
+=== error/length-of-number
+return #5
+=> -ERR user_script:1: attempt to get length of a number value script: ffe83ca6101f6ad505d8608927f3d3b8a836e154, on @user_script:1.\r\n
+=== error/length-of-nil
+local x
+return #x
+=> -ERR user_script:2: attempt to get length of local 'x' (a nil value) script: b858d10d7a730635ffb237da372f9b5b358d701b, on @user_script:2.\r\n
+=== error/for-initial-not-number
+for i = 'a', 2 do end
+=> -ERR user_script:1: 'for' initial value must be a number script: 471a2278d60145e8e4c195dfbc7730fe411d145c, on @user_script:1.\r\n
+=== error/for-limit-not-number
+for i = 1, {} do end
+=> -ERR user_script:1: 'for' limit must be a number script: c2579b043cd4b32558f16c19d6f4f3c5022c7527, on @user_script:1.\r\n
+=== error/for-step-not-number
+for i = 1, 2, 'x' do end
+=> -ERR user_script:1: 'for' step must be a number script: 4c1db19abb3d54af5c21eeb8457d079429a023c9, on @user_script:1.\r\n
+=== error/stack-overflow
+local function f() return 1 + f() end
+return {pcall(f)}
+=> *2\r\n$-1\r\n$29\r\nuser_script:1: stack overflow\r\n
+=== error/undeclared-global-read
+return x
+=> -ERR user_script:1: Script attempted to access nonexistent global variable 'x' script: 03c387736bb5cc009ff35151572cee04677aa374, on @user_script:1.\r\n
+=== error/undeclared-global-call
+return nosuchfn()
+=> -ERR user_script:1: Script attempted to access nonexistent global variable 'nosuchfn' script: a7fdd0a69dc75bd6f371d0af88f18f7fce637289, on @user_script:1.\r\n
+=== error/undeclared-global-on-line-three
+local a = 1
+
+return a + undefined_thing
+=> -ERR user_script:3: Script attempted to access nonexistent global variable 'undefined_thing' script: ec71fb2a27f7ffc6305286bf219fa55bb8ba70ed, on @user_script:3.\r\n
+=== error/global-assignment
+x = 1
+=> -ERR user_script:1: Attempt to modify a readonly table script: 34bce5f775de97f557a34088509c8bfe1ea17e52, on @user_script:1.\r\n
+=== error/global-function-definition
+function helper() end
+=> -ERR user_script:1: Attempt to modify a readonly table script: 22be817d8b243214f85d35972b3a448d914d2503, on @user_script:1.\r\n
+=== error/compile-unexpected-eof
+return 1 +
+=> -ERR Error compiling script (new function): user_script:1: unexpected symbol near '<eof>'\r\n
+=== error/compile-unexpected-symbol
+x = = 2
+=> -ERR Error compiling script (new function): user_script:1: unexpected symbol near '='\r\n
+=== error/compile-unfinished-string
+return 'unterminated
+=> -ERR Error compiling script (new function): user_script:1: unfinished string near '<eof>'\r\n
+=== error/compile-missing-end
+for i = 1, 10 do
+=> -ERR Error compiling script (new function): user_script:1: 'end' expected near '<eof>'\r\n
+=== error/compile-no-goto
+goto x
+=> -ERR Error compiling script (new function): user_script:1: '=' expected near 'x'\r\n
+=== error/compile-on-line-three
+local a = 1
+local b = 2
+local c = = 3
+=> -ERR Error compiling script (new function): user_script:3: unexpected symbol near '='\r\n
+=== error/compile-malformed-number
+return 3x
+=> -ERR Error compiling script (new function): user_script:1: malformed number near '3x'\r\n
+=== error/compile-unfinished-long-string
+return [[abc
+=> -ERR Error compiling script (new function): user_script:1: unfinished long string near '<eof>'\r\n
+=== error/compile-break-outside-loop
+break
+=> -ERR Error compiling script (new function): user_script:1: no loop to break near '<eof>'\r\n
+=== error/compile-ambiguous-syntax
+local f = print
+(f or g)()
+=> -ERR Error compiling script (new function): user_script:2: ambiguous syntax (function call x new statement) near '('\r\n
+=== error/compile-invalid-escape
+return '\400'
+=> -ERR Error compiling script (new function): user_script:1: escape sequence too large near '''\r\n
+=== error/compile-bytecode-refused
+@args x
+return loadstring(ARGV[1] .. string.dump(function() end))
+=> $-1\r\n
+=== error/pcall-string
+return {pcall(error, 'q')}
+=> *2\r\n$-1\r\n$1\r\nq\r\n
+=== error/pcall-runtime
+return {pcall(function() return nil + 1 end)}
+=> *2\r\n$-1\r\n$59\r\nuser_script:1: attempt to perform arithmetic on a nil value\r\n
+=== error/pcall-table-without-err
+local ok, e = pcall(error, {code = 1})
+return {tostring(ok), type(e), e.code}
+=> *3\r\n$5\r\nfalse\r\n$5\r\ntable\r\n:1\r\n
+=== error/pcall-table-with-err-gives-string
+local ok, e = pcall(error, {err = 'x', other = 1})
+return {type(e), e}
+=> *2\r\n$6\r\nstring\r\n$1\r\nx\r\n
+=== error/pcall-table-with-numeric-err
+local ok, e = pcall(error, {err = 5})
+return {type(e), e}
+=> *2\r\n$6\r\nnumber\r\n:5\r\n
+=== error/pcall-result-count
+return {select('#', pcall(error, {code = 1})), select('#', pcall(error, {err = 'x'})), select('#', pcall(error, 'x')), select('#', pcall(error))}
+=> *4\r\n:3\r\n:2\r\n:2\r\n:2\r\n
+=== error/pcall-success-values
+return {pcall(function(...) return ... end, 1, 2, 3)}
+=> *4\r\n:1\r\n:1\r\n:2\r\n:3\r\n
+=== error/pcall-nil-error
+return {pcall(error)}
+=> *1\r\n$-1\r\n
+=== error/pcall-no-arguments
+return {pcall()}
+=> *2\r\n$-1\r\n$31\r\nattempt to call a boolean value\r\n
+=== error/pcall-of-pcall
+return {pcall(pcall)}
+=> *3\r\n:1\r\n$-1\r\n$31\r\nattempt to call a boolean value\r\n
+=== error/pcall-non-function
+return {pcall(1)}
+=> *2\r\n$-1\r\n$30\r\nattempt to call a number value\r\n
+=== error/pcall-nested
+return {pcall(pcall, error, 'x')}
+=> *3\r\n:1\r\n$-1\r\n$1\r\nx\r\n
+=== error/pcall-error-level-two
+local function f() error('lvl', 2) end
+return {pcall(f)}
+=> *2\r\n$-1\r\n$3\r\nlvl\r\n
+=== error/pcall-rethrow
+local ok, e = pcall(error, 'first')
+error(e, 0)
+=> -ERR first script: 6fb5d29b527825daa1d4aed50efb82e2b8513fa1, on @user_script:2.\r\n
+=== error/xpcall-handler
+return {xpcall(function() error('xx') end, function(m) return 'H:' .. tostring(m) end)}
+=> *2\r\n$-1\r\n$19\r\nH:user_script:1: xx\r\n
+=== error/xpcall-success
+return {xpcall(function() return 1, 2 end, function() end)}
+=> *3\r\n:1\r\n:1\r\n:2\r\n
+=== error/xpcall-missing-handler
+return {xpcall()}
+=> -ERR user_script:1: bad argument #2 to 'xpcall' (value expected) script: d727c70de45f8a2f0b17e65e3aef5af48430e076, on @user_script:1.\r\n
+=== error/xpcall-missing-handler-through-pcall
+return {pcall(xpcall)}
+=> *2\r\n$-1\r\n$39\r\nbad argument #2 to '?' (value expected)\r\n
+=== error/xpcall-nil-handler
+return {xpcall(function() error('a') end, nil)}
+=> *2\r\n$-1\r\n$23\r\nerror in error handling\r\n
+=== error/xpcall-failing-handler
+return {xpcall(function() error('a') end, function(e) error('b') end)}
+=> *2\r\n$-1\r\n$23\r\nerror in error handling\r\n
+=== error/xpcall-handler-sees-table
+return {xpcall(function() error({code = 3}) end, function(e) return type(e) .. e.code end)}
+=> *2\r\n$-1\r\n$6\r\ntable3\r\n
+=== error/bad-argument-names-function
+return {pcall(string.rep), pcall(setmetatable), pcall(ipairs), pcall(tostring), pcall(type)}
+=> *6\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$39\r\nbad argument #1 to '?' (value expected)\r\n
+=== error/bad-argument-direct
+setmetatable(nil, {})
+=> -ERR user_script:1: bad argument #1 to 'setmetatable' (table expected, got nil) script: 457d4c34866359db30bb841bdc497b984f623dc1, on @user_script:1.\r\n
+=== error/bad-argument-ipairs
+ipairs()
+=> -ERR user_script:1: bad argument #1 to 'ipairs' (table expected, got no value) script: 7f6ad977f87ec66b3c78d79c080664dfe651a035, on @user_script:1.\r\n
+=== error/bad-argument-tostring
+tostring()
+=> -ERR user_script:1: bad argument #1 to 'tostring' (value expected) script: 67335d97891434d9b2fc13c58d72fc58ea4a3509, on @user_script:1.\r\n
+=== error/bad-argument-setmetatable-second
+setmetatable({}, 5)
+=> -ERR user_script:1: bad argument #2 to 'setmetatable' (nil or table expected) script: 2f69db07562d9bca2e547cdc8ae9fc2e325faa00, on @user_script:1.\r\n
+=== error/protected-metatable
+local t = setmetatable({}, {__metatable = 'locked'})
+setmetatable(t, {})
+=> -ERR user_script:2: cannot change a protected metatable script: a862991d480ddbed36dcb3e748597869a52ae4cd, on @user_script:2.\r\n
+=== error/getmetatable-no-argument
+getmetatable()
+=> -ERR user_script:1: bad argument #1 to 'getmetatable' (value expected) script: fbf75d56032c5bc04852f3d225c59fdc7c7f99d1, on @user_script:1.\r\n
+=== error/rawset-bad-argument
+rawset(nil, 'x', 1)
+=> -ERR user_script:1: bad argument #1 to 'rawset' (table expected, got nil) script: e374f60e105b5348734a34bc2e9abf8f89704e92, on @user_script:1.\r\n
+=== error/rawset-nil-key
+rawset({}, nil, 1)
+=> -ERR table index is nil script: 219d887eafc60c03b9d7e9e8dd7832b40ad03ddb, on @user_script:1.\r\n
+=== error/rawset-nil-key-through-pcall
+return {pcall(rawset, {}, nil, 1)}
+=> *2\r\n$-1\r\n$18\r\ntable index is nil\r\n
+=== error/loadstring-no-argument
+loadstring()
+=> -ERR user_script:1: bad argument #1 to 'loadstring' (string expected, got no value) script: 325112844eb606a4d137eabb79b5d01f1b26df8d, on @user_script:1.\r\n
+=== error/loadstring-table-argument
+loadstring({})
+=> -ERR user_script:1: bad argument #1 to 'loadstring' (string expected, got table) script: 93c81f0d07401d89613c9d348444cf66c8a8fc27, on @user_script:1.\r\n
+=== error/loadstring-through-pcall
+return {pcall(loadstring)}
+=> *2\r\n$-1\r\n$54\r\nbad argument #1 to '?' (string expected, got no value)\r\n
+=== error/load-no-argument
+load()
+=> -ERR user_script:1: bad argument #1 to 'load' (function expected, got no value) script: 94ea5f589396df68c37d6c28efac0a817a2fa0ce, on @user_script:1.\r\n
+=== error/load-string-argument
+return {load('return 1')}
+=> -ERR user_script:1: bad argument #1 to 'load' (function expected, got string) script: 4480eda72b829904c9c086febbdec80ac1049d52, on @user_script:1.\r\n
+=== error/coroutine-resume-non-thread
+return {coroutine.resume(1)}
+=> -ERR user_script:1: bad argument #1 to 'resume' (coroutine expected) script: ce4c9d1654d8e3153f8fab627a2f2e5792dceaef, on @user_script:1.\r\n
+=== error/coroutine-resume-through-pcall
+return {pcall(coroutine.resume)}
+=> *2\r\n$-1\r\n$43\r\nbad argument #1 to '?' (coroutine expected)\r\n
+=== error/coroutine-wrap-propagates
+local f = coroutine.wrap(function() error('inner') end)
+return {pcall(f)}
+=> *2\r\n$-1\r\n$20\r\nuser_script:1: inner\r\n
+=== error/coroutine-wrap-dead
+local f = coroutine.wrap(function() end)
+f()
+return {pcall(f)}
+=> *2\r\n$-1\r\n$28\r\ncannot resume dead coroutine\r\n
+=== error/in-metamethod
+local t = setmetatable({}, {__index = function(t, k) error('no field ' .. k) end})
+return t.missing
+=> -ERR user_script:1: no field missing script: 8a28831866b99626253db2d3fe6a424be8c5a2fd, on @user_script:1.\r\n
+=== error/in-gsub-callback
+return string.gsub('abc', 'b', function() error('cb') end)
+=> -ERR user_script:1: cb script: a6cef429a8f3f6b0d4e444c50ac825ecfc6fb9dd, on @user_script:1.\r\n
+=== error/in-sort-comparator
+table.sort({3, 2, 1}, function(a, b) error('cmp') end)
+=> -ERR user_script:1: cmp script: c3a8b727c1af40247304c11034161eabd2cf14c2, on @user_script:1.\r\n
+=== error/blamed-on-caller-of-c-function
+local t = {}
+
+table.concat(t, ',', 1, 3)
+=> -ERR user_script:3: invalid value (nil) at index 1 in table for 'concat' script: dec0139d989999a8fb388680b6d0ca465f9a60c6, on @user_script:3.\r\n
+
+=== sandbox/globals
+local t = {}
+for k in pairs(_G) do t[#t + 1] = k end
+table.sort(t)
+return t
+=> *36\r\n$4\r\nARGV\r\n$4\r\nKEYS\r\n$2\r\n_G\r\n$8\r\n_VERSION\r\n$21\r\n__redis__err__handler\r\n$6\r\nassert\r\n$3\r\nbit\r\n$5\r\ncjson\r\n$8\r\ncmsgpack\r\n$14\r\ncollectgarbage\r\n$9\r\ncoroutine\r\n$5\r\nerror\r\n$6\r\ngcinfo\r\n$12\r\ngetmetatable\r\n$6\r\nipairs\r\n$4\r\nload\r\n$10\r\nloadstring\r\n$4\r\nmath\r\n$4\r\nnext\r\n$2\r\nos\r\n$5\r\npairs\r\n$5\r\npcall\r\n$8\r\nrawequal\r\n$6\r\nrawget\r\n$6\r\nrawset\r\n$5\r\nredis\r\n$6\r\nselect\r\n$12\r\nsetmetatable\r\n$6\r\nstring\r\n$6\r\nstruct\r\n$5\r\ntable\r\n$8\r\ntonumber\r\n$8\r\ntostring\r\n$4\r\ntype\r\n$6\r\nunpack\r\n$6\r\nxpcall\r\n
+=== sandbox/string-library
+local t = {}
+for k, v in pairs(string) do t[#t + 1] = k .. ':' .. type(v) end
+table.sort(t)
+return t
+=> *15\r\n$13\r\nbyte:function\r\n$13\r\nchar:function\r\n$13\r\ndump:function\r\n$13\r\nfind:function\r\n$15\r\nformat:function\r\n$14\r\ngfind:function\r\n$15\r\ngmatch:function\r\n$13\r\ngsub:function\r\n$12\r\nlen:function\r\n$14\r\nlower:function\r\n$14\r\nmatch:function\r\n$12\r\nrep:function\r\n$16\r\nreverse:function\r\n$12\r\nsub:function\r\n$14\r\nupper:function\r\n
+=== sandbox/table-library
+local t = {}
+for k, v in pairs(table) do t[#t + 1] = k .. ':' .. type(v) end
+table.sort(t)
+return t
+=> *9\r\n$15\r\nconcat:function\r\n$16\r\nforeach:function\r\n$17\r\nforeachi:function\r\n$13\r\ngetn:function\r\n$15\r\ninsert:function\r\n$13\r\nmaxn:function\r\n$15\r\nremove:function\r\n$13\r\nsetn:function\r\n$13\r\nsort:function\r\n
+=== sandbox/math-library
+local t = {}
+for k, v in pairs(math) do t[#t + 1] = k .. ':' .. type(v) end
+table.sort(t)
+return t
+=> *31\r\n$12\r\nabs:function\r\n$13\r\nacos:function\r\n$13\r\nasin:function\r\n$14\r\natan2:function\r\n$13\r\natan:function\r\n$13\r\nceil:function\r\n$12\r\ncos:function\r\n$13\r\ncosh:function\r\n$12\r\ndeg:function\r\n$12\r\nexp:function\r\n$14\r\nfloor:function\r\n$13\r\nfmod:function\r\n$14\r\nfrexp:function\r\n$11\r\nhuge:number\r\n$14\r\nldexp:function\r\n$14\r\nlog10:function\r\n$12\r\nlog:function\r\n$12\r\nmax:function\r\n$12\r\nmin:function\r\n$12\r\nmod:function\r\n$13\r\nmodf:function\r\n$9\r\npi:number\r\n$12\r\npow:function\r\n$12\r\nrad:function\r\n$15\r\nrandom:function\r\n$19\r\nrandomseed:function\r\n$12\r\nsin:function\r\n$13\r\nsinh:function\r\n$13\r\nsqrt:function\r\n$12\r\ntan:function\r\n$13\r\ntanh:function\r\n
+=== sandbox/os-library
+local t = {}
+for k, v in pairs(os) do t[#t + 1] = k .. ':' .. type(v) end
+table.sort(t)
+return t
+=> *1\r\n$14\r\nclock:function\r\n
+=== sandbox/coroutine-library
+local t = {}
+for k, v in pairs(coroutine) do t[#t + 1] = k .. ':' .. type(v) end
+table.sort(t)
+return t
+=> *6\r\n$15\r\ncreate:function\r\n$15\r\nresume:function\r\n$16\r\nrunning:function\r\n$15\r\nstatus:function\r\n$13\r\nwrap:function\r\n$14\r\nyield:function\r\n
+=== sandbox/redis-library
+local t = {}
+for k, v in pairs(redis) do t[#t + 1] = k .. ':' .. type(v) end
+table.sort(t)
+return t
+=> *23\r\n$16\r\nLOG_DEBUG:number\r\n$17\r\nLOG_NOTICE:number\r\n$18\r\nLOG_VERBOSE:number\r\n$18\r\nLOG_WARNING:number\r\n$20\r\nREDIS_VERSION:string\r\n$24\r\nREDIS_VERSION_NUM:number\r\n$15\r\nREPL_ALL:number\r\n$15\r\nREPL_AOF:number\r\n$16\r\nREPL_NONE:number\r\n$19\r\nREPL_REPLICA:number\r\n$17\r\nREPL_SLAVE:number\r\n$22\r\nacl_check_cmd:function\r\n$19\r\nbreakpoint:function\r\n$13\r\ncall:function\r\n$14\r\ndebug:function\r\n$20\r\nerror_reply:function\r\n$12\r\nlog:function\r\n$14\r\npcall:function\r\n$27\r\nreplicate_commands:function\r\n$17\r\nset_repl:function\r\n$16\r\nsetresp:function\r\n$16\r\nsha1hex:function\r\n$21\r\nstatus_reply:function\r\n
+=== sandbox/bit-library
+local t = {}
+for k, v in pairs(bit) do t[#t + 1] = k .. ':' .. type(v) end
+table.sort(t)
+return t
+=> *12\r\n$16\r\narshift:function\r\n$13\r\nband:function\r\n$13\r\nbnot:function\r\n$12\r\nbor:function\r\n$14\r\nbswap:function\r\n$13\r\nbxor:function\r\n$15\r\nlshift:function\r\n$12\r\nrol:function\r\n$12\r\nror:function\r\n$15\r\nrshift:function\r\n$14\r\ntobit:function\r\n$14\r\ntohex:function\r\n
+=== sandbox/cjson-library
+local t = {}
+for k, v in pairs(cjson) do t[#t + 1] = k .. ':' .. type(v) end
+table.sort(t)
+return t
+=> *14\r\n$12\r\n_NAME:string\r\n$15\r\n_VERSION:string\r\n$15\r\ndecode:function\r\n$35\r\ndecode_array_with_array_mt:function\r\n$31\r\ndecode_invalid_numbers:function\r\n$25\r\ndecode_max_depth:function\r\n$15\r\nencode:function\r\n$31\r\nencode_invalid_numbers:function\r\n$27\r\nencode_keep_buffer:function\r\n$25\r\nencode_max_depth:function\r\n$32\r\nencode_number_precision:function\r\n$28\r\nencode_sparse_array:function\r\n$12\r\nnew:function\r\n$13\r\nnull:userdata\r\n
+=== sandbox/struct-library
+local t = {}
+for k, v in pairs(struct) do t[#t + 1] = k .. ':' .. type(v) end
+table.sort(t)
+return t
+=> *3\r\n$13\r\npack:function\r\n$13\r\nsize:function\r\n$15\r\nunpack:function\r\n
+=== sandbox/cmsgpack-library
+local t = {}
+for k, v in pairs(cmsgpack) do t[#t + 1] = k .. ':' .. type(v) end
+table.sort(t)
+return t
+=> *8\r\n$17\r\n_COPYRIGHT:string\r\n$19\r\n_DESCRIPTION:string\r\n$12\r\n_NAME:string\r\n$15\r\n_VERSION:string\r\n$13\r\npack:function\r\n$15\r\nunpack:function\r\n$21\r\nunpack_limit:function\r\n$19\r\nunpack_one:function\r\n
+=== sandbox/removed-functions
+local t = {}
+for _, name in ipairs({'print', 'dofile', 'loadfile', 'require', 'module', 'getfenv', 'setfenv', 'newproxy', 'io', 'debug', 'package'}) do
+  t[#t + 1] = name .. '=' .. tostring(rawget(_G, name))
+end
+return t
+=> *11\r\n$9\r\nprint=nil\r\n$10\r\ndofile=nil\r\n$12\r\nloadfile=nil\r\n$11\r\nrequire=nil\r\n$10\r\nmodule=nil\r\n$11\r\ngetfenv=nil\r\n$11\r\nsetfenv=nil\r\n$12\r\nnewproxy=nil\r\n$6\r\nio=nil\r\n$9\r\ndebug=nil\r\n$11\r\npackage=nil\r\n
+=== sandbox/print-absent
+print(1)
+=> -ERR user_script:1: Script attempted to access nonexistent global variable 'print' script: f36c28972be9cd625bfda7a61a114cb2ed6a0436, on @user_script:1.\r\n
+=== sandbox/getfenv-absent
+return {pcall(getfenv)}
+=> -ERR user_script:1: Script attempted to access nonexistent global variable 'getfenv' script: fd2a4552eb24cbea5212783c7cdf33e747bba3ae, on @user_script:1.\r\n
+=== sandbox/os-is-only-clock
+return {tostring(os.time), tostring(os.execute), tostring(os.getenv), tostring(os.exit)}
+=> *4\r\n$3\r\nnil\r\n$3\r\nnil\r\n$3\r\nnil\r\n$3\r\nnil\r\n
+=== sandbox/error-handler-global
+return type(__redis__err__handler)
+=> $8\r\nfunction\r\n
+=== sandbox/global-read-through-underscore-g
+return {pcall(function() return _G.nosuch end)}
+=> *2\r\n$-1\r\n$78\r\nuser_script:1: Script attempted to access nonexistent global variable 'nosuch'\r\n
+=== sandbox/global-rawget-is-nil
+return tostring(rawget(_G, 'nosuch'))
+=> $3\r\nnil\r\n
+=== sandbox/global-write-through-pcall
+return {pcall(function() nosuch = 1 end)}
+=> *2\r\n$-1\r\n$49\r\nuser_script:1: Attempt to modify a readonly table\r\n
+=== sandbox/global-write-through-underscore-g
+_G.newglobal = 1
+=> -ERR user_script:1: Attempt to modify a readonly table script: bdb8889d8b804f099c3685d0c5ff193804405c20, on @user_script:1.\r\n
+=== sandbox/global-rawset
+return {pcall(rawset, _G, 'x', 1)}
+=> *2\r\n$-1\r\n$34\r\nAttempt to modify a readonly table\r\n
+=== sandbox/global-rawset-direct
+rawset(_G, 'x', 1)
+=> -ERR Attempt to modify a readonly table script: e2c706419da183d6229a1230c3be09cc32cdeee0, on @user_script:1.\r\n
+=== sandbox/global-setmetatable
+return {pcall(setmetatable, _G, nil), pcall(setmetatable, _G, {})}
+=> *3\r\n$-1\r\n$-1\r\n$34\r\nAttempt to modify a readonly table\r\n
+=== sandbox/global-metatable-shape
+local t = {}
+for k in pairs(getmetatable(_G)) do t[#t + 1] = k end
+return {type(getmetatable(_G)), unpack(t)}
+=> *2\r\n$5\r\ntable\r\n$7\r\n__index\r\n
+=== sandbox/global-metatable-readonly
+return {pcall(function() getmetatable(_G).x = 1 end)}
+=> *2\r\n$-1\r\n$49\r\nuser_script:1: Attempt to modify a readonly table\r\n
+=== sandbox/library-new-field
+return {pcall(function() string.x = 1 end)}
+=> *2\r\n$-1\r\n$49\r\nuser_script:1: Attempt to modify a readonly table\r\n
+=== sandbox/library-new-field-direct
+math.tau = 6.28
+=> -ERR user_script:1: Attempt to modify a readonly table script: 2c0de1e7175322c114bbbd8f5ab4e4349ef05ce4, on @user_script:1.\r\n
+=== sandbox/library-rawset
+return {pcall(rawset, string, 'x', 1)}
+=> *2\r\n$-1\r\n$34\r\nAttempt to modify a readonly table\r\n
+=== sandbox/library-rawset-direct
+rawset(string, 'x', 1)
+=> -ERR Attempt to modify a readonly table script: 520efe0be9eced50ab34c0e956295bc924abd703, on @user_script:1.\r\n
+=== sandbox/library-setmetatable
+return {pcall(setmetatable, string, {})}
+=> *2\r\n$-1\r\n$34\r\nAttempt to modify a readonly table\r\n
+=== sandbox/library-metatables-absent
+return {type(getmetatable(string)), type(getmetatable(redis)), type(getmetatable(math)), type(getmetatable(KEYS)), type(getmetatable(cjson))}
+=> *5\r\n$3\r\nnil\r\n$3\r\nnil\r\n$3\r\nnil\r\n$3\r\nnil\r\n$3\r\nnil\r\n
+=== sandbox/library-missing-field-is-nil
+return {tostring(string.nosuch), tostring(redis.nosuch), tostring(cjson.nosuch), tostring(math.nosuch)}
+=> *4\r\n$3\r\nnil\r\n$3\r\nnil\r\n$3\r\nnil\r\n$3\r\nnil\r\n
+=== sandbox/redis-new-field
+redis.foo = 1
+=> -ERR user_script:1: Attempt to modify a readonly table script: 1afad7befb249f32b7b09d28680712e03c705ddb, on @user_script:1.\r\n
+=== sandbox/string-metatable-new-field
+return {pcall(function() getmetatable('').x = 1 end)}
+=> *2\r\n$-1\r\n$49\r\nuser_script:1: Attempt to modify a readonly table\r\n
+=== sandbox/overwrite-global
+string = nil
+=> -ERR user_script:1: Attempt to modify a readonly table script: 77629edbcac2e03f7284204fd4c50ae206014fc2, on @user_script:1.\r\n
+=== sandbox/overwrite-library-function
+return {pcall(function() string.upper = nil end), type(string.upper)}
+=> *2\r\n$-1\r\n$8\r\nfunction\r\n
+=== sandbox/overwrite-redis-call
+return {pcall(function() redis.call = nil end), type(redis.call)}
+=> *2\r\n$-1\r\n$8\r\nfunction\r\n
+=== sandbox/overwrite-string-metatable-index
+return {pcall(function() getmetatable('').__index = nil end), ('x'):upper()}
+=> *2\r\n$-1\r\n$1\r\nX\r\n
+=== sandbox/overwrite-through-rawset
+return {pcall(rawset, math, 'pi', 3), math.pi > 3.1}
+=> *2\r\n$-1\r\n:1\r\n
+=== sandbox/table-insert-into-library
+return {pcall(table.insert, string, 'x')}
+=> *2\r\n$-1\r\n$34\r\nAttempt to modify a readonly table\r\n
+=== sandbox/loadstring-chunk-global-read
+local f = loadstring('return x1')
+return {pcall(f)}
+=> *2\r\n$-1\r\n$83\r\n[string "return x1"]:1: Script attempted to access nonexistent global variable 'x1'\r\n
+=== sandbox/loadstring-chunk-global-write
+local f = loadstring('x1 = 5')
+return {pcall(f)}
+=> *2\r\n$-1\r\n$55\r\n[string "x1 = 5"]:1: Attempt to modify a readonly table\r\n
+=== sandbox/coroutine-global-write
+local co = coroutine.create(function() leaked = 1 end)
+return {coroutine.resume(co)}
+=> *2\r\n$-1\r\n$49\r\nuser_script:1: Attempt to modify a readonly table\r\n
+=== sandbox/globals-do-not-leak-between-scripts
+return tostring(rawget(_G, 'x1')) .. tostring(rawget(_G, 'leaked')) .. tostring(rawget(_G, 'newglobal'))
+=> $9\r\nnilnilnil\r\n
+
+=== redis/call-set-get
+@keys luacorpus:k
+redis.call('SET', KEYS[1], 'v')
+return redis.call('GET', KEYS[1])
+=> $1\r\nv\r\n
+=== redis/call-status-reply-is-table
+@keys luacorpus:k
+local r = redis.call('set', KEYS[1], 'v')
+return {type(r), r.ok}
+=> *2\r\n$5\r\ntable\r\n$2\r\nOK\r\n
+=== redis/call-status-returned
+@keys luacorpus:k
+return redis.call('set', KEYS[1], 'v')
+=> +OK\r\n
+=== redis/call-ping
+return redis.call('ping')
+=> +PONG\r\n
+=== redis/call-missing-key-is-false
+@keys luacorpus:k
+local v = redis.call('get', KEYS[1])
+return {type(v), tostring(v)}
+=> *2\r\n$7\r\nboolean\r\n$5\r\nfalse\r\n
+=== redis/call-missing-key-returned
+@keys luacorpus:k
+return redis.call('get', KEYS[1])
+=> $-1\r\n
+=== redis/call-integer-reply
+@keys luacorpus:k
+local a = redis.call('incr', KEYS[1])
+local b = redis.call('incrby', KEYS[1], 10)
+return {type(a), a, b, redis.call('get', KEYS[1])}
+=> *4\r\n$6\r\nnumber\r\n:1\r\n:11\r\n$2\r\n11\r\n
+=== redis/call-number-arguments
+return {redis.call('echo', 0.1), redis.call('echo', 2^53 + 1), redis.call('echo', 1e100), redis.call('echo', -0.0), redis.call('echo', 3), redis.call('echo', 1e15), redis.call('echo', -1e15), redis.call('echo', 2^63), redis.call('echo', 1.5), redis.call('echo', -2^63), redis.call('echo', 1e23)}
+=> *11\r\n$3\r\n0.1\r\n$16\r\n9007199254740992\r\n$6\r\n1e+100\r\n$1\r\n0\r\n$1\r\n3\r\n$16\r\n1000000000000000\r\n$17\r\n-1000000000000000\r\n$19\r\n9223372036854776000\r\n$3\r\n1.5\r\n$20\r\n-9223372036854776000\r\n$23\r\n99999999999999990000000\r\n
+=== redis/call-infinite-argument
+return {redis.call('echo', math.huge), redis.call('echo', -math.huge)}
+=> *2\r\n$3\r\ninf\r\n$4\r\n-inf\r\n
+=== redis/call-binary-argument
+return redis.call('echo', 'a\0b\r\n\255')
+=> $6\r\na\x00b\r\n\xff\r\n
+=== redis/call-command-name-case
+return {redis.call('echo', 'x'), redis.call('ECHO', 'y'), redis.call('EcHo', 'z')}
+=> *3\r\n$1\r\nx\r\n$1\r\ny\r\n$1\r\nz\r\n
+=== redis/call-array-reply
+@keys luacorpus:l
+redis.call('rpush', KEYS[1], 'a', 'b', 'c')
+local r = redis.call('lrange', KEYS[1], 0, -1)
+return {type(r), #r, r[1], r[3], redis.call('llen', KEYS[1])}
+=> *5\r\n$5\r\ntable\r\n:3\r\n$1\r\na\r\n$1\r\nc\r\n:3\r\n
+=== redis/call-array-returned
+@keys luacorpus:l
+redis.call('rpush', KEYS[1], 'a', 'b', 'c')
+return redis.call('lrange', KEYS[1], 0, -1)
+=> *3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n
+=== redis/call-empty-array
+@keys luacorpus:l
+local r = redis.call('lrange', KEYS[1], 0, -1)
+return {type(r), #r}
+=> *2\r\n$5\r\ntable\r\n:0\r\n
+=== redis/call-hash-resp2
+@keys luacorpus:h
+redis.call('hset', KEYS[1], 'f', 'v')
+local r = redis.call('hgetall', KEYS[1])
+return {#r, r[1], r[2], tostring(r.map)}
+=> *4\r\n:2\r\n$1\r\nf\r\n$1\r\nv\r\n$3\r\nnil\r\n
+=== redis/call-hash-resp3
+@keys luacorpus:h
+redis.setresp(3)
+redis.call('hset', KEYS[1], 'f', 'v')
+local r = redis.call('hgetall', KEYS[1])
+return {type(r.map), r.map.f, tostring(r[1])}
+=> *3\r\n$5\r\ntable\r\n$1\r\nv\r\n$3\r\nnil\r\n
+=== redis/call-hash-returned-resp3-both
+@resp3
+@keys luacorpus:h
+redis.setresp(3)
+redis.call('hset', KEYS[1], 'f', 'v')
+return redis.call('hgetall', KEYS[1])
+=> %1\r\n$1\r\nf\r\n$1\r\nv\r\n
+=== redis/call-hash-returned-resp3-script-resp2-caller
+@keys luacorpus:h
+redis.setresp(3)
+redis.call('hset', KEYS[1], 'f', 'v')
+return redis.call('hgetall', KEYS[1])
+=> *2\r\n$1\r\nf\r\n$1\r\nv\r\n
+=== redis/call-hash-returned-resp2-script-resp3-caller
+@resp3
+@keys luacorpus:h
+redis.call('hset', KEYS[1], 'f', 'v')
+return redis.call('hgetall', KEYS[1])
+=> *2\r\n$1\r\nf\r\n$1\r\nv\r\n
+=== redis/call-set-resp3
+@keys luacorpus:s
+redis.setresp(3)
+redis.call('sadd', KEYS[1], 'm')
+local r = redis.call('smembers', KEYS[1])
+return {type(r.set), tostring(r.set.m), tostring(r[1])}
+=> *3\r\n$5\r\ntable\r\n$4\r\ntrue\r\n$3\r\nnil\r\n
+=== redis/call-set-returned-resp3
+@resp3
+@keys luacorpus:s
+redis.setresp(3)
+redis.call('sadd', KEYS[1], 'm')
+return redis.call('smembers', KEYS[1])
+=> ~1\r\n$1\r\nm\r\n
+=== redis/call-set-resp2
+@keys luacorpus:s
+redis.call('sadd', KEYS[1], 'm')
+local r = redis.call('smembers', KEYS[1])
+return {#r, r[1]}
+=> *2\r\n:1\r\n$1\r\nm\r\n
+=== redis/call-double-resp3
+@keys luacorpus:z
+redis.setresp(3)
+redis.call('zadd', KEYS[1], '1.5', 'm')
+local r = redis.call('zscore', KEYS[1], 'm')
+return {type(r), type(r.double), tostring(r.double)}
+=> *3\r\n$5\r\ntable\r\n$6\r\nnumber\r\n$3\r\n1.5\r\n
+=== redis/call-double-returned-resp3
+@resp3
+@keys luacorpus:z
+redis.setresp(3)
+redis.call('zadd', KEYS[1], '1.5', 'm')
+return redis.call('zscore', KEYS[1], 'm')
+=> ,1.5\r\n
+=== redis/call-double-resp2-is-string
+@keys luacorpus:z
+redis.call('zadd', KEYS[1], '1.5', 'm')
+local r = redis.call('zscore', KEYS[1], 'm')
+return {type(r), r}
+=> *2\r\n$6\r\nstring\r\n$3\r\n1.5\r\n
+=== redis/call-null-resp3-is-nil
+@keys luacorpus:k
+redis.setresp(3)
+return {type(redis.call('get', KEYS[1])), type(redis.call('exists', KEYS[1]))}
+=> *2\r\n$3\r\nnil\r\n$6\r\nnumber\r\n
+=== redis/call-null-returned-resp3
+@resp3
+@keys luacorpus:k
+redis.setresp(3)
+return redis.call('get', KEYS[1])
+=> _\r\n
+=== redis/setresp-back-to-two
+@keys luacorpus:k
+redis.setresp(3)
+redis.setresp(2)
+return type(redis.call('get', KEYS[1]))
+=> $7\r\nboolean\r\n
+=== redis/setresp-does-not-outlive-script
+@keys luacorpus:k
+return type(redis.call('get', KEYS[1]))
+=> $7\r\nboolean\r\n
+=== redis/call-unknown-command
+return redis.call('nosuchcommand')
+=> -ERR Unknown Redis command called from script script: 60e6252e19199d82f2bea24345497fd1b735ed32, on @user_script:1.\r\n
+=== redis/call-unknown-command-on-line-three
+local a = 1
+
+return redis.call('nosuchcommand')
+=> -ERR Unknown Redis command called from script script: f18dd608cd44e5cbcb0cf57f5c5b6d26adbaba96, on @user_script:3.\r\n
+=== redis/call-error-inside-function
+local function f()
+  return redis.call('nosuchcommand')
+end
+return f()
+=> -ERR Unknown Redis command called from script script: 7782c9941a57853b180b9e70078770b65d56fafb, on @user_script:2.\r\n
+=== redis/call-wrong-arity
+@keys luacorpus:k
+return redis.call('incr')
+=> -ERR Wrong number of args calling Redis command from script script: 5ec1df981d6970587b00ab8f88abcfbd2ca726e7, on @user_script:1.\r\n
+=== redis/call-command-error
+@keys luacorpus:k
+redis.call('set', KEYS[1], 'a')
+
+return redis.call('incr', KEYS[1])
+=> -ERR value is not an integer or out of range script: 6f8d1967a6b593ec0db12f297e1bdf0d1ae1b654, on @user_script:3.\r\n
+=== redis/call-wrongtype
+@keys luacorpus:k
+redis.call('rpush', KEYS[1], 'a')
+return redis.call('get', KEYS[1])
+=> -WRONGTYPE Operation against a key holding the wrong kind of value script: 65fef2de2ca3e203b0e0ed37f5329cb7673cd05e, on @user_script:2.\r\n
+=== redis/call-no-arguments
+return redis.call()
+=> -ERR Please specify at least one argument for this redis lib call script: 0a907e1429221a4d85516cab7fd219a82a9439d8, on @user_script:1.\r\n
+=== redis/call-table-argument
+return redis.call({})
+=> -ERR Lua redis lib command arguments must be strings or integers script: 80747816df1f4411f7c442b928fce6a814214839, on @user_script:1.\r\n
+=== redis/call-boolean-argument
+return redis.call('echo', true)
+=> -ERR Lua redis lib command arguments must be strings or integers script: fa0fb7742fdebf03c54532d237d199d064e5c0e7, on @user_script:1.\r\n
+=== redis/call-nil-argument
+return redis.call('echo', nil)
+=> -ERR Lua redis lib command arguments must be strings or integers script: 229dabbaaaec350aefa651db1350b76b7e8fa043, on @user_script:1.\r\n
+=== redis/call-error-through-pcall-is-string
+local ok, e = pcall(redis.call, 'nosuchcommand')
+return {tostring(ok), type(e), e}
+=> *3\r\n$5\r\nfalse\r\n$6\r\nstring\r\n$44\r\nERR Unknown Redis command called from script\r\n
+=== redis/call-command-error-through-pcall
+@keys luacorpus:k
+redis.call('set', KEYS[1], 'a')
+local ok, e = pcall(redis.call, 'incr', KEYS[1])
+return {type(e), e}
+=> *2\r\n$6\r\nstring\r\n$43\r\nERR value is not an integer or out of range\r\n
+=== redis/call-usage-errors-through-pcall
+return {pcall(redis.call), pcall(redis.call, {})}
+=> *3\r\n$-1\r\n$-1\r\n$63\r\nERR Lua redis lib command arguments must be strings or integers\r\n
+=== redis/call-error-through-xpcall-is-table
+return {xpcall(function() redis.call('nosuchcommand') end, function(m) return type(m) .. ':' .. tostring(m.err) end)}
+=> *2\r\n$-1\r\n$50\r\ntable:ERR Unknown Redis command called from script\r\n
+=== redis/call-error-through-coroutine-is-table
+local co = coroutine.create(function() redis.call('nosuchcommand') end)
+local ok, e = coroutine.resume(co)
+return {type(e), e}
+=> *2\r\n$5\r\ntable\r\n-ERR Unknown Redis command called from script\r\n
+=== redis/call-inside-coroutine
+local co = coroutine.wrap(function() redis.call('ping') coroutine.yield(1) return redis.call('echo', 'x') end)
+return {co(), co()}
+=> *2\r\n:1\r\n$1\r\nx\r\n
+=== redis/call-error-rethrown
+local ok, e = pcall(redis.call, 'nosuchcommand')
+error(e)
+=> -ERR user_script:2: ERR Unknown Redis command called from script script: dcffce8909ed73c616c1d4c3b3d1255465b73339, on @user_script:2.\r\n
+=== redis/call-error-repeated
+local s = 0
+for i = 1, 3 do local ok, e = pcall(redis.call, 'nosuchcommand') s = s + #e end
+return s
+=> :132\r\n
+=== redis/pcall-returns-error-table
+@keys luacorpus:k
+redis.call('set', KEYS[1], 'a')
+local t = redis.pcall('incr', KEYS[1])
+return {type(t), t.err, tostring(t.source), tostring(t.line)}
+=> *4\r\n$5\r\ntable\r\n$43\r\nERR value is not an integer or out of range\r\n$3\r\nnil\r\n$3\r\nnil\r\n
+=== redis/pcall-error-returned
+@keys luacorpus:k
+redis.call('set', KEYS[1], 'a')
+return redis.pcall('incr', KEYS[1])
+=> -ERR value is not an integer or out of range\r\n
+=== redis/pcall-unknown-command
+return redis.pcall('nosuchcommand')
+=> -ERR Unknown Redis command called from script\r\n
+=== redis/pcall-usage-errors
+return {redis.pcall(), redis.pcall({})}
+=> *2\r\n-ERR Please specify at least one argument for this redis lib call\r\n-ERR Lua redis lib command arguments must be strings or integers\r\n
+=== redis/pcall-success
+@keys luacorpus:k
+return redis.pcall('incr', KEYS[1])
+=> :1\r\n
+=== redis/pcall-error-in-array
+@keys luacorpus:k
+return {1, redis.pcall('nosuchcommand'), 3}
+=> *3\r\n:1\r\n-ERR Unknown Redis command called from script\r\n:3\r\n
+=== redis/error-reply
+return redis.error_reply('MY failure')
+=> -MY failure\r\n
+=== redis/error-reply-forms
+return {redis.error_reply('MYCODE bad').err, redis.error_reply('bad thing').err, redis.error_reply('bad').err, redis.error_reply('').err, redis.error_reply('-').err, redis.error_reply('--x').err, redis.error_reply('-Custom err').err}
+=> *7\r\n$10\r\nMYCODE bad\r\n$9\r\nbad thing\r\n$7\r\nERR bad\r\n$4\r\nERR \r\n$4\r\nERR \r\n$6\r\nERR -x\r\n$10\r\nCustom err\r\n
+=== redis/error-reply-wrong-arguments
+return {redis.error_reply().err, redis.error_reply(5).err, redis.error_reply('a', 'b').err}
+=> *3\r\n$37\r\nERR wrong number or type of arguments\r\n$37\r\nERR wrong number or type of arguments\r\n$37\r\nERR wrong number or type of arguments\r\n
+=== redis/status-reply
+return redis.status_reply('good')
+=> +good\r\n
+=== redis/status-reply-forms
+return {redis.status_reply('').ok, redis.status_reply('a b').ok, redis.status_reply(5).err, redis.status_reply().err}
+=> *4\r\n$0\r\n\r\n$3\r\na b\r\n$37\r\nERR wrong number or type of arguments\r\n$37\r\nERR wrong number or type of arguments\r\n
+=== redis/setresp-no-argument
+return redis.setresp()
+=> -ERR redis.setresp() requires one argument. script: 76da64e28014e7c9ad76db33c3918c53d81a3d7e, on @user_script:1.\r\n
+=== redis/setresp-invalid
+return redis.setresp(4)
+=> -ERR RESP version must be 2 or 3. script: 921c0a48021d97dfd5884aeea41875972c7804d9, on @user_script:1.\r\n
+=== redis/setresp-not-a-number
+return redis.setresp('a')
+=> -ERR RESP version must be 2 or 3. script: e35747339fc6f9cb7c8d4ddb167c9a620e7d5931, on @user_script:1.\r\n
+=== redis/setresp-two-arguments
+return {pcall(redis.setresp, 2, 3)}
+=> *2\r\n$-1\r\n$42\r\nERR redis.setresp() requires one argument.\r\n
+=== redis/setresp-through-pcall
+return {pcall(redis.setresp, 4)}
+=> *2\r\n$-1\r\n$32\r\nERR RESP version must be 2 or 3.\r\n
+=== redis/setresp-returns-nothing
+return select('#', redis.setresp(3))
+=> :0\r\n
+=== redis/setresp-numeric-string
+return {pcall(redis.setresp, '3')}
+=> *1\r\n:1\r\n
+=== redis/sha1hex
+return {redis.sha1hex(''), redis.sha1hex('abc'), redis.sha1hex(5), redis.sha1hex('The quick brown fox jumps over the lazy dog'), redis.sha1hex(('a'):rep(200))}
+=> *5\r\n$40\r\nda39a3ee5e6b4b0d3255bfef95601890afd80709\r\n$40\r\na9993e364706816aba3e25717850c26c9cd0d89d\r\n$40\r\nac3478d69a3c81fa62e60f5c3696165a4e5e6ac4\r\n$40\r\n2fd4e1c67a2d28fced849ee1bb76e7391b93eb12\r\n$40\r\ne61cfffe0d9195a525fc6cf06ca2d77119c24a40\r\n
+=== redis/sha1hex-non-string
+return {pcall(redis.sha1hex, {})}
+=> *2\r\n:1\r\n$40\r\nda39a3ee5e6b4b0d3255bfef95601890afd80709\r\n
+=== redis/sha1hex-no-argument
+return redis.sha1hex()
+=> -ERR wrong number of arguments script: 3c7ce947ae74a835cc575b6ee87fb27503cb7ba4, on @user_script:1.\r\n
+=== redis/sha1hex-two-arguments
+return redis.sha1hex('a', 'b')
+=> -ERR wrong number of arguments script: 168a80c1fc9ccc2a1035122eae7afa0f638ba5b5, on @user_script:1.\r\n
+=== redis/log-too-few-arguments
+redis.log(redis.LOG_WARNING)
+=> -ERR redis.log() requires two arguments or more. script: 49ca850ffc5e5c988724c7c053ac0e63c6043790, on @user_script:1.\r\n
+=== redis/log-bad-level
+return {pcall(redis.log, 'x', 'y'), pcall(redis.log, 99, 'y'), pcall(redis.log, -1, 'y')}
+=> *4\r\n$-1\r\n$-1\r\n$-1\r\n$22\r\nERR Invalid log level.\r\n
+=== redis/log-returns-nothing
+return select('#', redis.log(redis.LOG_DEBUG, 'lua corpus', 'probe'))
+=> :0\r\n
+=== redis/constants
+return {redis.LOG_DEBUG, redis.LOG_VERBOSE, redis.LOG_NOTICE, redis.LOG_WARNING, redis.REPL_NONE, redis.REPL_AOF, redis.REPL_SLAVE, redis.REPL_REPLICA, redis.REPL_ALL}
+=> *9\r\n:0\r\n:1\r\n:2\r\n:3\r\n:0\r\n:1\r\n:2\r\n:2\r\n:3\r\n
+=== redis/version
+return {redis.REDIS_VERSION, redis.REDIS_VERSION_NUM}
+=> *2\r\n$6\r\n8.12.2\r\n:527362\r\n
+=== redis/replication-functions
+return {redis.replicate_commands(), select('#', redis.set_repl(redis.REPL_ALL)), select('#', redis.breakpoint()), redis.breakpoint(), select('#', redis.debug('x'))}
+=> *5\r\n:1\r\n:0\r\n:1\r\n$-1\r\n:0\r\n
+=== redis/set-repl-errors
+return {pcall(redis.set_repl), pcall(redis.set_repl, 99), pcall(redis.set_repl, 'x')}
+=> *3\r\n$-1\r\n$-1\r\n:1\r\n
+=== redis/acl-check-cmd-no-arguments
+return {pcall(redis.acl_check_cmd)}
+=> *2\r\n$-1\r\n$64\r\nERR Please specify at least one argument for this redis lib call\r\n
+=== redis/acl-check-cmd-allowed
+return redis.acl_check_cmd('get', 'x')
+=> :1\r\n
+=== redis/counter-loop
+@keys luacorpus:k
+for i = 1, 50 do redis.call('incr', KEYS[1]) end
+return redis.call('get', KEYS[1])
+=> $2\r\n50\r\n
+=== redis/conditional-write
+@keys luacorpus:k
+@args expected new
+redis.call('set', KEYS[1], 'expected')
+if redis.call('get', KEYS[1]) == ARGV[1] then
+  redis.call('set', KEYS[1], ARGV[2])
+  return 1
+end
+return 0
+=> :1\r\n
+=== redis/del-and-exists
+@keys luacorpus:k luacorpus:l
+redis.call('set', KEYS[1], 'v')
+redis.call('rpush', KEYS[2], 'x')
+return {redis.call('exists', KEYS[1], KEYS[2]), redis.call('del', KEYS[1], KEYS[2]), redis.call('exists', KEYS[1])}
+=> *3\r\n:2\r\n:2\r\n:0\r\n
+=== redis/hash-fields-in-order
+@keys luacorpus:h
+redis.call('hset', KEYS[1], 'a', '1', 'b', '2', 'c', '3')
+return {redis.call('hget', KEYS[1], 'b'), redis.call('hgetall', KEYS[1]), tostring(redis.call('hget', KEYS[1], 'zz'))}
+=> *3\r\n$1\r\n2\r\n*6\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n$1\r\nc\r\n$1\r\n3\r\n$5\r\nfalse\r\n
+
+=== cjson/encode-array
+return cjson.encode({1, 2, 3})
+=> $7\r\n[1,2,3]\r\n
+=== cjson/encode-scalars
+return cjson.encode('str') .. cjson.encode(5) .. cjson.encode(true) .. cjson.encode(false) .. cjson.encode(nil) .. cjson.encode(cjson.null) .. cjson.encode(1.5)
+=> $26\r\n"str"5truefalsenullnull1.5\r\n
+=== cjson/encode-empty-table
+return cjson.encode({})
+=> $2\r\n{}\r\n
+=== cjson/encode-nested
+return cjson.encode({1, 'x', {2, {3}}, {k = 'v'}, true, cjson.null})
+=> $35\r\n[1,"x",[2,[3]],{"k":"v"},true,null]\r\n
+=== cjson/encode-single-key-object
+return cjson.encode({name = 'bob'})
+=> $14\r\n{"name":"bob"}\r\n
+=== cjson/encode-array-with-holes
+return {cjson.encode({1, 2, 3, nil, 5}), cjson.encode({[1] = 1, [10] = 2}), cjson.encode({[2] = 'x'})}
+=> *3\r\n$14\r\n[1,2,3,null,5]\r\n$45\r\n[1,null,null,null,null,null,null,null,null,2]\r\n$10\r\n[null,"x"]\r\n
+=== cjson/encode-excessively-sparse
+return {pcall(cjson.encode, {[1] = 1, [100] = 2})}
+=> *2\r\n$-1\r\n$48\r\nCannot serialise table: excessively sparse array\r\n
+=== cjson/encode-numeric-key-object
+return {cjson.encode({[1.5] = 1}), cjson.encode({[-1] = 'n'}), cjson.encode({[0] = 'z'})}
+=> *3\r\n$9\r\n{"1.5":1}\r\n$10\r\n{"-1":"n"}\r\n$9\r\n{"0":"z"}\r\n
+=== cjson/encode-mixed-table
+@order
+return cjson.encode({1, a = 2})
+=> $13\r\n{"1":1,"a":2}\r\n
+=== cjson/encode-object-key-order
+@order
+return cjson.encode({a = {}, n = 1 / 3, big = 1e20, neg = -0.5, i = 10, t = true})
+=> $68\r\n{"a":{},"neg":-0.5,"i":10,"t":true,"big":1e+20,"n":0.33333333333333}\r\n
+=== cjson/encode-numbers
+return cjson.encode({10, -0.5, 1 / 3, 1e20, 1e15, 1e14, 123456789012345678, 0.1, 100000000000000, 2^53, 1e-5, 1e-4})
+=> $106\r\n[10,-0.5,0.33333333333333,1e+20,1e+15,1e+14,1.2345678901235e+17,0.1,1e+14,9.007199254741e+15,1e-05,0.0001]\r\n
+=== cjson/encode-string-escapes
+return cjson.encode('a"b\\c\n\t/\127\1\8\12\13 é\0z')
+=> $43\r\n"a\\"b\\\\c\\n\\t\\/\\u007f\\u0001\\b\\f\\r \xc3\xa9\\u0000z"\r\n
+=== cjson/encode-nan-refused
+return {pcall(cjson.encode, 0 / 0), pcall(cjson.encode, math.huge), pcall(cjson.encode, {-math.huge})}
+=> *4\r\n$-1\r\n$-1\r\n$-1\r\n$47\r\nCannot serialise number: must not be NaN or Inf\r\n
+=== cjson/encode-function-refused
+return {pcall(cjson.encode, function() end), pcall(cjson.encode, {coroutine.create(function() end)})}
+=> *3\r\n$-1\r\n$-1\r\n$43\r\nCannot serialise thread: type not supported\r\n
+=== cjson/encode-boolean-key-refused
+return cjson.encode({[true] = 1})
+=> -ERR user_script:1: Cannot serialise boolean: table key must be a number or string script: 9be9d56d744ab7aaccc1be53d581f76afb5ae4bd, on @user_script:1.\r\n
+=== cjson/encode-wrong-argument-count
+return {pcall(cjson.encode), pcall(cjson.encode, 1, 2)}
+=> *3\r\n$-1\r\n$-1\r\n$44\r\nbad argument #1 to '?' (expected 1 argument)\r\n
+=== cjson/encode-no-argument-direct
+cjson.encode()
+=> -ERR user_script:1: bad argument #1 to 'encode' (expected 1 argument) script: e8a96f7b5c0c2d12f0e5d9c45f21fd21aa9598b0, on @user_script:1.\r\n
+=== cjson/encode-too-deep
+local t = {}
+local c = t
+for i = 1, 1001 do c[1] = {} c = c[1] end
+return {pcall(cjson.encode, t)}
+=> *2\r\n$-1\r\n$42\r\nCannot serialise, excessive nesting (1001)\r\n
+=== cjson/encode-depth-limit-ok
+local t = {}
+local c = t
+for i = 1, 999 do c[1] = {} c = c[1] end
+return #cjson.encode(t)
+=> :2000\r\n
+=== cjson/decode-object
+local t = cjson.decode('{"a":[1,2,{"b":null}],"c":1.5e2,"d":"x\\u00e9\\n","e":false,"f":{}}')
+return {t.a[1], t.a[2], tostring(t.a[3].b == cjson.null), t.c, t.d, tostring(t.e), type(t.f), #t.a}
+=> *8\r\n:1\r\n:2\r\n$4\r\ntrue\r\n:150\r\n$4\r\nx\xc3\xa9\n\r\n$5\r\nfalse\r\n$5\r\ntable\r\n:3\r\n
+=== cjson/decode-scalars
+return {cjson.decode('1'), cjson.decode('"s"'), tostring(cjson.decode('true')), tostring(cjson.decode('null') == cjson.null), cjson.decode(' [ 1 , 2 ] ')[2], cjson.decode(5)}
+=> *6\r\n:1\r\n$1\r\ns\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n:2\r\n:5\r\n
+=== cjson/decode-numbers
+return cjson.decode('[1e400, -0, 0.1, 123456789012345678, 1e2, -1.5, 2E+3, 0.5e-1]')
+=> *8\r\n:9223372036854775807\r\n:0\r\n:0\r\n:123456789012345680\r\n:100\r\n:-1\r\n:2000\r\n:0\r\n
+=>[x86_64] *8\r\n:-9223372036854775808\r\n:0\r\n:0\r\n:123456789012345680\r\n:100\r\n:-1\r\n:2000\r\n:0\r\n
+=== cjson/decode-number-texts
+local t = cjson.decode('[0.1, 1e100, -1e-7, 3.0, 12345678901234567890]')
+return {tostring(t[1]), tostring(t[2]), tostring(t[3]), tostring(t[4]), tostring(t[5])}
+=> *5\r\n$3\r\n0.1\r\n$6\r\n1e+100\r\n$6\r\n-1e-07\r\n$1\r\n3\r\n$19\r\n1.2345678901235e+19\r\n
+=== cjson/decode-lenient-numbers
+local t = cjson.decode('[01, 0x10, -0x1F, Infinity, -Infinity, 1.]')
+return {t[1], t[2], t[3], tostring(t[4]), tostring(t[5]), t[6]}
+=> *6\r\n:1\r\n:16\r\n:-31\r\n$3\r\ninf\r\n$4\r\n-inf\r\n:1\r\n
+=== cjson/decode-nan-accepted
+return {pcall(cjson.decode, '[NaN]')}
+=> *2\r\n:1\r\n*1\r\n:0\r\n
+=>[x86_64] *2\r\n:1\r\n*1\r\n:-9223372036854775808\r\n
+=== cjson/decode-string-escapes
+return cjson.decode('"\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\u00e9\\u20ac\\ud83d\\ude00"')
+=> $18\r\n"\\/\x08\x0c\n\r\tA\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\r\n
+=== cjson/decode-unicode-nul
+return #cjson.decode('"a\\u0000b"')
+=> :3\r\n
+=== cjson/decode-errors
+return {pcall(cjson.decode, '{'), pcall(cjson.decode, '[1,2'), pcall(cjson.decode, 'nope'), pcall(cjson.decode, '[1] x'), pcall(cjson.decode, ''), pcall(cjson.decode, '{"a":1,}'), pcall(cjson.decode, "['a']"), pcall(cjson.decode, '{"a" 1}'), pcall(cjson.decode, '{1:2}'), pcall(cjson.decode, '[1 2]'), pcall(cjson.decode, '{"a":1 "b":2}'), pcall(cjson.decode, ']'), pcall(cjson.decode, ',')}
+=> *14\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$47\r\nExpected value but found T_COMMA at character 1\r\n
+=== cjson/decode-string-errors
+return {pcall(cjson.decode, '"\\x"'), pcall(cjson.decode, '"abc'), pcall(cjson.decode, '"\\u12"'), pcall(cjson.decode, '"\\ud83d"'), pcall(cjson.decode, '"\\udc00"'), pcall(cjson.decode, '"\\ud83d\\u0041"'), pcall(cjson.decode, '["a\\'), pcall(cjson.decode, '"\\uzzzz"')}
+=> *9\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$67\r\nExpected value but found invalid unicode escape code at character 2\r\n
+=== cjson/decode-token-errors
+return {pcall(cjson.decode, 'tru'), pcall(cjson.decode, 'nul'), pcall(cjson.decode, '-'), pcall(cjson.decode, '[-x]'), pcall(cjson.decode, '+1'), pcall(cjson.decode, '.5'), pcall(cjson.decode, 'True')}
+=> *8\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n:1\r\n$-1\r\n$-1\r\n$53\r\nExpected value but found invalid token at character 1\r\n
+=== cjson/decode-error-direct
+return cjson.decode('[1,')
+=> -ERR user_script:1: Expected value but found T_END at character 4 script: ad8248c68c719abd59f0dd09dea378bb946e7d3f, on @user_script:1.\r\n
+=== cjson/decode-wrong-arguments
+return {pcall(cjson.decode), pcall(cjson.decode, {}), pcall(cjson.decode, 'a', 'b'), pcall(cjson.decode, nil)}
+=> *5\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$49\r\nbad argument #1 to '?' (string expected, got nil)\r\n
+=== cjson/decode-too-deep
+local d = ''
+for i = 1, 1001 do d = d .. '[' end
+return {pcall(cjson.decode, d)}
+=> *2\r\n$-1\r\n$62\r\nFound too many nested data structures (1001) at character 1001\r\n
+=== cjson/decode-depth-limit-ok
+local d = ('['):rep(1000) .. (']'):rep(1000)
+return type(cjson.decode(d))
+=> $5\r\ntable\r\n
+=== cjson/decode-utf16-refused
+return {pcall(cjson.decode, 'a\0b')}
+=> *2\r\n$-1\r\n$45\r\nJSON parser does not support UTF-16 or UTF-32\r\n
+=== cjson/roundtrip
+local src = {name = 'x', list = {1, 2, 3}, nested = {deep = {true, false}}}
+local t = cjson.decode(cjson.encode(src))
+return {t.name, #t.list, t.list[3], tostring(t.nested.deep[1]), tostring(t.nested.deep[2])}
+=> *5\r\n$1\r\nx\r\n:3\r\n:3\r\n$4\r\ntrue\r\n$5\r\nfalse\r\n
+=== cjson/roundtrip-numbers
+return cjson.encode(cjson.decode('[1e5, 0.1, 123456789012345678, 1e15, 1e14, 100000000000000, -0, 1.0]'))
+=> $55\r\n[100000,0.1,1.2345678901235e+17,1e+15,1e+14,1e+14,-0,1]\r\n
+=== cjson/null-identity
+return {tostring(cjson.null), type(cjson.null), tostring(cjson.null == cjson.null), tostring(cjson.null == nil), cjson._NAME, cjson._VERSION}
+=> *6\r\n$18\r\nuserdata: <opaque>\r\n$8\r\nuserdata\r\n$4\r\ntrue\r\n$5\r\nfalse\r\n$5\r\ncjson\r\n$5\r\n2.1.0\r\n
+=== cjson/decode-duplicate-keys
+return cjson.decode('{"a":1,"a":2}').a
+=> :2\r\n
+=== cjson/decode-whitespace
+return cjson.decode('\t\n\r {\n"a"\t:\r[ ]\n}').a
+=> *0\r\n
+=== cjson/encode-sparse-array-setting
+local a, b, c = cjson.encode_sparse_array()
+return {tostring(a), b, c}
+=> *3\r\n$5\r\nfalse\r\n:2\r\n:10\r\n
+=== cjson/encode-max-depth-setting
+return {cjson.encode_max_depth(), cjson.decode_max_depth()}
+=> *2\r\n:1000\r\n:1000\r\n
+
+=== bit/basics
+return {bit.band(0xff, 0x0f), bit.bor(1, 2, 4), bit.bxor(5, 1), bit.bnot(0), bit.band(1), bit.bor(0x80000000, 1), bit.bxor(0xffffffff, 0)}
+=> *7\r\n:15\r\n:7\r\n:4\r\n:-1\r\n:1\r\n:-2147483647\r\n:-1\r\n
+=== bit/shifts
+return {bit.lshift(1, 31), bit.rshift(-1, 28), bit.arshift(-16, 2), bit.lshift(1, 33), bit.lshift(1, 32), bit.rshift(256, 8), bit.arshift(0x80000000, 31), bit.lshift(1, -1)}
+=> *8\r\n:-2147483648\r\n:15\r\n:-4\r\n:2\r\n:1\r\n:1\r\n:-1\r\n:-2147483648\r\n
+=== bit/rotates-and-swap
+return {bit.rol(0x12345678, 8), bit.ror(0x12345678, 8), bit.bswap(0x12345678), bit.rol(1, 32), bit.ror(1, 1)}
+=> *5\r\n:878082066\r\n:2014458966\r\n:2018915346\r\n:1\r\n:-2147483648\r\n
+=== bit/tobit
+return {bit.tobit(2^32 + 5), bit.tobit(-1.5), bit.tobit(2.5), bit.tobit(3.5), bit.tobit(1e20), bit.tobit(-2^31), bit.tobit(2^31), bit.tobit(0xffffffff), bit.tobit(1 / 0), bit.tobit(0.5), bit.tobit(1.5)}
+=> *11\r\n:5\r\n:-2\r\n:2\r\n:4\r\n:2025163840\r\n:-2147483648\r\n:-2147483648\r\n:-1\r\n:0\r\n:0\r\n:2\r\n
+=== bit/tohex
+return {bit.tohex(255), bit.tohex(255, 4), bit.tohex(255, -4), bit.tohex(-1), bit.tohex(1, 0), bit.tohex(1, 20), bit.tohex(0xdeadbeef, -8), bit.tohex(1, -20)}
+=> *8\r\n$8\r\n000000ff\r\n$4\r\n00ff\r\n$4\r\n00FF\r\n$8\r\nffffffff\r\n$0\r\n\r\n$8\r\n00000001\r\n$8\r\nDEADBEEF\r\n$8\r\n00000001\r\n
+=== bit/string-arguments
+return {bit.band('15', 7), bit.tobit('0x10')}
+=> *2\r\n:7\r\n:16\r\n
+=== bit/errors-through-pcall
+return {pcall(bit.band), pcall(bit.band, 'x'), pcall(bit.tohex), pcall(bit.lshift, 1), pcall(bit.band, 1, {})}
+=> *6\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$-1\r\n$51\r\nbad argument #2 to '?' (number expected, got table)\r\n
+=== bit/error-direct
+bit.band(1, nil)
+=> -ERR user_script:1: bad argument #2 to 'band' (number expected, got nil) script: 4766846cd1341224fc39a5606669ff4c84e4bced, on @user_script:1.\r\n
+=== bit/tohex-nil-count
+bit.tohex(1, nil)
+=> -ERR user_script:1: bad argument #2 to 'tohex' (number expected, got nil) script: d1712e5bcd9bdc0f328518fdf3ee82ecd9be4968, on @user_script:1.\r\n
+=== bit/hash-mix
+local h = 0
+for i = 1, 20 do h = bit.bxor(bit.rol(h, 5), i * 2654435761) end
+return bit.tohex(h)
+=> $8\r\nfdf919bb\r\n
+
+=== struct/pack-unpack
+local p = struct.pack('>I2 <i4 B', 258, -2, 7)
+return {#p, struct.unpack('>I2 <i4 B', p)}
+=> *5\r\n:7\r\n:258\r\n:-2\r\n:7\r\n:8\r\n
+=== struct/size
+return {struct.size('>I2'), struct.size('i4 i8 B'), struct.size('d'), struct.size('f')}
+=> *4\r\n:2\r\n:13\r\n:8\r\n:4\r\n
+=== struct/strings
+local p = struct.pack('>s2 z c3', 'hi', 'zero', 'abc')
+return {#p, struct.unpack('>s2 z c3', p)}
+=> -ERR user_script:1: bad argument #1 to 'pack' (invalid format option '2') script: 15734ad405003989ad893ae3575b9d6c96e7c37e, on @user_script:1.\r\n
+=== struct/double
+return {struct.unpack('>d', struct.pack('>d', 1.5))}
+=> *2\r\n:1\r\n:9\r\n
+=== struct/errors
+return {pcall(struct.pack, 'Q', 1), pcall(struct.unpack, '>I4', 'ab'), pcall(struct.pack)}
+=> *4\r\n$-1\r\n$-1\r\n$-1\r\n$54\r\nbad argument #1 to '?' (string expected, got no value)\r\n
+=== cmsgpack/roundtrip
+local packed = cmsgpack.pack({1, 2, 'three', true})
+local t = cmsgpack.unpack(packed)
+return {#packed, t[1], t[2], t[3], tostring(t[4])}
+=> *5\r\n:10\r\n:1\r\n:2\r\n$5\r\nthree\r\n$4\r\ntrue\r\n
+=== cmsgpack/scalar-encodings
+local function hex(s) return (s:gsub('.', function(c) return string.format('%02x', c:byte()) end)) end
+return {hex(cmsgpack.pack(1)), hex(cmsgpack.pack(-1)), hex(cmsgpack.pack(300)), hex(cmsgpack.pack('a')), hex(cmsgpack.pack(true)), hex(cmsgpack.pack(1.5)), hex(cmsgpack.pack({})), hex(cmsgpack.pack(nil))}
+=> *8\r\n$2\r\n01\r\n$2\r\nff\r\n$6\r\ncd012c\r\n$4\r\na161\r\n$2\r\nc3\r\n$10\r\nca3fc00000\r\n$2\r\n90\r\n$2\r\nc0\r\n
+=== cmsgpack/map-roundtrip
+local t = cmsgpack.unpack(cmsgpack.pack({name = 'x'}))
+return t.name
+=> $1\r\nx\r\n
+=== cmsgpack/multiple-values
+return {cmsgpack.unpack(cmsgpack.pack(1, 'two', 3))}
+=> *3\r\n:1\r\n$3\r\ntwo\r\n:3\r\n
+=== cmsgpack/unpack-errors
+return {pcall(cmsgpack.unpack, '\255\255'), pcall(cmsgpack.unpack, {}), pcall(cmsgpack.pack)}
+=> *4\r\n:1\r\n$-1\r\n$-1\r\n$54\r\nbad argument #0 to '?' (MessagePack pack needs input.)\r\n
+=== arch/reply-integer-edges
+-- A number becomes the reply's integer by a C cast: at and past the ends of
+-- the 64-bit range the answer is the processor's.
+return {2^63 - 1024, 2^63, -2^63, -2^63 - 2048, 2^64, 1e300, -1e300, 2^31, -2^31 - 1, 2^32 + 5, -0.5, 0.5}
+=> *12\r\n:9223372036854774784\r\n:9223372036854775807\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:9223372036854775807\r\n:9223372036854775807\r\n:-9223372036854775808\r\n:2147483648\r\n:-2147483649\r\n:4294967301\r\n:0\r\n:0\r\n
+=>[x86_64] *12\r\n:9223372036854774784\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:2147483648\r\n:-2147483649\r\n:4294967301\r\n:0\r\n:0\r\n
+=== arch/reply-negated-nan
+return -(0/0)
+=> :0\r\n
+=>[x86_64] :-9223372036854775808\r\n
+=== arch/reply-nan-from-text-and-nested
+return {{0/0, {1/0, {-1/0}}}, tonumber('nan'), tonumber('-nan'), tonumber('inf'), math.huge - math.huge, math.sqrt(-1)}
+=> *6\r\n*2\r\n:0\r\n*2\r\n:9223372036854775807\r\n*1\r\n:-9223372036854775808\r\n:0\r\n:0\r\n:9223372036854775807\r\n:0\r\n:0\r\n
+=>[x86_64] *6\r\n*2\r\n:-9223372036854775808\r\n*2\r\n:-9223372036854775808\r\n*1\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n:-9223372036854775808\r\n
+=== arch/reply-double-nan
+@resp3
+return {{double = 0/0}, {double = -(0/0)}, {double = math.huge - math.huge}, {double = tonumber('nan')}}
+=> *4\r\n,nan\r\n,nan\r\n,nan\r\n,nan\r\n
+=== arch/reply-double-nan-resp2-caller
+return {{double = 0/0}, {double = -(0/0)}, {double = math.huge - math.huge}}
+=> *3\r\n$3\r\nnan\r\n$3\r\nnan\r\n$3\r\nnan\r\n
+=== arch/setresp-is-kept-in-an-int
+local r = {} for i, x in ipairs({2.5, 3.99, 2^32 + 2, 2^31 + 2, 1/0, -1/0, 0/0, 1.99, 4, -0.5, 2^63, -2^63}) do r[i] = tostring(pcall(redis.setresp, x)) end redis.setresp(2) return r
+=> *12\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n
+=== arch/setresp-fraction-takes-effect
+@keys luacorpus:k
+redis.setresp(3.99)
+return type(redis.call('get', KEYS[1]))
+=> $3\r\nnil\r\n
+=== arch/set-repl-is-kept-in-an-int
+local r = {} for i, x in ipairs({0.5, 3.99, -0.5, 4, -1, 1/0, -1/0, 2^32, 2^32 + 1, -2^31, 1e30, 2^31 + 1, 2^63, -2^63}) do r[i] = tostring(pcall(redis.set_repl, x)) end redis.set_repl(redis.REPL_ALL) return r
+=> *14\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n
+=== arch/set-repl-invalid-through-pcall
+return {pcall(redis.set_repl, 4)}
+=> *2\r\n$-1\r\n$81\r\nERR Invalid replication flags. Use REPL_AOF, REPL_REPLICA, REPL_ALL or REPL_NONE.\r\n
+=== arch/set-repl-nan
+-- No flag at all on AArch64, where a NaN is 0; every flag there is and more
+-- on x86-64, where it is the smallest int.
+local r = {pcall(redis.set_repl, 0/0)} redis.set_repl(redis.REPL_ALL) return r
+=> *1\r\n:1\r\n
+=>[x86_64] *2\r\n$-1\r\n$81\r\nERR Invalid replication flags. Use REPL_AOF, REPL_REPLICA, REPL_ALL or REPL_NONE.\r\n
+=== arch/log-level-is-kept-in-an-int
+local r = {} for i, x in ipairs({0.5, -0.5, 3.99, 4, -1, 1/0, -1/0, 2^32, 2^32 + 1, 1e30, '2.5', ' 1 ', 2^63, -2^63}) do r[i] = tostring(pcall(redis.log, x, 'lua corpus')) end return r
+=> *14\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n$4\r\ntrue\r\n$4\r\ntrue\r\n$5\r\nfalse\r\n$5\r\nfalse\r\n
+=== arch/log-level-invalid-through-pcall
+return {pcall(redis.log, 4, 'lua corpus')}
+=> *2\r\n$-1\r\n$22\r\nERR Invalid log level.\r\n
+=== arch/log-level-nan
+-- The lowest level on AArch64; no level at all on x86-64.
+return {pcall(redis.log, 0/0, 'lua corpus')}
+=> *1\r\n:1\r\n
+=>[x86_64] *2\r\n$-1\r\n$22\r\nERR Invalid log level.\r\n
+=== arch/call-nan-argument
+-- A NaN as a command's argument is written with its sign.
+return {redis.call('echo', 0/0), redis.call('echo', -(0/0)), redis.call('echo', math.huge - math.huge), redis.call('echo', tonumber('nan')), redis.call('echo', tonumber('-nan'))}
+=> *5\r\n$3\r\nnan\r\n$4\r\n-nan\r\n$3\r\nnan\r\n$3\r\nnan\r\n$4\r\n-nan\r\n
+=>[x86_64] *5\r\n$4\r\n-nan\r\n$3\r\nnan\r\n$4\r\n-nan\r\n$3\r\nnan\r\n$4\r\n-nan\r\n
+=== arch/nan-prints-its-sign
+return {tostring(0/0), tostring(-(0/0)), tostring(math.huge - math.huge), tostring(5 % 0), string.format('%f|%5.1f|%g', 0/0, -(0/0), 0/0), tostring(tonumber('nan')), tostring(tonumber('-nan'))}
+=> *7\r\n$3\r\nnan\r\n$4\r\n-nan\r\n$3\r\nnan\r\n$3\r\nnan\r\n$13\r\nnan| -nan|nan\r\n$3\r\nnan\r\n$4\r\n-nan\r\n
+=>[x86_64] *7\r\n$4\r\n-nan\r\n$3\r\nnan\r\n$4\r\n-nan\r\n$4\r\n-nan\r\n$15\r\n-nan|  nan|-nan\r\n$3\r\nnan\r\n$4\r\n-nan\r\n
+=== arch/modulo-last-bits
+local function m(a, b) return string.format('%.17g', a % b) end
+return {m(1, 0.3), m(2.1, 0.3), m(133512382121586334, 7), string.format('%.17g', 1 % 0.3), m(5.5, -2), m(-1, 3)}
+=> *6\r\n$19\r\n0.10000000000000003\r\n$22\r\n1.6653345369377348e-16\r\n$1\r\n8\r\n$19\r\n0.10000000000000003\r\n$4\r\n-0.5\r\n$1\r\n2\r\n
+=>[x86_64] *6\r\n$19\r\n0.10000000000000009\r\n$1\r\n0\r\n$1\r\n0\r\n$19\r\n0.10000000000000009\r\n$4\r\n-0.5\r\n$1\r\n2\r\n
+=== arch/format-integers
+return {string.format('%d %d %d', 2^63, 0/0, -1e30), string.format('%x %x %x %x', -1, 2^64, 0/0, -1/0), string.format('%u|%o', -1, 1e30), #string.format('%c%c', 2^31 + 65, 0/0)}
+=> *4\r\n$42\r\n9223372036854775807 0 -9223372036854775808\r\n$22\r\n0 ffffffffffffffff 0 0\r\n$24\r\n0|1777777777777777777777\r\n:1\r\n
+=>[x86_64] *4\r\n$62\r\n-9223372036854775808 -9223372036854775808 -9223372036854775808\r\n$52\r\nffffffffffffffff 0 8000000000000000 8000000000000000\r\n$22\r\n18446744073709551615|0\r\n:0\r\n
+=== arch/checkint-arguments
+return {#string.rep('x', 1e30 + 2), select('#', select(2^32 + 2, 'a', 'b', 'c')), {pcall(string.char, 1e30)}, {pcall(select, 1e30, 'a', 'b')}, string.sub('abcdef', 1e30), string.sub('abcdef', 0/0), string.sub('abcdef', 1, 0/0), string.sub('abcdef', 2, 1e30)}
+=> *8\r\n:0\r\n:2\r\n*2\r\n$-1\r\n$38\r\nbad argument #1 to '?' (invalid value)\r\n*2\r\n:1\r\n$1\r\nb\r\n$0\r\n\r\n$6\r\nabcdef\r\n$0\r\n\r\n$5\r\nbcdef\r\n
+=>[x86_64] *8\r\n:0\r\n:2\r\n*2\r\n:1\r\n$1\r\n\x00\r\n*2\r\n$-1\r\n$43\r\nbad argument #1 to '?' (index out of range)\r\n$6\r\nabcdef\r\n$6\r\nabcdef\r\n$0\r\n\r\n$0\r\n\r\n
+=== arch/struct-integers
+return {struct.pack('L', -1), struct.pack('L', 2^64), struct.pack('l', 0/0), struct.pack('I', 1/0), {pcall(struct.unpack, 'bc0', '\255abc')}, {pcall(struct.unpack, 'b', 'abc', 0/0)}}
+=> *6\r\n$8\r\n\xff\xff\xff\xff\xff\xff\xff\xff\r\n$8\r\n\xff\xff\xff\xff\xff\xff\xff\xff\r\n$8\r\n\x00\x00\x00\x00\x00\x00\x00\x00\r\n$4\r\n\xff\xff\xff\xff\r\n*3\r\n:1\r\n$0\r\n\r\n:2\r\n*2\r\n$-1\r\n$52\r\nbad argument #3 to '?' (offset must be 1 or greater)\r\n
+=>[x86_64] *6\r\n$8\r\n\xff\xff\xff\xff\xff\xff\xff\xff\r\n$8\r\n\x00\x00\x00\x00\x00\x00\x00\x00\r\n$8\r\n\x00\x00\x00\x00\x00\x00\x00\x80\r\n$4\r\n\x00\x00\x00\x00\r\n*2\r\n$-1\r\n$46\r\nbad argument #2 to '?' (data string too short)\r\n*2\r\n$-1\r\n$46\r\nbad argument #2 to '?' (data string too short)\r\n
+=== arch/cmsgpack-two-to-the-63
+return {cmsgpack.pack(2^63), cmsgpack.pack(-2^63), cmsgpack.pack(2^63 - 1024), {pcall(cmsgpack.unpack_one, cmsgpack.pack(1), 0/0)}, {pcall(cmsgpack.unpack_one, cmsgpack.pack(1), 1e30)}}
+=> *5\r\n$9\r\n\xcf\x7f\xff\xff\xff\xff\xff\xff\xff\r\n$9\r\n\xd3\x80\x00\x00\x00\x00\x00\x00\x00\r\n$9\r\n\xcf\x7f\xff\xff\xff\xff\xff\xfc\x00\r\n*3\r\n:1\r\n:-1\r\n:1\r\n*2\r\n$-1\r\n$44\r\nStart offset -1 greater than input length 1.\r\n
+=>[x86_64] *5\r\n$5\r\n\xca_\x00\x00\x00\r\n$9\r\n\xd3\x80\x00\x00\x00\x00\x00\x00\x00\r\n$9\r\n\xcf\x7f\xff\xff\xff\xff\xff\xfc\x00\r\n*2\r\n$-1\r\n$58\r\nInvalid request to unpack with offset of 0 and limit of 1.\r\n*2\r\n$-1\r\n$58\r\nInvalid request to unpack with offset of 0 and limit of 1.\r\n
+=== arch/cjson-key-too-large-for-an-int
+return {pcall(cjson.encode, {[2^31] = 1}), pcall(cjson.encode, {[2^31 - 1] = 1})}
+=> *3\r\n$-1\r\n$-1\r\n$48\r\nCannot serialise table: excessively sparse array\r\n
+=>[x86_64] *3\r\n:1\r\n$-1\r\n$48\r\nCannot serialise table: excessively sparse array\r\n

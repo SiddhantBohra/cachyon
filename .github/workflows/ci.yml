@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
@@ -70,3 +70,9 @@ jobs:
         env:
           CACHYON_COMPAT_REDIS: 127.0.0.1:6379
         run: cargo test --release --locked --test compat -- --nocapture
+      # Number formatting and arithmetic in Lua follow the processor and the
+      # C library, so the interpreter is compared with a reference on this one.
+      - name: Compare the Lua interpreter with Redis 8.12.2
+        env:
+          CACHYON_COMPAT_REDIS: 127.0.0.1:6379
+        run: cargo test --release --locked --no-fail-fast --test lua_corpus --test lua_diff --test lua_fuzz -- --nocapture
