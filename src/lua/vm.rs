@@ -14,7 +14,7 @@ use super::lex::{chunkid, SRC_RUNTIME};
 use super::number;
 use super::opcode::*;
 use super::parse::{Proto, VARARG_NEEDSARG};
-use super::state::{CallInfo, Closure, Host, HookAction, Lua, Tm, MIN_STACK};
+use super::state::{CallInfo, Closure, Host, HookAction, Lua, Tm, UpVal, MIN_STACK};
 use super::table::{fb2int, Table};
 use super::value::{LStr, TableId, Value};
 
@@ -1169,6 +1169,10 @@ impl<'a> Vm<'a> {
     /// Runs the Lua function in the top frame, and whatever Lua functions
     /// it calls, until the call chain is back down to `stop` frames.
     pub(crate) fn execute(&mut self, stop: usize) -> R<()> {
+        // The prototypes of the functions run lately, so that entering a
+        // frame (on every call and every return) does not have to take a
+        // counted reference to one: a loop calls the same few functions.
+        let mut protos: [Option<Arc<Proto>>; 8] = Default::default();
         'frame: loop {
             let ci_idx = self.l.cur.ci.len() - 1;
             let (base, mut pc, fid) = {
@@ -1179,8 +1183,14 @@ impl<'a> Vm<'a> {
                 };
                 (ci.base as usize, ci.savedpc as usize, fid)
             };
-            let proto: Arc<Proto> = match &self.l.funcs[fid.0 as usize].c {
-                Closure::Lua { proto, .. } => proto.clone(),
+            let proto: &Proto = match &self.l.funcs[fid.0 as usize].c {
+                Closure::Lua { proto, .. } => {
+                    let slot = &mut protos[(Arc::as_ptr(proto) as usize >> 6) & 7];
+                    if !slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, proto)) {
+                        *slot = Some(proto.clone());
+                    }
+                    slot.as_deref().expect("just filled")
+                }
                 _ => unreachable!("a Lua frame runs a Lua function"),
             };
             let code: &[u32] = &proto.code;
@@ -1233,6 +1243,258 @@ impl<'a> Vm<'a> {
             }
 
             loop {
+                // The common cases of the simple instructions, run in a
+                // loop of their own that holds the stack and the tables
+                // directly: nothing in it calls out, raises or collects.
+                // Whatever it does not take (another instruction, operands
+                // that need a metamethod or raise an error, the instruction
+                // budget used up) is left, untouched, to the general code
+                // below, which handles every instruction in full.
+                let mut collect = false;
+                {
+                    let lua = &mut *self.l;
+                    let mut left = lua.hook_left;
+                    let stack = &mut lua.cur.stack[..];
+                    let tables = &mut lua.tables;
+                    macro_rules! frk {
+                        ($x:expr) => {{
+                            let x = $x;
+                            if isk(x) {
+                                k[x & 0xff]
+                            } else {
+                                stack[base + x]
+                            }
+                        }};
+                    }
+                    macro_rules! farith {
+                        ($i:expr, $f:expr) => {{
+                            if let (Value::Num(p), Value::Num(q)) = (frk!(b($i)), frk!(c($i))) {
+                                let f: fn(f64, f64) -> f64 = $f;
+                                stack[base + a($i)] = Value::Num(f(p, q));
+                                pc += 1;
+                            } else {
+                                break;
+                            }
+                        }};
+                    }
+                    // A read of `t[key]` that needs no call: the value is
+                    // there, or the table has no metatable, or its `__index`
+                    // is a table that has the value.
+                    macro_rules! fget {
+                        ($t:expr, $key:expr) => {{
+                            match $t {
+                                Value::Table(h) => {
+                                    let tb = &tables[h.0 as usize];
+                                    let v = tb.get($key);
+                                    if !v.is_nil() {
+                                        Some(v)
+                                    } else {
+                                        match tb.meta {
+                                            None => Some(v),
+                                            Some(mt) => match tables[mt.0 as usize].get_str(lua.names.tm[Tm::Index as usize]) {
+                                                Value::Table(ix) => {
+                                                    let v = tables[ix.0 as usize].get($key);
+                                                    if v.is_nil() {
+                                                        None
+                                                    } else {
+                                                        Some(v)
+                                                    }
+                                                }
+                                                _ => None,
+                                            },
+                                        }
+                                    }
+                                }
+                                _ => None,
+                            }
+                        }};
+                    }
+                    while left > 1 {
+                        let i = code[pc];
+                        match op(i) {
+                            OP_MOVE => {
+                                stack[base + a(i)] = stack[base + b(i)];
+                                pc += 1;
+                            }
+                            OP_LOADK => {
+                                stack[base + a(i)] = k[bx(i)];
+                                pc += 1;
+                            }
+                            OP_LOADBOOL => {
+                                stack[base + a(i)] = Value::Bool(b(i) != 0);
+                                pc += if c(i) != 0 { 2 } else { 1 };
+                            }
+                            OP_GETUPVAL | OP_SETUPVAL => {
+                                let id = match &lua.funcs[fid.0 as usize].c {
+                                    Closure::Lua { upvals, .. } => upvals[b(i)],
+                                    _ => unreachable!(),
+                                };
+                                let get = op(i) == OP_GETUPVAL;
+                                match lua.upvals[id as usize].v {
+                                    UpVal::Closed(v) => {
+                                        if get {
+                                            stack[base + a(i)] = v;
+                                        } else {
+                                            lua.upvals[id as usize].v = UpVal::Closed(stack[base + a(i)]);
+                                        }
+                                    }
+                                    UpVal::Open { thread, idx } if thread == lua.cur_thread => {
+                                        if get {
+                                            stack[base + a(i)] = stack[idx as usize];
+                                        } else {
+                                            stack[idx as usize] = stack[base + a(i)];
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                                pc += 1;
+                            }
+                            OP_GETGLOBAL => {
+                                let v = match k[bx(i)] {
+                                    Value::Str(s) => tables[lua.globals.0 as usize].get_str(s),
+                                    _ => Value::Nil,
+                                };
+                                if v.is_nil() {
+                                    break;
+                                }
+                                stack[base + a(i)] = v;
+                                pc += 1;
+                            }
+                            OP_GETTABLE => match fget!(stack[base + b(i)], frk!(c(i))) {
+                                Some(v) => {
+                                    stack[base + a(i)] = v;
+                                    pc += 1;
+                                }
+                                None => break,
+                            },
+                            OP_SELF => {
+                                let t = stack[base + b(i)];
+                                match fget!(t, frk!(c(i))) {
+                                    Some(v) => {
+                                        stack[base + a(i) + 1] = t;
+                                        stack[base + a(i)] = v;
+                                        pc += 1;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            OP_SETTABLE => {
+                                // A table that is not read-only and has no
+                                // recorded walk order; with a metatable,
+                                // only a key that is there already, which
+                                // no `__newindex` is asked about.
+                                let Value::Table(h) = stack[base + a(i)] else { break };
+                                let tb = &mut tables[h.0 as usize];
+                                if tb.readonly || tb.order.is_some() {
+                                    break;
+                                }
+                                if tb.meta.is_some() {
+                                    if !tb.replace(frk!(b(i)), frk!(c(i))) {
+                                        break;
+                                    }
+                                    pc += 1;
+                                    left -= 1;
+                                    continue;
+                                }
+                                if tb.set(frk!(b(i)), frk!(c(i))).is_err() {
+                                    break;
+                                }
+                                pc += 1;
+                                if tb.dirty {
+                                    tb.dirty = false;
+                                    let now = tb.mem();
+                                    let before = tb.acct;
+                                    tb.acct = now;
+                                    lua.mem = (lua.mem + now).saturating_sub(before);
+                                }
+                                if lua.mem >= lua.gc_threshold || lua.gc_stress {
+                                    // The store is a safe point.
+                                    left -= 1;
+                                    collect = true;
+                                    break;
+                                }
+                            }
+                            OP_ADD => farith!(i, |x, y| x + y),
+                            OP_SUB => farith!(i, |x, y| x - y),
+                            OP_MUL => farith!(i, |x, y| x * y),
+                            OP_DIV => farith!(i, |x, y| x / y),
+                            OP_MOD => farith!(i, super::number::nummod),
+                            OP_UNM => {
+                                let Value::Num(n) = stack[base + b(i)] else { break };
+                                stack[base + a(i)] = Value::Num(-n);
+                                pc += 1;
+                            }
+                            OP_NOT => {
+                                stack[base + a(i)] = Value::Bool(!stack[base + b(i)].truthy());
+                                pc += 1;
+                            }
+                            OP_LEN => {
+                                let n = match stack[base + b(i)] {
+                                    Value::Table(h) => tables[h.0 as usize].len() as f64,
+                                    Value::Str(s) => lua.strs.len(s) as f64,
+                                    _ => break,
+                                };
+                                stack[base + a(i)] = Value::Num(n);
+                                pc += 1;
+                            }
+                            OP_JMP => {
+                                pc = (pc as i64 + 1 + sbx(i) as i64) as usize;
+                            }
+                            OP_EQ | OP_LT | OP_LE => {
+                                let x = frk!(b(i));
+                                let y = frk!(c(i));
+                                let r = match (op(i), x, y) {
+                                    (OP_LT, Value::Num(p), Value::Num(q)) => p < q,
+                                    (OP_LE, Value::Num(p), Value::Num(q)) => p <= q,
+                                    // Two different tables may have an `__eq`.
+                                    (OP_EQ, Value::Table(_), Value::Table(_)) if x != y => break,
+                                    (OP_EQ, _, _) => x == y,
+                                    _ => break,
+                                };
+                                pc += 1;
+                                if r == (a(i) != 0) {
+                                    pc = (pc as i64 + sbx(code[pc]) as i64) as usize;
+                                }
+                                pc += 1;
+                            }
+                            OP_TEST => {
+                                pc += 1;
+                                if stack[base + a(i)].truthy() == (c(i) != 0) {
+                                    pc = (pc as i64 + sbx(code[pc]) as i64) as usize;
+                                }
+                                pc += 1;
+                            }
+                            OP_TESTSET => {
+                                let v = stack[base + b(i)];
+                                pc += 1;
+                                if v.truthy() == (c(i) != 0) {
+                                    stack[base + a(i)] = v;
+                                    pc = (pc as i64 + sbx(code[pc]) as i64) as usize;
+                                }
+                                pc += 1;
+                            }
+                            OP_FORLOOP => {
+                                let ra = base + a(i);
+                                let (Value::Num(idx), Value::Num(limit), Value::Num(step)) = (stack[ra], stack[ra + 1], stack[ra + 2]) else { break };
+                                pc += 1;
+                                let idx = idx + step;
+                                if if 0.0 < step { idx <= limit } else { limit <= idx } {
+                                    pc = (pc as i64 + sbx(i) as i64) as usize;
+                                    stack[ra] = Value::Num(idx);
+                                    stack[ra + 3] = Value::Num(idx);
+                                }
+                            }
+                            _ => break,
+                        }
+                        left -= 1;
+                    }
+                    lua.hook_left = left;
+                }
+                if collect {
+                    save_pc!();
+                    self.check_gc()?;
+                    continue;
+                }
                 let i = code[pc];
                 pc += 1;
                 self.l.hook_left -= 1;

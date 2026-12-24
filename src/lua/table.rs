@@ -287,7 +287,30 @@ impl Table {
                 }
                 self.find_node(key)
             }
+            Value::Str(s) => self.find_str(s),
             _ => self.find_node(key),
+        }
+    }
+
+    /// [`Table::find_node`] for a string, which is the same string only if
+    /// it is the same interned one.
+    #[inline]
+    fn find_str(&self, key: super::value::LStr) -> Option<Slot> {
+        if self.node.is_empty() {
+            return None;
+        }
+        let mut i = ((key.hash as usize) & (self.node.len() - 1)) as i32;
+        loop {
+            let n = &self.node[i as usize];
+            if let Value::Str(s) = n.key {
+                if s.id == key.id {
+                    return Some(Slot::Node(i as u32));
+                }
+            }
+            i = n.next;
+            if i < 0 {
+                return None;
+            }
         }
     }
 
@@ -348,6 +371,19 @@ impl Table {
         let s = self.slot(key)?;
         self.set_slot(s, v);
         Ok(())
+    }
+
+    /// Stores `v` under `key` if the key holds a value already, and says
+    /// whether it did.
+    #[inline]
+    pub(crate) fn replace(&mut self, key: Value, v: Value) -> bool {
+        match self.find(key) {
+            Some(s) if !self.slot_value(s).is_nil() => {
+                self.set_slot(s, v);
+                true
+            }
+            _ => false,
+        }
     }
 
     #[inline]
