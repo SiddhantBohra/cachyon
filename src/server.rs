@@ -37,7 +37,7 @@
 use crate::blocking::{may_block, Attempt, Waiter};
 use crate::commands::command;
 use crate::commands::keyspace::{
-    attribute_error, glob_match, is_library_attribute, is_plain_token, token_error, REDIS_VERSION,
+    attribute_error, database_index, glob_match, is_library_attribute, is_plain_token, token_error, REDIS_VERSION,
 };
 use crate::commands::owned;
 use crate::engine::{c_str, error_from_bytes, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX};
@@ -46,7 +46,7 @@ use crate::persist::Ticket;
 use crate::pubsub::{Event, Hub, Kind, Mailbox};
 use crate::resp::{CommandParser, ParseError, Resp};
 use crate::store::{now_ms, Watch};
-use crate::transaction::{exec_abort, EXEC_ABORT};
+use crate::transaction::{exec_abort, Turn, EXEC_ABORT};
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -716,7 +716,7 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
             Some(name) if matches!(name.first(), Some(b'b' | b'B' | b'x' | b'X')) && may_block(name) => {
                 blocking_command(engine, client, args)
             }
-            _ => engine.execute_deferred(args),
+            _ => engine.execute_deferred_in(client.db, args),
         },
     }
 }
@@ -733,6 +733,7 @@ fn blocking_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Re
     let resp3 = client.mode & RESP3 != 0;
     let peer = &client.peer;
     let attempt = engine.block(
+        client.db,
         args,
         resp3,
         || {
@@ -880,7 +881,9 @@ fn transaction_step(
             TransactionCommand::Discard => reply(Resp::error("ERR DISCARD without MULTI")),
             TransactionCommand::Watch if arguments == 0 => reply(wrong_arity("watch")),
             TransactionCommand::Watch => {
-                engine.watch(&args[1..], &mut client.watches);
+                // In the database the connection has selected now; a later
+                // SELECT does not take the watch along.
+                engine.watch_in(client.db, &args[1..], &mut client.watches);
                 reply(Resp::ok())
             }
             TransactionCommand::Unwatch if arguments != 0 => reply(wrong_arity("unwatch")),
@@ -929,7 +932,8 @@ fn transaction_step(
             let start = client.mode & RESP3;
             let mut written: Vec<u8> = Vec::new();
             let mut ran = 0;
-            let (mut reply, ticket) = engine.exec(&multi.queue, &mut watches, |args| {
+            let db = client.db;
+            let run = |args: &[Bytes]| {
                 // No command is refused here for the connection having
                 // subscriptions (it was accepted when it was queued), but
                 // PING answers as it does to such a connection.
@@ -960,8 +964,12 @@ fn transaction_step(
                     written.push(now);
                 }
                 ran += 1;
-                reply
-            });
+                // What is not the connection's own runs in the database it
+                // has selected by now: a SELECT queued earlier was answered
+                // above.
+                reply.map_or(Turn::Run(client.db), Turn::Answered)
+            };
+            let (mut reply, ticket) = engine.exec_with(&multi.queue, &mut watches, db, run, now_ms());
             client.executing = None;
             // What a queued CLIENT UNBLOCK or CLIENT KILL could not do
             // while the transaction held its shards.
@@ -1057,6 +1065,8 @@ struct Status {
     resp3: bool,
     no_evict: bool,
     no_touch: bool,
+    /// The database selected.
+    db: u32,
     /// Channels, patterns and shard channels subscribed to.
     subscriptions: [usize; 3],
 }
@@ -1112,11 +1122,12 @@ impl Peer {
         out.extend_from_slice(&text(&status.name));
         out.extend_from_slice(
             format!(
-                " age={} idle=0 flags={flags} db=0 sub={sub} psub={psub} ssub={ssub} \
+                " age={} idle=0 flags={flags} db={} sub={sub} psub={psub} ssub={ssub} \
                  multi={queued} watch={watching} qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 \
                  rbs=0 rbp=0 obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=0 \
                  events=r cmd={cmd} user=default redir=-1 resp={} lib-name=",
                 self.connected.elapsed().as_secs(),
+                status.db,
                 if status.resp3 { 3 } else { 2 },
             )
             .as_bytes(),
@@ -1189,6 +1200,9 @@ struct Client {
     /// second does not yet keep reads from counting as accesses.
     no_evict: bool,
     no_touch: bool,
+    /// The database `SELECT` chose (0 until it does), which every command
+    /// of the connection runs in. Pub/sub is not per database.
+    db: u32,
     /// CLIENT REPLY.
     replies: Replies,
     /// `CLIENT REPLY SKIP` has run since the last command ended (by itself,
@@ -1280,6 +1294,7 @@ impl Client {
             lib_ver: None,
             no_evict: false,
             no_touch: false,
+            db: 0,
             replies: Replies::On,
             skip_next: false,
             multi: None,
@@ -1321,13 +1336,15 @@ impl Client {
             resp3: self.mode & RESP3 != 0,
             no_evict: self.no_evict,
             no_touch: self.no_touch,
+            db: self.db,
             subscriptions: [0, 1, 2].map(|slot| self.subscriptions[slot].len()),
         }
     }
 
     /// To be called after changing anything [`Client::mode`] or [`Status`]
     /// is made from: the protocol, the subscriptions, CLIENT REPLY, the
-    /// names and the flags. (These change rarely; no data command does.)
+    /// names, the flags and the database. (These change rarely; no data
+    /// command does.)
     fn changed(&mut self) {
         let mut mode = self.mode & (RESP3 | CLOSING | BLOCKED);
         if self.subscriptions.iter().any(|names| !names.is_empty()) {
@@ -1488,7 +1505,7 @@ impl Drop for Client {
 }
 
 /// Answer `args` if the server owns it — the connection commands (HELLO, AUTH,
-/// RESET, CLIENT), the pub/sub commands and CONFIG — and return the reply;
+/// RESET, SELECT, CLIENT), the pub/sub commands and CONFIG — and return the reply;
 /// `None` means the engine runs the command. None of these touch the store,
 /// so answering them here keeps them out of the journal.
 ///
@@ -1502,6 +1519,7 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
         5 if is(b"HELLO") => hello(client, rest),
         5 if is(b"RESET") => reset(client, rest),
         6 if is(b"CLIENT") => client_command(engine, client, args),
+        6 if is(b"SELECT") => select(client, rest),
         6 if is(b"CONFIG") => config(rest),
         6 if is(b"PUBSUB") => pubsub(client, args),
         7 if is(b"PUBLISH") => publish(client, Kind::Channel, rest),
@@ -1515,6 +1533,21 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
         _ => return None,
     };
     Some(reply.unwrap_or_else(|error| error))
+}
+
+/// `SELECT index`: from now on the connection's commands run in database
+/// `index` (0 to 15). What it watches stays watched in the database it was
+/// watched in; a refused index leaves the connection where it was.
+fn select(client: &mut Client, args: &[Bytes]) -> Reply {
+    let [index] = args else {
+        return Err(wrong_arity("select"));
+    };
+    let db = database_index(index)?;
+    if db != client.db {
+        client.db = db;
+        client.changed();
+    }
+    Ok(Resp::ok())
 }
 
 /// `HELLO [protover [AUTH user pass] [SETNAME name]]`
@@ -1640,8 +1673,7 @@ fn check_password(user: &[u8], _password: &[u8]) -> Reply {
 /// info. The name goes, and the subscriptions (without the confirmations
 /// UNSUBSCRIBE sends), and it speaks RESP2 with replies on again. Its
 /// transaction and watched keys go too, which [`transaction_command`] sees
-/// to before this runs. (Redis also selects database 0; Cachyon has no
-/// other.)
+/// to before this runs. It is back in database 0.
 fn reset(client: &mut Client, args: &[Bytes]) -> Reply {
     if !args.is_empty() {
         return Err(wrong_arity("reset"));
@@ -1654,6 +1686,7 @@ fn reset(client: &mut Client, args: &[Bytes]) -> Reply {
     client.name = None;
     client.no_evict = false;
     client.no_touch = false;
+    client.db = 0;
     // (A RESET that comes after CLIENT REPLY SKIP is itself the command
     // that is skipped.)
     if client.replies == Replies::Off {
@@ -2342,14 +2375,14 @@ fn client_tracking(client: &Client, args: &[Bytes]) -> Reply {
 
 /// The settings CONFIG GET reports, as (name, value). Only settings whose value
 /// is a constant of this server are here, so that every reply is true: the
-/// store holds one database, never evicts and has no memory limit, nothing is
+/// store holds sixteen databases, never evicts and has no memory limit, nothing is
 /// scheduled, and no password or keyspace notification is configured. Settings
 /// that describe how the server was started or what the store currently does
 /// (the port, the data directory, maxclients, appendfsync) are left out on
 /// purpose: a parameter that is not here simply does not match, where an
 /// invented value would be a lie.
 const CONFIGURATION: &[(&str, &str)] = &[
-    ("databases", "1"),
+    ("databases", "16"),
     ("maxmemory", "0"),
     ("maxmemory-policy", "noeviction"),
     ("notify-keyspace-events", ""),
@@ -2917,7 +2950,7 @@ mod tests {
             ("CONFIG GET timeout", "timeout", "0"),
             ("CONFIG GET notify-keyspace-events", "notify-keyspace-events", ""),
             ("CONFIG GET save", "save", ""),
-            ("CONFIG GET databases", "databases", "1"),
+            ("CONFIG GET databases", "databases", "16"),
         ] {
             assert_eq!(connection(&mut client, line), pairs(&[name, value]), "{line}");
         }
@@ -2932,7 +2965,7 @@ mod tests {
         );
         assert_eq!(
             connection(&mut client, "CONFIG GET *base*"),
-            pairs(&["databases", "1"])
+            pairs(&["databases", "16"])
         );
         // An unknown name matches nothing, which is not an error, and each
         // parameter is reported once, in pattern order.
@@ -3399,6 +3432,7 @@ mod tests {
         ("LSET", &["RPUSH A x y"], "LSET A 0 z"),
         ("LTRIM", &["RPUSH A x y"], "LTRIM A 0 0"),
         ("MGET", &["SET A 1", "SET B 1"], "MGET A B C"),
+        ("MOVE", &["SET A 1"], "MOVE A 1"),
         ("MSET", &[], "MSET A 1 B 2 C 3"),
         ("MSETNX", &[], "MSETNX A 1 B 2 C 3"),
         ("PERSIST", &["SET A 1 EX 100"], "PERSIST A"),
@@ -3438,6 +3472,7 @@ mod tests {
         ("SUBSTR", &["SET A hello"], "SUBSTR A 0 1"),
         ("SUNION", &["SADD A x y", "SADD B y"], "SUNION A B C"),
         ("SUNIONSTORE", &["SADD A x y", "SADD B y"], "SUNIONSTORE C A B"),
+        ("SWAPDB", &["SET A 1"], "SWAPDB 0 1"),
         ("TIME", &[], "TIME"),
         ("TOUCH", &["SET A 1"], "TOUCH A B C"),
         ("TTL", &["SET A 1 EX 100"], "TTL A"),

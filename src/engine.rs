@@ -4,7 +4,7 @@ use crate::commands;
 use crate::journal::{self, Journal};
 use crate::persist::Ticket;
 use crate::resp::Resp;
-use crate::store::{now_ms, Store};
+use crate::store::{now_ms, Store, DATABASES};
 use crate::value::{Value, ValueRef};
 use bytes::{Bytes, BytesMut};
 use std::sync::Arc;
@@ -40,8 +40,23 @@ const MAX_COMMAND_NAME: usize = 32;
 
 /// Executes commands against a [`Store`], logging their changes to a
 /// [`Journal`] if one is installed.
+///
+/// # Databases
+///
+/// A command has no connection, and so no current database, by the time it
+/// reaches a command module: it is handed the [`Store`] of the database it
+/// is to run in, and every lock it takes through that store opens that
+/// database (see "Databases" in [`crate::store`]). The engine keeps one
+/// such store per database, made once, and whoever calls it says which:
+/// the server passes each connection's database
+/// ([`execute_deferred_in`](Engine::execute_deferred_in),
+/// [`exec_with`](Engine::exec_with)), replay passes the database a record
+/// names, and a blocked command is run again in the database it was sent
+/// in. Choosing the store is one array index, so a command in database 0
+/// costs what it did when there was no other.
 pub struct Engine {
-    store: Store,
+    /// The store of each database, by index.
+    databases: Box<[Store]>,
     journal: Option<Arc<Journal>>,
 }
 
@@ -54,18 +69,29 @@ impl Default for Engine {
 impl Engine {
     pub fn new(store: Store) -> Engine {
         Engine {
-            store,
+            databases: (0..DATABASES as u32).map(|db| store.database(db)).collect(),
             journal: None,
         }
     }
 
+    /// The store of database 0.
     pub fn store(&self) -> &Store {
-        &self.store
+        &self.databases[0]
+    }
+
+    /// The store of database `db`.
+    ///
+    /// # Panics
+    /// If there is no such database.
+    pub fn database(&self, db: u32) -> &Store {
+        &self.databases[db as usize]
     }
 
     /// From now on, log every change to `journal` (see [`crate::journal`]).
     pub fn set_journal(&mut self, journal: Arc<Journal>) {
-        self.store.set_hooks(Arc::clone(&journal) as _);
+        for store in self.databases.iter_mut() {
+            store.set_hooks(Arc::clone(&journal) as _);
+        }
         self.journal = Some(journal);
     }
 
@@ -73,15 +99,16 @@ impl Engine {
         self.journal.as_ref()
     }
 
-    /// Run one command (name followed by its arguments) at the current time.
-    /// With a journal, returns once the command's changes are durable.
+    /// Run one command (name followed by its arguments) at the current time,
+    /// in database 0. With a journal, returns once the command's changes are
+    /// durable.
     pub fn execute(&self, args: &[Bytes]) -> Resp {
         self.execute_at(args, now_ms())
     }
 
-    /// Run one command as if the wall clock read `now` (milliseconds since the
-    /// Unix epoch). With a journal, returns once the command's changes are
-    /// durable.
+    /// Run one command in database 0 as if the wall clock read `now`
+    /// (milliseconds since the Unix epoch). With a journal, returns once the
+    /// command's changes are durable.
     ///
     /// The reply is the RESP2 one: a caller of this has no connection, and
     /// so no protocol to choose. [`execute_deferred`](Engine::execute_deferred)
@@ -89,10 +116,18 @@ impl Engine {
     /// as the command built it, to be written in either protocol (see
     /// [`crate::resp`]).
     pub fn execute_at(&self, args: &[Bytes], now: u64) -> Resp {
+        self.execute_in(0, args, now)
+    }
+
+    /// [`execute_at`](Engine::execute_at) in database `db`.
+    ///
+    /// # Panics
+    /// If there is no such database.
+    pub fn execute_in(&self, db: u32, args: &[Bytes], now: u64) -> Resp {
         let mut reply = match &self.journal {
-            None => self.dispatch(args, now),
+            None => self.dispatch(db, args, now),
             Some(journal) => {
-                let (reply, ticket) = journal.record(args, now, || self.dispatch(args, now));
+                let (reply, ticket) = journal.record(db, args, now, || self.dispatch(db, args, now));
                 if let Some(ticket) = ticket {
                     journal.wait_blocking(ticket);
                 }
@@ -104,14 +139,22 @@ impl Engine {
         reply
     }
 
-    /// Run one command at the current time without waiting for its changes
-    /// to be durable: the reply must not be sent before
+    /// Run one command at the current time, in database 0, without waiting
+    /// for its changes to be durable: the reply must not be sent before
     /// [`durable`](Engine::durable) has returned for the ticket.
     pub fn execute_deferred(&self, args: &[Bytes]) -> (Resp, Option<Ticket>) {
+        self.execute_deferred_in(0, args)
+    }
+
+    /// [`execute_deferred`](Engine::execute_deferred) in database `db`.
+    ///
+    /// # Panics
+    /// If there is no such database.
+    pub fn execute_deferred_in(&self, db: u32, args: &[Bytes]) -> (Resp, Option<Ticket>) {
         let now = now_ms();
         let done = match &self.journal {
-            None => (self.dispatch(args, now), None),
-            Some(journal) => journal.record(args, now, || self.dispatch(args, now)),
+            None => (self.dispatch(db, args, now), None),
+            Some(journal) => journal.record(db, args, now, || self.dispatch(db, args, now)),
         };
         // The command's locks are released: whoever was blocked on a key it
         // gave something is served before its own client is answered. (One
@@ -123,7 +166,7 @@ impl Engine {
     /// Reclaim up to `limit` expired keys per shard, as of `now` (see
     /// [`Store::sweep`]), and tell those blocked on a key that went.
     pub fn sweep(&self, now: u64, limit: usize) -> usize {
-        let removed = self.store.sweep(now, limit);
+        let removed = self.store().sweep(now, limit);
         self.serve_blocked();
         removed
     }
@@ -137,10 +180,12 @@ impl Engine {
         }
     }
 
-    pub(crate) fn dispatch(&self, args: &[Bytes], now: u64) -> Resp {
+    /// Run `args` in database `db` at `now`.
+    pub(crate) fn dispatch(&self, db: u32, args: &[Bytes], now: u64) -> Resp {
         let Some((name, rest)) = args.split_first() else {
             return Resp::error("ERR empty command");
         };
+        let store = &self.databases[db as usize];
         // Command names are short: upper-case into a stack buffer instead of
         // allocating one String per command just to dispatch it.
         let mut buffer = [0u8; MAX_COMMAND_NAME];
@@ -156,35 +201,35 @@ impl Engine {
             b"PING" => self.ping(rest),
             b"ECHO" => self.echo(rest),
             b"COMMAND" => commands::command::command(rest),
-            b"SET" => self.set(rest, now),
-            b"PSETEX" => self.psetex(rest, now),
-            b"GET" => self.get(rest, now),
-            b"GETDEL" => self.getdel(rest, now),
-            b"GETEX" => self.getex(rest, now),
-            b"STRLEN" => self.strlen(rest, now),
-            b"GETRANGE" => self.getrange("getrange", rest, now),
-            b"SUBSTR" => self.getrange("substr", rest, now),
-            b"SETRANGE" => self.setrange(rest, now),
-            b"DEL" => self.del(rest, now),
-            b"DELEX" => self.delex(rest, now),
-            b"EXISTS" => self.exists(rest, now),
-            b"MSETNX" => self.msetnx(rest, now),
-            b"MSETEX" => self.msetex(rest, now),
-            b"INCREX" => self.increx(rest, now),
-            b"LCS" => self.lcs(rest, now),
-            b"INCR" => self.incr_cmd("incr", rest, 1, false, now),
-            b"DECR" => self.incr_cmd("decr", rest, -1, false, now),
-            b"INCRBY" => self.incr_cmd("incrby", rest, 1, true, now),
-            b"DECRBY" => self.incr_cmd("decrby", rest, -1, true, now),
-            b"INCRBYFLOAT" => self.incrbyfloat(rest, now),
-            b"EXPIRE" => self.expire("expire", rest, 1000, now),
-            b"PEXPIRE" => self.expire("pexpire", rest, 1, now),
-            b"TTL" => self.ttl("ttl", rest, 1000, now),
-            b"PTTL" => self.ttl("pttl", rest, 1, now),
-            b"PERSIST" => self.persist(rest, now),
-            b"DBSIZE" => self.dbsize(rest),
+            b"SET" => self.set(store, rest, now),
+            b"PSETEX" => self.psetex(store, rest, now),
+            b"GET" => self.get(store, rest, now),
+            b"GETDEL" => self.getdel(store, rest, now),
+            b"GETEX" => self.getex(store, rest, now),
+            b"STRLEN" => self.strlen(store, rest, now),
+            b"GETRANGE" => self.getrange(store, "getrange", rest, now),
+            b"SUBSTR" => self.getrange(store, "substr", rest, now),
+            b"SETRANGE" => self.setrange(store, rest, now),
+            b"DEL" => self.del(store, rest, now),
+            b"DELEX" => self.delex(store, rest, now),
+            b"EXISTS" => self.exists(store, rest, now),
+            b"MSETNX" => self.msetnx(store, rest, now),
+            b"MSETEX" => self.msetex(store, rest, now),
+            b"INCREX" => self.increx(store, rest, now),
+            b"LCS" => self.lcs(store, rest, now),
+            b"INCR" => self.incr_cmd(store, "incr", rest, 1, false, now),
+            b"DECR" => self.incr_cmd(store, "decr", rest, -1, false, now),
+            b"INCRBY" => self.incr_cmd(store, "incrby", rest, 1, true, now),
+            b"DECRBY" => self.incr_cmd(store, "decrby", rest, -1, true, now),
+            b"INCRBYFLOAT" => self.incrbyfloat(store, rest, now),
+            b"EXPIRE" => self.expire(store, "expire", rest, 1000, now),
+            b"PEXPIRE" => self.expire(store, "pexpire", rest, 1, now),
+            b"TTL" => self.ttl(store, "ttl", rest, 1000, now),
+            b"PTTL" => self.ttl(store, "pttl", rest, 1, now),
+            b"PERSIST" => self.persist(store, rest, now),
+            b"DBSIZE" => self.dbsize(store, rest),
             b"TIME" => self.time_(rest),
-            other => commands::dispatch(&self.store, other, rest, now)
+            other => commands::dispatch(store, other, rest, now)
                 .or_else(|| crate::transaction::without_connection(other, rest))
                 .unwrap_or_else(|| Err(unknown_command(name, rest))),
         };
@@ -236,7 +281,7 @@ impl Engine {
     /// string, Redis 8.12.2 sends two replies (the old value, then the digest
     /// error) and so desynchronises the connection; Cachyon sends only the
     /// error.
-    fn set(&self, args: &[Bytes], now: u64) -> Reply {
+    fn set(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [key, value, options @ ..] = args else {
             return Err(wrong_arity("set"));
         };
@@ -307,7 +352,7 @@ impl Engine {
             expires_at = Some(at.filter(|_| amount > 0).ok_or_else(|| invalid_expire("set"))?);
         }
 
-        let mut shard = self.store.lock(key);
+        let mut shard = store.lock(key);
         // The current value is only read for GET or a condition; a plain SET
         // does not copy it.
         let reads_current = get || condition.is_some();
@@ -355,11 +400,11 @@ impl Engine {
         Ok(if get { unset_reply } else { Resp::ok() })
     }
 
-    fn get(&self, args: &[Bytes], now: u64) -> Reply {
+    fn get(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [key] = args else {
             return Err(wrong_arity("get"));
         };
-        match self.store.lock(key).get(key, now) {
+        match store.lock(key).get(key, now) {
             None => Ok(Resp::Null),
             Some(ValueRef::String(value)) => Ok(Resp::Bulk(Bytes::copy_from_slice(value))),
             Some(_) => Err(Resp::error(WRONG_TYPE)),
@@ -367,11 +412,11 @@ impl Engine {
     }
 
     /// `STRLEN key`: the length of a string value, 0 if the key is missing.
-    fn strlen(&self, args: &[Bytes], now: u64) -> Reply {
+    fn strlen(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [key] = args else {
             return Err(wrong_arity("strlen"));
         };
-        let length = match self.store.lock(key).get(key, now) {
+        let length = match store.lock(key).get(key, now) {
             None => 0,
             Some(ValueRef::String(value)) => value.len(),
             Some(_) => return Err(Resp::error(WRONG_TYPE)),
@@ -386,7 +431,7 @@ impl Engine {
     /// before it starts, is empty. When both indexes are negative and start
     /// is the greater, the range is empty too (Redis answers that before
     /// clamping either index to 0, so `-100 -200` is not the first byte).
-    fn getrange(&self, name: &str, args: &[Bytes], now: u64) -> Reply {
+    fn getrange(&self, store: &Store, name: &str, args: &[Bytes], now: u64) -> Reply {
         let [key, start, end] = args else {
             return Err(wrong_arity(name));
         };
@@ -396,7 +441,7 @@ impl Engine {
         if start < 0 && end < 0 && start > end {
             return empty;
         }
-        let mut shard = self.store.lock(key);
+        let mut shard = store.lock(key);
         let value = match shard.get(key, now) {
             None => return empty,
             Some(ValueRef::String(value)) => value,
@@ -415,14 +460,14 @@ impl Engine {
     /// `offset`, padding the gap with zero bytes and keeping the expiry. A
     /// missing key is created, unless the value is empty, which writes
     /// nothing and reports the old length.
-    fn setrange(&self, args: &[Bytes], now: u64) -> Reply {
+    fn setrange(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [key, offset, value] = args else {
             return Err(wrong_arity("setrange"));
         };
         let offset = parse_i64(offset).ok_or_else(|| Resp::error(NOT_INTEGER))?;
         let offset = usize::try_from(offset)
             .map_err(|_| Resp::error("ERR offset is out of range"))?;
-        let mut shard = self.store.lock(key);
+        let mut shard = store.lock(key);
         // The value is read after the type check, as Redis does, so an empty
         // value still reports WRONGTYPE.
         let Some(current) = shard.get_mut(key, now) else {
@@ -464,11 +509,11 @@ impl Engine {
 
     /// `GETDEL key`: the value, then the key is deleted. A key of another
     /// type is an error and survives.
-    fn getdel(&self, args: &[Bytes], now: u64) -> Reply {
+    fn getdel(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [key] = args else {
             return Err(wrong_arity("getdel"));
         };
-        let mut shard = self.store.lock(key);
+        let mut shard = store.lock(key);
         let value = match shard.get(key, now) {
             None => return Ok(Resp::Null),
             Some(ValueRef::String(value)) => Bytes::copy_from_slice(value),
@@ -483,7 +528,7 @@ impl Engine {
     /// deleted. The option names are checked before the key is looked at, so
     /// `GETEX missing BOGUS` is a syntax error while `GETEX missing EX 0` is
     /// null; the amounts are only read when there is a value to reply with.
-    fn getex(&self, args: &[Bytes], now: u64) -> Reply {
+    fn getex(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [key, options @ ..] = args else {
             return Err(wrong_arity("getex"));
         };
@@ -511,7 +556,7 @@ impl Engine {
             }
         }
 
-        let mut shard = self.store.lock(key);
+        let mut shard = store.lock(key);
         let value = match shard.get(key, now) {
             None => return Ok(Resp::Null),
             Some(ValueRef::String(value)) => Bytes::copy_from_slice(value),
@@ -543,7 +588,7 @@ impl Engine {
     }
 
     /// `PSETEX key milliseconds value`: SET with a millisecond expiry.
-    fn psetex(&self, args: &[Bytes], now: u64) -> Reply {
+    fn psetex(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [key, millis, value] = args else {
             return Err(wrong_arity("psetex"));
         };
@@ -551,7 +596,7 @@ impl Engine {
         let expires_at = deadline(millis, 1, now)
             .filter(|_| millis > 0)
             .ok_or_else(|| invalid_expire("psetex"))?;
-        self.store
+        store
             .lock(key)
             .set_string(key, value, Some(expires_at));
         Ok(Resp::ok())
@@ -588,11 +633,11 @@ impl Engine {
     ///   one of the two. Cachyon prints its own exact expansion instead.
     ///   Values a client can reasonably compute with (up to 17 significant
     ///   digits) match Redis exactly.
-    fn incrbyfloat(&self, args: &[Bytes], now: u64) -> Reply {
+    fn incrbyfloat(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [key, increment] = args else {
             return Err(wrong_arity("incrbyfloat"));
         };
-        let mut shard = self.store.lock(key);
+        let mut shard = store.lock(key);
         let current = match shard.get(key, now) {
             None => LongDouble::zero(),
             Some(ValueRef::String(text)) => {
@@ -616,11 +661,11 @@ impl Engine {
         Ok(Resp::Bulk(Bytes::from(text)))
     }
 
-    fn del(&self, keys: &[Bytes], now: u64) -> Reply {
+    fn del(&self, store: &Store, keys: &[Bytes], now: u64) -> Reply {
         if keys.is_empty() {
             return Err(wrong_arity("del"));
         }
-        let mut locked = self.store.lock_many(keys);
+        let mut locked = store.lock_many(keys);
         let removed = keys
             .iter()
             .filter(|key| locked.shard(key).delete(key, now))
@@ -628,11 +673,11 @@ impl Engine {
         Ok(Resp::Integer(removed as i64))
     }
 
-    fn exists(&self, keys: &[Bytes], now: u64) -> Reply {
+    fn exists(&self, store: &Store, keys: &[Bytes], now: u64) -> Reply {
         if keys.is_empty() {
             return Err(wrong_arity("exists"));
         }
-        let mut locked = self.store.lock_many(keys);
+        let mut locked = store.lock_many(keys);
         let found = keys
             .iter()
             .filter(|key| locked.shard(key).contains(key, now))
@@ -643,12 +688,12 @@ impl Engine {
     /// `MSETNX key value [key value ...]`: sets every pair only if no key
     /// exists yet (whatever type it holds). 1 if it set them, 0 if not.
     /// Like MSET, it discards any expiry, though a new key has none anyway.
-    fn msetnx(&self, args: &[Bytes], now: u64) -> Reply {
+    fn msetnx(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         if args.is_empty() || !args.len().is_multiple_of(2) {
             return Err(wrong_arity("msetnx"));
         }
         let keys: Vec<&Bytes> = args.iter().step_by(2).collect();
-        let mut locked = self.store.lock_many(&keys);
+        let mut locked = store.lock_many(&keys);
         for key in &keys {
             if locked.shard(key).contains(key, now) {
                 return Ok(Resp::Integer(0));
@@ -673,7 +718,7 @@ impl Engine {
     /// are a syntax error, and all are checked before the expiry value, which
     /// in turn is checked before the condition. An absolute time already
     /// reached sets the keys and expires them at once, so it deletes them.
-    fn msetex(&self, args: &[Bytes], now: u64) -> Reply {
+    fn msetex(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [numkeys, rest @ ..] = args else {
             return Err(wrong_arity("msetex"));
         };
@@ -723,7 +768,7 @@ impl Engine {
         };
 
         let keys: Vec<&Bytes> = pairs.iter().step_by(2).collect();
-        let mut locked = self.store.lock_many(&keys);
+        let mut locked = store.lock_many(&keys);
         if nx || xx {
             for key in &keys {
                 // NX is stopped by a key that exists, XX by one that does not.
@@ -777,7 +822,7 @@ impl Engine {
     /// difference (digits beyond a long double's precision are kept, not
     /// rounded away). "The limits of the type" are
     /// those of the x86 80-bit long double.
-    fn increx(&self, args: &[Bytes], now: u64) -> Reply {
+    fn increx(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [key, options @ ..] = args else {
             return Err(wrong_arity("increx"));
         };
@@ -875,7 +920,7 @@ impl Engine {
             None => None,
         };
 
-        let mut shard = self.store.lock(key);
+        let mut shard = store.lock(key);
         let current = match shard.get(key, now) {
             None => None,
             Some(ValueRef::String(text)) => Some(text),
@@ -1007,12 +1052,12 @@ impl Engine {
     ///
     /// The strings are copied and the table filled with no lock held: the
     /// work is the product of the two lengths.
-    fn lcs(&self, args: &[Bytes], now: u64) -> Reply {
+    fn lcs(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [key_a, key_b, options @ ..] = args else {
             return Err(wrong_arity("lcs"));
         };
         let (a, b) = {
-            let mut locked = self.store.lock_many(&[key_a, key_b]);
+            let mut locked = store.lock_many(&[key_a, key_b]);
             let mut read = |key: &Bytes| match locked.shard(key).get(key, now) {
                 None => Ok(Bytes::new()),
                 Some(ValueRef::String(text)) => Ok(Bytes::copy_from_slice(text)),
@@ -1132,13 +1177,13 @@ impl Engine {
     /// met. Redis only accepts the command with no condition or with exactly
     /// one condition and its operand; a missing key has no value to compare,
     /// so any condition on one is false.
-    fn delex(&self, args: &[Bytes], now: u64) -> Reply {
+    fn delex(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let (key, condition) = match args {
             [key] => (key, None),
             [key, name, operand] => (key, Some((name, operand))),
             _ => return Err(wrong_arity("delex")),
         };
-        let mut shard = self.store.lock(key);
+        let mut shard = store.lock(key);
         let Some((name, operand)) = condition else {
             return Ok(Resp::Integer(shard.delete(key, now) as i64));
         };
@@ -1162,6 +1207,7 @@ impl Engine {
     /// whether the amount is an argument or the implicit 1.
     fn incr_cmd(
         &self,
+        store: &Store,
         name: &str,
         args: &[Bytes],
         sign: i64,
@@ -1183,7 +1229,7 @@ impl Engine {
             amount
         };
 
-        let mut shard = self.store.lock(key);
+        let mut shard = store.lock(key);
         let current = match shard.get(key, now) {
             None => 0,
             Some(ValueRef::String(text)) => {
@@ -1202,7 +1248,7 @@ impl Engine {
 
     /// EXPIRE (`scale` 1000) and PEXPIRE (`scale` 1):
     /// `EXPIRE key amount [NX|XX|GT|LT]`.
-    fn expire(&self, name: &str, args: &[Bytes], scale: i64, now: u64) -> Reply {
+    fn expire(&self, store: &Store, name: &str, args: &[Bytes], scale: i64, now: u64) -> Reply {
         let [key, amount, options @ ..] = args else {
             return Err(wrong_arity(name));
         };
@@ -1238,7 +1284,7 @@ impl Engine {
             .and_then(|millis| i64::try_from(now).ok()?.checked_add(millis))
             .ok_or_else(|| invalid_expire(name))?;
 
-        let mut shard = self.store.lock(key);
+        let mut shard = store.lock(key);
         let Some(current) = shard.expiry(key, now) else {
             return Ok(Resp::Integer(0));
         };
@@ -1267,11 +1313,11 @@ impl Engine {
 
     /// TTL (`scale` 1000) and PTTL (`scale` 1): -2 for a missing key, -1 for a
     /// key with no expiry.
-    fn ttl(&self, name: &str, args: &[Bytes], scale: u64, now: u64) -> Reply {
+    fn ttl(&self, store: &Store, name: &str, args: &[Bytes], scale: u64, now: u64) -> Reply {
         let [key] = args else {
             return Err(wrong_arity(name));
         };
-        let remaining = match self.store.lock(key).expiry(key, now) {
+        let remaining = match store.lock(key).expiry(key, now) {
             None => -2,
             Some(None) => -1,
             // Round to the nearest unit, as Redis does.
@@ -1280,11 +1326,11 @@ impl Engine {
         Ok(Resp::Integer(remaining))
     }
 
-    fn persist(&self, args: &[Bytes], now: u64) -> Reply {
+    fn persist(&self, store: &Store, args: &[Bytes], now: u64) -> Reply {
         let [key] = args else {
             return Err(wrong_arity("persist"));
         };
-        let mut shard = self.store.lock(key);
+        let mut shard = store.lock(key);
         let had_expiry = matches!(shard.expiry(key, now), Some(Some(_)));
         if had_expiry {
             shard.set_expiry(key, None, now);
@@ -1292,11 +1338,11 @@ impl Engine {
         Ok(Resp::Integer(had_expiry as i64))
     }
 
-    fn dbsize(&self, args: &[Bytes]) -> Reply {
+    fn dbsize(&self, store: &Store, args: &[Bytes]) -> Reply {
         if !args.is_empty() {
             return Err(wrong_arity("dbsize"));
         }
-        Ok(Resp::Integer(self.store.len() as i64))
+        Ok(Resp::Integer(store.len() as i64))
     }
 }
 

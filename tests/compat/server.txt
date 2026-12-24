@@ -215,9 +215,9 @@ CONFIG GET nosuch1 nosuch2
 CONFIG GET maxmemory nosuch
 CONFIG GET maxmemory maxmemory
 CONFIG GET ""
-# The two values that differ by design: Cachyon has one database and takes no
-# scheduled save, so its numbers cannot be the reference's.
-@type CONFIG GET databases
+CONFIG GET databases
+# The value that differs by design: Cachyon takes no scheduled save, so its
+# answer cannot be the reference's.
 @type CONFIG GET save
 # A wildcard is left out: it returns every parameter of the server it asks, so
 # the two lists differ by construction.

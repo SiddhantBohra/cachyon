@@ -29,6 +29,18 @@
 //! With persistence the whole transaction is one log record; see
 //! [`crate::journal`], "Transactions".
 //!
+//! # Databases
+//!
+//! A key is watched in the database the connection had selected when it
+//! sent `WATCH`, and a write to a key of the same name in another database
+//! leaves it alone. A queued command runs in the database the connection
+//! has selected when its turn comes: `SELECT` is queued like any other
+//! command, so the ones after it run in the database it names, and the
+//! connection is left there when `EXEC` returns. The connection says which
+//! database each command runs in ([`Turn::Run`]), since it is the one that
+//! knows. None of this changes which shards are held: a key has the same
+//! shard in every database.
+//!
 //! [`Store::hold`]: crate::store::Store::hold
 
 use crate::commands::command::{self, Shards};
@@ -48,13 +60,29 @@ pub(crate) const EXEC_ABORT: &str = "EXECABORT Transaction discarded because of 
 const TOO_LARGE: &str =
     "EXECABORT Transaction discarded because it is too large to be logged as one record";
 
+/// What the connection behind a transaction makes of one queued command
+/// (see [`Engine::exec_with`]).
+pub enum Turn {
+    /// The command was the connection's own (HELLO, CLIENT, SELECT, ...):
+    /// this is its reply.
+    Answered(Resp),
+    /// The command is the engine's, to be run in this database: the one
+    /// the connection has selected now.
+    Run(u32),
+}
+
 impl Engine {
-    /// `WATCH key [key ...]` for a connection whose watched keys so far are
-    /// `watches`: the new ones are added to it. The connection must hand
-    /// the list to [`Engine::exec`] or [`Engine::unwatch`] before it goes
-    /// away.
+    /// `WATCH key [key ...]` in database 0: see [`Engine::watch_in`].
     pub fn watch(&self, keys: &[Bytes], watches: &mut Vec<Watch>) {
-        self.store().watch(keys, now_ms(), watches);
+        self.watch_in(0, keys, watches);
+    }
+
+    /// `WATCH key [key ...]` in database `db` for a connection whose
+    /// watched keys so far are `watches`: the new ones are added to it.
+    /// The connection must hand the list to [`Engine::exec`] or
+    /// [`Engine::unwatch`] before it goes away.
+    pub fn watch_in(&self, db: u32, keys: &[Bytes], watches: &mut Vec<Watch>) {
+        self.database(db).watch(keys, now_ms(), watches);
         // Watching removes a key that has expired, which those blocked on
         // it may have to hear of.
         self.serve_blocked();
@@ -78,8 +106,9 @@ impl Engine {
     ///
     /// `connection` gets each command first and answers the ones that
     /// belong to the connection rather than the store (HELLO, CLIENT, ...);
-    /// the engine runs those it returns `None` for. Every command must have
-    /// passed [`commands::command::check`](crate::commands::command::check).
+    /// the engine runs those it returns `None` for, in database 0. Every
+    /// command must have passed
+    /// [`commands::command::check`](crate::commands::command::check).
     pub fn exec(
         &self,
         queue: &[Vec<Bytes>],
@@ -95,10 +124,26 @@ impl Engine {
         &self,
         queue: &[Vec<Bytes>],
         watches: &mut Vec<Watch>,
-        connection: impl FnMut(&[Bytes]) -> Option<Resp>,
+        mut connection: impl FnMut(&[Bytes]) -> Option<Resp>,
         now: u64,
     ) -> (Resp, Option<Ticket>) {
-        let done = self.exec_held(queue, watches, connection, now);
+        self.exec_with(queue, watches, 0, |args| connection(args).map_or(Turn::Run(0), Turn::Answered), now)
+    }
+
+    /// [`Engine::exec_at`] for a connection that has databases, and is in
+    /// database `db` when it sends `EXEC`: for each command `connection`
+    /// either answers it or says which database the engine is to run it in
+    /// ([`Turn`]), which a `SELECT` earlier in the same transaction may
+    /// have changed.
+    pub fn exec_with(
+        &self,
+        queue: &[Vec<Bytes>],
+        watches: &mut Vec<Watch>,
+        db: u32,
+        connection: impl FnMut(&[Bytes]) -> Turn,
+        now: u64,
+    ) -> (Resp, Option<Ticket>) {
+        let done = self.exec_held(queue, watches, db, connection, now);
         // Once the transaction is over and its shards are released, those
         // blocked on keys it wrote to are served: see `crate::blocking`.
         self.serve_blocked();
@@ -110,11 +155,16 @@ impl Engine {
         &self,
         queue: &[Vec<Bytes>],
         watches: &mut Vec<Watch>,
-        mut connection: impl FnMut(&[Bytes]) -> Option<Resp>,
+        db: u32,
+        mut connection: impl FnMut(&[Bytes]) -> Turn,
         now: u64,
     ) -> (Resp, Option<Ticket>) {
         let store = self.store();
-        if self.journal().is_some() && !transaction_fits(queue) {
+        // Whether any command may run outside database 0, and so be logged
+        // with its database before it.
+        let elsewhere = db != 0
+            || queue.iter().any(|args| args.first().is_some_and(|name| name.eq_ignore_ascii_case(b"SELECT")));
+        if self.journal().is_some() && !transaction_fits(queue, elsewhere) {
             store.unwatch(watches);
             return (Resp::error(TOO_LARGE), None);
         }
@@ -143,12 +193,20 @@ impl Engine {
 
         let mut replies = Vec::with_capacity(queue.len());
         for args in queue {
-            let mut run = || match connection(args) {
-                Some(reply) => reply,
-                None => self.dispatch_held(args, now),
+            // Asked before the step, so that the step knows the database
+            // of what it logs. (What the connection answers itself changes
+            // nothing in the store.)
+            let turn = connection(args);
+            let db = match &turn {
+                Turn::Run(db) => *db,
+                Turn::Answered(_) => 0,
+            };
+            let run = || match turn {
+                Turn::Answered(reply) => reply,
+                Turn::Run(db) => self.dispatch_held(db, args, now),
             };
             replies.push(match running.log.as_mut() {
-                Some((journal, log)) => journal.step(log, &mut running.hold, args, now, run),
+                Some((journal, log)) => journal.step(log, &mut running.hold, db, args, now, run),
                 None => run(),
             });
         }
@@ -164,14 +222,15 @@ impl Engine {
         }
     }
 
-    /// Run one queued command under the transaction's hold.
+    /// Run one queued command, in database `db`, under the transaction's
+    /// hold.
     ///
     /// A command that asks for a shard the hold could not give it (see
     /// [`Store::hold`](crate::store::Store::hold)) has not run: it asked
     /// before changing anything. It gets an error for its reply and the
     /// transaction carries on, like any command that fails inside `EXEC`.
-    pub(crate) fn dispatch_held(&self, args: &[Bytes], now: u64) -> Resp {
-        match catch_unwind(AssertUnwindSafe(|| self.dispatch(args, now))) {
+    pub(crate) fn dispatch_held(&self, db: u32, args: &[Bytes], now: u64) -> Resp {
+        match catch_unwind(AssertUnwindSafe(|| self.dispatch(db, args, now))) {
             Ok(reply) => reply,
             Err(panic) if panic.is::<UnheldShard>() => {
                 tracing::error!(
