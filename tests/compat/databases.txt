@@ -842,6 +842,28 @@ WATCH db:ws
 MULTI
 PING
 EXEC
+# A key that had expired before it was watched is a missing key: a swap
+# with a database that has none of that name is no change, and one that
+# brings a key of that name is.
+SET db:wx v PX 60
+@sleep 400
+WATCH db:wx
+@conn=2 SWAPDB 0 5
+@conn=2 SWAPDB 5 0
+MULTI
+PING
+EXEC
+SET db:wx v PX 60
+SELECT 1
+SET db:wx other
+SELECT 0
+@sleep 400
+WATCH db:wx
+@conn=2 SWAPDB 0 1
+MULTI
+GET db:wx
+EXEC
+SWAPDB 1 0
 # UNWATCH forgets the watches of every database.
 SELECT 1
 WATCH db:ws
@@ -1141,13 +1163,24 @@ PUBLISH db:ch "from twelve"
 @conn=8 @read 1
 PUBSUB NUMSUB db:ch
 PUBSUB NUMPAT
+# SELECT while subscribed: a RESP2 connection may not, and stays where it
+# is; a RESP3 connection may, and goes on getting its messages.
+@conn=7 SELECT 9
+@conn=7 SELECT 16
+PUBLISH db:ch "after select"
+@conn=7 @read 1
+@conn=8 @read 1
 @conn=7 UNSUBSCRIBE db:ch
 @conn=8 PUNSUBSCRIBE db:c*
 PUBLISH db:ch nobody
-# (They are still in the databases they selected.)
+# (They are still in the databases they selected: 7, or 9 over RESP3.)
 @conn=7 SET db:seven 7
 @conn=8 EXISTS db:seven
 @conn=7 DBSIZE
+SELECT 7
+EXISTS db:seven
+SELECT 9
+EXISTS db:seven
 SELECT 0
 FLUSHALL
 
