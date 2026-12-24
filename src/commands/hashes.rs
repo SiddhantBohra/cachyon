@@ -1,18 +1,35 @@
 //! Hash commands.
+//!
+//! A field can have an expiry of its own (`HEXPIRE` and its kin, `HGETEX`,
+//! `HSETEX`). The store takes expired fields out of a hash before it lends
+//! the hash (see [`crate::value::Hash`]), so no command here ever sees one,
+//! and a hash whose last field expired is a missing key. Redis removes
+//! expired fields in the background instead, some tens of milliseconds
+//! late, and until then still counts them in `HLEN` and still finds the
+//! key with `EXISTS`, `TYPE`, `KEYS` and `DBSIZE` while `HGET` and `HGETALL`
+//! already hide them; here a field is gone for every command at the moment
+//! it expires. (All but `DBSIZE`, which counts a hash whose last field
+//! expired until a command or the sweeper has met it, as it counts a key
+//! that expired.)
+//!
+//! What writing a field does to its expiry: `HSET`, `HMSET` and `HSETEX`
+//! without `KEEPTTL` clear it (even when the value does not change);
+//! `HINCRBY`, `HINCRBYFLOAT` and `HSETEX ... KEEPTTL` keep it; `HSETNX`
+//! never touches an existing field. A key's own expiry and its fields'
+//! are independent: `EXPIRE` and `PERSIST` leave the fields' alone, and
+//! `RENAME`, `COPY` and `DUMP`/`RESTORE` carry them along.
 
 use crate::engine::{
     HexFloat, NOT_INTEGER, Reply, SYNTAX, WRONG_TYPE, c_str, parse_i64, wrong_arity,
 };
 use crate::commands::keyspace::glob_match;
 use crate::commands::owned;
+use crate::journal;
 use crate::resp::Resp;
 use crate::store::{Shard, Store};
-use crate::value::{Value, ValueRef};
+use crate::value::{Hash, Value, ValueRef};
 use bytes::Bytes;
 use rand::Rng;
-use std::collections::HashMap;
-
-type Hash = HashMap<Bytes, Bytes>;
 
 const NOT_FLOAT: &str = "ERR value is not a valid float";
 const NAN_OR_INFINITY: &str = "ERR value is NaN or Infinity";
@@ -24,6 +41,19 @@ const FIELDS_MISSING: &str =
 const FIELDS_COUNT: &str = "ERR Number of fields must be a positive integer";
 const FIELDS_COUNT_MISMATCH: &str =
     "ERR The `numfields` parameter must match the number of arguments";
+const NEGATIVE_EXPIRE: &str = "ERR invalid expire time, must be >= 0";
+const UNCOUNTED_ARGUMENTS: &str = "ERR wrong number of arguments";
+const FIELDS_UNFOLLOWED: &str = "ERR FIELDS requires at least numfields and one field argument";
+const FIELDS_NOT_POSITIVE: &str = "ERR Parameter `numFields` should be greater than 0";
+const FIELDS_TWICE: &str = "ERR FIELDS keyword specified multiple times";
+const FIELDS_ABSENT: &str = "ERR missing FIELDS argument";
+const MISSING_EXPIRE: &str = "ERR missing expire time";
+const INVALID_FIELD_COUNT: &str = "ERR invalid number of fields";
+
+/// The latest time a field may expire at, in milliseconds: Redis keeps a
+/// field's expiry in 48 bits and leaves the top two of them unused.
+const MAX_FIELD_EXPIRY: i64 = ((1 << 48) - 1) >> 2;
+
 /// Redis's wording, including the missing word, for a count of `i64::MIN`.
 const HRANDFIELD_COUNT: &str =
     "ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807";
@@ -44,6 +74,17 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"HGET" => hget(store, args, now),
         b"HMGET" => hmget(store, args, now),
         b"HGETDEL" => hgetdel(store, args, now),
+        b"HEXPIRE" => hexpire(store, "hexpire", Unit::Seconds, Base::Now, args, now),
+        b"HPEXPIRE" => hexpire(store, "hpexpire", Unit::Millis, Base::Now, args, now),
+        b"HEXPIREAT" => hexpire(store, "hexpireat", Unit::Seconds, Base::Epoch, args, now),
+        b"HPEXPIREAT" => hexpire(store, "hpexpireat", Unit::Millis, Base::Epoch, args, now),
+        b"HTTL" => field_times(store, "httl", args, now, |at, now| (at - now + 999) / 1000),
+        b"HPTTL" => field_times(store, "hpttl", args, now, |at, now| at - now),
+        b"HEXPIRETIME" => field_times(store, "hexpiretime", args, now, |at, _| (at + 999) / 1000),
+        b"HPEXPIRETIME" => field_times(store, "hpexpiretime", args, now, |at, _| at),
+        b"HPERSIST" => hpersist(store, args, now),
+        b"HGETEX" => hgetex(store, args, now),
+        b"HSETEX" => hsetex(store, args, now),
         b"HDEL" => hdel(store, args, now),
         b"HGETALL" => hgetall(store, args, now),
         b"HLEN" => hlen(store, args, now),
@@ -92,11 +133,18 @@ fn hset(store: &Store, name: &str, args: &[Bytes], now: u64) -> Result<usize, Re
     let mut shard = store.lock(key);
     let hash = write_hash(&mut shard, key, now)?;
     let mut added = 0;
+    let mut persisted = false;
     for pair in pairs.chunks_exact(2) {
         let value = owned(&pair[1]);
         // An existing field keeps its stored name; only a new one is copied.
-        match hash.get_mut(&pair[0]) {
-            Some(slot) => *slot = value,
+        match hash.value_mut(&pair[0]) {
+            Some(slot) => {
+                *slot = value;
+                // Writing a field takes its expiry away.
+                if hash.tracks_expiry() {
+                    persisted |= hash.persist(&pair[0]);
+                }
+            }
             None => {
                 hash.insert(owned(&pair[0]), value);
                 added += 1;
@@ -104,6 +152,9 @@ fn hset(store: &Store, name: &str, args: &[Bytes], now: u64) -> Result<usize, Re
         }
     }
     shard.mark_changed();
+    if persisted {
+        shard.refile_fields(key);
+    }
     Ok(added)
 }
 
@@ -160,18 +211,10 @@ fn hgetdel(store: &Store, args: &[Bytes], now: u64) -> Reply {
     // Redis looks the key up before it reads the rest of the arguments, so a
     // wrong type is reported even when FIELDS is misspelt.
     let _ = read_hash(&mut shard, key, now)?;
-    if !c_str(fields_keyword).eq_ignore_ascii_case(b"FIELDS") {
-        return Err(Resp::error(FIELDS_MISSING));
-    }
-    let count = parse_i64(count)
-        .and_then(|count| usize::try_from(count).ok())
-        .filter(|&count| count > 0)
-        .ok_or_else(|| Resp::error(FIELDS_COUNT))?;
-    if count != fields.len() {
-        return Err(Resp::error(FIELDS_COUNT_MISMATCH));
-    }
+    counted_fields(fields_keyword, count, fields)?;
     let mut values = Vec::with_capacity(fields.len());
     let mut removed = 0;
+    let mut refile = false;
     if let Some(Value::Hash(hash)) = shard.get_mut(key, now) {
         for field in fields {
             match hash.remove(field) {
@@ -183,14 +226,633 @@ fn hgetdel(store: &Store, args: &[Bytes], now: u64) -> Reply {
                 None => values.push(Resp::Null),
             }
         }
+        refile = hash.tracks_expiry();
     } else {
         values.extend(fields.iter().map(|_| Resp::Null));
     }
     if removed > 0 {
         shard.mark_changed();
     }
-    shard.remove_if_empty(key);
+    if !shard.remove_if_empty(key) && refile {
+        shard.refile_fields(key);
+    }
     Ok(Resp::Array(values))
+}
+
+/// Check the `FIELDS numfields field [field ...]` that ends `HGETDEL`,
+/// `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME` and `HPERSIST`: the
+/// keyword, and a count that is positive and is the number of `fields`.
+fn counted_fields(keyword: &[u8], count: &[u8], fields: &[Bytes]) -> Result<(), Resp> {
+    if !c_str(keyword).eq_ignore_ascii_case(b"FIELDS") {
+        return Err(Resp::error(FIELDS_MISSING));
+    }
+    let count = parse_i64(count)
+        .and_then(|count| usize::try_from(count).ok())
+        .filter(|&count| count > 0)
+        .ok_or_else(|| Resp::error(FIELDS_COUNT))?;
+    if count != fields.len() {
+        return Err(Resp::error(FIELDS_COUNT_MISMATCH));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Field expiry
+// ---------------------------------------------------------------------------
+
+/// What the number of an expiry counts.
+#[derive(Clone, Copy)]
+enum Unit {
+    Seconds,
+    Millis,
+}
+
+/// What the number of an expiry counts from.
+#[derive(Clone, Copy)]
+enum Base {
+    /// The time of the command.
+    Now,
+    /// 1970: the number is a Unix time.
+    Epoch,
+}
+
+/// The time, in absolute milliseconds, that `amount` stands for in the
+/// command `name` (in lower case, for the error). Redis's checks, in its
+/// order: an integer, not negative, and no later than
+/// [`MAX_FIELD_EXPIRY`] once in milliseconds and once added to the base. A
+/// time already reached is not an error here: the caller removes the field.
+fn field_deadline(name: &str, amount: &[u8], unit: Unit, base: Base, now: u64) -> Result<u64, Resp> {
+    let amount = parse_i64(amount).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+    if amount < 0 {
+        return Err(Resp::error(NEGATIVE_EXPIRE));
+    }
+    let invalid = || Resp::error(format!("ERR invalid expire time in '{name}' command"));
+    let millis = match unit {
+        Unit::Seconds if amount > MAX_FIELD_EXPIRY / 1000 => return Err(invalid()),
+        Unit::Seconds => amount * 1000,
+        Unit::Millis => amount,
+    };
+    let base = match base {
+        Base::Now => i64::try_from(now).unwrap_or(i64::MAX),
+        Base::Epoch => 0,
+    };
+    if millis > MAX_FIELD_EXPIRY.saturating_sub(base) {
+        return Err(invalid());
+    }
+    Ok((millis + base) as u64)
+}
+
+/// A count of fields as `HEXPIRE`, `HGETEX` and `HSETEX` take it: an
+/// integer from 1 to `i32::MAX`.
+fn field_count(count: &[u8]) -> Option<usize> {
+    let count = parse_i64(count)?;
+    usize::try_from(count).ok().filter(|&count| (1..=i32::MAX as usize).contains(&count))
+}
+
+fn unknown_argument(argument: &[u8]) -> Resp {
+    let mut message = b"ERR unknown argument: ".to_vec();
+    message.extend_from_slice(c_str(argument));
+    Resp::Error(Bytes::from(message))
+}
+
+/// The records to log for a command that made `set` expire at `at` and
+/// removed `deleted` (because `at` had already passed), both fields of the
+/// hash `key`: what replays to the same hash whatever the clock, the
+/// command's conditions and its fields that changed nothing left out.
+///
+/// `fresh` says the command was the first to bring expiry to the hash,
+/// which shows from then on (see [`Hash::track_expiry`]) even if no field
+/// was given one. Then, when no other record does it, one that changes no
+/// field does: no expiry is sooner than the first millisecond of 1970, so
+/// `GT` refuses every field.
+fn expiry_effect(key: &Bytes, at: u64, set: &[Bytes], deleted: &[Bytes], fresh: Option<&Bytes>) -> Vec<Vec<Bytes>> {
+    let mut records = Vec::new();
+    if let (Some(field), true) = (fresh, set.is_empty()) {
+        records.push(vec![
+            Bytes::from_static(b"HPEXPIREAT"),
+            key.clone(),
+            Bytes::from_static(b"1"),
+            Bytes::from_static(b"GT"),
+            Bytes::from_static(b"FIELDS"),
+            Bytes::from_static(b"1"),
+            field.clone(),
+        ]);
+    }
+    if !set.is_empty() {
+        let mut record = vec![
+            Bytes::from_static(b"HPEXPIREAT"),
+            key.clone(),
+            Bytes::from(at.to_string()),
+            Bytes::from_static(b"FIELDS"),
+            Bytes::from(set.len().to_string()),
+        ];
+        record.extend_from_slice(set);
+        records.push(record);
+    }
+    if !deleted.is_empty() {
+        let mut record = vec![Bytes::from_static(b"HDEL"), key.clone()];
+        record.extend_from_slice(deleted);
+        records.push(record);
+    }
+    records
+}
+
+/// `HEXPIRE`'s condition on the expiry a field has already.
+#[derive(Clone, Copy)]
+enum Condition {
+    /// Only a field with no expiry.
+    Nx,
+    /// Only a field that has one.
+    Xx,
+    /// Only if the new time is later; a field with no expiry never is
+    /// outlived.
+    Gt,
+    /// Only if the new time is sooner, or the field has no expiry.
+    Lt,
+}
+
+/// What follows the time in `HEXPIRE` and its kin: `[NX|XX|GT|LT]` and
+/// `FIELDS numfields field [field ...]`, in any order, as Redis reads them.
+/// One condition may be repeated; two different ones are refused, but only
+/// once everything else has been read.
+fn expire_options(options: &[Bytes]) -> Result<(Option<Condition>, &[Bytes]), Resp> {
+    let mut conditions: Vec<(u8, Condition)> = Vec::new();
+    let mut fields = None;
+    let mut rest = options;
+    while let [option, tail @ ..] = rest {
+        let condition = match c_str(option).to_ascii_uppercase().as_slice() {
+            b"NX" => (0, Condition::Nx),
+            b"XX" => (1, Condition::Xx),
+            b"GT" => (2, Condition::Gt),
+            b"LT" => (3, Condition::Lt),
+            b"FIELDS" => {
+                if fields.is_some() {
+                    return Err(Resp::error(FIELDS_TWICE));
+                }
+                let [count, named @ ..] = tail else {
+                    return Err(Resp::error(FIELDS_UNFOLLOWED));
+                };
+                if named.is_empty() {
+                    return Err(Resp::error(FIELDS_UNFOLLOWED));
+                }
+                let count = field_count(count).ok_or_else(|| Resp::error(FIELDS_NOT_POSITIVE))?;
+                if count > named.len() {
+                    return Err(Resp::error(UNCOUNTED_ARGUMENTS));
+                }
+                fields = Some(&named[..count]);
+                rest = &named[count..];
+                continue;
+            }
+            _ => return Err(unknown_argument(option)),
+        };
+        if conditions.iter().all(|(bit, _)| *bit != condition.0) {
+            conditions.push(condition);
+        }
+        rest = tail;
+    }
+    let fields = fields.ok_or_else(|| Resp::error(FIELDS_ABSENT))?;
+    match conditions.as_slice() {
+        [] => Ok((None, fields)),
+        [(_, condition)] => Ok((Some(*condition), fields)),
+        _ => Err(Resp::error("ERR Multiple condition flags specified")),
+    }
+}
+
+/// `HEXPIRE key seconds [NX|XX|GT|LT] FIELDS numfields field [field ...]`,
+/// and `HPEXPIRE` (milliseconds), `HEXPIREAT` and `HPEXPIREAT` (a Unix
+/// time): give each named field an expiry. The reply has one integer for
+/// each: -2 if there is no such field (or no such key), 0 if the condition
+/// kept its expiry as it was, 1 if it was set, and 2 if the time had
+/// already been reached, in which case the field was removed instead.
+///
+/// The key's type is looked at first, then the time, then the rest of the
+/// arguments, and only then whether the key exists.
+fn hexpire(
+    store: &Store,
+    name: &'static str,
+    unit: Unit,
+    base: Base,
+    args: &[Bytes],
+    now: u64,
+) -> Reply {
+    let [key, amount, options @ ..] = args else {
+        return Err(wrong_arity(name));
+    };
+    if options.len() < 3 {
+        return Err(wrong_arity(name));
+    }
+    let mut shard = store.lock(key);
+    let _ = read_hash(&mut shard, key, now)?;
+    let at = field_deadline(name, amount, unit, base, now)?;
+    let (condition, fields) = expire_options(options)?;
+    let Some(Value::Hash(hash)) = shard.get_mut(key, now) else {
+        return Ok(Resp::Array(fields.iter().map(|_| Resp::Integer(-2)).collect()));
+    };
+    // From here on the hash is one that has had to do with expiry, whatever
+    // becomes of its fields.
+    let fresh = (!hash.tracks_expiry()).then_some(&fields[0]);
+    hash.track_expiry();
+    let mut codes = Vec::with_capacity(fields.len());
+    let mut set = Vec::new();
+    let mut deleted = Vec::new();
+    // In order, so a field named twice meets what its first naming did.
+    for field in fields {
+        let code = if !hash.contains_key(field) {
+            -2
+        } else {
+            let old = hash.expiry_of(field);
+            let allowed = match condition {
+                None => true,
+                Some(Condition::Nx) => old.is_none(),
+                Some(Condition::Xx) => old.is_some(),
+                Some(Condition::Gt) => old.is_some_and(|old| at > old),
+                Some(Condition::Lt) => old.is_none_or(|old| at < old),
+            };
+            if !allowed {
+                0
+            } else if at <= now {
+                hash.remove(field);
+                deleted.push(field.clone());
+                2
+            } else {
+                // Counts as a change even when the time is the one it had.
+                hash.set_expiry(field, at);
+                set.push(field.clone());
+                1
+            }
+        };
+        codes.push(Resp::Integer(code));
+    }
+    note_expiry(&mut shard, key, at, &set, &deleted, fresh);
+    Ok(Resp::Array(codes))
+}
+
+/// Finish a command that made the fields `set` of the hash `key` expire at
+/// `at` and removed `deleted`: tell the watchers of the key if any field
+/// changed, log what was done (see [`expiry_effect`]), and file the hash
+/// under its soonest expiry, or remove it if it was emptied.
+fn note_expiry(
+    shard: &mut Shard,
+    key: &Bytes,
+    at: u64,
+    set: &[Bytes],
+    deleted: &[Bytes],
+    fresh: Option<&Bytes>,
+) {
+    if !set.is_empty() || !deleted.is_empty() {
+        shard.mark_changed();
+    } else if fresh.is_some() {
+        // Not a write to the key, but the hash is not what it was.
+        shard.mark_changed_unwatched();
+    } else {
+        return;
+    }
+    if journal::recording() {
+        journal::set_effect(expiry_effect(key, at, set, deleted, fresh));
+    }
+    if !shard.remove_if_empty(key) {
+        shard.refile_fields(key);
+    }
+}
+
+/// `HTTL key FIELDS numfields field [field ...]` and `HPTTL`, `HEXPIRETIME`,
+/// `HPEXPIRETIME`: for each named field -2 if there is no such field (or no
+/// such key), -1 if it has no expiry, and otherwise `show` of its expiry
+/// and the time now, both in milliseconds. Seconds are rounded up, in the
+/// time left and in the Unix time alike, as Redis rounds them.
+fn field_times(
+    store: &Store,
+    name: &'static str,
+    args: &[Bytes],
+    now: u64,
+    show: fn(i64, i64) -> i64,
+) -> Reply {
+    let [key, fields_keyword, count, fields @ ..] = args else {
+        return Err(wrong_arity(name));
+    };
+    if fields.is_empty() {
+        return Err(wrong_arity(name));
+    }
+    let mut shard = store.lock(key);
+    let hash = read_hash(&mut shard, key, now)?;
+    counted_fields(fields_keyword, count, fields)?;
+    let times = fields.iter().map(|field| {
+        let time = match hash {
+            Some(hash) if hash.contains_key(field) => match hash.expiry_of(field) {
+                Some(at) => show(at as i64, now as i64),
+                None => -1,
+            },
+            _ => -2,
+        };
+        Resp::Integer(time)
+    });
+    Ok(Resp::Array(times.collect()))
+}
+
+/// `HPERSIST key FIELDS numfields field [field ...]`: take the expiry away
+/// from each named field. For each: -2 if there is no such field (or no
+/// such key), -1 if it had no expiry, 1 if it had one.
+fn hpersist(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, fields_keyword, count, fields @ ..] = args else {
+        return Err(wrong_arity("hpersist"));
+    };
+    if fields.is_empty() {
+        return Err(wrong_arity("hpersist"));
+    }
+    let mut shard = store.lock(key);
+    let _ = read_hash(&mut shard, key, now)?;
+    counted_fields(fields_keyword, count, fields)?;
+    let mut codes = Vec::with_capacity(fields.len());
+    let mut persisted = false;
+    match shard.get_mut(key, now) {
+        Some(Value::Hash(hash)) => {
+            for field in fields {
+                let code = if !hash.contains_key(field) {
+                    -2
+                } else if hash.persist(field) {
+                    persisted = true;
+                    1
+                } else {
+                    -1
+                };
+                codes.push(Resp::Integer(code));
+            }
+        }
+        _ => codes.extend(fields.iter().map(|_| Resp::Integer(-2))),
+    }
+    if persisted {
+        shard.mark_changed();
+        shard.refile_fields(key);
+    }
+    Ok(Resp::Array(codes))
+}
+
+/// What `HGETEX` or `HSETEX` does to the expiry of its fields.
+#[derive(Clone, Copy)]
+enum FieldExpire {
+    /// `EX`, `PX`, `EXAT` or `PXAT`: expire at this time (absolute
+    /// milliseconds), which may have passed already.
+    At(u64),
+    /// `HGETEX ... PERSIST`: no expiry any more.
+    Persist,
+    /// `HSETEX ... KEEPTTL`: the one the field has.
+    Keep,
+}
+
+/// `HSETEX`'s condition on the fields it names.
+#[derive(Clone, Copy)]
+enum Existence {
+    /// `FNX`: only if none of them exists.
+    None,
+    /// `FXX`: only if all of them exist.
+    All,
+}
+
+/// The arguments of `HGETEX` or `HSETEX` after the key.
+struct ExClause<'a> {
+    existence: Option<Existence>,
+    expire: Option<FieldExpire>,
+    /// The fields of `HGETEX`; fields and values in turn for `HSETEX`.
+    named: &'a [Bytes],
+}
+
+/// Read what follows the key in `HGETEX` (`name` is `hgetex`) or `HSETEX`:
+/// an expiry (`EX`, `PX`, `EXAT`, `PXAT`, and `PERSIST` or `KEEPTTL`),
+/// `HSETEX`'s `FNX` or `FXX`, and `FIELDS numfields ...`, in any order.
+/// Unlike `HEXPIRE`'s options (see [`expire_options`]), a second expiry or
+/// condition is refused where it stands, even the same one again.
+fn ex_clause<'a>(name: &'static str, options: &'a [Bytes], now: u64) -> Result<ExClause<'a>, Resp> {
+    let setting = name == "hsetex";
+    let one_expiry = || {
+        Resp::error(if setting {
+            "ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified"
+        } else {
+            "ERR Only one of EX, PX, EXAT, PXAT or PERSIST arguments can be specified"
+        })
+    };
+    let mut clause = ExClause { existence: None, expire: None, named: &[] };
+    let mut fields = None;
+    let mut rest = options;
+    while let [option, tail @ ..] = rest {
+        let word = c_str(option).to_ascii_uppercase();
+        rest = tail;
+        match word.as_slice() {
+            b"FIELDS" => {
+                if fields.is_some() {
+                    return Err(Resp::error(FIELDS_TWICE));
+                }
+                let [count, named @ ..] = tail else {
+                    return Err(wrong_arity(name));
+                };
+                let count = field_count(count).ok_or_else(|| Resp::error(INVALID_FIELD_COUNT))?;
+                let count = if setting { count * 2 } else { count };
+                if count > named.len() {
+                    return Err(Resp::error(UNCOUNTED_ARGUMENTS));
+                }
+                fields = Some(&named[..count]);
+                rest = &named[count..];
+            }
+            b"EX" | b"PX" | b"EXAT" | b"PXAT" => {
+                if clause.expire.is_some() {
+                    return Err(one_expiry());
+                }
+                let [amount, tail @ ..] = tail else {
+                    return Err(Resp::error(MISSING_EXPIRE));
+                };
+                let unit = if word.starts_with(b"E") { Unit::Seconds } else { Unit::Millis };
+                let base = if word.ends_with(b"AT") { Base::Epoch } else { Base::Now };
+                clause.expire = Some(FieldExpire::At(field_deadline(name, amount, unit, base, now)?));
+                rest = tail;
+            }
+            b"PERSIST" if !setting => {
+                if clause.expire.is_some() {
+                    return Err(one_expiry());
+                }
+                clause.expire = Some(FieldExpire::Persist);
+            }
+            b"KEEPTTL" if setting => {
+                if clause.expire.is_some() {
+                    return Err(one_expiry());
+                }
+                clause.expire = Some(FieldExpire::Keep);
+            }
+            b"FNX" | b"FXX" if setting => {
+                if clause.existence.is_some() {
+                    return Err(Resp::error("ERR Only one of FXX or FNX arguments can be specified"));
+                }
+                clause.existence =
+                    Some(if word.as_slice() == b"FNX" { Existence::None } else { Existence::All });
+            }
+            _ => return Err(unknown_argument(option)),
+        }
+    }
+    clause.named = fields.ok_or_else(|| Resp::error(FIELDS_ABSENT))?;
+    Ok(clause)
+}
+
+/// `HGETEX key [EX seconds|PX milliseconds|EXAT unix-seconds|PXAT
+/// unix-milliseconds|PERSIST] FIELDS numfields field [field ...]`: the
+/// value of each named field (nil for one that is missing), giving those
+/// that exist the expiry asked for. A time already reached removes them
+/// once their values are read. Without an option nothing is changed.
+///
+/// The key's type is looked at before the arguments, as in `HEXPIRE`.
+fn hgetex(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, options @ ..] = args else {
+        return Err(wrong_arity("hgetex"));
+    };
+    if options.len() < 3 {
+        return Err(wrong_arity("hgetex"));
+    }
+    let mut shard = store.lock(key);
+    let hash = read_hash(&mut shard, key, now)?;
+    let clause = ex_clause("hgetex", options, now)?;
+    let fields = clause.named;
+    let value_of = |hash: &Hash, field: &Bytes| {
+        hash.get(field).map_or(Resp::Null, |value| Resp::Bulk(value.clone()))
+    };
+    let (Some(_), Some(expire)) = (hash, clause.expire) else {
+        // Only read: the hash is not borrowed to be changed.
+        let values = fields.iter().map(|field| hash.map_or(Resp::Null, |hash| value_of(hash, field)));
+        return Ok(Resp::Array(values.collect()));
+    };
+    let Some(Value::Hash(hash)) = shard.get_mut(key, now) else {
+        return Ok(Resp::Array(fields.iter().map(|_| Resp::Null).collect()));
+    };
+    let fresh = (!hash.tracks_expiry()).then_some(&fields[0]);
+    hash.track_expiry();
+    let mut values = Vec::with_capacity(fields.len());
+    let mut set = Vec::new();
+    let mut deleted = Vec::new();
+    let mut persisted = false;
+    // In order: a field named twice is gone the second time if the first
+    // removed it.
+    for field in fields {
+        let value = value_of(hash, field);
+        if value != Resp::Null {
+            match expire {
+                FieldExpire::Persist | FieldExpire::Keep => persisted |= hash.persist(field),
+                FieldExpire::At(at) if at <= now => {
+                    hash.remove(field);
+                    deleted.push(field.clone());
+                }
+                FieldExpire::At(at) => {
+                    hash.set_expiry(field, at);
+                    set.push(field.clone());
+                }
+            }
+        }
+        values.push(value);
+    }
+    match expire {
+        FieldExpire::At(at) => note_expiry(&mut shard, key, at, &set, &deleted, fresh),
+        // `PERSIST` is logged as it is.
+        _ if persisted => {
+            shard.mark_changed();
+            shard.refile_fields(key);
+        }
+        _ if fresh.is_some() => shard.mark_changed_unwatched(),
+        _ => {}
+    }
+    Ok(Resp::Array(values))
+}
+
+/// `HSETEX key [FNX|FXX] [EX seconds|PX milliseconds|EXAT unix-seconds|PXAT
+/// unix-milliseconds|KEEPTTL] FIELDS numfields field value [field value
+/// ...]`: set the fields and their expiry together, and reply 1; or, if
+/// `FNX` finds one of the fields or `FXX` misses one, set nothing and reply
+/// 0. The condition is put to the hash as it is before the command, so a
+/// field named twice does not fail `FNX` on its second naming.
+///
+/// Without an expiry option a field loses the expiry it had, as with
+/// `HSET`. A time already reached removes the fields instead of setting
+/// them, and counts as a write all the same (to a watcher, even when the
+/// key did not exist and still does not).
+///
+/// Unlike `HEXPIRE` and `HGETEX`, the arguments are read before the key's
+/// type is looked at.
+fn hsetex(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, options @ ..] = args else {
+        return Err(wrong_arity("hsetex"));
+    };
+    if options.len() < 4 {
+        return Err(wrong_arity("hsetex"));
+    }
+    let clause = ex_clause("hsetex", options, now)?;
+    let pairs = clause.named;
+    let mut shard = store.lock(key);
+    let existing = read_hash(&mut shard, key, now)?;
+    let has = |field: &Bytes| existing.is_some_and(|hash| hash.contains_key(field));
+    let refused = match clause.existence {
+        None => false,
+        Some(Existence::None) => pairs.chunks_exact(2).any(|pair| has(&pair[0])),
+        Some(Existence::All) => !pairs.chunks_exact(2).all(|pair| has(&pair[0])),
+    };
+    if refused {
+        return Ok(Resp::Integer(0));
+    }
+    let existed = existing.is_some();
+    let hash = write_hash(&mut shard, key, now)?;
+    let past = matches!(clause.expire, Some(FieldExpire::At(at)) if at <= now);
+    // A time brings expiry to the hash even if it removes the fields.
+    let fresh = existed && past && !hash.tracks_expiry();
+    if past {
+        hash.track_expiry();
+    }
+    for pair in pairs.chunks_exact(2) {
+        let field = &pair[0];
+        if past {
+            hash.remove(field);
+            continue;
+        }
+        let value = owned(&pair[1]);
+        match hash.value_mut(field) {
+            Some(slot) => *slot = value,
+            None => {
+                hash.insert(owned(field), value);
+            }
+        }
+        match clause.expire {
+            Some(FieldExpire::At(at)) => {
+                hash.set_expiry(field, at);
+            }
+            Some(FieldExpire::Keep) => {}
+            Some(FieldExpire::Persist) | None => {
+                if hash.tracks_expiry() {
+                    hash.persist(field);
+                }
+            }
+        }
+    }
+    shard.mark_changed();
+    if journal::recording() {
+        // What was done, whatever the clock and the hash say on replay: no
+        // condition, and an absolute time or the removal it came to.
+        let mut records = Vec::new();
+        let mut record = Vec::with_capacity(pairs.len() + 6);
+        if past {
+            records = expiry_effect(key, 0, &[], &[], fresh.then_some(&pairs[0]));
+            record.extend([Bytes::from_static(b"HDEL"), key.clone()]);
+            record.extend(pairs.iter().step_by(2).cloned());
+        } else {
+            record.extend([Bytes::from_static(b"HSETEX"), key.clone()]);
+            match clause.expire {
+                Some(FieldExpire::At(at)) => {
+                    record.extend([Bytes::from_static(b"PXAT"), Bytes::from(at.to_string())]);
+                }
+                Some(FieldExpire::Keep) => record.push(Bytes::from_static(b"KEEPTTL")),
+                Some(FieldExpire::Persist) | None => {}
+            }
+            record.extend([Bytes::from_static(b"FIELDS"), Bytes::from((pairs.len() / 2).to_string())]);
+            record.extend_from_slice(pairs);
+        }
+        records.push(record);
+        journal::set_effect(records);
+    }
+    if !shard.remove_if_empty(key) {
+        shard.refile_fields(key);
+    }
+    Ok(Resp::Integer(1))
 }
 
 fn hdel(store: &Store, args: &[Bytes], now: u64) -> Reply {
@@ -207,10 +869,13 @@ fn hdel(store: &Store, args: &[Bytes], now: u64) -> Reply {
         .iter()
         .filter(|field| hash.remove(field.as_ref()).is_some())
         .count();
+    let refile = hash.tracks_expiry();
     if removed > 0 {
         shard.mark_changed();
     }
-    shard.remove_if_empty(key);
+    if !shard.remove_if_empty(key) && refile {
+        shard.refile_fields(key);
+    }
     Ok(Resp::Integer(removed as i64))
 }
 
@@ -232,7 +897,7 @@ fn hlen(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Err(wrong_arity("hlen"));
     };
     let mut shard = store.lock(key);
-    let len = read_hash(&mut shard, key, now)?.map_or(0, Hash::len);
+    let len = read_hash(&mut shard, key, now)?.map_or(0, |hash| hash.len());
     Ok(Resp::Integer(len as i64))
 }
 
@@ -276,7 +941,8 @@ fn hincrby(store: &Store, args: &[Bytes], now: u64) -> Reply {
         .ok_or_else(|| Resp::error("ERR increment or decrement would overflow"))?;
     let value = Bytes::from(next.to_string());
     let hash = write_hash(&mut shard, key, now)?;
-    match hash.get_mut(field) {
+    // An existing field keeps its expiry.
+    match hash.value_mut(field) {
         Some(slot) => *slot = value,
         None => {
             hash.insert(owned(field), value);
@@ -311,7 +977,8 @@ fn hincrbyfloat(store: &Store, args: &[Bytes], now: u64) -> Reply {
     }
     let text = Bytes::from(format_float(value));
     let hash = write_hash(&mut shard, key, now)?;
-    match hash.get_mut(field) {
+    // An existing field keeps its expiry.
+    match hash.value_mut(field) {
         Some(slot) => *slot = text.clone(),
         None => {
             hash.insert(owned(field), text.clone());
@@ -327,7 +994,7 @@ fn hkeys(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut shard = store.lock(key);
     let hash = read_hash(&mut shard, key, now)?;
-    Ok(Resp::bulk_array(hash.into_iter().flat_map(Hash::keys).cloned()))
+    Ok(Resp::bulk_array(hash.into_iter().flat_map(|hash| hash.keys()).cloned()))
 }
 
 fn hvals(store: &Store, args: &[Bytes], now: u64) -> Reply {
@@ -336,7 +1003,7 @@ fn hvals(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut shard = store.lock(key);
     let hash = read_hash(&mut shard, key, now)?;
-    Ok(Resp::bulk_array(hash.into_iter().flat_map(Hash::values).cloned()))
+    Ok(Resp::bulk_array(hash.into_iter().flat_map(|hash| hash.values()).cloned()))
 }
 
 /// `HSCAN key cursor [MATCH pattern] [COUNT count] [NOVALUES]`
@@ -1453,5 +2120,229 @@ mod tests {
         assert_eq!(run_at(&e, later, "TTL h"), Resp::Integer(-1));
         assert_eq!(run_at(&e, later, "HSETNX h f other"), Resp::Integer(0));
         assert_eq!(run_at(&e, later, "HGET h f"), bulk("1.5"));
+    }
+
+    // ------------------------------------------------------- field expiry
+
+    fn ints(values: &[i64]) -> Resp {
+        Resp::Array(values.iter().map(|&value| Resp::Integer(value)).collect())
+    }
+
+    /// A hash `h` whose field `a` expires 100 ms after `NOW`, with (`b`) or
+    /// without another field.
+    fn expiring(alone: bool) -> Engine {
+        let e = engine();
+        run(&e, if alone { "HSET h a 1" } else { "HSET h a 1 b 2" });
+        assert_eq!(run(&e, "HPEXPIRE h 100 FIELDS 1 a"), ints(&[1]));
+        e
+    }
+
+    /// No sweeper runs here: each command is the first to meet the field
+    /// after its time, and must not see it.
+    #[test]
+    fn a_field_is_gone_for_every_command_at_the_millisecond_it_expires() {
+        let last = NOW + 99;
+        let e = expiring(false);
+        assert_eq!(run_at(&e, last, "HGET h a"), bulk("1"));
+        assert_eq!(run_at(&e, last, "HLEN h"), Resp::Integer(2));
+        assert_eq!(run_at(&e, last, "HPTTL h FIELDS 1 a"), ints(&[1]));
+        assert_eq!(run_at(&e, last, "HTTL h FIELDS 1 a"), ints(&[1]));
+        let gone = NOW + 100;
+        for (line, reply) in [
+            ("HGET h a", Resp::Null),
+            ("HLEN h", Resp::Integer(1)),
+            ("HEXISTS h a", Resp::Integer(0)),
+            ("HSTRLEN h a", Resp::Integer(0)),
+            ("HMGET h a b", Resp::Array(vec![Resp::Null, bulk("2")])),
+            ("HGETALL h", bulks(&["b", "2"])),
+            ("HKEYS h", bulks(&["b"])),
+            ("HVALS h", bulks(&["2"])),
+            ("HRANDFIELD h -4", bulks(&["b", "b", "b", "b"])),
+            ("HRANDFIELD h 4 WITHVALUES", bulks(&["b", "2"])),
+            ("HTTL h FIELDS 2 a b", ints(&[-2, -1])),
+            ("HPTTL h FIELDS 1 a", ints(&[-2])),
+            ("HEXPIRETIME h FIELDS 1 a", ints(&[-2])),
+            ("HPEXPIRETIME h FIELDS 1 a", ints(&[-2])),
+            ("HPERSIST h FIELDS 1 a", ints(&[-2])),
+            ("HEXPIRE h 100 FIELDS 1 a", ints(&[-2])),
+            ("HGETEX h FIELDS 1 a", Resp::Array(vec![Resp::Null])),
+            ("HGETEX h EX 100 FIELDS 1 a", Resp::Array(vec![Resp::Null])),
+            ("HGETDEL h FIELDS 1 a", Resp::Array(vec![Resp::Null])),
+            ("HDEL h a", Resp::Integer(0)),
+            ("HSETNX h a new", Resp::Integer(1)),
+            ("HSET h a new", Resp::Integer(1)),
+            ("HINCRBY h a 5", Resp::Integer(5)),
+            ("HINCRBYFLOAT h a 1.5", bulk("1.5")),
+            ("HSETEX h FNX FIELDS 1 a new", Resp::Integer(1)),
+            ("HSETEX h FXX FIELDS 1 a new", Resp::Integer(0)),
+            ("OBJECT ENCODING h", bulk("listpackex")),
+        ] {
+            let e = expiring(false);
+            assert_eq!(run_at(&e, gone, line), reply, "{line}");
+        }
+        // A field written again after its time has no expiry.
+        let e = expiring(false);
+        run_at(&e, gone, "HSETNX h a new");
+        assert_eq!(run_at(&e, gone, "HTTL h FIELDS 1 a"), ints(&[-1]));
+        let (cursor, fields) = scan_reply(run_at(&expiring(false), gone, "HSCAN h 0"));
+        assert_eq!((cursor.as_str(), fields), ("0", vec!["b".to_string(), "2".to_string()]));
+    }
+
+    /// The key of a hash goes with its last field, at that millisecond, for
+    /// the commands that look a key up and for those that walk the key
+    /// space without changing it.
+    #[test]
+    fn a_hash_is_gone_at_the_millisecond_its_last_field_expires() {
+        let last = NOW + 99;
+        let e = expiring(true);
+        for (line, reply) in [
+            ("EXISTS h", Resp::Integer(1)),
+            ("DBSIZE", Resp::Integer(1)),
+            ("KEYS *", bulks(&["h"])),
+            ("RANDOMKEY", bulk("h")),
+            ("TYPE h", Resp::simple("hash")),
+        ] {
+            assert_eq!(run_at(&e, last, line), reply, "{line}");
+        }
+        let gone = NOW + 100;
+        for (line, reply) in [
+            ("EXISTS h", Resp::Integer(0)),
+            ("TYPE h", Resp::simple("none")),
+            ("KEYS *", bulks(&[])),
+            ("RANDOMKEY", Resp::Null),
+            ("TTL h", Resp::Integer(-2)),
+            ("OBJECT ENCODING h", Resp::Null),
+            ("HLEN h", Resp::Integer(0)),
+            ("HGETALL h", bulks(&[])),
+            ("HTTL h FIELDS 1 a", ints(&[-2])),
+            ("HEXPIRE h 100 FIELDS 1 a", ints(&[-2])),
+            ("HGETEX h EX 100 FIELDS 1 a", Resp::Array(vec![Resp::Null])),
+            ("HSETEX h FXX FIELDS 1 a 1", Resp::Integer(0)),
+            ("DEL h", Resp::Integer(0)),
+            ("UNLINK h", Resp::Integer(0)),
+            ("COPY h other", Resp::Integer(0)),
+            ("EXPIRE h 100", Resp::Integer(0)),
+            ("PERSIST h", Resp::Integer(0)),
+            ("SETNX h v", Resp::Integer(1)),
+            ("RPUSH h v", Resp::Integer(1)),
+            ("SADD h v", Resp::Integer(1)),
+        ] {
+            let e = expiring(true);
+            assert_eq!(run_at(&e, gone, line), reply, "{line}");
+        }
+        let e = expiring(true);
+        assert!(matches!(run_at(&e, gone, "RENAME h other"), Resp::Error(_)));
+        let e = expiring(true);
+        let Resp::Array(scan) = run_at(&e, gone, "SCAN 0") else { panic!() };
+        assert_eq!(scan[1], bulks(&[]));
+        // The walks changed nothing: the hash is held until something
+        // meets it or the sweeper does, and till then `DBSIZE` counts it, as
+        // it counts a key that has expired.
+        let e = expiring(true);
+        run(&e, "SET other v");
+        run(&e, "EXPIRE h 1000");
+        assert_eq!(run_at(&e, gone, "KEYS *"), bulks(&["other"]));
+        assert_eq!(run_at(&e, gone, "DBSIZE"), Resp::Integer(2));
+        {
+            let shard = e.store().lock(b"h");
+            assert_eq!((shard.len() - shard.live_len(gone), shard.expiring_len(gone)), (1, 0));
+            assert_eq!((shard.len() - shard.live_len(gone - 1), shard.expiring_len(gone - 1)), (0, 1));
+        }
+        assert_eq!(e.store().sweep(gone, 100), 1);
+        assert_eq!(run_at(&e, gone, "DBSIZE"), Resp::Integer(1));
+        // A new hash under the name starts afresh.
+        let e = expiring(true);
+        assert_eq!(run_at(&e, gone, "HSET h b 2"), Resp::Integer(1));
+        assert_eq!(run_at(&e, gone, "OBJECT ENCODING h"), bulk("listpack"));
+        assert_eq!(run_at(&e, gone, "HGETALL h"), bulks(&["b", "2"]));
+    }
+
+    /// The sweeper takes expired fields out a few at a time, soonest
+    /// first, and the hash with the last of them.
+    #[test]
+    fn the_sweeper_reaps_expired_fields() {
+        let e = Engine::new(crate::store::Store::new(1));
+        for key in ["h1", "h2"] {
+            for i in 0..10 {
+                run(&e, &format!("HSET {key} f{i} {i}"));
+                run(&e, &format!("HPEXPIRE {key} {} FIELDS 1 f{i}", 10 + i));
+            }
+        }
+        run(&e, "HSET h1 stays 1");
+        run(&e, "HSET plain a 1");
+        let store = e.store();
+        assert_eq!(store.sweep(NOW + 9, 100), 0);
+        assert_eq!(store.sweep(NOW + 10, 100), 2);
+        assert_eq!(store.lock_shard(0).sweep(NOW + 14, 3), 3);
+        assert_eq!(store.lock_shard(0).sweep(NOW + 14, 100), 5);
+        assert_eq!(store.sweep(NOW + 14, 100), 0);
+        assert_eq!(run_at(&e, NOW + 14, "HLEN h1"), Resp::Integer(6));
+        assert_eq!(run_at(&e, NOW + 14, "HLEN h2"), Resp::Integer(5));
+        // An expiry moved or taken away leaves nothing for the sweeper.
+        run_at(&e, NOW + 14, "HPERSIST h1 FIELDS 1 f5");
+        run_at(&e, NOW + 14, "HPEXPIRE h1 500 FIELDS 1 f6");
+        run_at(&e, NOW + 14, "HSET h1 f7 again");
+        run_at(&e, NOW + 14, "HDEL h1 f8");
+        assert_eq!(store.sweep(NOW + 100, 100), 1 + 5);
+        assert_eq!(store.len(), 2);
+        assert_eq!(run_at(&e, NOW + 100, "EXISTS h2"), Resp::Integer(0));
+        assert_eq!(sorted(items(run_at(&e, NOW + 100, "HKEYS h1"))), ["f5", "f6", "f7", "stays"]);
+        assert_eq!(store.sweep(NOW + 514, 100), 1);
+        assert_eq!(store.sweep(u64::MAX / 4, 100), 0);
+        assert_eq!(run_at(&e, NOW + 514, "HLEN h1"), Resp::Integer(3));
+    }
+
+    /// What `examples/hash_bench.rs` measures, stated as fact: a hash no
+    /// field of which was ever given an expiry carries one null pointer for
+    /// the feature and nothing else, whatever is done to it.
+    #[test]
+    fn a_hash_without_field_expiry_keeps_nothing_for_it() {
+        use crate::value::{Hash, Value};
+        use std::collections::HashMap;
+        assert_eq!(
+            std::mem::size_of::<Hash>(),
+            std::mem::size_of::<HashMap<bytes::Bytes, bytes::Bytes>>() + std::mem::size_of::<usize>()
+        );
+        let e = engine();
+        for line in [
+            "HSET h a 1 b 2 n 1",
+            "HSET h a 3",
+            "HSETNX h c 3",
+            "HINCRBY h n 2",
+            "HINCRBYFLOAT h n 1.5",
+            "HDEL h b",
+            "HGETDEL h FIELDS 1 c",
+            "HPERSIST h FIELDS 1 a",
+            "HTTL h FIELDS 1 a",
+            "HGETEX h FIELDS 1 a",
+            "HSETEX h FIELDS 1 d 4",
+            "HSETEX h KEEPTTL FIELDS 1 d 5",
+            "HEXPIRE h abc FIELDS 1 a",
+            "COPY h h2",
+            "RENAME h2 h",
+        ] {
+            run(&e, line);
+            let mut shard = e.store().lock(b"h");
+            let Some(Value::Hash(hash)) = shard.get_mut(b"h", NOW) else { panic!("{line}") };
+            assert!(!hash.tracks_expiry(), "{line}");
+        }
+    }
+
+    /// The same field named twice, and the commands' order of work.
+    #[test]
+    fn field_expiry_commands_work_through_their_fields_in_order() {
+        let e = engine();
+        run(&e, "HSET h a 1 b 2 c 3");
+        assert_eq!(run(&e, "HPEXPIRE h 100 NX FIELDS 3 a a nope"), ints(&[1, 0, -2]));
+        assert_eq!(run(&e, "HPEXPIRE h 0 FIELDS 3 a a b"), ints(&[2, -2, 2]));
+        assert_eq!(run(&e, "HGETEX h PX 0 FIELDS 2 c c"), Resp::Array(vec![bulk("3"), Resp::Null]));
+        assert_eq!(run(&e, "EXISTS h"), Resp::Integer(0));
+        // A time that is now has passed; one millisecond on has not.
+        run(&e, "HSET h a 1 b 2");
+        assert_eq!(run(&e, &format!("HPEXPIREAT h {NOW} FIELDS 1 a")), ints(&[2]));
+        assert_eq!(run(&e, &format!("HPEXPIREAT h {} FIELDS 1 b", NOW + 1)), ints(&[1]));
+        assert_eq!(run(&e, "HPTTL h FIELDS 2 a b"), ints(&[-2, 1]));
+        assert_eq!(run(&e, &format!("HSETEX h PXAT {NOW} FIELDS 1 b 2")), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS h"), Resp::Integer(0));
     }
 }

@@ -3,14 +3,14 @@
 use crate::stream::Stream;
 use bytes::Bytes;
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 /// The value stored under one key.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     String(Bytes),
     List(VecDeque<Bytes>),
-    Hash(HashMap<Bytes, Bytes>),
+    Hash(Hash),
     Set(Set),
     ZSet(ZSet),
     Stream(Box<Stream>),
@@ -49,7 +49,7 @@ impl Value {
 pub enum ValueRef<'a> {
     String(&'a [u8]),
     List(&'a VecDeque<Bytes>),
-    Hash(&'a HashMap<Bytes, Bytes>),
+    Hash(&'a Hash),
     Set(&'a Set),
     ZSet(&'a ZSet),
     Stream(&'a Stream),
@@ -100,6 +100,234 @@ impl ValueRef<'_> {
 /// quarter keeps the cost amortised O(1) per removal.
 fn should_shrink(len: usize, capacity: usize) -> bool {
     capacity > 64 && len * 4 < capacity
+}
+
+// ---------------------------------------------------------------------------
+// Hashes
+// ---------------------------------------------------------------------------
+
+/// A hash: fields with their values, and for the fields that have one, the
+/// time they expire at (absolute milliseconds, as a key's expiry).
+///
+/// The fields are a plain map, read through `Deref`, and everything about
+/// expiry hangs off one pointer that stays null until a field of this hash
+/// is first given an expiry: a hash that never uses field expiry pays for
+/// that pointer (8 bytes a hash, nothing a field) and for testing it when a
+/// field is overwritten or removed, and nothing else.
+///
+/// A field whose time has come is still here until someone takes it out
+/// with [`Hash::take_expired`]. The store does that before it lends a hash
+/// (see `Shard::settle_fields`), so commands only ever see live fields.
+#[derive(Clone, Default)]
+pub struct Hash {
+    fields: HashMap<Bytes, Bytes>,
+    /// `None` until a field is first given an expiry, and kept from then on,
+    /// even when no field has one any more: Redis's encoding of a small hash
+    /// (`listpackex`) records the same history.
+    expiring: Option<Box<Expiring>>,
+}
+
+/// The fields of a hash that have an expiry.
+#[derive(Clone, Default)]
+struct Expiring {
+    /// Field -> the time it expires at.
+    times: HashMap<Bytes, u64>,
+    /// The same pairs, soonest first. Each name here and in `times` is a
+    /// handle on the allocation of the field's name in `Hash::fields`.
+    order: BTreeSet<(u64, Bytes)>,
+}
+
+impl Hash {
+    pub fn new() -> Hash {
+        Hash::default()
+    }
+
+    /// Set `field` to `value` and return the value it had. An existing
+    /// field keeps the name it was stored with and its expiry: a caller
+    /// that overwrites as `HSET` does clears it with [`Hash::persist`].
+    pub fn insert(&mut self, field: Bytes, value: Bytes) -> Option<Bytes> {
+        self.fields.insert(field, value)
+    }
+
+    /// The value of `field`, for changing it in place. Its expiry stays.
+    pub fn value_mut(&mut self, field: &[u8]) -> Option<&mut Bytes> {
+        self.fields.get_mut(field)
+    }
+
+    /// Remove `field`, and its expiry with it. Returns its value.
+    pub fn remove(&mut self, field: &[u8]) -> Option<Bytes> {
+        let value = self.fields.remove(field)?;
+        if self.expiring.is_some() {
+            self.persist(field);
+        }
+        Some(value)
+    }
+
+    /// Whether a field of this hash was ever given an expiry, whether or
+    /// not any has one now.
+    pub fn tracks_expiry(&self) -> bool {
+        self.expiring.is_some()
+    }
+
+    /// Note that this hash has held a field with an expiry, without giving
+    /// one to any field: what `RESTORE` and a snapshot bring back.
+    pub fn track_expiry(&mut self) {
+        self.expiring.get_or_insert_with(Box::default);
+    }
+
+    /// The time `field` expires at, if it has one.
+    pub fn expiry_of(&self, field: &[u8]) -> Option<u64> {
+        self.expiring.as_ref()?.times.get(field).copied()
+    }
+
+    /// Make `field` expire at `at`. Returns false, and does nothing, if
+    /// there is no such field.
+    pub fn set_expiry(&mut self, field: &[u8], at: u64) -> bool {
+        let Some((name, _)) = self.fields.get_key_value(field) else {
+            return false;
+        };
+        let expiring = self.expiring.get_or_insert_with(Box::default);
+        match expiring.times.get_mut(field) {
+            Some(time) => {
+                if *time != at {
+                    let old = std::mem::replace(time, at);
+                    let (_, name) = expiring.order.take(&(old, name.clone())).expect("in step with `times`");
+                    expiring.order.insert((at, name));
+                }
+            }
+            None => {
+                expiring.times.insert(name.clone(), at);
+                expiring.order.insert((at, name.clone()));
+            }
+        }
+        true
+    }
+
+    /// Take away `field`'s expiry. Returns whether it had one.
+    pub fn persist(&mut self, field: &[u8]) -> bool {
+        let Some(expiring) = self.expiring.as_mut() else {
+            return false;
+        };
+        let Some((name, at)) = expiring.times.remove_entry(field) else {
+            return false;
+        };
+        expiring.order.remove(&(at, name));
+        true
+    }
+
+    /// The soonest time a field expires at, if any field has an expiry.
+    pub fn soonest_expiry(&self) -> Option<u64> {
+        self.expiring.as_ref()?.order.first().map(|&(at, _)| at)
+    }
+
+    /// Whether some field has expired by `now` and is still here.
+    pub fn has_expired(&self, now: u64) -> bool {
+        self.soonest_expiry().is_some_and(|at| at <= now)
+    }
+
+    /// Whether every field has expired by `now`: the hash is as good as
+    /// gone.
+    pub fn all_expired(&self, now: u64) -> bool {
+        self.expiring.as_ref().is_some_and(|expiring| {
+            expiring.times.len() == self.fields.len()
+                && expiring.order.last().is_some_and(|&(at, _)| at <= now)
+        })
+    }
+
+    /// Remove up to `limit` of the fields that have expired by `now`,
+    /// soonest first, and return their names.
+    pub fn take_expired(&mut self, now: u64, limit: usize) -> Vec<Bytes> {
+        let mut taken = Vec::new();
+        let Some(expiring) = self.expiring.as_mut() else {
+            return taken;
+        };
+        while taken.len() < limit {
+            match expiring.order.first() {
+                Some(&(at, _)) if at <= now => {}
+                _ => break,
+            }
+            let (_, name) = expiring.order.pop_first().expect("seen above");
+            expiring.times.remove(&name);
+            self.fields.remove(&name);
+            taken.push(name);
+        }
+        taken
+    }
+
+    /// The fields that have an expiry, with it, soonest first.
+    pub fn expiries(&self) -> impl Iterator<Item = (&Bytes, u64)> {
+        self.expiring.iter().flat_map(|expiring| expiring.order.iter().map(|(at, name)| (name, *at)))
+    }
+
+    /// Number of fields that have an expiry.
+    pub fn expiring_len(&self) -> usize {
+        self.expiring.as_ref().map_or(0, |expiring| expiring.times.len())
+    }
+}
+
+impl std::ops::Deref for Hash {
+    type Target = HashMap<Bytes, Bytes>;
+
+    fn deref(&self) -> &HashMap<Bytes, Bytes> {
+        &self.fields
+    }
+}
+
+/// Equal fields, equal expiries, and the same answer to
+/// [`Hash::tracks_expiry`].
+impl PartialEq for Hash {
+    fn eq(&self, other: &Hash) -> bool {
+        self.fields == other.fields
+            && self.tracks_expiry() == other.tracks_expiry()
+            && self.expiring.as_ref().map(|expiring| &expiring.times)
+                == other.expiring.as_ref().map(|expiring| &expiring.times)
+    }
+}
+
+impl std::fmt::Debug for Hash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.expiring {
+            None => self.fields.fmt(f),
+            Some(expiring) => f
+                .debug_struct("Hash")
+                .field("fields", &self.fields)
+                .field("expiring", &expiring.times)
+                .finish(),
+        }
+    }
+}
+
+impl From<HashMap<Bytes, Bytes>> for Hash {
+    fn from(fields: HashMap<Bytes, Bytes>) -> Hash {
+        Hash { fields, expiring: None }
+    }
+}
+
+impl<const N: usize> From<[(Bytes, Bytes); N]> for Hash {
+    fn from(fields: [(Bytes, Bytes); N]) -> Hash {
+        HashMap::from(fields).into()
+    }
+}
+
+impl FromIterator<(Bytes, Bytes)> for Hash {
+    fn from_iter<I: IntoIterator<Item = (Bytes, Bytes)>>(fields: I) -> Hash {
+        fields.into_iter().collect::<HashMap<_, _>>().into()
+    }
+}
+
+impl Extend<(Bytes, Bytes)> for Hash {
+    fn extend<I: IntoIterator<Item = (Bytes, Bytes)>>(&mut self, fields: I) {
+        self.fields.extend(fields);
+    }
+}
+
+impl<'a> IntoIterator for &'a Hash {
+    type Item = (&'a Bytes, &'a Bytes);
+    type IntoIter = std::collections::hash_map::Iter<'a, Bytes, Bytes>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.fields.iter()
+    }
 }
 
 // ---------------------------------------------------------------------------

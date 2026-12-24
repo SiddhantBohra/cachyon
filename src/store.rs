@@ -10,6 +10,13 @@
 //! drive the clock. A key whose expiry time has been reached is treated as
 //! missing everywhere (lazy expiry); [`Store::sweep`] reclaims the memory of
 //! expired keys nobody reads.
+//!
+//! A field of a hash can have an expiry of its own (see
+//! [`crate::value::Hash`]). Such a field is taken out of its hash by the
+//! first method that meets the hash once its time has come, and by the
+//! sweep; a hash that loses its last field this way goes with it. So a
+//! command never sees an expired field, and never a hash made of nothing
+//! else.
 
 mod packed;
 mod table;
@@ -20,7 +27,7 @@ use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::BuildHasher;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
@@ -223,6 +230,69 @@ impl Expiries {
     }
 }
 
+/// Every hash of a shard that has a field with an expiry, by key and by the
+/// soonest of those expiries, so that the sweep finds the hashes with fields
+/// to take out without reading every key, and a shard none of whose hashes
+/// uses field expiry is known by one `is_empty`.
+///
+/// A hash is filed by [`Shard::refile`] whenever it is stored or removed,
+/// and by [`Shard::refile_fields`], which a command calls after changing
+/// the expiries of a hash it borrowed. A hash filed under an earlier time
+/// than its soonest field does no harm (the sweep files it again); one
+/// filed later, or not at all, would have its fields outlive their time in
+/// what the read-only walks see, so every command that gives a field an
+/// expiry must refile.
+#[derive(Default)]
+struct FieldExpiries {
+    /// (soonest field expiry, key).
+    order: BTreeSet<(u64, Bytes)>,
+    /// Key -> the time it is filed under in `order`.
+    filed: HashMap<Bytes, u64>,
+}
+
+impl FieldExpiries {
+    fn is_empty(&self) -> bool {
+        self.filed.is_empty()
+    }
+
+    /// File `key` under `soonest`, or take it out if that is `None`.
+    fn file(&mut self, key: &[u8], soonest: Option<u64>) {
+        let Some(at) = soonest else {
+            if let Some((name, old)) = self.filed.remove_entry(key) {
+                self.order.remove(&(old, name));
+            }
+            return;
+        };
+        match self.filed.get_key_value(key) {
+            Some((_, &old)) if old == at => {}
+            Some((name, &old)) => {
+                let name = name.clone();
+                self.order.remove(&(old, name.clone()));
+                self.filed.insert(name.clone(), at);
+                self.order.insert((at, name));
+            }
+            None => {
+                let name = Bytes::copy_from_slice(key);
+                self.filed.insert(name.clone(), at);
+                self.order.insert((at, name));
+            }
+        }
+    }
+
+    /// The keys filed under a time reached by `now`, soonest first.
+    fn due(&self, now: u64) -> impl Iterator<Item = &Bytes> {
+        self.order
+            .iter()
+            .take_while(move |&&(at, _)| at <= now)
+            .map(|(_, key)| key)
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.filed.clear();
+    }
+}
+
 /// A block's entry in [`Expiries`], if it has an expiry.
 fn expiry_entry(block: &Block) -> Option<(u64, BlockAddr)> {
     block.expiry().map(|at| (at, block.addr()))
@@ -240,6 +310,10 @@ pub struct Shard {
     /// methods below: every block in `table` with an expiry is listed here,
     /// under its address and expiry, and nothing else is.
     expiries: Expiries,
+    /// Every hash that has a field with an expiry. Empty unless some hash
+    /// of this shard uses field expiry, so every lookup pays for one
+    /// `is_empty` here and nothing else.
+    fields: FieldExpiries,
     /// The store's hasher (a copy: same keys, same hashes).
     hasher: RandomState,
     /// The key [`Store::lock`] last hashed to pick this shard, and its hash.
@@ -253,6 +327,10 @@ pub struct Shard {
     /// Keys removed because they had expired since the lock was taken (only
     /// when `journaled`), for the [`Hooks`] to log.
     expired: Vec<Bytes>,
+    /// Fields taken out of their hash because they had expired since the
+    /// lock was taken (only when `journaled`), each list with its key, for
+    /// the [`Hooks`] to log.
+    expired_fields: Vec<(Bytes, Vec<Bytes>)>,
     /// The keys some connection is watching (see [`Shard::watch`]), each
     /// with a version that every change to the key moves on. Empty unless a
     /// `WATCH` is pending on this shard, so every change pays for one
@@ -357,7 +435,117 @@ impl Shard {
             self.remove_expired_at(at);
             return None;
         }
+        if !self.fields.is_empty() && !self.settle_fields(at, now) {
+            return None;
+        }
         Some(at)
+    }
+
+    /// Take out of the hash in slot `at` (if it holds one) every field that
+    /// has expired by `now`. Returns false if the key went with its last
+    /// field; otherwise the slot is as it was.
+    #[inline(never)]
+    fn settle_fields(&mut self, at: usize, now: u64) -> bool {
+        match self.table.block(at).value() {
+            ValueRef::Hash(hash) if hash.has_expired(now) => !self.reap_fields(at, now, usize::MAX).1,
+            _ => true,
+        }
+    }
+
+    /// Take out of the hash in slot `at` up to `limit` of the fields that
+    /// have expired by `now`, and the key if none is left. Returns how many
+    /// fields went, and whether the key did.
+    fn reap_fields(&mut self, at: usize, now: u64, limit: usize) -> (usize, bool) {
+        let Some(Value::Hash(hash)) = self.table.block_mut(at).value_mut() else {
+            return (0, false);
+        };
+        let fields = hash.take_expired(now, limit);
+        if fields.is_empty() {
+            return (0, false);
+        }
+        let emptied = hash.is_empty();
+        let key = Bytes::copy_from_slice(self.table.block(at).key());
+        self.touch(&key);
+        if emptied {
+            self.remove_at(at);
+        } else {
+            self.refile(at);
+        }
+        let count = fields.len();
+        if self.journaled {
+            self.expired_fields.push((key, fields));
+        }
+        (count, emptied)
+    }
+
+    /// Keep `fields` in step with the block in slot `at`: file its key
+    /// under the soonest expiry of its hash's fields, or take it out if it
+    /// has none (or holds no hash).
+    fn refile(&mut self, at: usize) {
+        let block = self.table.block(at);
+        let soonest = match block.value() {
+            ValueRef::Hash(hash) => hash.soonest_expiry(),
+            _ => None,
+        };
+        if soonest.is_some() || !self.fields.is_empty() {
+            self.fields.file(block.key(), soonest);
+        }
+    }
+
+    /// Note that the expiries of the fields of the hash under `key` may
+    /// have changed. A command that gives a field of a borrowed hash an
+    /// expiry, or takes one away, must call this before it lets go of the
+    /// lock (see [`FieldExpiries`]).
+    pub fn refile_fields(&mut self, key: &[u8]) {
+        if let (_, Some(at)) = self.locate(key) {
+            self.refile(at);
+        }
+    }
+
+    /// Check that `fields` lists exactly the hashes that have a field with
+    /// an expiry, each under the soonest of them.
+    #[cfg(test)]
+    pub(crate) fn check_field_expiries(&self) {
+        let mut filed = self.fields.filed.clone();
+        for (_, block) in self.table.iter() {
+            let soonest = match block.value() {
+                ValueRef::Hash(hash) => hash.soonest_expiry(),
+                _ => None,
+            };
+            assert_eq!(filed.remove(block.key()), soonest, "{:?}", Bytes::copy_from_slice(block.key()));
+        }
+        assert!(filed.is_empty(), "filed without a hash: {filed:?}");
+        let order: BTreeSet<(u64, Bytes)> =
+            self.fields.filed.iter().map(|(key, &at)| (at, key.clone())).collect();
+        assert_eq!(order, self.fields.order);
+    }
+
+    /// Whether the block holds a hash whose every field has expired by
+    /// `now`, and so a key that is gone but for being removed.
+    fn all_fields_expired(&self, block: &Block, now: u64) -> bool {
+        !self.fields.is_empty()
+            && matches!(block.value(), ValueRef::Hash(hash) if hash.all_expired(now))
+    }
+
+    /// The hashes whose every field has expired by `now` but which are
+    /// still here (and whose key has not itself expired): how many, and how
+    /// many of them have a key expiry.
+    fn spent_hashes(&self, now: u64) -> (usize, usize) {
+        let mut spent = (0, 0);
+        if self.fields.is_empty() {
+            return spent;
+        }
+        for key in self.fields.due(now) {
+            let (_, Some(at)) = self.locate(key) else {
+                continue;
+            };
+            let block = self.table.block(at);
+            if !block.expired(now) && self.all_fields_expired(block, now) {
+                spent.0 += 1;
+                spent.1 += usize::from(block.expiry().is_some());
+            }
+        }
+        spent
     }
 
     /// Take out the block in slot `at`, which has expired.
@@ -379,6 +567,9 @@ impl Shard {
     fn remove_at(&mut self, at: usize) -> Block {
         let block = self.table.remove(at);
         self.expiries.replace(expiry_entry(&block), None);
+        if !self.fields.is_empty() {
+            self.fields.file(block.key(), None);
+        }
         block
     }
 
@@ -459,6 +650,14 @@ impl Shard {
         self.touch(key);
         self.signal(key);
         let expires_at = representable(expires_at);
+        // A hash that comes with field expiries (from `RENAME`, `COPY`,
+        // `RESTORE` or a snapshot) is filed; whatever the key held is not.
+        let fielded = match &payload {
+            Payload::Boxed(value) => {
+                matches!(&**value, Value::Hash(hash) if hash.soonest_expiry().is_some())
+            }
+            Payload::Inline(_) => false,
+        };
         match self.locate(key) {
             (_, Some(at)) => {
                 // A string replacing one of the same length is written over
@@ -475,11 +674,17 @@ impl Shard {
                 let block = Block::new(key, payload, expires_at);
                 // The old block is freed here, under the lock, as before.
                 self.rebuild(at, |_| block);
+                if fielded || !self.fields.is_empty() {
+                    self.refile(at);
+                }
             }
             (hash, None) => {
                 let block = Block::new(key, payload, expires_at);
                 self.expiries.replace(None, expiry_entry(&block));
-                self.table.insert(hash, block);
+                let at = self.table.insert(hash, block);
+                if fielded {
+                    self.refile(at);
+                }
             }
         }
     }
@@ -495,13 +700,19 @@ impl Shard {
         make: impl FnOnce() -> Value,
     ) -> &mut Value {
         let (hash, found) = self.locate(key);
-        let at = match found {
-            Some(at) if !self.table.block(at).expired(now) => at,
-            found => {
-                // Missing, or expired: replace it as if it had been deleted.
-                if let Some(at) = found {
-                    self.remove_expired_at(at);
-                }
+        let live = match found {
+            // Expired: replace it as if it had been deleted.
+            Some(at) if self.table.block(at).expired(now) => {
+                self.remove_expired_at(at);
+                None
+            }
+            // So is a hash whose last field has just expired.
+            Some(at) if !self.fields.is_empty() && !self.settle_fields(at, now) => None,
+            found => found,
+        };
+        let at = match live {
+            Some(at) => at,
+            None => {
                 let block = Block::new(key, Payload::Boxed(Box::new(make())), None);
                 self.changed = true;
                 self.touch(key);
@@ -567,7 +778,14 @@ impl Shard {
     /// Remove a live key and return its value.
     pub fn remove(&mut self, key: &[u8], now: u64) -> Option<Value> {
         let (_, at) = self.locate(key);
-        let block = self.remove_at(at?);
+        let at = at?;
+        if !self.fields.is_empty()
+            && !self.table.block(at).expired(now)
+            && !self.settle_fields(at, now)
+        {
+            return None;
+        }
+        let block = self.remove_at(at);
         if block.expired(now) {
             self.note_expired(key);
             return None;
@@ -584,6 +802,12 @@ impl Shard {
         let Some(at) = at else {
             return false;
         };
+        if !self.fields.is_empty()
+            && !self.table.block(at).expired(now)
+            && !self.settle_fields(at, now)
+        {
+            return false;
+        }
         if self.remove_at(at).expired(now) {
             self.note_expired(key);
             return false;
@@ -641,9 +865,11 @@ impl Shard {
         }
         self.table.clear();
         self.expiries.clear();
+        self.fields.clear();
     }
 
-    /// Reclaim up to `limit` expired keys. Returns how many were removed.
+    /// Reclaim up to `limit` expired keys and expired fields of hashes.
+    /// Returns how many were removed.
     pub fn sweep(&mut self, now: u64, limit: usize) -> usize {
         let mut garbage = Vec::new();
         self.sweep_into(now, limit, &mut garbage)
@@ -663,10 +889,32 @@ impl Shard {
             let hash = table_hash(self.hasher.hash_one(unsafe { addr.key() }));
             if let Some(at) = self.table.find_addr(hash, addr) {
                 let block = self.table.remove(at);
+                if !self.fields.is_empty() {
+                    self.fields.file(block.key(), None);
+                }
                 self.note_expired(block.key());
                 garbage.push(block);
             }
             removed += 1;
+        }
+        while removed < limit {
+            let Some(key) = self.fields.due(now).next().cloned() else {
+                break;
+            };
+            let (_, at) = self.locate(&key);
+            let reaped = match at {
+                Some(at) => self.reap_fields(at, now, limit - removed).0,
+                None => 0,
+            };
+            if reaped == 0 {
+                // Filed under a time none of its fields has any more: it
+                // goes where it belongs, which is past `now` or nowhere.
+                match at {
+                    Some(at) => self.refile(at),
+                    None => self.fields.file(&key, None),
+                }
+            }
+            removed += reaped.max(1);
         }
         removed
     }
@@ -698,9 +946,16 @@ impl Shard {
         std::mem::take(&mut self.expired)
     }
 
+    /// The fields taken out of their hashes because they had expired since
+    /// this was last called, each list with its key (collected only while
+    /// [`Hooks`] are installed).
+    pub fn take_expired_fields(&mut self) -> Vec<(Bytes, Vec<Bytes>)> {
+        std::mem::take(&mut self.expired_fields)
+    }
+
     /// Whether the [`Hooks`] have anything to hear about.
     fn needs_unlock_hook(&self) -> bool {
-        self.changed || !self.expired.is_empty()
+        self.changed || !self.expired.is_empty() || !self.expired_fields.is_empty()
     }
 
     // ---- watched keys ------------------------------------------------------
@@ -801,13 +1056,19 @@ impl Shard {
 
     /// Whether `key` was touched since [`Shard::watch`] returned `version`:
     /// set, changed in place, given another expiry, deleted, or expired
-    /// (whether or not it has been removed yet).
+    /// (whether or not it has been removed yet), or, for a hash, lost a
+    /// field to that field's expiry.
     pub fn watch_touched(&self, key: &[u8], version: u64, now: u64) -> bool {
         if self.watched.get(key).is_none_or(|watched| watched.version != version) {
             return true;
         }
         let (_, at) = self.locate(key);
-        at.is_some_and(|at| self.table.block(at).expired(now))
+        at.is_some_and(|at| {
+            let block = self.table.block(at);
+            block.expired(now)
+                || (!self.fields.is_empty()
+                    && matches!(block.value(), ValueRef::Hash(hash) if hash.has_expired(now)))
+        })
     }
 
     /// Stop watching `key` for one watcher.
@@ -909,7 +1170,7 @@ impl Shard {
     fn iter_live_hashed(&self, now: u64) -> impl Iterator<Item = (u32, &[u8], ValueRef<'_>)> {
         self.table
             .iter()
-            .filter(move |(_, block)| !block.expired(now))
+            .filter(move |(_, block)| !block.expired(now) && !self.all_fields_expired(block, now))
             .map(|(hash, block)| (hash, block.key(), block.value()))
     }
 
@@ -921,12 +1182,18 @@ impl Shard {
 
     /// Number of live keys (unlike [`Shard::len`], expired keys do not count).
     pub fn live_len(&self, now: u64) -> usize {
-        self.table.len() - self.expired_len(now)
+        self.table.len() - self.expired_len(now) - self.spent_hashes(now).0
     }
 
     /// Number of live keys that have an expiry.
     pub fn expiring_len(&self, now: u64) -> usize {
-        self.expiries.len() - self.expired_len(now)
+        self.expiries.len() - self.expired_len(now) - self.spent_hashes(now).1
+    }
+
+    /// Number of hashes that have a field with an expiry (but for those
+    /// whose every field has expired by `now`).
+    pub fn field_expiring_len(&self, now: u64) -> usize {
+        self.fields.filed.len() - self.spent_hashes(now).0
     }
 }
 
@@ -953,13 +1220,17 @@ impl Deref for PaddedShard {
 ///
 /// Invariant the journal relies on: every removal of a key *because it has
 /// expired* (lazy expiry in any method, and the sweep) goes through
-/// `Shard::note_expired`, and every other change sets `Shard::changed`.
+/// `Shard::note_expired`, every removal of a hash's field because the field
+/// has expired goes through `Shard::reap_fields` (which also removes the
+/// hash that loses its last field so), and every other change sets
+/// `Shard::changed`.
 pub trait Hooks: Send + Sync {
     /// Shard `index` has just been locked; nothing has used it yet.
     fn locked(&self, index: usize, shard: &mut Shard);
     /// The locks on `shards` are about to be released, and at least one of
-    /// them was changed or had expired keys removed (see
-    /// [`Shard::take_changed`] and [`Shard::take_expired`]). `indexes` are
+    /// them was changed or had expired keys or fields removed (see
+    /// [`Shard::take_changed`], [`Shard::take_expired`] and
+    /// [`Shard::take_expired_fields`]). `indexes` are
     /// their shard numbers, in the same order.
     fn unlocking(&self, indexes: &[usize], shards: &mut [&mut Shard]);
 }
@@ -1010,6 +1281,7 @@ impl Store {
             shard.journaled = true;
             shard.changed = false;
             shard.expired.clear();
+            shard.expired_fields.clear();
         }
         self.hooks = Some(hooks);
     }
@@ -1400,6 +1672,13 @@ impl Store {
         })
     }
 
+    /// Number of hashes that have a field with an expiry of its own: what
+    /// `INFO` calls `subexpiry`.
+    pub fn field_expiring_keys(&self, now: u64) -> usize {
+        let mut all = self.lock_all_to_read();
+        all.shards_mut().map(|shard| shard.field_expiring_len(now)).sum()
+    }
+
     /// Number of low cursor bits that hold the position within a shard; the
     /// bits above them hold the shard index.
     fn scan_position_bits(&self) -> u32 {
@@ -1482,7 +1761,9 @@ impl Store {
                 .table
                 .iter()
                 .map(|(hash, block)| (position_of(hash), block))
-                .filter(|(position, block)| *position >= from && !block.expired(now))
+                .filter(|(position, block)| {
+                    *position >= from && !block.expired(now) && !shard.all_fields_expired(block, now)
+                })
                 .collect();
             // If the rest of this shard is more than the budget allows, stop
             // after the position of the budget-th key (taking the whole group
@@ -2158,6 +2439,68 @@ mod tests {
         assert_eq!(shard.remove(b"a", 0), Some(s("1")));
         assert_eq!(shard.remove(b"a", 0), None);
         assert_eq!(shard.expiry(b"a", 0), None);
+    }
+
+    /// Whatever commands do to hashes with field expiries, to their keys
+    /// and to the clock, each shard's index of such hashes is exact, and no
+    /// hash is left with a field past its time or with no field at all.
+    #[test]
+    fn the_index_of_hashes_with_field_expiries_stays_exact() {
+        use crate::commands::testutil::run_at;
+        use crate::engine::Engine;
+        use rand::{Rng, SeedableRng};
+        let templates = [
+            "HSET {h} {f} v", "HSET {h} {f} v {f} v", "HDEL {h} {f}", "HINCRBY {h} {f} 1",
+            "HSETNX {h} {f} v", "HGETDEL {h} FIELDS 2 {f} {f}", "HPEXPIRE {h} {t} FIELDS 2 {f} {f}",
+            "HPEXPIRE {h} {t} NX FIELDS 1 {f}", "HPEXPIRE {h} {t} GT FIELDS 2 {f} {f}",
+            "HPEXPIRE {h} {t} LT FIELDS 1 {f}", "HPEXPIRE {h} 0 FIELDS 1 {f}", "HPERSIST {h} FIELDS 1 {f}",
+            "HGETEX {h} PX {t} FIELDS 1 {f}", "HGETEX {h} PERSIST FIELDS 2 {f} {f}",
+            "HGETEX {h} PX 0 FIELDS 1 {f}", "HSETEX {h} PX {t} FIELDS 2 {f} v {f} v",
+            "HSETEX {h} KEEPTTL FIELDS 1 {f} v", "HSETEX {h} FIELDS 1 {f} v", "HSETEX {h} PX 0 FIELDS 1 {f} v",
+            "HLEN {h}", "HGETALL {h}", "EXISTS {h}", "DEL {h}", "UNLINK {h}", "RENAME {h} {h}",
+            "RENAMENX {h} {h}", "COPY {h} {h}", "COPY {h} {h} REPLACE", "SET {h} v", "SET {h} v PX {t}",
+            "PEXPIRE {h} {t}", "PERSIST {h}", "GETDEL {h}", "LPUSH {h} v", "SADD {h} v", "TYPE {h}",
+            "OBJECT ENCODING {h}", "HRANDFIELD {h}", "HSCAN {h} 0", "KEYS *", "DBSIZE",
+        ];
+        for seed in 0..4 {
+            let engine = Engine::new(Store::new(2));
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let mut now = 1_000_000;
+            for step in 0..20_000 {
+                let mut line = String::new();
+                for part in templates[rng.gen_range(0..templates.len())].split_inclusive('}') {
+                    line.push_str(&match part.split_once('{') {
+                        Some((text, "h}")) => format!("{text}h{}", rng.gen_range(0..6)),
+                        Some((text, "f}")) => format!("{text}f{}", rng.gen_range(0..4)),
+                        Some((text, _)) => format!("{text}{}", rng.gen_range(1..300)),
+                        None => part.to_string(),
+                    });
+                }
+                run_at(&engine, now, &line);
+                now += rng.gen_range(0..15);
+                match step % 211 {
+                    0 => drop(engine.store().sweep(now, 3)),
+                    100 => drop(engine.store().lock_shard(step % 2).sweep(now, 1)),
+                    150 if step % 3 == 0 => drop(run_at(&engine, now, "FLUSHALL")),
+                    _ => {}
+                }
+                for index in 0..2 {
+                    let shard = engine.store().lock_shard(index);
+                    shard.check_field_expiries();
+                    assert!(shard.iter_all().all(|(_, value, _)| !value.is_empty_collection()), "{line}");
+                }
+            }
+            // Once everything due has been swept, nothing held is past its time.
+            while engine.store().sweep(now, 100) > 0 {}
+            for index in 0..2 {
+                let shard = engine.store().lock_shard(index);
+                shard.check_field_expiries();
+                assert_eq!(shard.len(), shard.live_len(now));
+                for (_, value, _) in shard.iter_all() {
+                    assert!(!matches!(value, ValueRef::Hash(hash) if hash.has_expired(now)));
+                }
+            }
+        }
     }
 
     #[test]
