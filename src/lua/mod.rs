@@ -77,9 +77,13 @@
 //! the calls above stay valid until the interpreter next runs code or
 //! collects; to keep one longer, pin it.
 //!
-//! The interpreter recurses on the Rust stack only where a built-in calls
-//! back into Lua, at most 200 levels deep; give the thread that runs
-//! scripts a stack of a few megabytes (debug builds need the most).
+//! The interpreter recurses on the Rust stack where a built-in calls back
+//! into Lua and in the parser (at most 200 levels between them, the
+//! reference's own limit), in the pattern matcher (another 200) and when
+//! a deeply nested reply is converted (1,000 levels). Run scripts on a
+//! thread with a stack of [`STACK_NEEDED`] bytes: 4 MiB in an optimised
+//! build, 16 MiB in a debug build. A thread with less can overflow its
+//! stack, which Rust answers by ending the process.
 //!
 //! # Garbage
 //!
@@ -115,6 +119,14 @@ pub use value::{FuncId, LStr, TableId, ThreadId, Value};
 use state::Closure;
 use table::Table;
 use vm::{Ctl, Vm};
+
+/// The stack, in bytes, that the thread running scripts should have.
+///
+/// The deepest nesting the interpreter allows was measured to use 0.7 MiB
+/// of stack in an optimised build and 5.2 MiB in a debug build (on
+/// AArch64; `tests/lua_stack.rs` measures it and checks that every such
+/// script runs on a thread of this size). This is that with room to spare.
+pub const STACK_NEEDED: usize = if cfg!(debug_assertions) { 16 << 20 } else { 4 << 20 };
 
 /// Why a script stopped.
 #[derive(Debug, Clone)]

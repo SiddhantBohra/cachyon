@@ -334,8 +334,8 @@ impl Reference {
     }
 }
 
-/// Runs `f` on a thread with a stack large enough for the deepest
-/// recursion the interpreter allows, in a debug build too.
+/// Runs `f` on a thread with the stack the interpreter asks for, which is
+/// enough for the deepest recursion it allows, in a debug build too.
 pub fn with_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    std::thread::Builder::new().stack_size(256 << 20).spawn(f).expect("spawn").join().expect("the test thread panicked")
+    std::thread::Builder::new().stack_size(cachyon::lua::STACK_NEEDED).spawn(f).expect("spawn").join().expect("the test thread panicked")
 }

@@ -161,3 +161,40 @@ local b = {} return select(2, pcall(function() return b['m\0n']() end))
 => $user_script:1: attempt to call field 'm' (a nil value)
 local b = {} return select(2, pcall(function() return #b['\0'] end))
 => $user_script:1: attempt to get length of field '' (a nil value)
+
+# ---- "pattern too complex": a match may nest 200 deep, and an item that
+# ---- matches nothing does not count ----
+return {pcall(string.find, string.rep('a', 199), string.rep('a?', 199))}
+=> [:1, :1, :199]
+return {pcall(string.find, string.rep('a', 200), string.rep('a?', 200))}
+=> [_, $pattern too complex]
+return {pcall(string.find, string.rep('a', 400), string.rep('a*', 400))}
+=> [:1, :1, :400]
+return {pcall(string.find, string.rep('ab', 99), string.rep('a?b?', 99))}
+=> [:1, :1, :198]
+return {pcall(string.find, string.rep('ab', 100), string.rep('a?b?', 100))}
+=> [_, $pattern too complex]
+return {pcall(string.find, string.rep('ab', 199), string.rep('a-b', 199))}
+=> [:1, :1, :398]
+return {pcall(string.find, string.rep('ab', 200), string.rep('a-b', 200))}
+=> [_, $pattern too complex]
+return {pcall(string.find, string.rep('a', 169), string.rep('()', 30) .. string.rep('a?', 169))}
+=> [:1, :1, :169, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1, :1]
+return {pcall(string.find, string.rep('a', 170), string.rep('()', 30) .. string.rep('a?', 170))}
+=> [_, $pattern too complex]
+return {pcall(string.find, string.rep('a', 139), string.rep('(a?)', 30) .. string.rep('a?', 139))}
+=> [:1, :1, :139, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a, $a]
+return {pcall(string.find, string.rep('a', 140), string.rep('(a?)', 30) .. string.rep('a?', 140))}
+=> [_, $pattern too complex]
+return {pcall(string.find, string.rep('x', 5) .. string.rep('a', 300), string.rep('a?', 300))}
+=> [:1, :1, :0]
+return {pcall(string.match, string.rep('a', 200), '^' .. string.rep('a?', 200) .. '$')}
+=> [_, $pattern too complex]
+return {pcall(string.gsub, string.rep('a', 199), string.rep('a?', 199), '<%0>')}
+=> [:1, $<aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa><>, :2]
+return {pcall(string.gsub, string.rep('a', 200), string.rep('a?', 200), '%0')}
+=> [_, $pattern too complex]
+local ok, e = pcall(function() for w in string.gmatch(string.rep('a', 200), string.rep('a?', 200)) do end end) return e
+=> $user_script:1: pattern too complex
+return {string.gsub(string.rep('a', 150) .. ' ' .. string.rep('a', 150), string.rep('a?', 150), 'x')}
+=> [$xx xx, :4]

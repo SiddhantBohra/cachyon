@@ -797,6 +797,46 @@ fn gen_pattern(r: &mut Rng) -> Script {
             }
         }
     }
+    // Long patterns, for the limit on how deep a match may nest ("pattern
+    // too complex") and what counts against it. Every item may match
+    // nothing, so a match never fails and never backtracks: these stay
+    // linear however long they are.
+    for _ in 0..6 {
+        let n = *[40usize, 90, 130, 190, 198, 202, 260].get(r.below(7)).unwrap() + r.below(8);
+        let mut pat = String::new();
+        let mut subject = String::new();
+        let mut captures = 0;
+        for i in 0..n {
+            let ch = [b'a', b'b', b'c'][i % 3] as char;
+            let item = match r.below(14) {
+                0..=6 => format!("{ch}?"),
+                7 => format!("{ch}*"),
+                8 => format!("{ch}-"),
+                9 => format!("[{ch}]?"),
+                10 => "%d?".to_string(),
+                11 if captures < 30 => {
+                    captures += 1;
+                    format!("({ch}?)")
+                }
+                12 if captures < 30 => {
+                    captures += 1;
+                    "()".to_string()
+                }
+                _ => format!(".?{ch}?"),
+            };
+            pat.push_str(&item);
+            if r.chance(85) {
+                subject.push(ch);
+            }
+        }
+        let call = match r.below(4) {
+            0 => format!("return string.find('{subject}', '{pat}')"),
+            1 => format!("return string.match('{subject}', '{pat}')"),
+            2 => format!("return string.gsub('{subject}', '{pat}', 'x')"),
+            _ => format!("local n = 0 for w in string.gmatch('{subject}', '{pat}') do n = n + 1 end return n"),
+        };
+        b.case(call);
+    }
     b.finish()
 }
 
@@ -1916,7 +1956,7 @@ fn generated_scripts_run() {
 }
 
 fn run_on_big_stack(f: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new().stack_size(64 << 20).spawn(f).expect("spawn").join().expect("the fuzzing thread panicked");
+    std::thread::Builder::new().stack_size(cachyon::lua::STACK_NEEDED).spawn(f).expect("spawn").join().expect("the fuzzing thread panicked");
 }
 
 /// A tool for looking into a difference: runs the script in the file

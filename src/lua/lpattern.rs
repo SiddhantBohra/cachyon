@@ -9,9 +9,10 @@
 /// Most captures a pattern may have.
 pub(crate) const MAXCAPTURES: usize = 32;
 
-/// How deep the matcher may recurse. The reference has no limit and rides
-/// on the C stack; a pattern needs thousands of quantifiers to get here.
-const MAXDEPTH: u32 = 2000;
+/// How deep the matcher may recurse before a pattern is "too complex".
+/// Stock Lua 5.1 has no limit; the Lua inside Redis has the one later
+/// versions of Lua added, and counts as they do (see `match_inner`).
+const MAXDEPTH: u32 = 200;
 
 const CAP_UNFINISHED: isize = -1;
 const CAP_POSITION: isize = -2;
@@ -337,23 +338,29 @@ impl<'a> MatchState<'a> {
                 _ => {}
             }
             let ep = self.class_end(p)?;
-            let m = s < self.src.len() && self.single_match(self.src[s], p, ep);
-            match self.p(ep) {
+            let suffix = self.p(ep);
+            if !(s < self.src.len() && self.single_match(self.src[s], p, ep)) {
+                // Nothing here for the item to take. Where its suffix
+                // allows that, the rest of the pattern is tried at this
+                // depth, not one deeper: it is what keeps a run of items
+                // that match nothing from counting against the limit.
+                if matches!(suffix, b'*' | b'?' | b'-') {
+                    p = ep + 1;
+                    continue;
+                }
+                return Ok(None);
+            }
+            match suffix {
                 b'?' => {
-                    if m {
-                        if let Some(r) = self.do_match(s + 1, ep + 1)? {
-                            return Ok(Some(r));
-                        }
+                    if let Some(r) = self.do_match(s + 1, ep + 1)? {
+                        return Ok(Some(r));
                     }
                     p = ep + 1;
                 }
+                b'+' => return self.max_expand(s + 1, p, ep),
                 b'*' => return self.max_expand(s, p, ep),
-                b'+' => return if m { self.max_expand(s + 1, p, ep) } else { Ok(None) },
                 b'-' => return self.min_expand(s, p, ep),
                 _ => {
-                    if !m {
-                        return Ok(None);
-                    }
                     s += 1;
                     p = ep;
                 }
