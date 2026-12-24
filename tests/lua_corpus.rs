@@ -212,6 +212,108 @@ fn runs_do_not_accumulate() {
     assert_eq!(env.cached_scripts(), scripts.len());
 }
 
+/// A caller that sends a different script every time does not make the
+/// environment grow either: of the scripts `EVAL` compiled only the 500 run
+/// most lately are kept, and what the others held is collected.
+#[test]
+fn distinct_scripts_do_not_accumulate() {
+    let mut env = ScriptEnv::new();
+    let keys: &[&[u8]] = &[];
+    let args: &[&[u8]] = &[];
+    let mut baseline = None;
+    for round in 0..20_000u32 {
+        let script = format!("local t = {{}} for i = 1, 20 do t[i] = 'script {round} ' .. i end return #t + {round}");
+        let reply = env.eval(script.as_bytes(), keys, args, false, &mut |_| Resp::Null);
+        assert_eq!(reply, Resp::Integer(20 + round as i64));
+        if round % 2000 == 1999 {
+            assert_eq!(env.cached_scripts(), 500);
+            env.lua().collect_garbage();
+            let now = (env.used_memory(), env.lua().object_counts());
+            match &baseline {
+                None => baseline = Some(now),
+                Some(first) => {
+                    // The scripts' own texts differ in length by a digit.
+                    assert!(now.0 <= first.0 + 16 * 1024, "memory grew from {} to {} bytes by round {}", first.0, now.0, round);
+                    assert_eq!(now.1, first.1, "live objects changed by round {round}");
+                }
+            }
+        }
+    }
+}
+
+/// Which scripts are kept and which forgotten, step for step as the
+/// reference was seen to do it (Redis 8.12.2, `SCRIPT EXISTS` after each
+/// step; the outcomes are in the comments).
+#[test]
+fn eval_keeps_the_scripts_the_reference_keeps() {
+    let mut env = ScriptEnv::new();
+    let keys: &[&[u8]] = &[];
+    let args: &[&[u8]] = &[];
+    let body = |i: u32| format!("return 'kept-{i}'").into_bytes();
+    let sha = |i: u32| cachyon::lua::script::sha1(&body(i));
+    fn run(env: &mut ScriptEnv, script: &[u8]) -> Resp {
+        let keys: &[&[u8]] = &[];
+        env.eval(script, keys, keys, false, &mut |_| Resp::Null)
+    }
+    let exists = |env: &ScriptEnv, ids: &[u32]| ids.iter().map(|i| if env.exists(&sha(*i)) { '1' } else { '0' }).collect::<String>();
+
+    // 500 scripts fit; the 501st pushes out the first.
+    for i in 0..500 {
+        run(&mut env, &body(i));
+    }
+    assert_eq!(exists(&env, &[0, 1, 499]), "111");
+    assert_eq!(env.cached_scripts(), 500);
+    run(&mut env, &body(500));
+    assert_eq!(exists(&env, &[0, 1, 2, 500]), "0111");
+    // A run by the text makes a script the newest: the next goes instead.
+    run(&mut env, &body(1));
+    run(&mut env, &body(501));
+    assert_eq!(exists(&env, &[1, 2, 3]), "101");
+    // So does a run by the SHA-1.
+    assert_eq!(env.eval_sha(&sha(3), keys, args, false, &mut |_| Resp::Null), Some(Resp::Bulk(bytes::Bytes::from_static(b"kept-3"))));
+    run(&mut env, &body(502));
+    assert_eq!(exists(&env, &[3, 4, 5]), "101");
+    // Asking whether it exists does not.
+    run(&mut env, &body(503));
+    assert_eq!(exists(&env, &[5, 6]), "01");
+    // SCRIPT LOAD of a script EVAL compiled changes nothing for it.
+    assert_eq!(env.load(&body(6)).unwrap(), sha(6));
+    run(&mut env, &body(504));
+    assert_eq!(exists(&env, &[6, 7, 8]), "011");
+    run(&mut env, &body(505));
+    assert_eq!(exists(&env, &[6, 7, 8]), "001");
+    assert_eq!(env.cached_scripts(), 500);
+    // A script that came by SCRIPT LOAD is kept for good, run by its text
+    // or not, and takes none of the 500 places.
+    assert_eq!(env.load(&body(900)).unwrap(), sha(900));
+    assert_eq!(env.cached_scripts(), 501);
+    run(&mut env, &body(900));
+    for i in 1000..1505 {
+        run(&mut env, &body(i));
+    }
+    assert_eq!(exists(&env, &[900, 1000, 1004, 1005, 1504]), "10011");
+    assert_eq!(env.cached_scripts(), 501);
+    // A forgotten script is not found by its SHA-1.
+    assert_eq!(env.eval_sha(&sha(0), keys, args, false, &mut |_| Resp::Null), None);
+    // A script that does not compile pushes nothing out and is not kept,
+    // by EVAL or by SCRIPT LOAD; one that raises is kept like any other.
+    let bad = b"return 'kept' +";
+    assert!(matches!(run(&mut env, bad), Resp::Error(_)));
+    assert!(env.load(bad).is_err());
+    assert_eq!(exists(&env, &[1005, 1006]), "11");
+    assert!(!env.exists(&cachyon::lua::script::sha1(bad)));
+    let raises = b"error('kept')";
+    assert!(matches!(run(&mut env, raises), Resp::Error(_)));
+    assert_eq!(exists(&env, &[1005, 1006]), "01");
+    assert!(env.exists(&cachyon::lua::script::sha1(raises)));
+    assert_eq!(env.cached_scripts(), 501);
+    // A flush forgets them all, the loaded one too.
+    env.flush();
+    assert_eq!(env.cached_scripts(), 0);
+    run(&mut env, &body(1));
+    assert_eq!(exists(&env, &[1, 900]), "10");
+}
+
 /// An unknown SHA-1 and a flushed cache.
 #[test]
 fn flush_forgets_scripts() {

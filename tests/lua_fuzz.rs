@@ -2092,9 +2092,8 @@ fn fuzz(address: &str) {
                 failures.push(format!("{name} seed {seed}: {real} differ ({})\n{report}", path.display()));
             }
         }
-        // The reference forgets old EVAL scripts by itself; so do we.
-        env.flush();
-        env.lua().collect_garbage();
+        // Nothing is flushed between seeds: the environment forgets old
+        // EVAL scripts by itself, as the reference does.
     }
     println!("lua fuzz: seeds {from}..{to}, {scripts} scripts, {cases} cases, {differing} differ, {platform} differ between the two references");
     for ((name, _), (cases, differ)) in GENERATORS.iter().zip(&per_generator) {

@@ -63,12 +63,127 @@ pub struct Limits {
     pub check_every: Option<u32>,
 }
 
+/// How many scripts that `EVAL` compiled are kept, as the reference keeps
+/// them: the 500 run most lately.
+const EVAL_SCRIPTS: usize = 500;
+
+/// A compiled script that is kept.
+struct Kept {
+    /// The pin that holds its function.
+    pin: u32,
+    /// Its place among the scripts `EVAL` compiled; none for a script that
+    /// came by `SCRIPT LOAD`, which is kept until a flush.
+    place: Option<u32>,
+}
+
+const NOWHERE: u32 = u32::MAX;
+
+struct Place {
+    sha: [u8; 20],
+    older: u32,
+    newer: u32,
+}
+
+/// The scripts `EVAL` compiled, in the order they were last run: a doubly
+/// linked list laid out in a vector, so that a run moves its script to the
+/// newest end in constant time.
+struct Recent {
+    places: Vec<Place>,
+    free: Vec<u32>,
+    oldest: u32,
+    newest: u32,
+    len: usize,
+}
+
+impl Recent {
+    fn new() -> Recent {
+        Recent { places: Vec::new(), free: Vec::new(), oldest: NOWHERE, newest: NOWHERE, len: 0 }
+    }
+
+    fn link_newest(&mut self, at: u32) {
+        let newest = self.newest;
+        let place = &mut self.places[at as usize];
+        place.older = newest;
+        place.newer = NOWHERE;
+        match newest {
+            NOWHERE => self.oldest = at,
+            n => self.places[n as usize].newer = at,
+        }
+        self.newest = at;
+    }
+
+    fn unlink(&mut self, at: u32) {
+        let (older, newer) = {
+            let place = &self.places[at as usize];
+            (place.older, place.newer)
+        };
+        match older {
+            NOWHERE => self.oldest = newer,
+            o => self.places[o as usize].newer = newer,
+        }
+        match newer {
+            NOWHERE => self.newest = older,
+            n => self.places[n as usize].older = older,
+        }
+    }
+
+    /// Adds a script as the newest; gives its place.
+    fn add(&mut self, sha: [u8; 20]) -> u32 {
+        let place = Place { sha, older: NOWHERE, newer: NOWHERE };
+        let at = match self.free.pop() {
+            Some(at) => {
+                self.places[at as usize] = place;
+                at
+            }
+            None => {
+                self.places.push(place);
+                (self.places.len() - 1) as u32
+            }
+        };
+        self.link_newest(at);
+        self.len += 1;
+        at
+    }
+
+    /// The script at `at` was run: it is the newest now.
+    fn touch(&mut self, at: u32) {
+        if self.newest != at {
+            self.unlink(at);
+            self.link_newest(at);
+        }
+    }
+
+    /// Takes the script run longest ago out of the list.
+    fn take_oldest(&mut self) -> Option<[u8; 20]> {
+        let at = self.oldest;
+        if at == NOWHERE {
+            return None;
+        }
+        self.unlink(at);
+        self.free.push(at);
+        self.len -= 1;
+        Some(self.places[at as usize].sha)
+    }
+
+    fn clear(&mut self) {
+        *self = Recent::new();
+    }
+}
+
 /// One interpreter with the `redis` table installed and its compiled
 /// scripts. It is meant to be kept: scripts are compiled once and found
 /// again by their SHA-1.
+///
+/// The scripts are kept as the reference keeps them. One that came by
+/// [`ScriptEnv::load`] stays until [`ScriptEnv::flush`]. Of those
+/// [`ScriptEnv::eval`] compiled, the 500 run most lately stay: compiling
+/// one more forgets the one whose last run, by its text or by its SHA-1,
+/// is the longest ago. So a caller that sends a different script every
+/// time does not make the environment grow.
 pub struct ScriptEnv {
     lua: Lua,
-    scripts: HashMap<[u8; 20], u32>,
+    scripts: HashMap<[u8; 20], Kept>,
+    recent: Recent,
     limits: Limits,
     kill: Arc<AtomicBool>,
 }
@@ -578,7 +693,7 @@ impl ScriptEnv {
         lua.set_iteration_order(redis, REDIS_ORDER);
         lua.set_readonly(redis, true);
         lua.set_global("redis", Value::Table(redis));
-        ScriptEnv { lua, scripts: HashMap::new(), limits: Limits::default(), kill: Arc::new(AtomicBool::new(false)) }
+        ScriptEnv { lua, scripts: HashMap::new(), recent: Recent::new(), limits: Limits::default(), kill: Arc::new(AtomicBool::new(false)) }
     }
 
     /// The interpreter, for what this type has no method for.
@@ -612,29 +727,62 @@ impl ScriptEnv {
 
     /// Forgets every compiled script (`SCRIPT FLUSH`).
     pub fn flush(&mut self) {
-        for (_, pin) in self.scripts.drain() {
-            self.lua.unpin(pin);
+        for (_, kept) in self.scripts.drain() {
+            self.lua.unpin(kept.pin);
         }
+        self.recent.clear();
     }
 
     /// Compiles and keeps a script (`SCRIPT LOAD`). The error is the reply
-    /// to send.
+    /// to send. The script stays until a flush, unless `EVAL` compiled it
+    /// before: then it is known already and nothing changes for it, which
+    /// is what the reference does.
     pub fn load(&mut self, script: &[u8]) -> Result<[u8; 20], Resp> {
+        self.keep(script, false)
+    }
+
+    /// Finds the script, or compiles and keeps it: among the scripts of
+    /// `EVAL` (`recent`), of which only so many stay, or for good. A script
+    /// that does not compile pushes nothing out.
+    fn keep(&mut self, script: &[u8], recent: bool) -> Result<[u8; 20], Resp> {
         let sha = sha1(script);
-        if !self.scripts.contains_key(&sha) {
-            match self.lua.load(script, b"@user_script") {
-                Ok(f) => {
-                    let pin = self.lua.pin(f);
-                    self.scripts.insert(sha, pin);
-                }
-                Err(msg) => {
-                    let mut e = b"ERR Error compiling script (new function): ".to_vec();
-                    e.extend_from_slice(&msg);
-                    return Err(Resp::Error(one_line(&e)));
+        if self.scripts.contains_key(&sha) {
+            return Ok(sha);
+        }
+        let f = match self.lua.load(script, b"@user_script") {
+            Ok(f) => f,
+            Err(msg) => {
+                let mut e = b"ERR Error compiling script (new function): ".to_vec();
+                e.extend_from_slice(&msg);
+                return Err(Resp::Error(one_line(&e)));
+            }
+        };
+        let pin = self.lua.pin(f);
+        let place = if recent {
+            while self.recent.len >= EVAL_SCRIPTS {
+                let Some(old) = self.recent.take_oldest() else { break };
+                if let Some(kept) = self.scripts.remove(&old) {
+                    // Its function is garbage from here on, and the next
+                    // collection takes it.
+                    self.lua.unpin(kept.pin);
                 }
             }
-        }
+            Some(self.recent.add(sha))
+        } else {
+            None
+        };
+        self.scripts.insert(sha, Kept { pin, place });
         Ok(sha)
+    }
+
+    /// The function of a kept script that is about to run, which makes it
+    /// the script run most lately.
+    fn function(&mut self, sha: &[u8; 20]) -> Option<Value> {
+        let kept = self.scripts.get(sha)?;
+        if let Some(place) = kept.place {
+            self.recent.touch(place);
+        }
+        Some(self.lua.pinned(kept.pin))
     }
 
     /// Whether a script with this SHA-1 is kept (`SCRIPT EXISTS`).
@@ -652,7 +800,7 @@ impl ScriptEnv {
         resp3: bool,
         call: &mut dyn FnMut(&[&[u8]]) -> Resp,
     ) -> Resp {
-        match self.load(script) {
+        match self.keep(script, true) {
             Ok(sha) => self.eval_sha(&sha, keys, args, resp3, call).unwrap_or(Resp::Null),
             Err(e) => e,
         }
@@ -667,8 +815,7 @@ impl ScriptEnv {
         resp3: bool,
         call: &mut dyn FnMut(&[&[u8]]) -> Resp,
     ) -> Option<Resp> {
-        let pin = *self.scripts.get(sha)?;
-        let f = self.lua.pinned(pin);
+        let f = self.function(sha)?;
         let keys: Vec<Bytes> = keys.iter().map(|k| Bytes::copy_from_slice(k.as_ref())).collect();
         let args: Vec<Bytes> = args.iter().map(|a| Bytes::copy_from_slice(a.as_ref())).collect();
         Some(self.run(sha, f, &keys, &args, resp3, call))
@@ -677,8 +824,7 @@ impl ScriptEnv {
     /// Like [`ScriptEnv::eval_sha`] with the keys and arguments already
     /// held as `Bytes`, which the script then shares instead of copying.
     pub fn eval_sha_bytes(&mut self, sha: &[u8; 20], keys: &[Bytes], args: &[Bytes], resp3: bool, call: &mut dyn FnMut(&[&[u8]]) -> Resp) -> Option<Resp> {
-        let pin = *self.scripts.get(sha)?;
-        let f = self.lua.pinned(pin);
+        let f = self.function(sha)?;
         Some(self.run(sha, f, keys, args, resp3, call))
     }
 
