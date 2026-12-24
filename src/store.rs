@@ -469,6 +469,12 @@ impl Shard {
         }
     }
 
+    /// The shard with `db` open.
+    fn opened(&mut self, db: u32) -> &mut Shard {
+        self.open(db);
+        self
+    }
+
     /// Set the open database aside and take out `db`.
     #[cold]
     #[inline(never)]
@@ -2311,10 +2317,7 @@ impl<'a> Locked<'a> {
     /// Every locked shard, with the store's database open.
     pub fn shards_mut<'s>(&'s mut self) -> impl Iterator<Item = &'s mut Shard> + use<'s, 'a> {
         let db = self.store.db;
-        self.shards_as_they_are().map(move |shard| {
-            shard.open(db);
-            shard
-        })
+        self.shards_as_they_are().map(move |shard| shard.opened(db))
     }
 
     /// Every locked shard, with whichever database open that was left
@@ -3579,5 +3582,278 @@ mod tests {
         for writer in writers {
             writer.join().unwrap();
         }
+    }
+
+    // ---- databases ----------------------------------------------------------
+
+    #[test]
+    fn a_store_of_another_database_sees_its_own_keys() {
+        let store = Store::new(4);
+        let one = store.database(1);
+        let nine = store.database(9);
+        assert_eq!((store.index(), one.index(), nine.index()), (0, 1, 9));
+        store.lock(b"k").set(b"k", s("zero"), None);
+        one.lock(b"k").set(b"k", s("one"), Some(500));
+        one.lock(b"only").set(b"only", s("x"), None);
+        assert_eq!(store.lock(b"k").get(b"k", 0), Some(ValueRef::String(b"zero")));
+        assert_eq!(one.lock(b"k").get(b"k", 0), Some(ValueRef::String(b"one")));
+        assert_eq!(nine.lock(b"k").get(b"k", 0), None);
+        assert_eq!(one.lock(b"k").expiry(b"k", 0), Some(Some(500)));
+        assert_eq!(store.lock(b"k").expiry(b"k", 0), Some(None));
+        assert_eq!((store.len(), one.len(), nine.len(), store.len_of_all()), (1, 2, 0, 3));
+        assert_eq!(store.key_counts(0), (1, 0));
+        assert_eq!(one.key_counts(0), (2, 1));
+        let counts = nine.database_counts(0);
+        assert_eq!((counts[0], counts[1], counts[9]), ([1, 0, 0], [2, 1, 0], [0, 0, 0]));
+        assert_eq!(one.keys(0, |_, _| true).len(), 2);
+        assert_eq!(nine.keys(0, |_, _| true).len(), 0);
+        // Many keys under one lock, each in the lock's database or the one
+        // asked for; a key's shard is the same in all of them.
+        {
+            let mut locked = one.lock_many(&[k("k"), k("only")]);
+            assert!(locked.shard(b"k").contains(b"k", 0));
+            assert!(locked.shard(b"only").contains(b"only", 0));
+            assert!(!locked.shard_in(0, b"only").contains(b"only", 0));
+            assert!(locked.shard_in(0, b"k").contains(b"k", 0));
+            assert_eq!(locked.shard(b"k").database(), 1);
+        }
+        assert_eq!(store.shard_index(b"k"), one.shard_index(b"k"));
+        // Expiry is each database's own: the sweep finds what is due
+        // wherever it is.
+        nine.lock(b"due").set(b"due", s("x"), Some(100));
+        assert_eq!(one.lock(b"k").get(b"k", 600), None);
+        assert_eq!(store.sweep(600, 10), 1);
+        assert_eq!((store.len(), one.len(), nine.len()), (1, 1, 0));
+        // Clearing one database, and all of them.
+        one.clear();
+        assert_eq!((store.len(), one.len()), (1, 0));
+        nine.lock(b"k").set(b"k", s("nine"), None);
+        store.clear_all();
+        assert_eq!(store.len_of_all(), 0);
+    }
+
+    #[test]
+    fn a_database_that_holds_nothing_in_a_shard_takes_nothing_there() {
+        let store = Store::new(1);
+        let parked = |store: &Store| {
+            let shard = store.shards[0].lock();
+            (shard.open, shard.parked.iter().filter(|parked| parked.is_some()).count())
+        };
+        // Nothing is set aside until a second database is opened with the
+        // first holding something.
+        store.lock(b"a").set(b"a", s("0"), None);
+        assert_eq!(parked(&store), (0, 0));
+        assert!(store.shards[0].lock().parked.is_empty());
+        // Looking into empty databases parks only database 0, and parks
+        // nothing of theirs when they are left.
+        for db in 1..DATABASES as u32 {
+            assert_eq!(store.database(db).lock(b"a").get(b"a", 0), None);
+            assert_eq!(parked(&store), (db, 1));
+        }
+        assert!(store.lock(b"a").contains(b"a", 0));
+        assert_eq!(parked(&store), (0, 0));
+        // A database with a key, a watcher or a waiter is kept, and let go
+        // of when the last of them is gone.
+        let seven = store.database(7);
+        seven.lock(b"b").set(b"b", s("7"), None);
+        let mut watches = Vec::new();
+        store.database(3).watch(&[k("w")], 0, &mut watches);
+        assert_eq!(parked(&store), (3, 2));
+        assert!(store.lock(b"a").contains(b"a", 0));
+        assert_eq!(parked(&store), (0, 2));
+        seven.lock(b"b").remove(b"b", 0);
+        store.unwatch(&mut watches);
+        assert!(store.lock(b"a").contains(b"a", 0));
+        assert_eq!(parked(&store), (0, 0));
+        assert_eq!(store.counters.watches.load(Ordering::Relaxed), 0);
+    }
+
+    /// Several databases of one shard against a map per database, through
+    /// sets, removals, expiry, moves between databases, swaps and flushes,
+    /// with the database that is open changing all the time.
+    #[test]
+    fn the_databases_of_a_shard_match_a_model() {
+        use rand::{Rng, SeedableRng};
+        use std::collections::BTreeMap;
+        const DBS: u32 = 5;
+        type Model = BTreeMap<Vec<u8>, (Vec<u8>, Option<u64>)>;
+        for seed in 0..8u64 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let store = Store::new(2);
+            let views: Vec<Store> = (0..DBS).map(|db| store.database(db)).collect();
+            let mut model: Vec<Model> = vec![Model::new(); DBS as usize];
+            let mut now = 1_000u64;
+            for _ in 0..6_000 {
+                let db = rng.gen_range(0..DBS) as usize;
+                let other = rng.gen_range(0..DBS) as usize;
+                let key = format!("k{}", rng.gen_range(0..12)).into_bytes();
+                // Lazily: what has expired is gone from the model too.
+                for model in &mut model {
+                    model.retain(|_, (_, at)| at.is_none_or(|at| at > now));
+                }
+                match rng.gen_range(0..100) {
+                    0..=39 => {
+                        let value = format!("v{}", rng.gen_range(0..1_000)).into_bytes();
+                        let at = rng.gen_bool(0.3).then(|| now + rng.gen_range(1..300));
+                        views[db].lock(&key).set(&key, Value::String(Bytes::from(value.clone())), at);
+                        model[db].insert(key, (value, at));
+                    }
+                    40..=54 => {
+                        let removed = views[db].lock(&key).remove(&key, now).is_some();
+                        assert_eq!(removed, model[db].remove(&key).is_some());
+                    }
+                    55..=74 => {
+                        let mut shard = views[db].lock(&key);
+                        let got = shard.get(&key, now).map(|value| match value {
+                            ValueRef::String(text) => text.to_vec(),
+                            other => panic!("{other:?}"),
+                        });
+                        assert_eq!(got, model[db].get(&key).map(|(value, _)| value.clone()));
+                        assert_eq!(shard.database(), db as u32);
+                    }
+                    // As MOVE does it.
+                    75..=86 => {
+                        let mut shard = views[db].lock(&key);
+                        let expected = db != other && model[db].contains_key(&key) && !model[other].contains_key(&key);
+                        let moved = db != other
+                            && shard.contains(&key, now)
+                            && !shard.in_database(other as u32, |shard| shard.contains(&key, now));
+                        assert_eq!(moved, expected);
+                        if moved {
+                            let at = shard.expiry(&key, now).unwrap();
+                            let value = shard.remove(&key, now).unwrap();
+                            shard.in_database(other as u32, |shard| shard.set(&key, value, at));
+                            let entry = model[db].remove(&key).unwrap();
+                            model[other].insert(key, entry);
+                        }
+                        assert_eq!(shard.database(), db as u32);
+                    }
+                    87..=92 => {
+                        views[db].swap_databases(db as u32, other as u32, now);
+                        model.swap(db, other);
+                    }
+                    93..=94 => {
+                        views[db].clear();
+                        model[db].clear();
+                    }
+                    95 => {
+                        views[db].clear_all();
+                        model.iter_mut().for_each(Model::clear);
+                    }
+                    _ => {
+                        views[db].sweep(now, 3);
+                    }
+                }
+                now += rng.gen_range(0..25);
+            }
+            for model in &mut model {
+                model.retain(|_, (_, at)| at.is_none_or(|at| at > now));
+            }
+            for (db, view) in views.iter().enumerate() {
+                let mut held = Model::new();
+                let mut all = view.lock_all();
+                for shard in all.shards_mut() {
+                    assert_eq!(shard.database(), db as u32);
+                    shard.check_expiries();
+                    for (key, value, at) in shard.iter_all() {
+                        if at.is_none_or(|at| at > now) {
+                            let ValueRef::String(text) = value else { panic!("{value:?}") };
+                            held.insert(key.to_vec(), (text.to_vec(), at));
+                        }
+                    }
+                }
+                drop(all);
+                assert_eq!(held, model[db], "seed {seed}, database {db}");
+                assert_eq!(view.key_counts(now).0, model[db].len());
+            }
+            let total: usize = model.iter().map(Model::len).sum();
+            store.sweep(now, usize::MAX);
+            assert_eq!(store.len_of_all(), total, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn a_watch_is_of_one_database_and_a_swap_leaves_it_there() {
+        let store = Store::new(4);
+        let one = store.database(1);
+        let two = store.database(2);
+        let watch_in = |view: &Store, key: &'static str| {
+            let mut watches = Vec::new();
+            view.watch(&[k(key)], 0, &mut watches);
+            watches
+        };
+        let touched_and_unwatch = |mut watches: Vec<Watch>| {
+            let touched = watches.iter().any(|watch| {
+                let view = store.database(watch.database());
+                let shard = view.lock(watch.key());
+                watch.touched(&shard, 0)
+            });
+            store.unwatch(&mut watches);
+            touched
+        };
+        // A write in another database is not seen; one at home is.
+        let watches = watch_in(&one, "k");
+        assert_eq!(watches[0].database(), 1);
+        store.lock(b"k").set(b"k", s("zero"), None);
+        two.lock(b"k").set(b"k", s("two"), None);
+        assert!(!touched_and_unwatch(watches));
+        let watches = watch_in(&one, "k");
+        one.lock(b"k").set(b"k", s("one"), None);
+        assert!(touched_and_unwatch(watches));
+        // The same key watched in two databases is two watches; asked for
+        // again in one of them, it is still two.
+        let mut watches = Vec::new();
+        one.watch(&[k("k")], 0, &mut watches);
+        two.watch(&[k("k")], 0, &mut watches);
+        one.watch(&[k("k")], 0, &mut watches);
+        assert_eq!(watches.len(), 2);
+        assert_eq!(store.counters.watches.load(Ordering::Relaxed), 2);
+        store.unwatch(&mut watches);
+        assert_eq!(store.counters.watches.load(Ordering::Relaxed), 0);
+        // A swap touches the watchers of a key that either database held,
+        // in both, and the watch stays with its database.
+        store.clear_all();
+        one.lock(b"k").set(b"k", s("one"), None);
+        let in_one = watch_in(&one, "k");
+        let in_two = watch_in(&two, "k");
+        let missing = watch_in(&two, "missing");
+        let elsewhere = watch_in(&store.database(3), "k");
+        store.swap_databases(1, 2, 0);
+        assert_eq!(two.lock(b"k").get(b"k", 0), Some(ValueRef::String(b"one")));
+        assert_eq!(one.lock(b"k").get(b"k", 0), None);
+        assert!(touched_and_unwatch(in_one));
+        assert!(touched_and_unwatch(in_two));
+        assert!(!touched_and_unwatch(missing));
+        assert!(!touched_and_unwatch(elsewhere));
+        // After the swap a write is seen by the watcher of the database the
+        // key is in now.
+        let in_one = watch_in(&one, "k");
+        let in_two = watch_in(&two, "k");
+        two.lock(b"k").set(b"k", s("changed"), None);
+        assert!(!touched_and_unwatch(in_one));
+        assert!(touched_and_unwatch(in_two));
+        assert_eq!(store.counters.watches.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_hold_serves_the_stores_of_every_database() {
+        let store = Store::new(4);
+        let one = store.database(1);
+        let other = Store::new(4);
+        let hold = one.hold(vec![store.shard_index(b"k")]);
+        // Under the hold, a lock through any database's store borrows the
+        // held shard and opens its own database.
+        store.lock(b"k").set(b"k", s("zero"), None);
+        one.lock(b"k").set(b"k", s("one"), None);
+        assert_eq!(store.lock(b"k").get(b"k", 0), Some(ValueRef::String(b"zero")));
+        assert_eq!(one.lock(b"k").get(b"k", 0), Some(ValueRef::String(b"one")));
+        {
+            let mut locked = one.lock_many(&[k("k")]);
+            assert!(locked.shard_in(0, b"k").contains(b"k", 0));
+        }
+        // Another key space is not the held one.
+        other.lock(b"k").set(b"k", s("else"), None);
+        drop(hold);
+        assert_eq!((store.len(), one.len(), other.len()), (1, 1, 1));
     }
 }

@@ -3231,6 +3231,139 @@ mod tests {
     }
 
     #[test]
+    fn info_keyspace_has_a_line_for_each_database_that_holds_a_key() {
+        let e = engine();
+        run_in(&e, 3, "MSET a 1 b 2");
+        run_in(&e, 3, "PEXPIRE a 50");
+        run_in(&e, 15, "HSET h f 1 g 2");
+        run_in(&e, 15, "HPEXPIRE h 50 FIELDS 1 f");
+        run_in(&e, 15, "SET gone v PX 10");
+        run(&e, "SET zero 0");
+        let keyspace = |now: u64, db: u32| {
+            let args = [Bytes::from("INFO"), Bytes::from("keyspace")];
+            match e.execute_in(db, &args, now) {
+                Resp::Bulk(text) => String::from_utf8(text.to_vec()).unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        // The same from whichever database it is asked in, lowest first.
+        for db in [0, 3, 9] {
+            assert_eq!(
+                keyspace(NOW, db),
+                "# Keyspace\r\n\
+                 db0:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n\
+                 db3:keys=2,expires=1,avg_ttl=0,subexpiry=0\r\n\
+                 db15:keys=2,expires=1,avg_ttl=0,subexpiry=1\r\n"
+            );
+        }
+        // What has expired counts in no database. (The hash is listed under
+        // `subexpiry` until its expired field has been taken out of it.)
+        assert_eq!(
+            keyspace(NOW + 60, 0),
+            "# Keyspace\r\n\
+             db0:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n\
+             db3:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n\
+             db15:keys=1,expires=0,avg_ttl=0,subexpiry=1\r\n"
+        );
+        run_in(&e, 7, "SWAPDB 0 15");
+        run_in(&e, 3, "FLUSHDB");
+        assert_eq!(
+            keyspace(NOW, 0),
+            "# Keyspace\r\n\
+             db0:keys=2,expires=1,avg_ttl=0,subexpiry=1\r\n\
+             db15:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n"
+        );
+        run_in(&e, 15, "MOVE zero 4");
+        assert_eq!(run_in(&e, 15, "DBSIZE"), Resp::Integer(0));
+        assert_eq!(run_in(&e, 4, "DBSIZE"), Resp::Integer(1));
+        run_in(&e, 9, "FLUSHALL");
+        assert_eq!(keyspace(NOW, 0), "# Keyspace\r\n");
+    }
+
+    #[test]
+    fn move_takes_a_key_with_its_expiry_to_another_database() {
+        let e = engine();
+        let same = "ERR source and destination objects are the same";
+        let range = "ERR DB index is out of range";
+        let not_integer = "ERR value is not an integer or out of range";
+        let not_int = "ERR value is out of range, value must between -2147483648 and 2147483647";
+        // The index is read, and compared with the connection's database,
+        // before the key is looked at.
+        for (line, expected) in [
+            ("MOVE missing 0", same),
+            ("MOVE missing 16", range),
+            ("MOVE missing -1", range),
+            ("MOVE missing abc", not_integer),
+            ("MOVE missing 1.0", not_integer),
+            ("MOVE missing +1", not_integer),
+            ("MOVE missing 99999999999", not_int),
+            ("MOVE", "ERR wrong number of arguments for 'move' command"),
+            ("MOVE k", "ERR wrong number of arguments for 'move' command"),
+            ("MOVE k 1 2", "ERR wrong number of arguments for 'move' command"),
+        ] {
+            assert_eq!(run(&e, line), Resp::error(expected), "{line}");
+        }
+        assert_eq!(run_in(&e, 5, "MOVE missing 5"), Resp::error(same));
+        assert_eq!(run(&e, "MOVE missing 1"), Resp::Integer(0));
+        run(&e, "RPUSH l a b");
+        run(&e, "PEXPIRE l 500");
+        assert_eq!(run(&e, "MOVE l 2"), Resp::Integer(1));
+        assert_eq!(run(&e, "EXISTS l"), Resp::Integer(0));
+        assert_eq!(run_in(&e, 2, "LRANGE l 0 -1"), Resp::Array(vec![bulk("a"), bulk("b")]));
+        assert_eq!(run_in(&e, 2, "PTTL l"), Resp::Integer(500));
+        // A key of that name in the way: nothing moves, either way.
+        run(&e, "SET l other");
+        assert_eq!(run(&e, "MOVE l 2"), Resp::Integer(0));
+        assert_eq!(run_in(&e, 2, "MOVE l 0"), Resp::Integer(0));
+        assert_eq!(run(&e, "GET l"), bulk("other"));
+        // Unless it has expired; and an expired key is not there to move.
+        assert_eq!(run_at(&e, NOW + 500, "MOVE l 2"), Resp::Integer(1));
+        assert_eq!(run_in(&e, 2, "GET l"), bulk("other"));
+        run_in(&e, 2, "PEXPIRE l 100");
+        let args = [Bytes::from("MOVE"), Bytes::from("l"), Bytes::from("0")];
+        assert_eq!(e.execute_in(2, &args, NOW + 100), Resp::Integer(0));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(0));
+        assert_eq!(e.execute_in(2, &[Bytes::from("DBSIZE")], NOW + 100), Resp::Integer(0));
+    }
+
+    #[test]
+    fn swapdb_exchanges_two_databases() {
+        let e = engine();
+        for (line, expected) in [
+            ("SWAPDB", "ERR wrong number of arguments for 'swapdb' command"),
+            ("SWAPDB 0", "ERR wrong number of arguments for 'swapdb' command"),
+            ("SWAPDB 0 1 2", "ERR wrong number of arguments for 'swapdb' command"),
+            ("SWAPDB a 0", "ERR invalid first DB index"),
+            ("SWAPDB a b", "ERR invalid first DB index"),
+            ("SWAPDB 99999999999 0", "ERR invalid first DB index"),
+            ("SWAPDB 0 b", "ERR invalid second DB index"),
+            ("SWAPDB 0 99999999999", "ERR invalid second DB index"),
+            ("SWAPDB 16 b", "ERR invalid second DB index"),
+            ("SWAPDB 0 16", "ERR DB index is out of range"),
+            ("SWAPDB 16 0", "ERR DB index is out of range"),
+            ("SWAPDB -1 0", "ERR DB index is out of range"),
+            ("SWAPDB 16 16", "ERR DB index is out of range"),
+        ] {
+            assert_eq!(run(&e, line), Resp::error(expected), "{line}");
+        }
+        run(&e, "SET k zero");
+        run(&e, "SET only0 x PX 500");
+        run_in(&e, 1, "SET k one");
+        assert_eq!(run(&e, "SWAPDB 0 0"), Resp::ok());
+        assert_eq!(run(&e, "GET k"), bulk("zero"));
+        // From a database that is neither.
+        assert_eq!(run_in(&e, 9, "SWAPDB 1 0"), Resp::ok());
+        assert_eq!(run(&e, "GET k"), bulk("one"));
+        assert_eq!(run(&e, "DBSIZE"), Resp::Integer(1));
+        assert_eq!(run_in(&e, 1, "GET k"), bulk("zero"));
+        assert_eq!(run_in(&e, 1, "PTTL only0"), Resp::Integer(500));
+        // With an empty database.
+        assert_eq!(run(&e, "SWAPDB 1 8"), Resp::ok());
+        assert_eq!(run_in(&e, 1, "DBSIZE"), Resp::Integer(0));
+        assert_eq!(run_in(&e, 8, "DBSIZE"), Resp::Integer(2));
+    }
+
+    #[test]
     fn info_keyspace_counts_live_keys_and_expiries() {
         let e = engine();
         assert_eq!(info_text(&e, NOW, "INFO keyspace"), "# Keyspace\r\n");

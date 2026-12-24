@@ -1033,6 +1033,56 @@ EXEC
 @conn=2 @read 1
 LRANGE db:bt 0 -1
 SELECT 0
+# A blocked XREADGROUP is told when its stream leaves its database: moved
+# away, swapped away, flushed. The same going on next door is nothing to it.
+SELECT 1
+XGROUP CREATE db:bg g $ MKSTREAM
+SELECT 0
+XGROUP CREATE db:bg g $ MKSTREAM
+@conn=2 @replies=0 XREADGROUP GROUP g c BLOCK 0 STREAMS db:bg >
+@sleep 60
+MOVE db:bg 4
+SELECT 4
+MOVE db:bg 0
+SELECT 1
+MOVE db:bg 5
+@conn=2 @read 1
+SELECT 5
+MOVE db:bg 1
+@conn=2 @replies=0 XREADGROUP GROUP g c BLOCK 0 STREAMS db:bg >
+@sleep 60
+SWAPDB 0 6
+SWAPDB 6 0
+SWAPDB 1 6
+@conn=2 @read 1
+SWAPDB 6 1
+@conn=2 @replies=0 XREADGROUP GROUP g c BLOCK 0 STREAMS db:bg >
+@sleep 60
+SELECT 0
+FLUSHDB
+SELECT 1
+XLEN db:bg
+FLUSHDB
+@conn=2 @read 1
+XGROUP CREATE db:bg g $ MKSTREAM
+@conn=2 @replies=0 XREADGROUP GROUP g c BLOCK 0 STREAMS db:bg >
+@sleep 60
+FLUSHALL
+@conn=2 @read 1
+# A swap that brings a stream with the group and nothing new leaves it
+# waiting; an entry then serves it.
+XGROUP CREATE db:bg g $ MKSTREAM
+SELECT 7
+XGROUP CREATE db:bg g $ MKSTREAM
+@conn=2 @replies=0 XREADGROUP GROUP g c BLOCK 0 STREAMS db:bg >
+@sleep 60
+SWAPDB 1 7
+XADD db:bg 1-1 in seven
+SELECT 1
+XADD db:bg 2-1 in one
+@conn=2 @read 1
+SELECT 0
+FLUSHALL
 # FLUSHDB and FLUSHALL leave a waiter waiting.
 @conn=2 @replies=0 BLPOP db:bf 0
 @sleep 60

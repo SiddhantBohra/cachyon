@@ -7,7 +7,8 @@ use cachyon::engine::Engine;
 use cachyon::journal::Journal;
 use cachyon::persist::FsyncPolicy;
 use cachyon::resp::Resp;
-use cachyon::store::Store;
+use cachyon::transaction::Turn;
+use cachyon::store::{Store, DATABASES};
 use cachyon::value::ValueRef;
 use std::collections::BTreeMap;
 use std::fs;
@@ -61,10 +62,21 @@ fn run(engine: &Engine, now: u64, line: &str) -> Resp {
     engine.execute_at(&args, now)
 }
 
-/// Everything the store holds, expired keys included, in a comparable form.
-fn contents(engine: &Engine) -> BTreeMap<Vec<u8>, (String, Option<u64>)> {
-    let store = engine.store();
+/// What a store holds, in a comparable form: each value and its expiry, by
+/// database and key.
+type Contents = BTreeMap<(u32, Vec<u8>), (String, Option<u64>)>;
+
+/// Everything the store holds in every database, expired keys included.
+fn contents(engine: &Engine) -> Contents {
     let mut all = BTreeMap::new();
+    for db in 0..DATABASES as u32 {
+        contents_of(engine, db, &mut all);
+    }
+    all
+}
+
+fn contents_of(engine: &Engine, db: u32, all: &mut Contents) {
+    let store = engine.database(db);
     for index in 0..store.shard_count() {
         let shard = store.lock_shard(index);
         for (key, value, expiry) in shard.iter_all() {
@@ -90,10 +102,18 @@ fn contents(engine: &Engine) -> BTreeMap<Vec<u8>, (String, Option<u64>)> {
                 }
                 ValueRef::Stream(stream) => format!("stream {stream:?}"),
             };
-            all.insert(key.to_vec(), (text, expiry));
+            all.insert((db, key.to_vec()), (text, expiry));
         }
     }
-    all
+}
+
+/// Run `line` in database `db` at time `now`.
+fn run_in(engine: &Engine, db: u32, now: u64, line: &str) -> Resp {
+    let args: Vec<Bytes> = line
+        .split_whitespace()
+        .map(|part| Bytes::copy_from_slice(part.as_bytes()))
+        .collect();
+    engine.execute_in(db, &args, now)
 }
 
 /// Close `journal`, reopen `dir` and check the recovered store matches.
@@ -662,14 +682,30 @@ fn commands_that_change_nothing_are_not_logged() {
 /// the clock moving, sweeps and snapshots: whatever happened, the reopened
 /// store must be identical. Catches any change that is not logged (or a
 /// logged command that does not replay to the same state).
+///
+/// The commands are spread over a few databases, as a connection that
+/// `SELECT`s now and then would send them, alone and in transactions that
+/// `SELECT` on their way; keys are moved and copied between databases,
+/// and databases swapped and flushed. Every database must come back as it
+/// was.
 #[test]
 fn random_commands_replay_exactly() {
     for seed in 0..6 {
-        random_commands_replay_exactly_from(seed);
+        random_commands_replay_exactly_from(seed, 4);
     }
 }
 
-fn random_commands_replay_exactly_from(seed: u64) {
+/// The same with every command in database 0, as before there were others:
+/// what is logged there must not have come to depend on them.
+#[test]
+fn random_commands_in_database_0_replay_exactly() {
+    for seed in 0..2 {
+        random_commands_replay_exactly_from(seed, 1);
+    }
+}
+
+/// `databases` is how many databases the commands are spread over.
+fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
     use rand::{Rng, SeedableRng};
     let dir = TempDir::new("random");
     let (engine, journal) = open(dir.path(), 0);
@@ -708,9 +744,16 @@ fn random_commands_replay_exactly_from(seed: u64) {
         "COPY {h} {h}", "EXISTS {h}", "DEL {h}", "HINCRBY {h} {f} 1", "HSET {h} {f} {v} {f} {v}",
         "LSET {k} 0 {v}", "LTRIM {k} 0 0", "HDEL {k} {f}", "HINCRBY {k} {f} 1", "SREM {k} {v}",
         "SPOP {k}", "ZINCRBY {k} 1 {f}", "ZREM {k} {f}", "ZADD {z} INCR {n} {f}",
+        // Between databases ({d}: one of them): a key taken to another, to
+        // where it is and to where one of its name is in the way; a copy
+        // onto its own name next door, with and without leave to replace.
+        "MOVE {k} {d}", "MOVE {k} {d}", "MOVE {h} {d}", "MOVE {s} {d}", "MOVE {l} {d}",
+        "COPY {k} {k} DB {d}", "COPY {k} {k} DB {d} REPLACE", "COPY {h} {h} DB {d} REPLACE",
+        "COPY {s} {s} REPLACE DB {d}", "COPY {z} {z} DB {d}", "COPY {t} {l} DB {d} REPLACE",
     ];
-    let mut now = T;
-    for step in 0..20_000 {
+    // Rarer, so that the databases fill up between them.
+    let rare = ["SWAPDB {d} {d}", "SWAPDB {d} {d}", "SWAPDB {d} {d}", "FLUSHDB"];
+    let fill = |rng: &mut rand::rngs::StdRng, templates: &[&str]| {
         let template = templates[rng.gen_range(0..templates.len())];
         let mut line = String::new();
         let mut rest = template;
@@ -726,13 +769,63 @@ fn random_commands_replay_exactly_from(seed: u64) {
                 "f" => format!("f{}", rng.gen_range(0..4)),
                 "v" => format!("{}", rng.gen_range(0..1_000)),
                 "n" => format!("{}", rng.gen_range(-3..6)),
+                "d" => format!("{}", rng.gen_range(0..databases)),
                 _ => format!("{}", rng.gen_range(1..400)),
             };
             line.push_str(&part);
             rest = &rest[end + 1..];
         }
         line.push_str(rest);
-        run(&engine, now, &line);
+        line
+    };
+    let mut now = T;
+    // The database the "connection" has selected.
+    let mut db = 0;
+    for step in 0..20_000 {
+        match rng.gen_range(0..400) {
+            // SELECT.
+            0..=19 => db = rng.gen_range(0..databases),
+            20..=22 => {
+                let line = fill(&mut rng, &rare);
+                run_in(&engine, db, now, &line);
+            }
+            // A transaction, which may SELECT between its commands and
+            // leaves the connection where it took it.
+            23..=30 => {
+                let mut queue: Vec<Vec<Bytes>> = Vec::new();
+                for _ in 0..rng.gen_range(1..8) {
+                    let line = match rng.gen_range(0..12) {
+                        0..=2 => format!("SELECT {}", rng.gen_range(0..databases)),
+                        3 => fill(&mut rng, &rare),
+                        _ => fill(&mut rng, &templates),
+                    };
+                    queue.push(line.split(' ').map(|part| Bytes::copy_from_slice(part.as_bytes())).collect());
+                }
+                let records = journal.dir().wal().stats().records;
+                let started_in = db;
+                let turn = |args: &[Bytes]| {
+                    if args[0].as_ref() == b"SELECT" {
+                        db = std::str::from_utf8(&args[1]).unwrap().parse().unwrap();
+                        Turn::Answered(Resp::ok())
+                    } else {
+                        Turn::Run(db)
+                    }
+                };
+                let (reply, ticket) = engine.exec_with(&queue, &mut Vec::new(), started_in, turn, now);
+                assert!(matches!(reply, Resp::Array(ref replies) if replies.len() == queue.len()));
+                if let Some(ticket) = ticket {
+                    journal.wait_blocking(ticket);
+                }
+                assert!(
+                    journal.dir().wal().stats().records <= records + 1,
+                    "a transaction is one record: {queue:?}"
+                );
+            }
+            _ => {
+                let line = fill(&mut rng, &templates);
+                run_in(&engine, db, now, &line);
+            }
+        }
         now += rng.gen_range(0..20);
         if step % 500 == 0 {
             engine.store().sweep(now, 5);
@@ -1271,4 +1364,404 @@ fn throughput_by_fsync_policy() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Databases
+// ---------------------------------------------------------------------------
+
+/// Run `lines` as one transaction of a connection that is in database `db`
+/// and `SELECT`s as the lines say. Returns the reply and the database the
+/// connection is left in.
+fn exec_in(engine: &Engine, mut db: u32, now: u64, lines: &[&str]) -> (Resp, u32) {
+    let queue: Vec<Vec<Bytes>> = lines
+        .iter()
+        .map(|line| {
+            line.split_whitespace().map(|part| Bytes::copy_from_slice(part.as_bytes())).collect()
+        })
+        .collect();
+    let started_in = db;
+    let turn = |args: &[Bytes]| {
+        if args[0].as_ref() == b"SELECT" {
+            db = std::str::from_utf8(&args[1]).unwrap().parse().unwrap();
+            Turn::Answered(Resp::ok())
+        } else {
+            Turn::Run(db)
+        }
+    };
+    let (reply, ticket) = engine.exec_with(&queue, &mut Vec::new(), started_in, turn, now);
+    if let (Some(journal), Some(ticket)) = (engine.journal(), ticket) {
+        journal.wait_blocking(ticket);
+    }
+    (reply, db)
+}
+
+/// Every database comes back as it was: values of every type and their
+/// expiries, written before a snapshot and after it.
+#[test]
+fn every_database_survives_a_reopen() {
+    let dir = TempDir::new("databases");
+    let (engine, journal) = open(dir.path(), 0);
+    let fill = |db: u32, tag: &str| {
+        for line in [
+            format!("SET name {tag}"),
+            format!("SET {tag}:s v PX 5000"),
+            format!("RPUSH {tag}:l a b c"),
+            format!("HSET {tag}:h f1 v1 f2 v2"),
+            format!("HPEXPIRE {tag}:h 9000 FIELDS 1 f1"),
+            format!("SADD {tag}:t x y"),
+            format!("ZADD {tag}:z 1.5 a 2 b"),
+            format!("XADD {tag}:x 1-1 f v"),
+            format!("XGROUP CREATE {tag}:x g 0"),
+            format!("EXPIRE {tag}:l 100"),
+        ] {
+            assert!(!matches!(run_in(&engine, db, T, &line), Resp::Error(_)), "{line}");
+        }
+    };
+    fill(0, "zero");
+    fill(1, "one");
+    fill(15, "fifteen");
+    journal.snapshot(engine.store()).unwrap();
+    fill(2, "two");
+    fill(15, "again");
+    assert_eq!(run_in(&engine, 1, T, "DEL one:l"), Resp::Integer(1));
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    for (db, tag, keys) in [(0, "zero", 7), (1, "one", 6), (2, "two", 7), (15, "again", 13), (3, "", 0)] {
+        assert_eq!(run_in(&recovered, db, T, "DBSIZE"), Resp::Integer(keys), "database {db}");
+        if keys > 0 {
+            assert_eq!(run_in(&recovered, db, T, "GET name"), Resp::bulk(tag.to_owned()), "database {db}");
+        }
+    }
+    assert_eq!(run_in(&recovered, 15, T, "PTTL fifteen:s"), Resp::Integer(5_000));
+    assert_eq!(run_in(&recovered, 15, T, "HPTTL again:h FIELDS 2 f1 f2"), Resp::Array(vec![
+        Resp::Integer(9_000),
+        Resp::Integer(-1),
+    ]));
+}
+
+/// The commands that reach across databases are each one record, replay to
+/// the same databases, and log nothing when they change nothing.
+#[test]
+fn commands_across_databases_are_logged_and_replay() {
+    let dir = TempDir::new("databases-across");
+    let (engine, journal) = open(dir.path(), 0);
+    let records = || journal.dir().wal().stats().records;
+    for (db, line) in [
+        (0, "SET k zero"),
+        (0, "RPUSH l a b c"),
+        (0, "PEXPIRE l 9000"),
+        (0, "HSET h f1 v1 f2 v2"),
+        (0, "HPEXPIRE h 7000 FIELDS 1 f1"),
+        (3, "SET k three"),
+        (3, "SET only3 x"),
+        (5, "SADD t a b"),
+    ] {
+        assert!(!matches!(run_in(&engine, db, T, line), Resp::Error(_)), "{line}");
+    }
+    // Each of these changes something, and is one record.
+    for (db, line, reply) in [
+        (0, "MOVE l 3", Resp::Integer(1)),
+        (0, "MOVE h 4", Resp::Integer(1)),
+        (3, "COPY only3 only3 DB 0", Resp::Integer(1)),
+        (3, "COPY k k DB 0 REPLACE", Resp::Integer(1)),
+        (3, "COPY l copied DB 9", Resp::Integer(1)),
+        (7, "SWAPDB 4 5", Resp::ok()),
+        (5, "FLUSHDB", Resp::ok()),
+        (9, "SWAPDB 9 10", Resp::ok()),
+    ] {
+        let before = records();
+        assert_eq!(run_in(&engine, db, T + 1, line), reply, "{line}");
+        assert_eq!(records(), before + 1, "{line}");
+    }
+    // And these change nothing, and are none.
+    let logged = records();
+    for (db, line) in [
+        (0, "MOVE missing 3"),
+        (0, "MOVE k 3"),
+        (0, "MOVE k 0"),
+        (0, "MOVE k 16"),
+        (3, "COPY k k DB 0"),
+        (3, "COPY missing k DB 0 REPLACE"),
+        (3, "COPY k k DB 3"),
+        (3, "COPY k k DB 16"),
+        (0, "SWAPDB 2 2"),
+        (0, "SWAPDB 0 16"),
+        (2, "SELECT 4"),
+        (2, "GET k"),
+        (4, "SMEMBERS t"),
+    ] {
+        run_in(&engine, db, T + 1, line);
+        assert_eq!(records(), logged, "{line}");
+    }
+    assert_eq!(run_in(&engine, 0, T + 1, "GET k"), Resp::bulk("three"));
+    assert_eq!(run_in(&engine, 3, T + 1, "PTTL l"), Resp::Integer(8_999));
+    assert_eq!(run_in(&engine, 10, T + 1, "PTTL copied"), Resp::Integer(8_999));
+    assert_eq!(run_in(&engine, 4, T + 1, "SCARD t"), Resp::Integer(2));
+    assert_eq!(run_in(&engine, 5, T + 1, "DBSIZE"), Resp::Integer(0));
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run_in(&recovered, 0, T + 1, "GET only3"), Resp::bulk("x"));
+    assert_eq!(run_in(&recovered, 3, T + 1, "LRANGE l 0 -1"), Resp::bulk_array(["a", "b", "c"]));
+    assert_eq!(run_in(&recovered, 4, T + 1, "SMEMBERS t").to_bytes().len(), 18);
+    assert_eq!(run_in(&recovered, 9, T + 1, "DBSIZE"), Resp::Integer(0));
+    assert_eq!(run_in(&recovered, 10, T + 1, "LLEN copied"), Resp::Integer(3));
+}
+
+/// A key or a field that has expired in a database other than 0 is logged
+/// as removed from that database, whoever finds it gone: a command, the
+/// sweep, or a `MOVE` or `COPY` that looks for it in another database than
+/// the one it runs in. A key of the same name elsewhere is left alone.
+#[test]
+fn what_expires_is_removed_from_its_own_database() {
+    let dir = TempDir::new("databases-expiry");
+    let (engine, journal) = open(dir.path(), 0);
+    for db in [0, 2, 6] {
+        for line in [
+            "SET lazy v PX 10",
+            "SET swept v PX 10",
+            "SET inway v PX 10",
+            "HSET h f1 v1 f2 v2",
+            "HPEXPIRE h 10 FIELDS 1 f1",
+            "HSET hs f1 v1 f2 v2",
+            "HPEXPIRE hs 10 FIELDS 1 f1",
+            "SET stays v",
+        ] {
+            assert!(!matches!(run_in(&engine, db, T, line), Resp::Error(_)), "{line}");
+        }
+    }
+    // Database 0 keeps everything a while longer.
+    for line in ["PERSIST lazy", "PERSIST swept", "PERSIST inway", "HPERSIST h FIELDS 1 f1", "HPERSIST hs FIELDS 1 f1"] {
+        run_in(&engine, 0, T, line);
+    }
+    let later = T + 100;
+    assert_eq!(run_in(&engine, 2, later, "GET lazy"), Resp::Null);
+    assert_eq!(run_in(&engine, 2, later, "HGET h f1"), Resp::Null);
+    // Found in the way by a command that runs somewhere else.
+    assert_eq!(run_in(&engine, 0, later, "MOVE inway 2"), Resp::Integer(1));
+    assert_eq!(run_in(&engine, 0, later, "COPY stays inway DB 6"), Resp::Integer(1));
+    // What is left to the sweep: a key and a field in database 2, two of
+    // each in database 6.
+    assert_eq!(engine.store().sweep(later, 1_000), 6);
+    let all = contents(&engine);
+    for db in [2, 6] {
+        for key in ["lazy", "swept"] {
+            assert!(!all.contains_key(&(db, key.as_bytes().to_vec())), "{key} in database {db}");
+        }
+        assert!(all[&(db, b"h".to_vec())].0.contains("f2"));
+        assert!(!all[&(db, b"h".to_vec())].0.contains("f1"));
+        assert!(!all[&(db, b"hs".to_vec())].0.contains("f1"));
+    }
+    assert!(all[&(0, b"h".to_vec())].0.contains("f1"));
+    assert!(all.contains_key(&(0, b"lazy".to_vec())));
+    assert!(all.contains_key(&(0, b"swept".to_vec())));
+    assert_eq!(all[&(2, b"inway".to_vec())].1, None);
+    assert_eq!(all[&(6, b"inway".to_vec())].1, None);
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run_in(&recovered, 2, later, "DBSIZE"), Resp::Integer(4));
+    assert_eq!(run_in(&recovered, 0, later, "DBSIZE"), Resp::Integer(5));
+}
+
+/// A transaction that selects other databases on its way is still one
+/// record, and each of its commands is replayed in the database it ran in.
+#[test]
+fn a_transaction_across_databases_is_one_record() {
+    let dir = TempDir::new("databases-transaction");
+    let (engine, journal) = open(dir.path(), 0);
+    run_in(&engine, 2, T, "SET gone old PX 10");
+    run_in(&engine, 0, T, "SET gone kept");
+    run_in(&engine, 1, T, "RPUSH l a b c");
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    let (reply, db) = exec_in(
+        &engine,
+        1,
+        T + 100,
+        &[
+            "SET a one EX 10",
+            "SELECT 2",
+            "SET a two",
+            // Meets a key that has expired in database 2.
+            "SETNX gone new",
+            "INCR n",
+            "SELECT 0",
+            "INCR n",
+            "INCR n",
+            "MOVE n 3",
+            "SELECT 3",
+            "INCR n",
+            "COPY n n DB 1",
+            "SWAPDB 1 2",
+            "SELECT 2",
+            "LPOP l",
+            "FLUSHDB",
+            "SET after flush",
+            "SELECT 5",
+            "GET nothing",
+        ],
+    );
+    let Resp::Array(replies) = reply else { panic!("{reply:?}") };
+    assert_eq!(replies.len(), 19);
+    assert_eq!(replies[3], Resp::Integer(1));
+    assert_eq!(replies[10], Resp::Integer(3));
+    assert_eq!(replies[14], Resp::bulk("a"));
+    assert_eq!(db, 5);
+    assert_eq!(records(), before + 1, "a transaction is one record");
+    // One that changes nothing, in whatever databases, is none.
+    let (_, db) = exec_in(&engine, 4, T + 100, &["GET a", "SELECT 9", "MOVE missing 1", "EXISTS a"]);
+    assert_eq!(db, 9);
+    assert_eq!(records(), before + 1);
+    // One that starts in another database and never selects.
+    exec_in(&engine, 7, T + 100, &["SET seven 7", "EXPIRE seven 100"]);
+    assert_eq!(records(), before + 2);
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    let now = T + 100;
+    assert_eq!(run_in(&recovered, 0, now, "GET gone"), Resp::bulk("kept"));
+    assert_eq!(run_in(&recovered, 0, now, "EXISTS n"), Resp::Integer(0));
+    assert_eq!(run_in(&recovered, 3, now, "GET n"), Resp::bulk("3"));
+    assert_eq!(run_in(&recovered, 2, now, "DBSIZE"), Resp::Integer(1));
+    assert_eq!(run_in(&recovered, 2, now, "GET after"), Resp::bulk("flush"));
+    assert_eq!(run_in(&recovered, 1, now, "MGET a gone n"), Resp::bulk_array(["two", "new", "1"]));
+    assert_eq!(run_in(&recovered, 7, now, "PTTL seven"), Resp::Integer(100_000));
+}
+
+/// Snapshots taken while writers work in several databases, moving keys
+/// between them and swapping them: the reopened store matches.
+#[test]
+fn snapshot_while_writing_across_databases() {
+    let dir = TempDir::new("databases-snapshot");
+    let (engine, journal) = open_with(Store::new(8), dir.path(), 0);
+    let engine = Arc::new(engine);
+    let writers: Vec<_> = (0..4u32)
+        .map(|writer| {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                for step in 0..3_000u64 {
+                    let db = (writer + (step % 3) as u32) % 4;
+                    let key = format!("k{}", step % 50);
+                    let line = match step % 11 {
+                        0 => format!("MOVE {key} {}", (db + 1) % 4),
+                        1 => format!("COPY {key} c{key} DB {} REPLACE", (db + 2) % 4),
+                        2 => format!("SWAPDB {} {}", db, (db + 1) % 4),
+                        3 => format!("RPUSH l{key} {step}"),
+                        4 => format!("SET {key} {writer}-{step} PX {}", 1 + step % 40),
+                        5 => format!("DEL {key} c{key}"),
+                        6 if step % 400 == 6 => "FLUSHDB".to_owned(),
+                        _ => format!("SET {key} {writer}-{step}"),
+                    };
+                    run_in(&engine, db, T + step, &line);
+                    if step % 200 == 0 {
+                        engine.store().sweep(T + step, 100);
+                    }
+                }
+            })
+        })
+        .collect();
+    for _ in 0..20 {
+        journal.snapshot(engine.store()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    let engine = Arc::try_unwrap(engine).ok().unwrap();
+    let dbs: std::collections::BTreeSet<u32> = contents(&engine).keys().map(|(db, _)| *db).collect();
+    assert!(dbs.len() > 1, "the writers left keys in {dbs:?} only");
+    reopen_matches(dir.path(), engine, journal);
+}
+
+/// A snapshot and a log written before there were databases (by the commit
+/// before them; see `tests/fixtures/before_databases`) load as database 0,
+/// value for value, and the directory carries on from there.
+#[test]
+fn a_directory_from_before_databases_loads_into_database_0() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/before_databases");
+    let dir = TempDir::new("before-databases");
+    fs::create_dir_all(dir.path()).unwrap();
+    let mut copied = 0;
+    for entry in fs::read_dir(&fixture).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
+        copied += 1;
+    }
+    assert_eq!(copied, 2, "a snapshot and a log");
+    let (engine, journal) = open(dir.path(), 0);
+    let all = contents(&engine);
+    assert_eq!(all.len(), 25);
+    assert!(all.keys().all(|(db, _)| *db == 0), "everything is in database 0");
+    let get = |line: &str| run(&engine, T, line);
+    let far = Resp::Integer(4_102_444_800_000);
+    // From the snapshot.
+    assert_eq!(get("DBSIZE"), Resp::Integer(25));
+    assert_eq!(get("GET snap:str"), Resp::bulk("hello!"));
+    assert_eq!(get("GET snap:exp"), Resp::bulk("world"));
+    assert_eq!(get("PEXPIRETIME snap:exp"), far);
+    assert_eq!(get("LRANGE snap:list 0 -1"), Resp::bulk_array(["b", "c", "d"]));
+    assert_eq!(get("HGET snap:hash f1"), Resp::Null);
+    assert_eq!(get("HGET snap:hash f2"), Resp::bulk("v2"));
+    assert_eq!(get("HLEN snap:hash"), Resp::Integer(1));
+    assert_eq!(get("HMGET snap:hashx f1 f2 f3"), Resp::bulk_array(["v1", "v2", "v3"]));
+    assert_eq!(
+        get("HPEXPIRETIME snap:hashx FIELDS 3 f1 f2 f3"),
+        Resp::Array(vec![Resp::Integer(-1), far.clone(), Resp::Integer(-1)])
+    );
+    assert_eq!(get("SCARD snap:set"), Resp::Integer(2));
+    assert_eq!(
+        get("SMISMEMBER snap:set m1 m2 m3"),
+        Resp::Array(vec![Resp::Integer(0), Resp::Integer(1), Resp::Integer(1)])
+    );
+    assert_eq!(
+        get("ZRANGE snap:zset 0 -1 WITHSCORES"),
+        Resp::bulk_array(["three", "-3", "two", "2.5", "one", "11.5"])
+    );
+    assert_eq!(get("XLEN snap:stream"), Resp::Integer(3));
+    assert_eq!(
+        get("XRANGE snap:stream 2-1 3-1"),
+        Resp::Array(vec![
+            Resp::Array(vec![Resp::bulk("2-1"), Resp::bulk_array(["c", "3"])]),
+            Resp::Array(vec![Resp::bulk("3-1"), Resp::bulk_array(["d", "4"])]),
+        ])
+    );
+    assert_eq!(
+        get("XPENDING snap:stream g"),
+        Resp::Array(vec![
+            Resp::Integer(1),
+            Resp::bulk("1-1"),
+            Resp::bulk("1-1"),
+            Resp::Array(vec![Resp::bulk_array(["c1", "1"])]),
+        ])
+    );
+    assert_eq!(get("GETBIT snap:bits 7"), Resp::Integer(1));
+    assert_eq!(get("PFCOUNT snap:hll"), Resp::Integer(3));
+    assert_eq!(get("STRLEN snap:pad:1"), Resp::Integer(190));
+    assert_eq!(get("EXISTS snap:pad:6 snap:pad:7 snap:pad:8"), Resp::Integer(1));
+    // From the log written after the snapshot, a transaction's record
+    // among it.
+    assert_eq!(get("GET wal:str"), Resp::bulk("tail"));
+    assert_eq!(get("PEXPIRETIME wal:str"), far);
+    assert_eq!(get("LRANGE wal:list 0 -1"), Resp::bulk_array(["x", "y"]));
+    assert_eq!(get("PEXPIRETIME wal:list"), far);
+    assert_eq!(get("HGET wal:hash a"), Resp::bulk("1"));
+    assert_eq!(get("HGET wal:hashx hf"), Resp::bulk("hv"));
+    assert_eq!(get("HPEXPIRETIME wal:hashx FIELDS 1 hf"), Resp::Array(vec![far.clone()]));
+    assert_eq!(
+        get("SMISMEMBER wal:set s1 s2"),
+        Resp::Array(vec![Resp::Integer(1), Resp::Integer(1)])
+    );
+    assert_eq!(get("ZSCORE wal:zset seven"), Resp::bulk("7"));
+    assert_eq!(
+        get("XRANGE wal:stream - +"),
+        Resp::Array(vec![Resp::Array(vec![Resp::bulk("5-1"), Resp::bulk_array(["k", "v"])])])
+    );
+    assert_eq!(get("GET wal:tx:a"), Resp::bulk("2"));
+    assert_eq!(get("LRANGE wal:tx:l 0 -1"), Resp::bulk_array(["one", "two"]));
+    assert_eq!(get("PEXPIRETIME wal:tx:l"), far);
+
+    // The directory goes on from there, with other databases now.
+    assert_eq!(run_in(&engine, 0, T, "MOVE snap:list 4"), Resp::Integer(1));
+    assert_eq!(run_in(&engine, 4, T, "SET new four"), Resp::ok());
+    assert_eq!(run_in(&engine, 0, T, "APPEND snap:str !"), Resp::Integer(7));
+    journal.snapshot(engine.store()).unwrap();
+    assert_eq!(run_in(&engine, 4, T, "RPUSH snap:list e"), Resp::Integer(4));
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run_in(&recovered, 4, T, "LRANGE snap:list 0 -1"), Resp::bulk_array(["b", "c", "d", "e"]));
+    assert_eq!(run_in(&recovered, 0, T, "DBSIZE"), Resp::Integer(24));
 }

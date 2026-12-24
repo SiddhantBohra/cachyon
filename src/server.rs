@@ -3061,10 +3061,199 @@ mod tests {
         Resp::simple("QUEUED")
     }
 
-    /// Keys watched in the whole store.
+    /// Keys watched in the whole store, whatever database they are in.
     fn watched(engine: &Engine) -> usize {
-        let store = engine.store();
-        (0..store.shard_count()).map(|index| store.lock_shard(index).watched_len()).sum()
+        (0..crate::store::DATABASES as u32)
+            .map(|db| {
+                let store = engine.database(db);
+                (0..store.shard_count()).map(|index| store.lock_shard(index).watched_len()).sum::<usize>()
+            })
+            .sum()
+    }
+
+    // ------------------------------------------------------------ databases
+
+    #[test]
+    fn select_changes_the_database_of_the_connection_alone() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        let mut other = Client::new();
+        assert_eq!(send(&engine, &mut client, "SET k zero"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "SELECT 1"), Resp::ok());
+        assert_eq!(client.db, 1);
+        assert_eq!(client.status().db, 1);
+        assert_eq!(send(&engine, &mut client, "GET k"), Resp::Null);
+        assert_eq!(send(&engine, &mut client, "DBSIZE"), Resp::Integer(0));
+        assert_eq!(send(&engine, &mut client, "SET k one"), Resp::ok());
+        assert_eq!(send(&engine, &mut other, "GET k"), Resp::bulk("zero"));
+        assert_eq!(other.db, 0);
+        // An index that is refused leaves the connection where it was.
+        for (index, error) in [
+            ("16", "ERR DB index is out of range"),
+            ("-1", "ERR DB index is out of range"),
+            ("abc", "ERR value is not an integer or out of range"),
+            ("2147483648", "ERR value is out of range, value must between -2147483648 and 2147483647"),
+        ] {
+            assert_eq!(send(&engine, &mut client, &format!("SELECT {index}")), Resp::error(error));
+            assert_eq!(client.db, 1, "{index}");
+        }
+        assert_eq!(
+            send(&engine, &mut client, "SELECT"),
+            Resp::error("ERR wrong number of arguments for 'select' command")
+        );
+        assert_eq!(send(&engine, &mut client, "GET k"), Resp::bulk("one"));
+        // HELLO keeps the database; RESET goes back to database 0.
+        assert!(matches!(send(&engine, &mut client, "HELLO 3"), Resp::Array(_) | Resp::Map(_)));
+        assert_eq!(client.db, 1);
+        assert_eq!(send(&engine, &mut client, "SELECT 15"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "RESET"), Resp::simple("RESET"));
+        assert_eq!(client.db, 0);
+        assert_eq!(client.status().db, 0);
+        assert_eq!(send(&engine, &mut client, "GET k"), Resp::bulk("zero"));
+        // A command that takes its database from the connection.
+        assert_eq!(send(&engine, &mut client, "SELECT 1"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "MOVE k 1"), Resp::error("ERR source and destination objects are the same"));
+        assert_eq!(send(&engine, &mut client, "MOVE k 0"), Resp::Integer(0));
+        assert_eq!(send(&engine, &mut client, "COPY k k2 DB 0"), Resp::Integer(1));
+        assert_eq!(send(&engine, &mut other, "GET k2"), Resp::bulk("one"));
+        assert_eq!(send(&engine, &mut client, "FLUSHDB"), Resp::ok());
+        assert_eq!(send(&engine, &mut other, "DBSIZE"), Resp::Integer(2));
+        assert_eq!(send(&engine, &mut client, "FLUSHALL"), Resp::ok());
+        assert_eq!(send(&engine, &mut other, "DBSIZE"), Resp::Integer(0));
+    }
+
+    #[test]
+    fn select_in_a_transaction_moves_the_commands_after_it() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        send(&engine, &mut client, "SET k zero");
+        send(&engine, &mut client, "MULTI");
+        for line in ["SELECT 1", "SET k one", "GET k", "SELECT 16", "GET k", "SELECT 2", "DBSIZE"] {
+            assert_eq!(send(&engine, &mut client, line), queued(), "{line}");
+        }
+        // Queued, not run.
+        assert_eq!(client.db, 0);
+        assert_eq!(send(&engine, &mut client, "EXEC"), Resp::Array(vec![
+            Resp::ok(),
+            Resp::ok(),
+            Resp::bulk("one"),
+            Resp::error("ERR DB index is out of range"),
+            Resp::bulk("one"),
+            Resp::ok(),
+            Resp::Integer(0),
+        ]));
+        // The connection is left where the transaction took it.
+        assert_eq!(client.db, 2);
+        assert_eq!(client.status().db, 2);
+        assert_eq!(send(&engine, &mut client, "SELECT 0"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "GET k"), Resp::bulk("zero"));
+
+        // A transaction that does not run selects nothing: discarded,
+        // refused at queue time, or aborted by a watch.
+        send(&engine, &mut client, "MULTI");
+        send(&engine, &mut client, "SELECT 3");
+        assert_eq!(send(&engine, &mut client, "DISCARD"), Resp::ok());
+        assert_eq!(client.db, 0);
+        send(&engine, &mut client, "MULTI");
+        send(&engine, &mut client, "SELECT 3");
+        send(&engine, &mut client, "NOSUCHCOMMAND");
+        assert_eq!(send(&engine, &mut client, "EXEC"), Resp::error(EXEC_ABORT));
+        assert_eq!(client.db, 0);
+        let mut other = Client::new();
+        send(&engine, &mut client, "WATCH k");
+        send(&engine, &mut other, "SET k changed");
+        send(&engine, &mut client, "MULTI");
+        send(&engine, &mut client, "SELECT 3");
+        send(&engine, &mut client, "SET k three");
+        assert_eq!(send(&engine, &mut client, "EXEC"), Resp::NullArray);
+        assert_eq!(client.db, 0);
+        assert_eq!(send(&engine, &mut client, "SELECT 3"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "DBSIZE"), Resp::Integer(0));
+        assert_eq!(watched(&engine), 0);
+    }
+
+    /// Whether a transaction of `client` that watches as `watch` says, with
+    /// `between` sent by another connection (in database 0 unless it
+    /// selects) before `EXEC`, runs.
+    fn survives(engine: &Engine, watch: &[&str], between: &[&str]) -> bool {
+        let mut client = Client::new();
+        let mut other = Client::new();
+        for line in watch {
+            assert_eq!(send(engine, &mut client, line), Resp::ok(), "{line}");
+        }
+        for line in between {
+            assert!(!matches!(send(engine, &mut other, line), Resp::Error(_)), "{line}");
+        }
+        send(engine, &mut client, "MULTI");
+        send(engine, &mut client, "PING");
+        let reply = send(engine, &mut client, "EXEC");
+        assert_eq!(watched(engine), 0, "{watch:?}");
+        match reply {
+            Resp::Array(_) => true,
+            Resp::NullArray => false,
+            other => panic!("EXEC gave {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_watch_belongs_to_the_database_it_was_made_in() {
+        // Each line was checked against the reference (see
+        // tests/compat/databases.txt, which runs the same scenes there).
+        let engine = Engine::new(Store::new(4));
+        let fresh = |lines: &[&str]| {
+            let mut setup = Client::new();
+            send(&engine, &mut setup, "FLUSHALL");
+            for line in lines {
+                assert!(!matches!(send(&engine, &mut setup, line), Resp::Error(_)), "{line}");
+            }
+        };
+        let in_1 = ["SELECT 1", "WATCH k"];
+        // A write to the same name in another database, and in its own.
+        fresh(&[]);
+        assert!(survives(&engine, &in_1, &["SET k zero", "DEL k"]));
+        assert!(!survives(&engine, &in_1, &["SELECT 1", "SET k one"]));
+        // The watch stays where it was made when the connection moves on.
+        assert!(survives(&engine, &["SELECT 1", "WATCH k", "SELECT 0"], &["SET k zero"]));
+        assert!(!survives(&engine, &["SELECT 1", "WATCH k", "SELECT 0"], &["SELECT 1", "SET k again"]));
+        // The same name watched in two databases.
+        let both = ["SELECT 1", "WATCH k", "SELECT 0", "WATCH k"];
+        assert!(!survives(&engine, &both, &["SET k x"]));
+        assert!(!survives(&engine, &both, &["SELECT 1", "SET k x"]));
+        assert!(survives(&engine, &both, &["SELECT 2", "SET k x"]));
+        // MOVE: the key leaves one database and arrives in the other; one
+        // that moves nothing changes nothing.
+        fresh(&["SET k v"]);
+        assert!(!survives(&engine, &["WATCH k"], &["MOVE k 1"]));
+        assert!(!survives(&engine, &["WATCH k"], &["SELECT 1", "MOVE k 0"]));
+        fresh(&["SET k v", "SELECT 1", "SET k inway"]);
+        assert!(survives(&engine, &["WATCH k"], &["MOVE k 1", "MOVE missing 1"]));
+        assert!(survives(&engine, &["SELECT 2", "WATCH k"], &["DEL k", "SELECT 1", "MOVE k 0"]));
+        // COPY ... DB into the watched database.
+        fresh(&["SET src v"]);
+        assert!(!survives(&engine, &in_1, &["COPY src k DB 1"]));
+        assert!(survives(&engine, &in_1, &["COPY src k DB 2", "COPY src k DB 1"]));
+        assert!(!survives(&engine, &in_1, &["COPY src k DB 1 REPLACE"]));
+        // FLUSHDB elsewhere; at home with the key there, and without.
+        fresh(&["SET k zero", "SELECT 1", "SET k one"]);
+        assert!(survives(&engine, &in_1, &["FLUSHDB"]));
+        assert!(!survives(&engine, &in_1, &["SELECT 1", "FLUSHDB"]));
+        assert!(survives(&engine, &in_1, &["SELECT 1", "FLUSHDB"]));
+        // FLUSHALL, likewise.
+        fresh(&["SELECT 1", "SET k one"]);
+        assert!(!survives(&engine, &in_1, &["FLUSHALL"]));
+        assert!(survives(&engine, &in_1, &["FLUSHALL"]));
+        fresh(&["SET other x"]);
+        assert!(survives(&engine, &in_1, &["FLUSHALL"]));
+        // SWAPDB: a change if the key is in either database of the swap.
+        fresh(&["SET k zero"]);
+        assert!(!survives(&engine, &["WATCH k"], &["SWAPDB 0 1"]));
+        assert!(!survives(&engine, &["WATCH k"], &["SWAPDB 0 1"]));
+        assert!(survives(&engine, &["WATCH missing"], &["SWAPDB 0 1", "SWAPDB 1 0"]));
+        assert!(survives(&engine, &["WATCH k"], &["SWAPDB 2 3", "SWAPDB 0 0"]));
+        assert!(!survives(&engine, &["WATCH k"], &["SWAPDB 0 5"]));
+        assert!(!survives(&engine, &["SELECT 5", "WATCH k", "SELECT 0"], &["SWAPDB 5 0"]));
+        assert!(!survives(&engine, &["SELECT 1", "WATCH k"], &["SWAPDB 0 1"]));
+        assert_eq!(watched(&engine), 0);
     }
 
     /// The list `COMMAND` reports from must be exactly what the server
