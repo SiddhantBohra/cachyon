@@ -75,4 +75,4 @@ jobs:
       - name: Compare the Lua interpreter with Redis 8.12.2
         env:
           CACHYON_COMPAT_REDIS: 127.0.0.1:6379
-        run: cargo test --release --locked --test lua_corpus --test lua_diff --test lua_fuzz -- --nocapture
+        run: cargo test --release --locked --no-fail-fast --test lua_corpus --test lua_diff --test lua_fuzz -- --nocapture
