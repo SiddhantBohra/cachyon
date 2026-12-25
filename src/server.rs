@@ -832,8 +832,9 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
             Some(name) if matches!(name.first(), Some(b'b' | b'B' | b'x' | b'X')) && may_block(name) => {
                 blocking_command(engine, client, args)
             }
-            // Likewise the commands of scripts: an E or an S, and not SET.
-            Some(name) if matches!(name.first(), Some(b'e' | b'E' | b's' | b'S')) && name.len() > 3 => {
+            // Likewise the commands of scripts and functions: an E, an F
+            // or an S, and not SET.
+            Some(name) if matches!(name.first(), Some(b'e' | b'E' | b'f' | b'F' | b's' | b'S')) && name.len() > 3 => {
                 match scripting::Kind::of(name) {
                     Some(kind) => script_command(engine, client, kind, args),
                     None => engine.execute_deferred_in(client.db, args),
@@ -3693,6 +3694,17 @@ mod tests {
     /// `B` and `C` stand for three keys in three different shards.
     type Sample = (&'static str, &'static [&'static str], &'static str);
 
+    /// A library for the samples of the function commands: `mv` renames,
+    /// `rd` reads. A sample is split into its arguments at the blanks, so
+    /// the tab and the line break its first line needs are written `\t`
+    /// and `\n`, which the test below reads as those.
+    const LIBRARY: &str = concat!(
+        r"FUNCTION LOAD #!lua\tname=s\n",
+        r"redis.register_function('mv',function(keys,args)return(redis.call('RENAME',keys[1],args[1]))end)\n",
+        r"redis.register_function{function_name='rd',callback=function(keys)return(redis.call('GET',keys[1]))end,",
+        r"flags={'no-writes'}}",
+    );
+
     #[rustfmt::skip]
     const SAMPLES: &[Sample] = &[
         ("APPEND", &[], "APPEND A x"),
@@ -3987,20 +3999,34 @@ mod tests {
         ("SCRIPT|HELP", &[], "SCRIPT HELP"),
         ("SCRIPT|KILL", &[], "SCRIPT KILL"),
         ("SCRIPT|LOAD", &[], "SCRIPT LOAD return(1)"),
+        ("FCALL", &["SET B 1", LIBRARY], "FCALL mv 1 B C"),
+        ("FCALL_RO", &["SET A 1", LIBRARY], "FCALL_RO rd 1 A"),
+        ("FUNCTION|DELETE", &[LIBRARY], "FUNCTION DELETE s"),
+        ("FUNCTION|DUMP", &[LIBRARY], "FUNCTION DUMP"),
+        ("FUNCTION|FLUSH", &[LIBRARY], "FUNCTION FLUSH"),
+        ("FUNCTION|HELP", &[], "FUNCTION HELP"),
+        ("FUNCTION|KILL", &[], "FUNCTION KILL"),
+        ("FUNCTION|LIST", &[LIBRARY], "FUNCTION LIST WITHCODE"),
+        ("FUNCTION|LOAD", &[], LIBRARY),
+        ("FUNCTION|RESTORE", &[], "FUNCTION RESTORE x"),
+        ("FUNCTION|STATS", &[LIBRARY], "FUNCTION STATS"),
     ];
 
     /// Implemented commands with no sample: a container is run through its
     /// subcommands, and these a transaction never queues.
     const NEVER_QUEUED: &[&str] = &[
-        "CLIENT", "CONFIG", "DISCARD", "EXEC", "MULTI", "OBJECT", "PUBSUB", "QUIT", "RESET",
+        "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "MULTI", "OBJECT", "PUBSUB", "QUIT", "RESET",
         "SCRIPT", "WATCH", "XGROUP", "XINFO",
     ];
 
     /// Samples allowed to reply with an error (CONFIG SET refuses every
     /// setting, OBJECT FREQ needs an LFU policy, as it does in Redis at its
-    /// defaults, and SCRIPT KILL finds no script running).
-    const SAMPLES_THAT_FAIL: &[&str] =
-        &["CLIENT|CACHING", "CONFIG|SET", "OBJECT|FREQ", "RESTORE", "SCRIPT|DEBUG", "SCRIPT|KILL"];
+    /// defaults, SCRIPT KILL and FUNCTION KILL find nothing running, and
+    /// the payload of a FUNCTION RESTORE is not text).
+    const SAMPLES_THAT_FAIL: &[&str] = &[
+        "CLIENT|CACHING", "CONFIG|SET", "FUNCTION|KILL", "FUNCTION|RESTORE", "OBJECT|FREQ", "RESTORE",
+        "SCRIPT|DEBUG", "SCRIPT|KILL",
+    ];
 
     /// `EXEC` locks the shards the command table says a queued command
     /// needs. A command that then asks for another shard would have to be
@@ -4055,6 +4081,17 @@ mod tests {
                     .join(" ")
             };
             let line = named(line);
+            // `send`, for a line whose arguments may have a tab or a line
+            // break in them, written `\t` and `\n`.
+            let send = |engine: &Engine, client: &mut Client, line: &str| {
+                let args: Vec<Bytes> = line
+                    .split_whitespace()
+                    .map(|part| Bytes::from(part.replace("\\t", "\t").replace("\\n", "\n")))
+                    .collect();
+                let mut reply = run_command(engine, client, &args).0;
+                reply.make_resp2();
+                reply
+            };
             let mut client = Client::new();
             let mut other = Client::new();
             for prepare in *setup {

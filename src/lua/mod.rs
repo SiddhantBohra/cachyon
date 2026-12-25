@@ -90,6 +90,7 @@
 //! See `state.rs`: arenas with a mark-and-sweep collector. No `unsafe`
 //! anywhere in the module tree.
 
+pub mod functions;
 mod lex;
 mod lib_base;
 mod lib_bit;

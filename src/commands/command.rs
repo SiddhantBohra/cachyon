@@ -91,8 +91,20 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "EXPIRE",
     "EXPIREAT",
     "EXPIRETIME",
+    "FCALL",
+    "FCALL_RO",
     "FLUSHALL",
     "FLUSHDB",
+    "FUNCTION",
+    "FUNCTION|DELETE",
+    "FUNCTION|DUMP",
+    "FUNCTION|FLUSH",
+    "FUNCTION|HELP",
+    "FUNCTION|KILL",
+    "FUNCTION|LIST",
+    "FUNCTION|LOAD",
+    "FUNCTION|RESTORE",
+    "FUNCTION|STATS",
     "GEOADD",
     "GEODIST",
     "GEOHASH",
@@ -611,9 +623,12 @@ pub(crate) enum Shards<'a> {
 /// ECHO, SELECT, HELLO, AUTH, RESET, QUIT, CLIENT, COMMAND; UNWATCH):
 /// TIME reads the clock, CONFIG reads or refuses constant settings, OBJECT
 /// HELP prints a fixed text, PFSELFTEST works on values of its own and
-/// SCRIPT is about the scripts the server keeps, not about keys.
+/// SCRIPT is about the scripts the server keeps, not about keys. So is
+/// what FUNCTION reads; what it changes is changed under a shard's lock
+/// (see `crate::scripting`), and those subcommands are not here.
 const KEYLESS_AND_STORELESS: &[&str] = &[
-    "CONFIG|GET", "CONFIG|SET", "OBJECT|HELP", "PFSELFTEST", "PUBSUB|HELP", "SCRIPT|DEBUG", "SCRIPT|EXISTS",
+    "CONFIG|GET", "CONFIG|SET", "FUNCTION|DUMP", "FUNCTION|HELP", "FUNCTION|KILL", "FUNCTION|LIST",
+    "FUNCTION|STATS", "OBJECT|HELP", "PFSELFTEST", "PUBSUB|HELP", "SCRIPT|DEBUG", "SCRIPT|EXISTS",
     "SCRIPT|FLUSH", "SCRIPT|HELP", "SCRIPT|KILL", "SCRIPT|LOAD", "TIME", "XGROUP|HELP", "XINFO|HELP",
 ];
 

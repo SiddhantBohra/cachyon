@@ -102,6 +102,8 @@ impl Engine {
         for store in self.databases.iter_mut() {
             store.set_hooks(Arc::clone(&journal) as _);
         }
+        // A snapshot keeps the libraries of functions too.
+        journal.set_libraries(self.scripting.libraries());
         self.journal = Some(journal);
     }
 
@@ -257,9 +259,13 @@ impl Engine {
             // A script holds every shard and has a record of its own, so
             // it is run by whoever can give it both: `script_command`, or
             // `EXEC`. Nothing else sends one here.
-            b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO" => {
+            b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO" | b"FCALL" | b"FCALL_RO" => {
                 Err(Resp::error("ERR a script cannot be run from inside another command"))
             }
+            // Under the locks of whoever sends it here, and logged by it:
+            // `function_command`, a transaction, or a script, which may
+            // only ask for the help.
+            b"FUNCTION" => self.function(rest, Some(scripting::LOAD_TIMEOUT)),
             other => commands::dispatch(store, other, rest, now)
                 .or_else(|| crate::transaction::without_connection(other, rest))
                 .unwrap_or_else(|| Err(unknown_command(name, rest))),

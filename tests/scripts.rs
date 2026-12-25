@@ -4,9 +4,10 @@
 //! that take time or more than one connection at once: a script that runs
 //! past the time limit and what the other connections are told meanwhile
 //! (the texts are the reference's, learned from it by hand, since a compat
-//! script may not hold a reference busy), `SCRIPT KILL`, and a stress run of
-//! scripts, transactions, plain writers and blocked clients on the same
-//! keys, in which what a script does must never be seen half done.
+//! script may not hold a reference busy), `SCRIPT KILL`, the same for a
+//! function and `FUNCTION KILL`, and a stress run of scripts, functions,
+//! transactions, plain writers and blocked clients on the same keys, in
+//! which what a script does must never be seen half done.
 
 use bytes::{Buf, Bytes, BytesMut};
 use cachyon::engine::Engine;
@@ -218,9 +219,12 @@ fn integer(reply: &Resp) -> i64 {
     }
 }
 
-/// Everything the store holds in every database, in a comparable form.
+/// Everything the store holds in every database, in a comparable form,
+/// and the libraries of functions with their texts.
 fn contents(engine: &Engine) -> BTreeMap<Vec<u8>, (String, Option<u64>)> {
     let mut all = BTreeMap::new();
+    let libraries = engine.execute(&[Bytes::from("FUNCTION"), Bytes::from("LIST"), Bytes::from("WITHCODE")]);
+    all.insert(b"the libraries".to_vec(), (format!("{libraries:?}"), None));
     for db in 0..DATABASES as u32 {
         let store = engine.database(db);
         for index in 0..store.shard_count() {
@@ -259,6 +263,7 @@ const UNKILLABLE: &str = "UNKILLABLE Sorry the script already executed write com
                           You can either wait the script termination or kill the server in a hard way using the \
                           SHUTDOWN NOSAVE command.";
 const NOT_BUSY: &str = "NOTBUSY No scripts in execution right now.";
+const BUSY_FUNCTION: &str = "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
 
 /// A loop that ends by itself after `seconds` (`os.clock` is the time since
 /// the server started here), and in any case after a number of turns:
@@ -396,6 +401,108 @@ fn a_script_that_wrote_cannot_be_killed_and_a_kill_can_be_caught() {
     });
 }
 
+/// A function that runs past the time limit: what the other connections
+/// are told, `FUNCTION STATS`, which says what runs, and `FUNCTION KILL`.
+/// Every reply here is the one Redis 8.12.2 gave to the same command at the
+/// same point (but for the time the function has run).
+#[test]
+fn a_long_function_makes_the_server_busy_until_it_is_killed() {
+    on_the_servers_runtime(async {
+        let dir = TempDir::new("function");
+        let server = Server::start(Some(dir.path())).await;
+        server.engine.set_script_time_limit(Duration::from_millis(300));
+        let mut caller = Client::connect(server.addr).await;
+        let mut other = Client::connect(server.addr).await;
+        let library = "#!lua name=busylib\n\
+            local function spin(seconds) local s = os.clock() local i = 0 \
+            while os.clock() - s < seconds and i < 400000000 do i = i + 1 end return 'done' end\n\
+            redis.register_function('busy_loop', function(keys, args) return spin(tonumber(args[1])) end)\n\
+            redis.register_function('busy_write', function(keys, args) redis.call('SET', keys[1], '1') \
+            return spin(tonumber(args[1])) end)\n\
+            redis.register_function('caught', function(keys, args) local ok, e = pcall(spin, tonumber(args[1])) \
+            return {tostring(ok), e} end)";
+        assert_eq!(other.call(&["FUNCTION", "LOAD", library]).await, bulk("busylib"));
+        assert_eq!(other.run("FUNCTION KILL").await, error(NOT_BUSY));
+        let idle = other.run("FUNCTION STATS").await;
+        let Resp::Array(stats) = &idle else { panic!("{idle:?}") };
+        assert_eq!(stats[..3], [bulk("running_script"), Resp::Null, bulk("engines")]);
+
+        let started = Instant::now();
+        caller.send(&["FCALL", "busy_loop", "0", "20"]).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(other.soon("PING").await, error(BUSY_FUNCTION));
+        assert!(started.elapsed() >= Duration::from_millis(290), "told busy after {:?}", started.elapsed());
+        for line in ["GET k", "SCRIPT KILL", "FUNCTION LIST", "FUNCTION DUMP", "FUNCTION FLUSH", "FCALL busy_loop 0 0"] {
+            assert_eq!(other.soon(line).await, error(BUSY_FUNCTION), "{line}");
+        }
+        assert_eq!(other.call(&["EVAL", "return 1", "0"]).await, error(BUSY_FUNCTION));
+        assert_eq!(
+            other.soon("FUNCTION KILL x").await,
+            error("ERR wrong number of arguments for 'function|kill' command")
+        );
+        // What runs, the command that called it, and for how long.
+        let stats = other.soon("FUNCTION STATS").await;
+        let Resp::Array(fields) = &stats else { panic!("{stats:?}") };
+        assert_eq!(fields[0], bulk("running_script"));
+        let Resp::Array(running) = &fields[1] else { panic!("{stats:?}") };
+        assert_eq!(running[..2], [bulk("name"), bulk("busy_loop")]);
+        assert_eq!(running[2], bulk("command"));
+        assert_eq!(strings(&running[3]), ["FCALL", "busy_loop", "0", "20"]);
+        assert_eq!(running[4], bulk("duration_ms"));
+        assert!((300..15_000).contains(&integer(&running[5])), "{stats:?}");
+        assert_eq!(fields[2], bulk("engines"));
+        let Resp::Array(engines) = &fields[3] else { panic!("{stats:?}") };
+        assert_eq!(engines[0], bulk("LUA"));
+        assert_eq!(
+            engines[1],
+            Resp::Array(vec![bulk("libraries_count"), Resp::Integer(1), bulk("functions_count"), Resp::Integer(3)])
+        );
+
+        assert_eq!(other.soon("FUNCTION KILL").await, Resp::ok());
+        assert_eq!(
+            text(&caller.read().await),
+            "ERR Script killed by user with SCRIPT KILL... script: busy_loop, on @user_function:2."
+        );
+        assert!(started.elapsed() < Duration::from_secs(15), "the function was not stopped");
+        assert_eq!(other.run("FUNCTION KILL").await, error(NOT_BUSY));
+        assert_eq!(other.run("PING").await, Resp::simple("PONG"));
+        assert_eq!(other.run("FUNCTION STATS").await, idle);
+
+        // One that wrote is left to finish, whoever asks.
+        caller.send(&["FCALL", "busy_write", "1", "fk:w", "3"]).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(other.soon("GET fk:w").await, error(BUSY_FUNCTION));
+        assert_eq!(other.soon("FUNCTION KILL").await, error(UNKILLABLE));
+        assert_eq!(other.soon("SCRIPT KILL").await, error(UNKILLABLE));
+        let stats = other.soon("FUNCTION STATS").await;
+        let Resp::Array(fields) = &stats else { panic!("{stats:?}") };
+        let Resp::Array(running) = &fields[1] else { panic!("{stats:?}") };
+        assert_eq!(strings(&running[3]), ["FCALL", "busy_write", "1", "fk:w", "3"]);
+        assert_eq!(caller.read().await, bulk("done"));
+        assert_eq!(other.run("GET fk:w").await, bulk("1"));
+
+        // A kill can be caught, as a script's.
+        caller.send(&["FCALL", "caught", "0", "20"]).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(other.soon("PING").await, error(BUSY_FUNCTION));
+        assert_eq!(other.soon("FUNCTION KILL").await, Resp::ok());
+        assert_eq!(strings(&caller.read().await), ["false", "ERR Script killed by user with SCRIPT KILL..."]);
+
+        // The other kind of script is not this command's to kill, nor to
+        // tell of.
+        caller.send(&["EVAL", &format!("{} return 'done'", spin(20.0)), "0"]).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(other.soon("PING").await, error(BUSY));
+        assert_eq!(other.soon("FUNCTION KILL").await, error(BUSY));
+        assert_eq!(other.soon("FUNCTION STATS").await, error(BUSY));
+        assert_eq!(other.soon("SCRIPT KILL").await, Resp::ok());
+        assert!(text(&caller.read().await).starts_with("ERR Script killed by user with SCRIPT KILL..."));
+
+        let (engine, journal) = server.stop().await;
+        replay_matches(dir.path(), engine, journal.unwrap());
+    });
+}
+
 /// While a script runs, the connections that need what it holds wait, and
 /// nothing else does: a blocked client whose time is up, a watcher that
 /// hangs up, a command sent as the script started. The server goes on
@@ -497,6 +604,24 @@ const PRODUCE: &str = "redis.call('RPUSH', KEYS[1], ARGV[1]) redis.call('LPUSH',
 /// a script).
 const CONSUME: &str = "local got = redis.call('BLPOP', KEYS[1], KEYS[2], 0) if got then return got[2] end return false";
 
+/// The transfers again, as functions the server keeps. `round` is the
+/// number of times the library has been loaded, which changes nothing in
+/// what its functions do.
+fn bank(round: u64) -> String {
+    format!(
+        "#!lua name=bank\n-- loaded {round} times\n\
+         redis.register_function('transfer', function(keys, args) \
+         local have = tonumber(redis.call('GET', keys[1])) local n = tonumber(args[1]) \
+         if have < n then return 0 end \
+         redis.call('DECRBY', keys[1], n) redis.call('INCRBY', keys[2], n) return 1 end)\n\
+         redis.register_function('transfer_then_fail', function(keys, args) \
+         redis.call('DECRBY', keys[1], args[1]) redis.call('INCRBY', keys[2], args[1]) \
+         redis.call('INCR', 'ss:failed') error('after the transfer') redis.call('INCR', 'ss:never') end)\n\
+         redis.register_function{{function_name='total', callback=function() local sum = 0 \
+         for i = 0, 7 do sum = sum + redis.call('GET', 'ss:acct:' .. i) end return sum end, flags={{'no-writes'}}}}"
+    )
+}
+
 #[derive(Default)]
 struct Shared {
     draining: AtomicBool,
@@ -508,6 +633,8 @@ struct Shared {
     twins: AtomicU64,
     checks: AtomicU64,
     served: AtomicU64,
+    called: AtomicU64,
+    loaded: AtomicU64,
 }
 
 fn account(n: usize) -> String {
@@ -531,11 +658,48 @@ async fn teller(addr: SocketAddr, shared: Arc<Shared>, number: usize) {
         let (from, to) = two_accounts(&mut rng);
         let (from_key, to_key) = (account(from), account(to));
         let amount = rng.gen_range(1..40).to_string();
-        match rng.gen_range(0..10) {
+        match rng.gen_range(0..13) {
             0..=2 => {
                 let reply = client.eval(TRANSFER, &[&from_key, &to_key], &[&amount]).await;
                 assert!(matches!(reply, Resp::Integer(0 | 1)), "{reply:?}");
                 shared.scripts.fetch_add(1, Ordering::Relaxed);
+            }
+            // The same by a function, by one that fails after it wrote, and
+            // in a transaction that also asks a function for the total.
+            10 => {
+                let reply = client.call(&["FCALL", "transfer", "2", &from_key, &to_key, &amount]).await;
+                assert!(matches!(reply, Resp::Integer(0 | 1)), "{reply:?}");
+                shared.called.fetch_add(1, Ordering::Relaxed);
+            }
+            11 => {
+                let reply = client.call(&["FCALL", "transfer_then_fail", "2", &from_key, &to_key, "1"]).await;
+                assert!(text(&reply).starts_with("ERR user_function:4: after the transfer"), "{reply:?}");
+                shared.failed.fetch_add(1, Ordering::Relaxed);
+            }
+            12 => {
+                client.run("MULTI").await;
+                client.run(&format!("DECRBY {from_key} 2")).await;
+                client.call(&["FCALL", "transfer", "2", &to_key, &from_key, &amount]).await;
+                client.run(&format!("INCRBY {to_key} 2")).await;
+                client.run("FCALL_RO total 0").await;
+                // Now and then the library is loaded over itself, between
+                // two calls of its functions.
+                let reload = rng.gen_range(0..20) == 0;
+                if reload {
+                    let round = shared.loaded.fetch_add(1, Ordering::Relaxed) + 1;
+                    client.call(&["FUNCTION", "LOAD", "REPLACE", &bank(round)]).await;
+                    client.run("FCALL total 0").await;
+                }
+                let reply = client.run("EXEC").await;
+                let Resp::Array(replies) = &reply else { panic!("{reply:?}") };
+                assert_eq!(replies.len(), if reload { 6 } else { 4 }, "{reply:?}");
+                assert_eq!(replies[3], Resp::Integer(ACCOUNTS as i64 * OPENING), "{reply:?}");
+                if reload {
+                    assert_eq!(replies[4], bulk("bank"), "{reply:?}");
+                    assert_eq!(replies[5], Resp::Integer(ACCOUNTS as i64 * OPENING), "{reply:?}");
+                }
+                shared.transactions.fetch_add(1, Ordering::Relaxed);
+                shared.called.fetch_add(1, Ordering::Relaxed);
             }
             3 => {
                 let (from, to) = (from.to_string(), to.to_string());
@@ -792,6 +956,7 @@ fn scripts_transactions_and_blocked_clients_keep_what_is_atomic_whole() {
         }
         main.eval(PAIR, &[], &["0"]).await;
         main.call(&["EVAL", BOTH_DATABASES, "0"]).await;
+        assert_eq!(main.call(&["FUNCTION", "LOAD", &bank(0)]).await, bulk("bank"));
 
         let whole = async {
             let pinging = tokio::spawn(pinger(addr, Arc::clone(&done)));
@@ -858,6 +1023,11 @@ fn scripts_transactions_and_blocked_clients_keep_what_is_atomic_whole() {
 
         let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
         assert_eq!(main.call(&["EVAL", TOTAL, "0"]).await, Resp::Integer(ACCOUNTS as i64 * OPENING));
+        assert_eq!(main.run("FCALL_RO total 0").await, Resp::Integer(ACCOUNTS as i64 * OPENING));
+        // The library is one of those that were loaded over the first.
+        let listed = format!("{:?}", main.run("FUNCTION LIST WITHCODE").await);
+        let round = listed.split("loaded ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse().ok());
+        assert!(round.is_some_and(|round: u64| (1..=load(&shared.loaded)).contains(&round)), "{listed}");
         assert_eq!(integer(&main.run("GET ss:failed").await), load(&shared.failed) as i64);
         assert_eq!(main.run("EXISTS ss:never").await, Resp::Integer(0));
         for (number, written) in written.iter().enumerate() {
@@ -870,10 +1040,13 @@ fn scripts_transactions_and_blocked_clients_keep_what_is_atomic_whole() {
         pings.sort_unstable();
         let at = |part: f64| pings[((pings.len() - 1) as f64 * part) as usize];
         println!(
-            "script stress: {} scripted transfers, {} that failed after writing, {} transactions, {} EXECs \
+            "script stress: {} scripted transfers, {} by a function, {} loads of the library, \
+             {} that failed after writing, {} transactions, {} EXECs \
              spoiled by a watched key; {} looks at the invariants; {} values through the queues; \
              {} pings: p50 {} us, p99 {} us, p99.9 {} us, max {} us",
             load(&shared.scripts),
+            load(&shared.called),
+            load(&shared.loaded),
             load(&shared.failed),
             load(&shared.transactions),
             load(&shared.aborted),
@@ -886,6 +1059,7 @@ fn scripts_transactions_and_blocked_clients_keep_what_is_atomic_whole() {
             at(1.0),
         );
         assert!(load(&shared.scripts) > 1000 && load(&shared.transactions) > 500, "too little ran");
+        assert!(load(&shared.called) > 500 && load(&shared.loaded) > 5, "too few functions ran");
         assert!(load(&shared.failed) > 100 && load(&shared.checks) > 1000 && load(&shared.served) > 500);
         assert!(load(&shared.aborted) > 0, "no EXEC was ever spoiled: the watched keys were never contended");
         // Loose enough for a busy machine; a server held up by its scripts

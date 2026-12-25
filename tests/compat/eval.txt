@@ -1153,3 +1153,13 @@ COMMAND INFO evalsha_ro
 COMMAND INFO script|load script|exists script|flush script|kill script|debug script|help
 @unordered COMMAND INFO script
 COMMAND INFO script|nosuch
+
+# ---------------------------------------------------------------------------
+# Part 16: the clock of a script
+# ---------------------------------------------------------------------------
+
+# The time does not move while a script runs: every TIME it calls is the same.
+EVAL "local a = redis.call('TIME') local b = redis.call('TIME') return {a[1] == b[1], a[2] == b[2]}" 0
+EVAL "local a = redis.call('TIME') local n = 0 for i = 1, 200000 do n = n + i end local b = redis.call('TIME') return {a[1] == b[1], a[2] == b[2], #a, type(a[1]), #a[2] <= 6}" 0
+EVAL "redis.call('SET', KEYS[1], 'v', 'PX', 100000) local a = redis.call('PTTL', KEYS[1]) local n = 0 for i = 1, 200000 do n = n + i end return a == redis.call('PTTL', KEYS[1])" 1 clock:k
+DEL clock:k

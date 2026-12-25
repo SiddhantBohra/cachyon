@@ -1,4 +1,5 @@
-//! Scripts: `EVAL`, `EVALSHA` and their read-only forms, and `SCRIPT`.
+//! Scripts: `EVAL`, `EVALSHA` and their read-only forms, and `SCRIPT`;
+//! and functions: `FCALL`, `FCALL_RO` and `FUNCTION`.
 //!
 //! The interpreter, the `redis` table and the conversions between Lua
 //! values and replies are [`crate::lua`]'s. This module is what stands
@@ -40,6 +41,28 @@
 //! logged. Inside `MULTI` a script's effects go into the transaction's
 //! record.
 //!
+//! # Functions
+//!
+//! A function is a script the server keeps under a name: `FUNCTION LOAD`
+//! runs a library once, which registers its functions, and `FCALL` calls
+//! one. A call runs exactly as a script does, under the same hold, with the
+//! same journal and the same limits. The libraries have an interpreter of
+//! their own ([`crate::lua::functions`]), since what a library keeps
+//! between calls is not for `EVAL` to see, nor the other way around.
+//!
+//! Unlike the scripts of `EVAL`, the libraries are data: they outlive a
+//! restart. So the commands that change them (`FUNCTION LOAD`, `DELETE`,
+//! `FLUSH` and `RESTORE`) are logged, as themselves, since each does the
+//! same again to the same libraries; and a snapshot holds the libraries
+//! there were at its cut ([`Journal::set_libraries`](crate::journal::Journal::set_libraries)).
+//! For both, the libraries are only ever changed **under the lock of shard
+//! 0**, which stands for them: that lock orders the records of the changes
+//! among themselves, it is one of those a transaction that queued such a
+//! command holds, so that the change is part of the transaction's record,
+//! and it is one of those a snapshot's cut holds, so that the cut falls
+//! before a change or after it. `FLUSHALL` leaves the libraries alone, as
+//! on the reference.
+//!
 //! # Locks
 //!
 //! The order is: **the shards, ascending; then the interpreter; then the
@@ -47,9 +70,13 @@
 //! the interpreter, so a script on its own takes them in that order too.
 //! A script on its own first waits for its turn among scripts
 //! ([`Scripting::turn`]), which nothing that holds a lock ever waits for.
-//! `SCRIPT LOAD`, `EXISTS` and `FLUSH` take the interpreter alone. `SCRIPT
-//! KILL` takes nothing: it changes [`Scripting::state`], which the running
-//! script looks at now and then.
+//! `SCRIPT LOAD`, `EXISTS` and `FLUSH` take the interpreter alone, and so
+//! do `FUNCTION LIST` and `DUMP` that of the functions; the commands that
+//! change the libraries take shard 0 and then it. `SCRIPT KILL`, `FUNCTION
+//! KILL` and `FUNCTION STATS` take nothing a script holds: they read or
+//! change [`Scripting::state`], which the running script looks at now and
+//! then, and what else `FUNCTION STATS` says is kept beside the
+//! interpreter for it.
 //!
 //! # Where a script runs
 //!
@@ -79,8 +106,9 @@
 //! other connections are read and answered while the script runs.
 
 use crate::commands::command::{self, Refused};
-use crate::commands::keyspace::database_index;
+use crate::commands::keyspace::{database_index, glob_match};
 use crate::engine::{error_from_bytes, wrong_arity, Engine, Reply, NOT_INTEGER};
+use crate::lua::functions::{FunctionEnv, Restore};
 use crate::lua::script::{hex, Limits, ScriptEnv, ScriptHost};
 use crate::lua::STACK_NEEDED;
 use crate::persist::Ticket;
@@ -90,7 +118,8 @@ use crate::transaction::Running;
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// What a script's connection answers of the commands the script calls:
@@ -128,6 +157,53 @@ const BUSY_SCRIPT: &str = "BUSY Redis is busy running a script. You can only cal
 const BUSY_FUNCTION: &str = "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
 const WRITE_FLAG_ON_RO: &str = "ERR Can not execute a script with write flag using *_ro command.";
 
+/// How long a library may take to load (`FUNCTION LOAD`), as on the
+/// reference.
+pub(crate) const LOAD_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// What `FUNCTION HELP` prints.
+const FUNCTION_HELP: &[&str] = &[
+    "FUNCTION <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "LOAD [REPLACE] <FUNCTION CODE>",
+    "    Create a new library with the given library name and code.",
+    "DELETE <LIBRARY NAME>",
+    "    Delete the given library.",
+    "LIST [LIBRARYNAME PATTERN] [WITHCODE]",
+    "    Return general information on all the libraries:",
+    "    * Library name",
+    "    * The engine used to run the Library",
+    "    * Functions list",
+    "    * Library code (if WITHCODE is given)",
+    "    It also possible to get only function that matches a pattern using LIBRARYNAME argument.",
+    "STATS",
+    "    Return information about the current function running:",
+    "    * Function name",
+    "    * Command used to run the function",
+    "    * Duration in MS that the function is running",
+    "    If no function is running, return nil",
+    "    In addition, returns a list of available engines.",
+    "KILL",
+    "    Kill the current running function.",
+    "FLUSH [ASYNC|SYNC]",
+    "    Delete all the libraries.",
+    "    When called without the optional mode argument, the behavior is determined by the",
+    "    lazyfree-lazy-user-flush configuration directive. Valid modes are:",
+    "    * ASYNC: Asynchronously flush the libraries.",
+    "    * SYNC: Synchronously flush the libraries.",
+    "DUMP",
+    "    Return a serialized payload representing the current libraries, can be restored using FUNCTION RESTORE command",
+    "RESTORE <PAYLOAD> [FLUSH|APPEND|REPLACE]",
+    "    Restore the libraries represented by the given payload, it is possible to give a restore policy to",
+    "    control how to handle existing libraries (default APPEND):",
+    "    * FLUSH: delete all existing libraries.",
+    "    * APPEND: appends the restored libraries to the existing libraries. On collision, abort.",
+    "    * REPLACE: appends the restored libraries to the existing libraries, On collision, replace the old",
+    "      libraries with the new libraries (notice that even on this option there is a chance of failure",
+    "      in case of functions name collision with another library).",
+    "HELP",
+    "    Print this help.",
+];
+
 /// What `SCRIPT HELP` prints.
 const SCRIPT_HELP: &[&str] = &[
     "SCRIPT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
@@ -164,6 +240,15 @@ pub(crate) struct Runner {
     spelling: &'static str,
 }
 
+/// One of the commands that call a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Caller {
+    /// The command promises that the function writes nothing (`FCALL_RO`).
+    read_only: bool,
+    /// The command's name as the reference spells it in its errors.
+    spelling: &'static str,
+}
+
 /// The command of this module that `name` is, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -171,6 +256,10 @@ pub(crate) enum Kind {
     Run(Runner),
     /// `SCRIPT`.
     Script,
+    /// It calls a function.
+    Call(Caller),
+    /// `FUNCTION`.
+    Function,
 }
 
 impl Kind {
@@ -182,18 +271,31 @@ impl Kind {
         let run = |by_sha, read_only, spelling| Some(Kind::Run(Runner { by_sha, read_only, spelling }));
         match name.len() {
             4 if is(b"EVAL") => run(false, false, "eval"),
+            5 if is(b"FCALL") => Some(Kind::Call(Caller { read_only: false, spelling: "fcall" })),
             6 if is(b"SCRIPT") => Some(Kind::Script),
             7 if is(b"EVALSHA") => run(true, false, "evalsha"),
             7 if is(b"EVAL_RO") => run(false, true, "eval_ro"),
+            8 if is(b"FCALL_RO") => Some(Kind::Call(Caller { read_only: true, spelling: "fcall_ro" })),
+            8 if is(b"FUNCTION") => Some(Kind::Function),
             10 if is(b"EVALSHA_RO") => run(true, true, "evalsha_ro"),
             _ => None,
         }
     }
 
-    /// Whether `name` is a command that runs a script.
+    /// Whether `name` is a command that may run a script, a function or
+    /// the text of a library (`FUNCTION LOAD` and `RESTORE` do), and so
+    /// needs the stack for one.
     pub(crate) fn runs_script(name: &[u8]) -> bool {
-        matches!(Kind::of(name), Some(Kind::Run(_)))
+        matches!(Kind::of(name), Some(Kind::Run(_) | Kind::Call(_) | Kind::Function))
     }
+}
+
+/// Whether `args`, a `FUNCTION` command, is one that runs the text of a
+/// library.
+fn runs_a_library(args: &[Bytes]) -> bool {
+    args.get(1).is_some_and(|subcommand| {
+        subcommand.eq_ignore_ascii_case(b"LOAD") || subcommand.eq_ignore_ascii_case(b"RESTORE")
+    })
 }
 
 /// What a command that runs a script was given, checked as the reference
@@ -278,13 +380,32 @@ pub(crate) struct Scripting {
     /// Held by the script whose turn it is to take the shards: see
     /// [`Scripting::turn`].
     turn: Mutex<()>,
+    /// The libraries of functions and their interpreter. Locked for as
+    /// long as a function runs, and taken after the shards; changed only
+    /// under the lock of shard 0 (see "Functions" in the module docs).
+    /// Shared with the journal, whose snapshots read the libraries.
+    functions: Arc<Mutex<FunctionEnv>>,
+    /// How many libraries there are and how many functions, for `FUNCTION
+    /// STATS`, which must not wait for the interpreter.
+    libraries: AtomicUsize,
+    registered: AtomicUsize,
+    /// The function that is running: its name and the command that called
+    /// it, for `FUNCTION STATS`.
+    calling: Mutex<Option<(Bytes, Vec<Bytes>)>>,
 }
 
 impl Scripting {
     pub(crate) fn new() -> Scripting {
+        let limits = Limits { time: None, memory: None, check_every: Some(CHECK_EVERY) };
         let mut env = ScriptEnv::new();
-        env.set_limits(Limits { time: None, memory: None, check_every: Some(CHECK_EVERY) });
+        env.set_limits(limits.clone());
+        let mut functions = FunctionEnv::new();
+        functions.set_limits(limits);
         Scripting {
+            functions: Arc::new(Mutex::new(functions)),
+            libraries: AtomicUsize::new(0),
+            registered: AtomicUsize::new(0),
+            calling: Mutex::new(None),
             env: Mutex::new(env),
             state: AtomicU64::new(0),
             epoch: Instant::now(),
@@ -352,9 +473,16 @@ impl Scripting {
     /// busy, which is when a script has run for longer than the time limit:
     /// the text depends on what the script is.
     pub(crate) fn busy(&self) -> Option<&'static str> {
+        let (function, _) = self.busy_for()?;
+        Some(if function { BUSY_FUNCTION } else { BUSY_SCRIPT })
+    }
+
+    /// If the server is busy: whether with a function, and how long what
+    /// it is busy with has run.
+    fn busy_for(&self) -> Option<(bool, Duration)> {
         let state = self.state.load(Ordering::Acquire);
-        let busy = self.run_of(state)? >= self.limit();
-        busy.then_some(if state & FUNCTION != 0 { BUSY_FUNCTION } else { BUSY_SCRIPT })
+        let run = self.run_of(state)?;
+        (run >= self.limit()).then_some((state & FUNCTION != 0, run))
     }
 
     /// Wait until no script runs, or the one that does has made the server
@@ -425,6 +553,20 @@ impl Scripting {
                 (state & KILLED == 0).then_some(state | WROTE)
             })
             .is_ok()
+    }
+
+    /// The libraries were changed: note how many there are now.
+    fn count(&self, functions: &FunctionEnv) {
+        let (libraries, registered) = functions.counts();
+        self.libraries.store(libraries, Ordering::Release);
+        self.registered.store(registered, Ordering::Release);
+    }
+
+    /// The texts of the libraries, in the order of their names: what a
+    /// snapshot keeps of them. To be called with shard 0 locked.
+    pub(crate) fn libraries(&self) -> impl Fn() -> Vec<Bytes> + Send + Sync + 'static {
+        let functions = Arc::clone(&self.functions);
+        move || patiently(&functions).libraries().map(|library| library.code.clone()).collect()
     }
 
     /// `SCRIPT KILL`, or `FUNCTION KILL` if `function`. Only a script that
@@ -583,6 +725,12 @@ impl ScriptHost for Held<'_, '_> {
                     Err(error) => error,
                 }
             }
+            // The clock does not move while a script runs, on the reference
+            // either: it is the script's one reading of it.
+            "TIME" => {
+                let part = |number: u64| Resp::Bulk(Bytes::from(number.to_string()));
+                return Resp::Array(vec![part(self.now / 1000), part(self.now % 1000 * 1000)]);
+            }
             // What only a server with connections can answer.
             name if name.starts_with("PUB") || name == "SPUBLISH" || name == "CLIENT|HELP" => {
                 if let Some(reply) = (self.outside)(args) {
@@ -632,13 +780,15 @@ impl Engine {
         outside: Outside<'_>,
         now: Option<u64>,
     ) -> (Resp, Option<Ticket>) {
-        let runner = match kind {
-            Kind::Run(runner) => runner,
-            Kind::Script => return (self.script(&args[1..], false).unwrap_or_else(|error| error), None),
-        };
         // What is wrong with the command itself is said without stopping
         // the server for it.
-        if let Err(error) = runner.request(args) {
+        let refused = match kind {
+            Kind::Run(runner) => runner.request(args).err(),
+            Kind::Call(caller) => (args.len() < 3).then(|| wrong_arity(caller.spelling)),
+            Kind::Script => return (self.script(&args[1..], false).unwrap_or_else(|error| error), None),
+            Kind::Function => return self.function_command(db, args, now),
+        };
+        if let Some(error) = refused {
             return (error, None);
         }
         on_script_stack(move || {
@@ -646,7 +796,11 @@ impl Engine {
             let turn = self.scripting().turn();
             let mut running = self.running(store.hold((0..store.shard_count()).collect()));
             let now = now.unwrap_or_else(now_ms);
-            let reply = self.run_script(&mut running, runner, db, args, resp3, outside, now);
+            let reply = match kind {
+                Kind::Call(caller) => self.run_function(&mut running, caller, db, args, resp3, outside, now),
+                Kind::Run(runner) => self.run_script(&mut running, runner, db, args, resp3, outside, now),
+                Kind::Script | Kind::Function => unreachable!("answered above"),
+            };
             let ticket = running.commit();
             drop(running);
             drop(turn);
@@ -703,6 +857,279 @@ impl Engine {
         let _began = scripting.begin(false);
         env.run_sha(&sha, request.keys, request.args, resp3, &mut host)
             .unwrap_or_else(|| Resp::error(NO_SCRIPT))
+    }
+
+    /// Call the function `args` asks for (`FCALL` or `FCALL_RO`) under
+    /// `running`, which holds every shard: on its own, or as one command
+    /// of a transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_function<'e>(
+        &'e self,
+        running: &mut Running<'e>,
+        caller: Caller,
+        db: u32,
+        args: &[Bytes],
+        resp3: bool,
+        outside: Outside<'_>,
+        now: u64,
+    ) -> Resp {
+        let [_, name, numkeys, rest @ ..] = args else {
+            return wrong_arity(caller.spelling);
+        };
+        let scripting = self.scripting();
+        let mut env = patiently(&scripting.functions);
+        // The function is looked for before anything else is read.
+        let Some(function) = env.function(name) else {
+            return Resp::error("ERR Function not found");
+        };
+        let (spelling, flags) = (function.name.clone(), function.flags);
+        let Some(numkeys) = crate::engine::parse_i64(numkeys) else {
+            return Resp::error("ERR Bad number of keys provided");
+        };
+        if numkeys > rest.len() as i64 {
+            return Resp::error("ERR Number of keys can't be greater than number of args");
+        }
+        if numkeys < 0 {
+            return Resp::error("ERR Number of keys can't be negative");
+        }
+        if caller.read_only && !flags.no_writes {
+            return Resp::error(WRITE_FLAG_ON_RO);
+        }
+        let (keys, arguments) = rest.split_at(numkeys as usize);
+        let mut host = Held {
+            engine: self,
+            running,
+            outside,
+            db,
+            now,
+            read_only: caller.read_only || flags.no_writes,
+            wrote: false,
+        };
+        *scripting.calling.lock() = Some((spelling, args.to_vec()));
+        let began = scripting.begin(true);
+        let reply = env.call(name, keys, arguments, resp3, &mut host);
+        drop(began);
+        *scripting.calling.lock() = None;
+        reply.unwrap_or_else(|| Resp::error("ERR Function not found"))
+    }
+
+    /// Run `args`, a `FUNCTION` command, for a connection in database `db`:
+    /// as any command that is logged by what it changed is run, and where
+    /// there is the stack for a library if it runs one.
+    fn function_command(&self, db: u32, args: &[Bytes], now: Option<u64>) -> (Resp, Option<Ticket>) {
+        let run = move || {
+            let now = now.unwrap_or_else(now_ms);
+            match self.journal() {
+                None => (self.dispatch(db, args, now), None),
+                Some(journal) => journal.record(db, args, now, || self.dispatch(db, args, now)),
+            }
+        };
+        if runs_a_library(args) {
+            on_script_stack(run)
+        } else {
+            run()
+        }
+    }
+
+    /// A `FUNCTION` command read back from the log, which must do again
+    /// what it did, however long it takes.
+    pub(crate) fn replay_function(&self, args: &[Bytes]) -> Resp {
+        on_script_stack(|| self.function(&args[1..], None).unwrap_or_else(|error| error))
+    }
+
+    /// The library `code`, read back from a snapshot.
+    pub(crate) fn restore_library(&self, code: &Bytes) -> Result<(), Resp> {
+        on_script_stack(|| {
+            let scripting = self.scripting();
+            let _libraries = self.store().lock_shard(0);
+            let mut env = patiently(&scripting.functions);
+            env.load(code, true, None)?;
+            scripting.count(&env);
+            Ok(())
+        })
+    }
+
+    /// `FUNCTION LOAD [REPLACE] code | DELETE name | FLUSH [ASYNC|SYNC] |
+    /// LIST [LIBRARYNAME pattern] [WITHCODE] | STATS | KILL | DUMP |
+    /// RESTORE payload [FLUSH|APPEND|REPLACE] | HELP`. `args` is what
+    /// follows the name. A library may take `timeout` to load.
+    ///
+    /// The commands that change the libraries do it under the lock of
+    /// shard 0, which they mark as changed, so that whoever runs them logs
+    /// them: see "Functions" in the module docs. Whoever calls this for
+    /// `LOAD` or `RESTORE` has the stack for a script.
+    pub(crate) fn function(&self, args: &[Bytes], timeout: Option<Duration>) -> Reply {
+        let whole: Vec<Bytes> = std::iter::once(Bytes::from_static(b"FUNCTION")).chain(args.iter().cloned()).collect();
+        let row = command::describe(&whole)?;
+        let rest = &args[1..];
+        let scripting = self.scripting();
+        let too_many = |subcommand: &str| {
+            let text = format!(
+                "ERR unknown subcommand or wrong number of arguments for '{subcommand}'. Try FUNCTION HELP."
+            );
+            Err(Resp::Error(Bytes::from(text)))
+        };
+        match row.name {
+            "FUNCTION|LOAD" => {
+                let (code, options) = rest.split_last().expect("the table asks for the code");
+                if let Some(unknown) = options.iter().find(|option| !option.eq_ignore_ascii_case(b"REPLACE")) {
+                    return Err(error_from_bytes(&[b"ERR Unknown option given: ", &unknown[..]].concat()));
+                }
+                let mut libraries = self.store().lock_shard(0);
+                let mut env = patiently(&scripting.functions);
+                let name = env.load(code, !options.is_empty(), timeout)?;
+                scripting.count(&env);
+                libraries.mark_changed();
+                Ok(Resp::Bulk(name))
+            }
+            "FUNCTION|DELETE" => {
+                let mut libraries = self.store().lock_shard(0);
+                let mut env = patiently(&scripting.functions);
+                if !env.delete(&rest[0]) {
+                    return Err(Resp::error("ERR Library not found"));
+                }
+                scripting.count(&env);
+                libraries.mark_changed();
+                Ok(Resp::ok())
+            }
+            "FUNCTION|FLUSH" => {
+                match rest {
+                    [] => {}
+                    [mode] if mode.eq_ignore_ascii_case(b"SYNC") || mode.eq_ignore_ascii_case(b"ASYNC") => {}
+                    [_] => return Err(Resp::error("ERR FUNCTION FLUSH only supports SYNC|ASYNC option")),
+                    _ => return too_many("FLUSH"),
+                }
+                let mut libraries = self.store().lock_shard(0);
+                let mut env = patiently(&scripting.functions);
+                if env.counts().0 != 0 {
+                    env.flush();
+                    scripting.count(&env);
+                    libraries.mark_changed();
+                }
+                Ok(Resp::ok())
+            }
+            "FUNCTION|RESTORE" => {
+                let policy = match rest {
+                    [_] => Restore::Append,
+                    [_, policy] => {
+                        let is = |name: &[u8]| policy.eq_ignore_ascii_case(name);
+                        match () {
+                            () if is(b"FLUSH") => Restore::Flush,
+                            () if is(b"APPEND") => Restore::Append,
+                            () if is(b"REPLACE") => Restore::Replace,
+                            () => {
+                                return Err(Resp::error(
+                                    "ERR Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE.",
+                                ))
+                            }
+                        }
+                    }
+                    _ => return too_many("RESTORE"),
+                };
+                // Locked before the payload is so much as looked at: a
+                // command that may change the libraries always asks for
+                // their lock.
+                let mut libraries = self.store().lock_shard(0);
+                let codes = crate::commands::dump::dumped_libraries(&rest[0]).map_err(Resp::error)?;
+                let mut env = patiently(&scripting.functions);
+                let before = env.counts().0;
+                env.restore(&codes, policy, timeout)?;
+                scripting.count(&env);
+                if before != 0 || !codes.is_empty() {
+                    libraries.mark_changed();
+                }
+                Ok(Resp::ok())
+            }
+            "FUNCTION|LIST" => {
+                let mut with_code = false;
+                let mut pattern: Option<Vec<u8>> = None;
+                let mut options = rest.iter();
+                while let Some(option) = options.next() {
+                    if !with_code && option.eq_ignore_ascii_case(b"WITHCODE") {
+                        with_code = true;
+                    } else if pattern.is_none() && option.eq_ignore_ascii_case(b"LIBRARYNAME") {
+                        match options.next() {
+                            // Names are told apart by case and found without.
+                            Some(given) => pattern = Some(given.to_ascii_lowercase()),
+                            None => return Err(Resp::error("ERR library name argument was not given")),
+                        }
+                    } else {
+                        return Err(error_from_bytes(&[b"ERR Unknown argument ", &option[..]].concat()));
+                    }
+                }
+                let env = patiently(&scripting.functions);
+                let wanted = |name: &[u8]| {
+                    pattern.as_ref().is_none_or(|pattern| glob_match(pattern, &name.to_ascii_lowercase()))
+                };
+                let libraries = env.libraries().filter(|library| wanted(&library.name)).map(|library| {
+                    let functions = library.functions.iter().map(|function| {
+                        Resp::Map(vec![
+                            Resp::bulk("name"),
+                            Resp::Bulk(function.name.clone()),
+                            Resp::bulk("description"),
+                            function.description.clone().map_or(Resp::Null, Resp::Bulk),
+                            Resp::bulk("flags"),
+                            Resp::Set(function.flag_names().into_iter().map(Resp::simple).collect()),
+                        ])
+                    });
+                    let mut described = vec![
+                        Resp::bulk("library_name"),
+                        Resp::Bulk(library.name.clone()),
+                        Resp::bulk("engine"),
+                        Resp::bulk("LUA"),
+                        Resp::bulk("functions"),
+                        Resp::Array(functions.collect()),
+                    ];
+                    if with_code {
+                        described.extend([Resp::bulk("library_code"), Resp::Bulk(library.code.clone())]);
+                    }
+                    Resp::Map(described)
+                });
+                Ok(Resp::Array(libraries.collect()))
+            }
+            "FUNCTION|STATS" => {
+                // Said without the interpreter, which a function that runs
+                // holds: this is answered while the server is busy.
+                let running = match scripting.busy_for() {
+                    // The server is busy with a script of `EVAL`.
+                    Some((false, _)) => return Err(Resp::error(BUSY_SCRIPT)),
+                    Some((true, run)) => scripting.calling.lock().clone().map(|(name, command)| {
+                        Resp::Map(vec![
+                            Resp::bulk("name"),
+                            Resp::Bulk(name),
+                            Resp::bulk("command"),
+                            Resp::Array(command.into_iter().map(Resp::Bulk).collect()),
+                            Resp::bulk("duration_ms"),
+                            Resp::Integer(run.as_millis() as i64),
+                        ])
+                    }),
+                    // Nothing runs, or what runs has not been at it for
+                    // long: the reference would answer once it is over.
+                    None => None,
+                };
+                let count = |counter: &AtomicUsize| Resp::Integer(counter.load(Ordering::Acquire) as i64);
+                let engine = Resp::Map(vec![
+                    Resp::bulk("libraries_count"),
+                    count(&scripting.libraries),
+                    Resp::bulk("functions_count"),
+                    count(&scripting.registered),
+                ]);
+                Ok(Resp::Map(vec![
+                    Resp::bulk("running_script"),
+                    running.unwrap_or(Resp::Null),
+                    Resp::bulk("engines"),
+                    Resp::Map(vec![Resp::bulk("LUA"), engine]),
+                ]))
+            }
+            "FUNCTION|KILL" => Ok(scripting.kill(true)),
+            "FUNCTION|DUMP" => {
+                let env = patiently(&scripting.functions);
+                let payload = crate::commands::dump::dump_libraries(env.libraries().map(|library| &library.code[..]));
+                Ok(Resp::Bulk(Bytes::from(payload)))
+            }
+            "FUNCTION|HELP" => Ok(Resp::Array(FUNCTION_HELP.iter().map(|line| Resp::simple(line)).collect())),
+            _ => Err(error_from_bytes(b"ERR unknown subcommand")),
+        }
     }
 
     /// `SCRIPT LOAD script | EXISTS sha1 [sha1 ...] | FLUSH [ASYNC|SYNC] |

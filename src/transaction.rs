@@ -231,10 +231,20 @@ impl Engine {
             };
             // A script logs each command it calls as a step of its own, in
             // this transaction's record.
-            if let (Turn::Run(db), Some(Kind::Run(runner))) = (&turn, args.first().and_then(|name| Kind::of(name))) {
+            if let Turn::Run(db) = &turn {
                 let resp3 = crate::resp::for_resp3();
-                replies.push(self.run_script(&mut running, runner, *db, args, resp3, &mut *outside, now));
-                continue;
+                match args.first().and_then(|name| Kind::of(name)) {
+                    Some(Kind::Run(runner)) => {
+                        replies.push(self.run_script(&mut running, runner, *db, args, resp3, &mut *outside, now));
+                        continue;
+                    }
+                    Some(Kind::Call(caller)) => {
+                        replies.push(self.run_function(&mut running, caller, *db, args, resp3, &mut *outside, now));
+                        continue;
+                    }
+                    // `SCRIPT` and `FUNCTION` are run as any command is.
+                    _ => {}
+                }
             }
             let run = || match turn {
                 Turn::Answered(reply) => reply,
