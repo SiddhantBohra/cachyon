@@ -12,7 +12,10 @@
 //! of nothing else. Here a member is gone for every command at the moment
 //! it expires. (All but `DBSIZE`, which counts a set whose last member
 //! expired until a command or the sweeper has met it, as it counts a key
-//! that expired.)
+//! that expired.) Redis is late in `INFO` too: its `subexpiry` goes on
+//! counting a set whose only member with an expiry was removed or moved
+//! away until that member's time has come, where the count here is of the
+//! sets that have such a member now.
 //!
 //! What the other commands do to a member's expiry: `SADD` leaves an
 //! existing member's alone, `SADDEX` without `KEEPTTL` replaces it (with
@@ -2384,7 +2387,9 @@ mod tests {
     }
 
     /// `INFO` counts a set with a member expiry among the keys with
-    /// "subexpiry", as Redis does.
+    /// "subexpiry", as Redis does. (Redis goes on counting a set whose only
+    /// such member was removed or moved away until that member's time has
+    /// come; here the count is exact.)
     #[test]
     fn info_counts_sets_with_member_expiries() {
         let e = engine();

@@ -3754,6 +3754,7 @@ mod tests {
                 // A set whose every member had expired is gone once it is
                 // looked at.
                 if value.starts_with("none") {
+                    assert!(matches!(body[0], TYPE_SET_LISTPACK_EX | TYPE_SET_METADATA), "{what}");
                     return;
                 }
                 let again = dump_of(&e, b"k");

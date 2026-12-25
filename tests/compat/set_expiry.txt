@@ -44,8 +44,10 @@ SEXPIREAT sx:s 4000000000 MEMBERS 1 a
 SPEXPIREAT sx:s 4000000000500 MEMBERS 1 b
 SEXPIRE sx:s 1000 MEMBERS 1 c
 SPEXPIRE sx:s 1000000 MEMBERS 1 d
-SEXPIRETIME sx:s MEMBERS 6 a b c d e nope
+SEXPIRETIME sx:s MEMBERS 4 a b e nope
 SPEXPIRETIME sx:s MEMBERS 3 a b e
+# (c and d were counted from each server's own clock: only what is left of
+# them, in whole seconds, is the same on both)
 STTL sx:s MEMBERS 4 c d e nope
 SPTTL sx:s MEMBERS 2 e nope
 SEXPIREAT sx:s 4000000000 MEMBERS 4 a nope e a
