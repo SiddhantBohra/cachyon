@@ -163,7 +163,11 @@ fn main() -> Result<()> {
         .enable_all()
         .thread_stack_size(scripting::THREAD_STACK)
         .on_thread_start(scripting::this_thread_runs_scripts);
-    if std::thread::available_parallelism().is_ok_and(|cores| cores.get() < 2) {
+    // The runtime's own count is `TOKIO_WORKER_THREADS` if that is set, and
+    // the number of cores otherwise: either may be one.
+    let asked = std::env::var("TOKIO_WORKER_THREADS").ok().and_then(|text| text.parse::<usize>().ok());
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    if asked.unwrap_or(cores) < 2 {
         runtime.worker_threads(2);
     }
     runtime.build().context("cannot start the runtime")?.block_on(run())
