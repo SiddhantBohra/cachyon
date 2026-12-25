@@ -27,10 +27,69 @@
 //! | hash       | 16 (listpack), 4 (table); with field      |                          |
 //! |            | expiries 25 (listpack), 24 (table)        |                          |
 //! | sorted set | 17 (listpack), 5 (binary scores)          | 3 (scores as text)       |
+//! | stream     | 27 (listpacks, groups, released entries,  | 15, 19, 21, 26 (what     |
+//! |            | idempotent producers)                     | Redis 5 to 8.6 wrote)    |
 //!
-//! Every other type is refused with `ERR Bad data format`: streams (15, 19,
-//! 21, 27) and modules (6, 7), which do not exist here; and the ziplist and
-//! zipmap encodings Redis wrote before version 7 (9, 10, 12, 13, 14).
+//! Every other type is refused with `ERR Bad data format`: modules (6, 7),
+//! which do not exist here; and the ziplist and zipmap encodings Redis
+//! wrote before version 7 (9, 10, 12, 13, 14).
+//!
+//! # Streams
+//!
+//! A stream is kept here in the nodes Redis keeps it in (see
+//! [`crate::stream`]), deleted entries and all, so `DUMP` writes Redis's
+//! bytes for a stream that the same commands built:
+//!
+//! ```text
+//! <nodes> (<key: 16 bytes> <listpack>)...
+//! <length> <last ID> <first ID> <highest deleted ID> <entries added>
+//! <groups> (<name> <last ID> <entries read>
+//!           <pending> (<ID: 16 bytes> <delivery time: 8 bytes LE> <delivery count>)...
+//!           <consumers> (<name> <seen: 8 bytes LE> <active: 8 bytes LE>
+//!                        <pending> <ID: 16 bytes>...)...
+//!           <released> <ID: 16 bytes>...)...
+//! <duration> <maxsize> <producers> (<name> <messages> (<ID given> <entry ID>)...)...
+//! <messages added> <duplicates refused>
+//! ```
+//!
+//! Counts, the halves of an ID and the other numbers are RDB lengths; keys,
+//! listpacks, names and the IDs producers give are RDB strings (so a name
+//! that is a number is written as that number, and a listpack that
+//! compresses is compressed). Groups, consumers and producers come in the
+//! order of their names, pending entries by ID, released entries in the
+//! order `XNACK` released them, a producer's messages oldest first. A
+//! node's listpack is described at [`node_listpack`]. The older types say
+//! less: 26 has no released entries, 21 no producers either, 19 no time a
+//! consumer was last active (it is taken to be when it was last seen), and
+//! 15 no first ID, highest deleted ID, entries added (taken to be the
+//! length) or entries read by a group (guessed as Redis guesses).
+//!
+//! Two parts of a stream's payload depend on the clock. When a consumer
+//! was seen and active and when an entry was delivered are in it, so two
+//! servers that ran the same commands at different times dump different
+//! bytes there and nowhere else. And an idempotent message is written, and
+//! on `RESTORE` kept, only until its entry ID is a full `IDMP-DURATION` in
+//! the past: `RESTORE` under a journal therefore logs the stream it read
+//! rather than the payload it was given.
+//!
+//! `RESTORE` takes a stream that commands could have built and refuses any
+//! other. Redis keeps a node's listpack as it comes, and after a look at
+//! its structure (with `sanitize-dump-payload yes`; without, at its first
+//! two elements) answers by whatever is in it. So these, which Redis
+//! restores and then reads oddly, are refused here: entries not in the
+//! order of their IDs, or below their node's key; a node whose first
+//! entry is not its key, or nodes out of order; an entry with fields of
+//! its own that are the node's, flags Redis has no meaning for, or an
+//! element not written in its shortest form; a first ID that is not the
+//! first entry's; a last ID below an entry. What Redis refuses is refused
+//! (`tests/dump_compat.rs` checks that over corrupted payloads, and that
+//! whatever is accepted here Redis accepts and reads the same): a node
+//! with no live entry, a length that is not the number of entries, fewer
+//! entries added than there are, a group that has read more than was
+//! added, anything named twice, a consumer's pending entry that is not the
+//! group's or is another consumer's too, a released entry that is not
+//! pending or has an owner, a pending entry that has neither owner nor
+//! release, and producer settings `XCFGSET` would not take.
 //!
 //! # Hashes with field expiries
 //!
@@ -122,10 +181,11 @@ use crate::commands::zsets::{format_score, parse_score};
 use crate::engine::{NOT_INTEGER, Reply, SYNTAX, c_str, invalid_expire, parse_i64, wrong_arity};
 use crate::resp::Resp;
 use crate::store::Store;
+use crate::stream::{Consumer, Group, NodeView, Stream, StreamId};
 use crate::value::{Hash, Set, Value, ValueRef, ZSet};
 use bytes::Bytes;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 const BAD_PAYLOAD: &str = "ERR DUMP payload version or checksum are wrong";
 const BAD_DATA: &str = "ERR Bad data format";
@@ -151,6 +211,26 @@ const TYPE_HASH_METADATA_PRE_GA: u8 = 22;
 const TYPE_HASH_LISTPACK_EX_PRE_GA: u8 = 23;
 const TYPE_HASH_METADATA: u8 = 24;
 const TYPE_HASH_LISTPACK_EX: u8 = 25;
+/// A stream as Redis 5 wrote it.
+const TYPE_STREAM: u8 = 15;
+/// With the first ID, the highest ID deleted, the entries ever added and
+/// what each group has read (Redis 7.0).
+const TYPE_STREAM_2: u8 = 19;
+/// With when each consumer was last active (Redis 7.2).
+const TYPE_STREAM_3: u8 = 21;
+/// With the idempotent producers (Redis 8.6).
+const TYPE_STREAM_IDMP: u8 = 26;
+/// With the entries `XNACK` released, per group (Redis 8.12).
+const TYPE_STREAM_NACK: u8 = 27;
+
+/// A stream entry's flags, in its node's listpack: it was deleted.
+const ENTRY_DELETED: i64 = 1;
+/// The entry has the fields of the node's first, and lists only values.
+const ENTRY_SAME_FIELDS: i64 = 2;
+/// The longest `XCFGSET` lets a stream remember a message for, in seconds.
+const IDMP_MAX_DURATION: u64 = 86_400;
+/// The most messages `XCFGSET` lets it remember per producer.
+const IDMP_MAX_MAXSIZE: u64 = 10_000;
 
 /// A quicklist node holding one element as it is.
 const NODE_PLAIN: u64 = 1;
@@ -202,12 +282,7 @@ fn dump(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let mut shard = store.lock(key);
     Ok(match shard.get(key, now) {
         None => Resp::Null,
-        Some(value) => match encode(value) {
-            Some(payload) => Resp::Bulk(Bytes::from(payload)),
-            // Not Redis's answer, which is a payload: an error rather than
-            // a payload that `RESTORE` would not read back.
-            None => return Err(Resp::error("ERR DUMP of a stream is not supported yet")),
-        },
+        Some(value) => Resp::Bulk(Bytes::from(encode(value, now))),
     })
 }
 
@@ -278,6 +353,15 @@ fn restore(store: &Store, args: &[Bytes], now: u64) -> Reply {
             return Ok(Resp::ok());
         }
     };
+    // A stream's payload may name idempotent messages too old to keep,
+    // which a replay, having no clock, would keep: the journal gets the
+    // stream as it was read.
+    let logged = match &value {
+        Value::Stream(stream) if crate::journal::recording() && payload[0] >= TYPE_STREAM_IDMP => {
+            Bytes::from(encode(ValueRef::Stream(stream), now))
+        }
+        _ => payload.clone(),
+    };
     shard.set(key, value, expires_at);
     if crate::journal::recording() {
         let deadline = expires_at.unwrap_or(0).to_string();
@@ -285,7 +369,7 @@ fn restore(store: &Store, args: &[Bytes], now: u64) -> Reply {
             Bytes::from_static(b"RESTORE"),
             key.clone(),
             Bytes::from(deadline),
-            payload.clone(),
+            logged,
             Bytes::from_static(b"REPLACE"),
             Bytes::from_static(b"ABSTTL"),
         ]]);
@@ -311,7 +395,7 @@ fn check(ttl: &[u8], payload: &[u8], absolute: bool, now: u64) -> Result<(Option
             Some(at.ok_or_else(|| invalid_expire("restore"))? as u64)
         }
     };
-    let value = decode(payload).map_err(|Malformed| Resp::error(BAD_DATA))?;
+    let value = decode(payload, now).map_err(|Malformed| Resp::error(BAD_DATA))?;
     Ok((deadline, value))
 }
 
@@ -631,8 +715,9 @@ fn lzf_compress_with(input: &[u8], max_len: usize, slots: &mut [u64], tag: u64) 
 // Writing
 // ---------------------------------------------------------------------------
 
-/// The payload for `value`, or `None` for a stream.
-fn encode(value: ValueRef<'_>) -> Option<Vec<u8>> {
+/// The payload for `value`. `now` matters to a stream alone, which does
+/// not write the idempotent messages it is about to forget.
+fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
     use limits::*;
     let short = |element: &[u8]| element.len() <= LISTPACK_VALUE;
     let mut out = Vec::new();
@@ -746,10 +831,120 @@ fn encode(value: ValueRef<'_>) -> Option<Vec<u8>> {
                 }
             }
         }
-        // Not written yet: see `dump`.
-        ValueRef::Stream(_) => return None,
+        ValueRef::Stream(stream) => write_stream(&mut out, stream, now),
     }
-    Some(seal(out))
+    seal(out)
+}
+
+/// A stream ID as the sixteen bytes Redis keys a node by and lists a pending
+/// entry as: both halves most significant byte first.
+fn id_key(id: StreamId) -> [u8; 16] {
+    let mut key = [0; 16];
+    key[..8].copy_from_slice(&id.ms.to_be_bytes());
+    key[8..].copy_from_slice(&id.seq.to_be_bytes());
+    key
+}
+
+/// A stream ID as two lengths.
+fn write_id(out: &mut Vec<u8>, id: StreamId) {
+    write_len(out, id.ms);
+    write_len(out, id.seq);
+}
+
+/// A stream as Redis 8.12 writes it (type 27): see the module
+/// documentation.
+fn write_stream(out: &mut Vec<u8>, stream: &Stream, now: u64) {
+    out.push(TYPE_STREAM_NACK);
+    write_len(out, stream.radix_tree_keys() as u64);
+    for node in stream.nodes() {
+        write_string(out, &id_key(node.master()));
+        write_string(out, &node_listpack(&node));
+    }
+    write_len(out, stream.len());
+    write_id(out, stream.last_id);
+    write_id(out, stream.first_id());
+    write_id(out, stream.max_deleted);
+    write_len(out, stream.entries_added);
+
+    write_len(out, stream.groups.len() as u64);
+    for (name, group) in &stream.groups {
+        write_string(out, name);
+        write_id(out, group.last_id);
+        write_len(out, group.entries_read.unwrap_or(u64::MAX));
+        write_len(out, group.pending().len() as u64);
+        for (id, pending) in group.pending() {
+            out.extend_from_slice(&id_key(*id));
+            out.extend_from_slice(&pending.delivery_time.to_le_bytes());
+            write_len(out, pending.delivery_count);
+        }
+        write_len(out, group.consumers.len() as u64);
+        for (name, consumer) in &group.consumers {
+            write_string(out, name);
+            out.extend_from_slice(&consumer.seen_time.to_le_bytes());
+            out.extend_from_slice(&consumer.active_time.unwrap_or(u64::MAX).to_le_bytes());
+            write_len(out, consumer.pending.len() as u64);
+            for id in &consumer.pending {
+                out.extend_from_slice(&id_key(*id));
+            }
+        }
+        write_len(out, group.nacked());
+        for id in group.released() {
+            out.extend_from_slice(&id_key(id));
+        }
+    }
+
+    let idmp = &stream.idmp;
+    write_len(out, idmp.duration);
+    write_len(out, idmp.maxsize);
+    let producers = idmp.dumped(now);
+    write_len(out, producers.len() as u64);
+    for (name, messages) in producers {
+        write_string(out, name);
+        write_len(out, messages.len() as u64);
+        for (iid, id) in messages {
+            write_string(out, iid);
+            write_id(out, *id);
+        }
+    }
+    write_len(out, idmp.added);
+    write_len(out, idmp.duplicates);
+}
+
+/// Redis's listpack for one node of a stream: how many entries are live
+/// and how many deleted, the first entry's field names behind their count,
+/// a zero; then each entry as its flags, the two halves of its ID less the
+/// node's, its values (behind a count and each behind its field, if the
+/// fields are not the first entry's), and how many elements that was.
+fn node_listpack(node: &NodeView<'_>) -> Vec<u8> {
+    let mut pack = Listpack::new();
+    let (live, deleted) = node.counts();
+    pack.push_int(live as i64);
+    pack.push_int(deleted as i64);
+    pack.push_int(node.fields().len() as i64);
+    for field in node.fields() {
+        pack.push(field);
+    }
+    pack.push_int(0);
+    let master = node.master();
+    for (entry, deleted) in node.entries() {
+        let same = entry.same_fields();
+        pack.push_int(if same { ENTRY_SAME_FIELDS } else { 0 } | if deleted { ENTRY_DELETED } else { 0 });
+        pack.push_int(entry.id.ms.wrapping_sub(master.ms) as i64);
+        pack.push_int(entry.id.seq.wrapping_sub(master.seq) as i64);
+        let count = entry.len() as i64;
+        if same {
+            entry.for_each(|_, value| pack.push(value));
+            pack.push_int(count + 3);
+        } else {
+            pack.push_int(count);
+            entry.for_each(|field, value| {
+                pack.push(field);
+                pack.push(value);
+            });
+            pack.push_int(2 * count + 4);
+        }
+    }
+    pack.finish()
 }
 
 /// An RDB length: 6, 14, 32 or 64 bits, whichever is the first to hold it.
@@ -828,43 +1023,57 @@ impl Listpack {
     }
 
     fn push(&mut self, element: &[u8]) {
+        let Some(number) = parse_i64(element) else {
+            let start = self.bytes.len();
+            let out = &mut self.bytes;
+            let len = element.len();
+            if len < 64 {
+                out.push(0x80 | len as u8);
+            } else if len < 4096 {
+                out.extend_from_slice(&[0xe0 | (len >> 8) as u8, len as u8]);
+            } else {
+                out.push(0xf0);
+                out.extend_from_slice(&(len as u32).to_le_bytes());
+            }
+            out.extend_from_slice(element);
+            return self.close(start);
+        };
+        self.push_int(number);
+    }
+
+    /// Add an integer, which is what [`Listpack::push`] makes of its text.
+    fn push_int(&mut self, number: i64) {
         let start = self.bytes.len();
         let out = &mut self.bytes;
-        match parse_i64(element) {
-            Some(n @ 0..=127) => out.push(n as u8),
-            Some(n @ -4096..=4095) => {
+        match number {
+            n @ 0..=127 => out.push(n as u8),
+            n @ -4096..=4095 => {
                 let bits = (n as u16) & 0x1fff;
                 out.extend_from_slice(&[0xc0 | (bits >> 8) as u8, bits as u8]);
             }
-            Some(n @ -32_768..=32_767) => {
+            n @ -32_768..=32_767 => {
                 out.push(0xf1);
                 out.extend_from_slice(&(n as i16).to_le_bytes());
             }
-            Some(n @ -8_388_608..=8_388_607) => {
+            n @ -8_388_608..=8_388_607 => {
                 out.push(0xf2);
                 out.extend_from_slice(&(n as i32).to_le_bytes()[..3]);
             }
-            Some(n @ -2_147_483_648..=2_147_483_647) => {
+            n @ -2_147_483_648..=2_147_483_647 => {
                 out.push(0xf3);
                 out.extend_from_slice(&(n as i32).to_le_bytes());
             }
-            Some(n) => {
+            n => {
                 out.push(0xf4);
                 out.extend_from_slice(&n.to_le_bytes());
             }
-            None => {
-                let len = element.len();
-                if len < 64 {
-                    out.push(0x80 | len as u8);
-                } else if len < 4096 {
-                    out.extend_from_slice(&[0xe0 | (len >> 8) as u8, len as u8]);
-                } else {
-                    out.push(0xf0);
-                    out.extend_from_slice(&(len as u32).to_le_bytes());
-                }
-                out.extend_from_slice(element);
-            }
         }
+        self.close(start);
+    }
+
+    /// End the element that began at `start` with its length.
+    fn close(&mut self, start: usize) {
+        let out = &mut self.bytes;
         // The length of what was just written, most significant 7 bits
         // first, every byte but the first flagged: read from the end it is
         // a little-endian varint.
@@ -1083,7 +1292,7 @@ impl<'a> Reader<'a> {
 
 /// The value in `payload`, whose checksum has been verified. The footer is
 /// part of what is read from, as in Redis (see the module documentation).
-fn decode(payload: &[u8]) -> Decoded<Value> {
+fn decode(payload: &[u8], now: u64) -> Decoded<Value> {
     let mut reader = Reader { data: payload };
     let value = match reader.byte()? {
         TYPE_STRING => return Ok(Value::String(reader.string()?)),
@@ -1224,10 +1433,250 @@ fn decode(payload: &[u8]) -> Decoded<Value> {
             }
             Value::ZSet(zset)
         }
+        kind @ (TYPE_STREAM | TYPE_STREAM_2 | TYPE_STREAM_3 | TYPE_STREAM_IDMP | TYPE_STREAM_NACK) => {
+            Value::Stream(Box::new(read_stream(kind, &mut reader, now)?))
+        }
         _ => return Err(Malformed),
     };
     // No key holds an empty collection.
     if value.is_empty_collection() { Err(Malformed) } else { Ok(value) }
+}
+
+impl Reader<'_> {
+    /// An RDB length that is a number in its own right.
+    fn number(&mut self) -> Decoded<u64> {
+        Ok(self.len_or_encoding()?.0)
+    }
+
+    /// A stream ID as two lengths.
+    fn id(&mut self) -> Decoded<StreamId> {
+        Ok(StreamId::new(self.number()?, self.number()?))
+    }
+
+    /// A stream ID as sixteen bytes (see [`id_key`]).
+    fn id_key(&mut self) -> Decoded<StreamId> {
+        Ok(StreamId::new(u64::from_be_bytes(self.array()?), u64::from_be_bytes(self.array()?)))
+    }
+}
+
+/// The stream a payload of type `kind` holds (see the module
+/// documentation), as it is at `now`.
+fn read_stream(kind: u8, reader: &mut Reader<'_>, now: u64) -> Decoded<Stream> {
+    let mut stream = Stream::new();
+    let mut top = None;
+    let mut last_key = None;
+    for _ in 0..reader.len()? {
+        let key = reader.string()?;
+        let blob = reader.string()?;
+        let master = Reader { data: &key }.id_key()?;
+        // The nodes come in the order of their keys, which are sixteen
+        // bytes each.
+        if key.len() != 16 || last_key.is_some_and(|last| last >= master) {
+            return Err(Malformed);
+        }
+        last_key = Some(master);
+        read_node(&mut stream, master, &listpack(&blob)?, &mut top)?;
+        // The listpack is the one Redis would have built for these entries
+        // and no other that reads the same: Redis keeps it as it came, and
+        // goes by it for where the node ends and what `DUMP` says next.
+        if stream.last_node().is_none_or(|node| node_listpack(&node) != blob) {
+            return Err(Malformed);
+        }
+    }
+
+    let length = reader.number()?;
+    let last = reader.id()?;
+    let (first, max_deleted, added) = match kind {
+        TYPE_STREAM => (stream.first_id(), StreamId::MIN, length),
+        _ => (reader.id()?, reader.id()?, reader.number()?),
+    };
+    // Redis refuses a length that is not the number of entries, or more
+    // entries than were ever added. A first ID that is not the first
+    // entry's, or a last ID below an entry, it keeps and answers by.
+    if length != stream.len()
+        || added < length
+        || first != stream.first_id()
+        || top.is_some_and(|top| last < top)
+    {
+        return Err(Malformed);
+    }
+    stream.last_id = last;
+    stream.max_deleted = max_deleted;
+    stream.entries_added = added;
+
+    for _ in 0..reader.len()? {
+        let name = reader.string()?;
+        let last = reader.id()?;
+        let read = match kind {
+            // Not written before Redis 7, which guesses.
+            TYPE_STREAM => stream.estimate_read(last),
+            _ => match reader.number()? {
+                u64::MAX => None,
+                read if read > added => return Err(Malformed),
+                read => Some(read),
+            },
+        };
+        let group = read_group(kind, reader, Group::new(last, read))?;
+        unique(stream.groups.insert(name, group).is_none())?;
+    }
+
+    if kind >= TYPE_STREAM_IDMP {
+        stream.idmp.duration = reader.number()?;
+        stream.idmp.maxsize = reader.number()?;
+        if !(1..=IDMP_MAX_DURATION).contains(&stream.idmp.duration)
+            || !(1..=IDMP_MAX_MAXSIZE).contains(&stream.idmp.maxsize)
+        {
+            return Err(Malformed);
+        }
+        let mut names = HashSet::new();
+        for _ in 0..reader.len()? {
+            let name = reader.string()?;
+            let mut messages = Vec::new();
+            for _ in 0..reader.len()? {
+                let iid = reader.string()?;
+                let id = reader.id()?;
+                if !stream.idmp.stale(id, now) {
+                    messages.push((iid, id));
+                }
+            }
+            unique(names.insert(name.clone()))?;
+            // A producer with nothing left to remember is not kept.
+            if !messages.is_empty() {
+                stream.idmp.load(&name, messages);
+            }
+        }
+        stream.idmp.added = reader.number()?;
+        stream.idmp.duplicates = reader.number()?;
+    }
+    Ok(stream)
+}
+
+/// Add to `stream` the node keyed `master` whose listpack holds `elements`
+/// (see [`node_listpack`]). `top` is the ID of the last entry not deleted
+/// so far: each one must be above it. Deleted entries may come in any
+/// order, as `XSETID` can leave them, but none below the node's key.
+fn read_node(
+    stream: &mut Stream,
+    master: StreamId,
+    elements: &[Bytes],
+    top: &mut Option<StreamId>,
+) -> Decoded<()> {
+    let mut elements = elements.iter();
+    let mut next = || elements.next().ok_or(Malformed);
+    let integer = |element: &Bytes| parse_i64(element).ok_or(Malformed);
+    let count = |element: &Bytes| integer(element).and_then(|n| usize::try_from(n).map_err(|_| Malformed));
+    let live = count(next()?)?;
+    let _deleted = count(next()?)?;
+    let mut fields = Vec::new();
+    for _ in 0..count(next()?)? {
+        fields.push(next()?.clone());
+    }
+    let _zero = next()?;
+    // A node whose entries are all deleted is not kept by Redis, nor read.
+    if live == 0 {
+        return Err(Malformed);
+    }
+    let mut pairs = Vec::new();
+    let mut started = false;
+    while let Ok(flags) = next() {
+        let flags = integer(flags)?;
+        let id = StreamId::new(
+            master.ms.wrapping_add(integer(next()?)? as u64),
+            master.seq.wrapping_add(integer(next()?)? as u64),
+        );
+        pairs.clear();
+        if flags & ENTRY_SAME_FIELDS != 0 {
+            for field in &fields {
+                pairs.extend([field.clone(), next()?.clone()]);
+            }
+        } else {
+            for _ in 0..count(next()?)? {
+                let field = next()?.clone();
+                pairs.extend([field, next()?.clone()]);
+            }
+        }
+        let _elements = next()?;
+        let deleted = flags & ENTRY_DELETED != 0;
+        if id < master || (!deleted && top.is_some_and(|top| id <= top)) {
+            return Err(Malformed);
+        }
+        if !deleted {
+            *top = Some(id);
+        }
+        if started {
+            stream.restore_entry(id, &pairs, deleted);
+        } else if id == master {
+            stream.restore_node(id, &pairs, deleted);
+            started = true;
+        } else {
+            // The key is the ID of the node's first entry.
+            return Err(Malformed);
+        }
+    }
+    if started { Ok(()) } else { Err(Malformed) }
+}
+
+/// What a payload of type `kind` says of a consumer group after its name,
+/// last ID and entries read, which `group` already has: the pending
+/// entries, the consumers with the IDs pending for each, and the IDs
+/// `XNACK` released.
+fn read_group(kind: u8, reader: &mut Reader<'_>, mut group: Group) -> Decoded<Group> {
+    // Each pending entry: when and how often it was delivered, and to whom
+    // once that is known.
+    let mut pending: BTreeMap<StreamId, (u64, u64, Option<Bytes>)> = BTreeMap::new();
+    for _ in 0..reader.len()? {
+        let id = reader.id_key()?;
+        let time = u64::from_le_bytes(reader.array()?);
+        unique(pending.insert(id, (time, reader.number()?, None)).is_none())?;
+    }
+    for _ in 0..reader.len()? {
+        let name = reader.string()?;
+        let seen_time = u64::from_le_bytes(reader.array()?);
+        // Since Redis 7.2; before, a consumer was as active as it was seen.
+        let active_time = match kind {
+            TYPE_STREAM | TYPE_STREAM_2 => Some(seen_time),
+            _ => Some(u64::from_le_bytes(reader.array()?)).filter(|&time| time != u64::MAX),
+        };
+        for _ in 0..reader.len()? {
+            // Pending for the group too, and for no other consumer.
+            let entry = pending.get_mut(&reader.id_key()?).ok_or(Malformed)?;
+            unique(entry.2.replace(name.clone()).is_none())?;
+        }
+        let consumer = Consumer { seen_time, active_time, pending: BTreeSet::new() };
+        unique(group.consumers.insert(name, consumer).is_none())?;
+    }
+    let (mut released, mut listed) = (Vec::new(), BTreeSet::new());
+    if kind >= TYPE_STREAM_NACK {
+        for _ in 0..reader.len()? {
+            let id = reader.id_key()?;
+            // Pending, and for nobody. Redis reads a second mention as
+            // the first.
+            match pending.get(&id) {
+                Some((_, _, None)) => {
+                    if listed.insert(id) {
+                        released.push(id);
+                    }
+                }
+                _ => return Err(Malformed),
+            }
+        }
+    }
+    // What is pending for nobody was released: Redis at its default takes
+    // an entry that is neither and then cannot say whose it is.
+    let unowned = pending.values().filter(|(_, _, owner)| owner.is_none()).count();
+    if unowned != released.len() {
+        return Err(Malformed);
+    }
+    for (id, (time, count, owner)) in &pending {
+        if let Some(owner) = owner {
+            group.set_pending(*id, Some(owner), *time, *count);
+        }
+    }
+    // A released entry has no delivery time, whatever the payload gives it.
+    for id in released {
+        group.set_pending(id, None, 0, pending[&id].1);
+    }
+    Ok(group)
 }
 
 /// `Err` unless an insertion found its member new: Redis refuses a
@@ -1762,6 +2211,7 @@ mod tests {
             "set" => sorted(raw(e, &[b"SMEMBERS", key]), 1),
             "hash" => sorted(raw(e, &[b"HGETALL", key]), 2),
             "zset" => format!("{:?}", raw(e, &[b"ZRANGE", key, b"0", b"-1", b"WITHSCORES"])),
+            "stream" => format!("{:?}", raw(e, &[b"XINFO", b"STREAM", key, b"FULL"])),
             other => panic!("unexpected type {other}"),
         };
         format!("{kind} {value}")
@@ -2366,19 +2816,420 @@ mod tests {
 
     #[test]
     fn restore_refuses_types_this_server_does_not_have() {
-        // Modules, streams, ziplists, zipmaps, and numbers that are no type
-        // at all.
-        for kind in (6..=10).chain(12..=15).chain([19, 21]).chain(26..=40).chain([255]) {
+        // Modules, ziplists, zipmaps, and numbers that are no type at all.
+        for kind in (6..=10).chain(12..=14).chain(28..=40).chain([255]) {
             assert!(bad_data(&restored(&[&[kind][..], b"\x05hello"].concat()).0), "{kind}");
         }
-        // A stream, as the reference dumps it.
+        // A stream under a type that is not a stream's, as the reference
+        // refuses it too.
         let stream = hex("1b0110000000000000000100000000000000011d1d0000000a0001010001010181610200010201000100018162020401ff010101010100000100406440640000001100de9e2ae45701b460");
         assert!(verify(&stream));
-        assert!(bad_data(&raw(&engine(), &[b"RESTORE", b"k", b"0", &stream])));
+        assert_eq!(raw(&engine(), &[b"RESTORE", b"k", b"0", &stream]), Resp::ok());
+        let body = &stream[..stream.len() - FOOTER_LEN];
+        for kind in (28..=33).chain([36]) {
+            assert!(bad_data(&restored(&[&[kind][..], &body[1..]].concat()).0), "{kind}");
+        }
         // Every type takes more than a string.
         for kind in 1..=40 {
             assert!(bad_data(&restored(&[&[kind][..], b"\x05hello"].concat()).0), "{kind}");
         }
+    }
+
+
+    /// Streams built by commands (`BIG` stands for 1500 bytes), and what
+    /// `DUMP` replies for each on the reference Redis.
+    const STREAMS: &[(&str, &[&str], &str)] = &[
+            ("stream of three entries, the second with other fields", &[
+                "XADD k 1-1 a 1",
+                "XADD k 2-1 a 2 b x",
+                "XADD k 3-1 a 3",
+            ], "1b011000000000000000010000000000000001c3323b113b0000001800030100010101816102000102200a400c00046005400f2016200405620281780208201e40200003201e00ff030301010100000300406440640000001100718628f9bb83db16"),
+            ("stream with entries deleted and trimmed away", &[
+                "XADD k 5-0 a 1 b 2",
+                "XADD k 5-1 a 3 b 4",
+                "XADD k 6-0 b 5 a 6",
+                "XADD k 7-7 a -7 b 4096",
+                "XADD k 8-0 a 8 b 9",
+                "XDEL k 6-0",
+                "XTRIM k MAXLEN 3",
+            ], "1b011000000000000000050000000000000000c34054405c085c000000270003010220010a816102816202000103010020010001201100052003400902030104200b40000000201120240005402c02060108200d0a02010701dff902f1001003402e403c02080109202e00ff030800050106000500406440640000001100914a3820769eca53"),
+            ("stream cut into nodes by size", &[
+                "XADD k 1-0 v BIG",
+                "XADD k 2-0 v BIG",
+                "XADD k 3-0 v BIG",
+                "XADD k 4-0 v BIG",
+                "XADD k 5-0 w BIG",
+                "XADD k 6-0 v BIG",
+                "XDEL k 1-0 4-0",
+            ], "1b031000000000000000010000000000000000c3404a4be206e20b00000f00016000078176020001030100200102e5dc7ae0ff00e0ff00e0ff00e0ff00e0ff00e0aa00040bde04010225f2e5ffe7e0ff00e0ff00e0ff00e0ff00e0af0025e70101ff1000000000000000030000000000000000c3404a4be206e20b00000f00016000078176020001020100200102e5dc7ae0ff00e0ff00e0ff00e0ff00e0ff00e0aa00040bde04010325f2e5ffe7e0ff00e0ff00e0ff00e0ff00e0af0025e70101ff1000000000000000050000000000000000c340524be710e70b000011000201000101018177020001400a040001e5dc7ae0ff00e0ff00e0ff00e0ff00e0ff00e0aa00020bde0425e30001600302817602e5ffece0ff00e0ff00e0ff00e0ff00e0ad00040bde0601ff040600020004000600406440640000001100c726af7c280d9f0f"),
+            ("empty stream with a group", &[
+                "XGROUP CREATE k g $ MKSTREAM",
+            ], "1b000000000000000000010167000081ffffffffffffffff00000040644064000000110031fb98e862ea844a"),
+            ("stream emptied, with its counters set and groups", &[
+                "XADD k 9-9 a 1",
+                "XADD k 10-0 a 2",
+                "XGROUP CREATE k 12 0",
+                "XGROUP CREATE k late $ ENTRIESREAD 1",
+                "XDEL k 9-9 10-0",
+                "XSETID k 77-0 ENTRIESADDED 40 MAXDELETEDID 20-5",
+                "XCFGSET k IDMP-DURATION 5 IDMP-MAXSIZE 7",
+            ], "1b0000404d00000014052802c00c000081ffffffffffffffff000000046c6174650a000100000005070000001100aefff0887a0be2a8"),
+            ("stream with idempotent producers", &[
+                "XADD k 99999999999999-1 a b",
+                "XADD k 99999999999999-2 a c",
+                "XIDMPRECORD k p1 first 99999999999999-1",
+                "XIDMPRECORD k p1 123456 99999999999999-2",
+                "XIDMPRECORD k 33 first 99999999999999-2",
+            ], "1b011000005af3107a3fff000000000000000128280000000f00020100010101816102000102010001000181620204010201000101018163020401ff028100005af3107a3fff028100005af3107a3fff01000002004064406402c021010566697273748100005af3107a3fff02027031020566697273748100005af3107a3fff01c240e201008100005af3107a3fff020300110012020f68ee515aaf"),
+    ];
+
+    /// One stream written as each type Redis has had for streams, and what
+    /// the reference dumps after restoring it. The stream has two entries
+    /// with the node's fields around a deleted one, an entry with fields of
+    /// its own, and two groups; the newer types add to it what they can
+    /// say and the older cannot.
+    const OLD_STREAMS: &[(u8, &str, &str)] = &[
+            (15, "0f0110000000000000000100000000000000014049490000001d00030101010101816102000102010001000181780204010301010100018179020401020101010401817a02040100010201000102018162028170028163028171020801ff03030102016702010200000000000000010000000000000001e8030000000000000300000000000000020000000000000001d007000000000000040205616c6963658813000000000000010000000000000001000000000000000103626f62581b00000000000001000000000000000200000000000000010168010100001100ba0c0c07e72d3e08",
+             "1b011000000000000000010000000000000001c34043404907490000001d000301400007816102000102010020010481780204014015200a0079200a0002201f030401817a200a80221002018162028170028163028171020801ff0303010101000003020167020181ffffffffffffffff0200000000000000010000000000000001e8030000000000000300000000000000020000000000000001d007000000000000040205616c69636588130000000000008813000000000000010000000000000001000000000000000103626f62581b000000000000581b0000000000000100000000000000020000000000000001000168010101000000406440640000001100eb80a2559910ff18"),
+            (19, "130110000000000000000100000000000000014049490000001d00030101010101816102000102010001000181780204010301010100018179020401020101010401817a02040100010201000102018162028170028163028171020801ff03030101010201090201670201020200000000000000010000000000000001e8030000000000000300000000000000020000000000000001d007000000000000040205616c6963658813000000000000010000000000000001000000000000000103626f62581b0000000000000100000000000000020000000000000001016801010100001100b3cfadf3b82d4af1",
+             "1b011000000000000000010000000000000001c34043404907490000001d000301400007816102000102010020010481780204014015200a0079200a0002201f030401817a200a80221002018162028170028163028171020801ff03030101010201090201670201020200000000000000010000000000000001e8030000000000000300000000000000020000000000000001d007000000000000040205616c69636588130000000000008813000000000000010000000000000001000000000000000103626f62581b000000000000581b00000000000001000000000000000200000000000000010001680101010000004064406400000011008c207e3ba2cb38c8"),
+            (21, "150110000000000000000100000000000000014049490000001d00030101010101816102000102010001000181780204010301010100018179020401020101010401817a02040100010201000102018162028170028163028171020801ff03030101010201090201670201020200000000000000010000000000000001e8030000000000000300000000000000020000000000000001d007000000000000040205616c69636588130000000000007017000000000000010000000000000001000000000000000103626f62581b000000000000ffffffffffffffff010000000000000002000000000000000101680101010000110075b316afbab25d1e",
+             "1b011000000000000000010000000000000001c34043404907490000001d000301400007816102000102010020010481780204014015200a0079200a0002201f030401817a200a80221002018162028170028163028171020801ff03030101010201090201670201020200000000000000010000000000000001e8030000000000000300000000000000020000000000000001d007000000000000040205616c69636588130000000000007017000000000000010000000000000001000000000000000103626f62581b000000000000ffffffffffffffff0100000000000000020000000000000001000168010101000000406440640000001100ac73b9ebc467880c"),
+            (26, "1a0110000000000000000100000000000000014049490000001d00030101010101816102000102010001000181780204010301010100018179020401020101010401817a02040100010201000102018162028170028163028171020801ff03030101010201090201670201020200000000000000010000000000000001e8030000000000000300000000000000020000000000000001d007000000000000040205616c69636588130000000000007017000000000000010000000000000001000000000000000103626f62581b000000000000ffffffffffffffff01000000000000000200000000000000010168010101000042583201017002036969648100005af3107a3fff010237378100005af3107a3fff020401110026456f35a48ba798",
+             "1b011000000000000000010000000000000001c34043404907490000001d000301400007816102000102010020010481780204014015200a0079200a0002201f030401817a200a80221002018162028170028163028171020801ff03030101010201090201670201020200000000000000010000000000000001e8030000000000000300000000000000020000000000000001d007000000000000040205616c69636588130000000000007017000000000000010000000000000001000000000000000103626f62581b000000000000ffffffffffffffff010000000000000002000000000000000100016801010100000042583201017002036969648100005af3107a3fff01c04d8100005af3107a3fff02040111001eab6167065eb774"),
+            (27, "1b0110000000000000000100000000000000014049490000001d00030101010101816102000102010001000181780204010301010100018179020401020101010401817a02040100010201000102018162028170028163028171020801ff03030101010201090201670201020300000000000000010000000000000001e8030000000000000300000000000000020000000000000001d00700000000000004000000000000000300000000000000010000000000000000090205616c69636588130000000000007017000000000000010000000000000001000000000000000103626f62581b000000000000ffffffffffffffff01000000000000000200000000000000010100000000000000030000000000000001016801010100000042583201017002036969648100005af3107a3fff010237378100005af3107a3fff020401110070184df1828bbedd",
+             "1b011000000000000000010000000000000001c34043404907490000001d000301400007816102000102010020010481780204014015200a0079200a0002201f030401817a200a80221002018162028170028163028171020801ff03030101010201090201670201020300000000000000010000000000000001e8030000000000000300000000000000020000000000000001d00700000000000004000000000000000300000000000000010000000000000000090205616c69636588130000000000007017000000000000010000000000000001000000000000000103626f62581b000000000000ffffffffffffffff01000000000000000200000000000000010100000000000000030000000000000001016801010100000042583201017002036969648100005af3107a3fff01c04d8100005af3107a3fff020401110060f83c08302d1658"),
+    ];
+
+    fn stream_line(e: &Engine, line: &str) -> Resp {
+        let big = "z".repeat(1500);
+        run(e, &line.replace("BIG", &big))
+    }
+
+    #[test]
+    fn streams_dump_as_redis_dumps_them() {
+        for (name, lines, payload) in STREAMS {
+            let e = engine();
+            for line in *lines {
+                assert!(!matches!(stream_line(&e, line), Resp::Error(_)), "{name}: {line}");
+            }
+            let payload = hex(payload);
+            assert_eq!(dump_of(&e, b"k"), payload, "{name}");
+            // And the payload restores to a stream that reads and dumps
+            // the same.
+            assert_eq!(raw(&e, &[b"RESTORE", b"copy", b"0", &payload]), Resp::ok(), "{name}");
+            assert_eq!(contents(&e, b"copy"), contents(&e, b"k"), "{name}");
+            assert_eq!(dump_of(&e, b"copy"), payload, "{name}");
+            let (range, copy) = (run(&e, "XRANGE k - +"), run(&e, "XRANGE copy - +"));
+            assert_eq!(range, copy, "{name}");
+        }
+    }
+
+    /// Where a node ends is decided by the size of the listpack Redis
+    /// would have for it, which is kept as a running total: it must be the
+    /// size of the listpack written.
+    #[test]
+    fn a_node_is_measured_as_its_listpack_is_written() {
+        let mut stream = Stream::new();
+        let text = |len: usize| Bytes::from(vec![b'v'; len]);
+        let number = |n: i64| Bytes::from(n.to_string());
+        for index in 0..400u64 {
+            let pairs = match index % 7 {
+                0 => vec![text(1), number(index as i64 - 200)],
+                1 => vec![text(1), number(1 << (index % 60))],
+                2 => vec![text(2), text(63 + index as usize % 3), text(1), Bytes::new()],
+                3 => vec![text(3), text(4090 + index as usize % 10)],
+                4 => vec![number(7), number(-4097)],
+                5 => vec![text(1), Bytes::from_static(b"007")],
+                _ => vec![text(1), text(index as usize)],
+            };
+            stream.append(StreamId::new(1 + index / 3, index), &pairs);
+            if index % 11 == 0 {
+                stream.delete(StreamId::new(1 + index / 3, index));
+            }
+        }
+        assert!(stream.radix_tree_keys() > 20);
+        for node in stream.nodes() {
+            assert_eq!(node_listpack(&node).len(), node.listpack_len(), "node {}", node.master());
+        }
+    }
+
+    #[test]
+    fn restore_reads_every_type_a_stream_was_ever_written_as() {
+        for (kind, payload, dumped) in OLD_STREAMS {
+            let e = engine();
+            let payload = hex(payload);
+            assert_eq!(payload[0], *kind);
+            assert_eq!(raw(&e, &[b"RESTORE", b"k", b"0", &payload]), Resp::ok(), "{kind}");
+            assert_eq!(dump_of(&e, b"k"), hex(dumped), "{kind}");
+        }
+        // What the oldest type leaves out is worked out: the entries ever
+        // added are the entries there are, nothing was deleted, a group has
+        // read what Redis guesses, and a consumer was active when last seen.
+        let e = engine();
+        raw(&e, &[b"RESTORE", b"k", b"0", &hex(OLD_STREAMS[0].1)]);
+        let info = format!("{:?}", run(&e, "XINFO STREAM k FULL"));
+        for part in [
+            "\"entries-added\"), Integer(3)",
+            "\"max-deleted-entry-id\"), Bulk(b\"0-0\")",
+            "\"entries-read\"), Null",
+            "\"entries-read\"), Integer(1)",
+            "\"seen-time\"), Integer(5000), Bulk(b\"active-time\"), Integer(5000)",
+        ] {
+            assert!(info.contains(part), "{part} in {info}");
+        }
+    }
+
+    /// The body of a type 27 payload for a stream of one node, with the
+    /// node's key, its listpack's elements, and everything after the nodes
+    /// given as they are.
+    fn stream_body(key: &[u8], elements: &[&str], rest: &[u8]) -> Vec<u8> {
+        let mut pack = Listpack::new();
+        for element in elements {
+            pack.push(element.as_bytes());
+        }
+        let mut body = vec![TYPE_STREAM_NACK, 1];
+        write_string(&mut body, key);
+        write_string(&mut body, &pack.finish());
+        body.extend_from_slice(rest);
+        body
+    }
+
+    /// What follows the nodes of a stream of `length` entries, the last
+    /// `last` and the first `first` (both `ms-1`), with no groups.
+    fn stream_tail(length: u8, last: u8, first: u8) -> Vec<u8> {
+        vec![length, last, 1, first, 1, 0, 0, length, 0, 60, 50, 0, 0, 0]
+    }
+
+    #[test]
+    fn restore_refuses_malformed_streams() {
+        let key = id_key(StreamId::new(1, 1));
+        // Three entries, 1-1, 2-1 and 3-1.
+        let good = ["3", "0", "1", "a", "0", "2", "0", "0", "x", "4", "2", "1", "0", "y", "4", "2", "2", "0", "z", "4"];
+        let tail = stream_tail(3, 3, 1);
+        assert_eq!(restored(&stream_body(&key, &good, &tail)).0, Resp::ok());
+        let with = |at: usize, element: &'static str| {
+            let mut elements = good.to_vec();
+            elements[at] = element;
+            elements
+        };
+        for (what, elements) in [
+            ("more entries counted than there are", with(0, "5")),
+            ("fewer", with(0, "2")),
+            ("a deleted entry counted that is not flagged", with(1, "2")),
+            ("an entry flagged deleted and counted live", with(10, "3")),
+            ("a count that is no number", with(0, "one")),
+            ("a count below zero", with(0, "-1")),
+            ("a field count below zero", with(2, "-1")),
+            ("something other than zero after the fields", with(4, "7")),
+            ("flags Redis has no meaning for", with(10, "6")),
+            ("IDs that go down", with(16, "0")),
+            ("an ID given twice", with(16, "1")),
+            ("an ID below the node's key", with(11, "-1")),
+            ("a first entry that is not the node's key", with(6, "1")),
+            ("a wrong count of an entry's elements", with(9, "5")),
+            ("an entry cut short", good[..18].to_vec()),
+            ("an element left over", [&good[..], &["9"]].concat()),
+            ("no entries", good[..5].to_vec()),
+            ("nothing at all", Vec::new()),
+        ] {
+            assert!(bad_data(&restored(&stream_body(&key, &elements, &tail)).0), "{what}");
+        }
+        // An entry with fields of its own that are the node's is not what
+        // Redis writes: it would say so with a flag.
+        let own = ["2", "0", "1", "a", "0", "2", "0", "0", "x", "4", "0", "1", "0", "1", "a", "y", "6"];
+        assert!(bad_data(&restored(&stream_body(&key, &own, &stream_tail(2, 2, 1))).0));
+        let other = ["2", "0", "1", "a", "0", "2", "0", "0", "x", "4", "0", "1", "0", "1", "b", "y", "6"];
+        assert_eq!(restored(&stream_body(&key, &other, &stream_tail(2, 2, 1))).0, Resp::ok());
+        // A node whose entries are all deleted.
+        let dead = ["0", "1", "1", "a", "0", "3", "0", "0", "x", "4"];
+        assert!(bad_data(&restored(&stream_body(&key, &dead, &[0, 1, 1, 0, 0, 1, 1, 1, 0, 60, 50, 0, 0, 0])).0));
+        // A key that is not sixteen bytes, and nodes out of order or twice.
+        assert!(bad_data(&restored(&stream_body(&key[..15], &good, &tail)).0));
+        assert!(bad_data(&restored(&stream_body(&[&key[..], b"\0"].concat(), &good, &tail)).0));
+        let one = ["1", "0", "1", "a", "0", "2", "0", "0", "x", "4"];
+        let two_nodes = |first: u64, second: u64, tail: &[u8]| {
+            let mut body = stream_body(&id_key(StreamId::new(first, 1)), &one, &[]);
+            body[1] = 2;
+            body.extend_from_slice(&stream_body(&id_key(StreamId::new(second, 1)), &one, tail)[2..]);
+            body
+        };
+        assert_eq!(restored(&two_nodes(1, 5, &stream_tail(2, 5, 1))).0, Resp::ok());
+        assert!(bad_data(&restored(&two_nodes(5, 1, &stream_tail(2, 5, 1))).0));
+        assert!(bad_data(&restored(&two_nodes(5, 5, &stream_tail(2, 5, 5))).0));
+
+        // What follows the nodes: length, last ID, first ID, highest
+        // deleted ID, entries added.
+        let rest = |numbers: [u8; 8]| [&numbers[..], &[0, 60, 50, 0, 0, 0]].concat();
+        for (what, numbers) in [
+            ("a length that is not the number of entries", [4, 3, 1, 1, 1, 0, 0, 4]),
+            ("a length of zero", [0, 3, 1, 1, 1, 0, 0, 3]),
+            ("fewer entries added than there are", [3, 3, 1, 1, 1, 0, 0, 2]),
+            ("a last ID below an entry", [3, 2, 1, 1, 1, 0, 0, 3]),
+            ("a first ID that is not the first entry's", [3, 3, 1, 2, 1, 0, 0, 3]),
+            ("a first ID of zero", [3, 3, 1, 0, 0, 0, 0, 3]),
+        ] {
+            assert!(bad_data(&restored(&stream_body(&key, &good, &rest(numbers))).0), "{what}");
+        }
+        // Whatever the highest deleted ID, and a last ID above the entries.
+        assert_eq!(restored(&stream_body(&key, &good, &rest([3, 9, 9, 1, 1, 50, 50, 200]))).0, Resp::ok());
+        // No nodes: a length other than zero, or a first ID.
+        assert_eq!(restored(&[TYPE_STREAM_NACK, 0, 0, 3, 1, 0, 0, 0, 0, 3, 0, 60, 50, 0, 0, 0]).0, Resp::ok());
+        assert!(bad_data(&restored(&[TYPE_STREAM_NACK, 0, 2, 3, 1, 0, 0, 0, 0, 3, 0, 60, 50, 0, 0, 0]).0));
+        assert!(bad_data(&restored(&[TYPE_STREAM_NACK, 0, 0, 3, 1, 2, 2, 0, 0, 3, 0, 60, 50, 0, 0, 0]).0));
+    }
+
+    /// The body of a type 27 payload for the three entries 1-1, 2-1 and
+    /// 3-1, with `groups` (a count and then each group) and `idmp` (from
+    /// the duration on) as they are.
+    fn grouped(groups: &[u8], idmp: &[u8]) -> Vec<u8> {
+        let good = ["3", "0", "1", "a", "0", "2", "0", "0", "x", "4", "2", "1", "0", "y", "4", "2", "2", "0", "z", "4"];
+        let rest = [&[3, 3, 1, 1, 1, 0, 0, 3][..], groups, idmp].concat();
+        stream_body(&id_key(StreamId::new(1, 1)), &good, &rest)
+    }
+
+    #[test]
+    fn restore_refuses_malformed_groups() {
+        let idmp = [60, 50, 0, 0, 0];
+        let id = |ms: u64| id_key(StreamId::new(ms, 1)).to_vec();
+        let time = |ms: u64| ms.to_le_bytes().to_vec();
+        // A group `g` at 2-1 that has read two entries, with what is given
+        // after: pending entries, consumers, released IDs.
+        let group = |rest: &[Vec<u8>]| [&[1, 1, b'g', 2, 1, 2][..], &rest.concat()].concat();
+        let pending = |ms: u64| [id(ms), time(1000), vec![3]].concat();
+        let consumer = |name: u8, ids: &[u64]| {
+            let ids: Vec<u8> = ids.iter().flat_map(|ms| id(*ms)).collect();
+            [vec![1, name], time(5000), time(6000), vec![ids.len() as u8 / 16], ids].concat()
+        };
+        let ok = |groups: &[u8]| restored(&grouped(groups, &idmp)).0 == Resp::ok();
+        let alice = consumer(b'a', &[1, 2]);
+        assert!(ok(&group(&[vec![2], pending(1), pending(2), vec![1], alice.clone(), vec![0]])));
+        // Out of order is fine; so are an entry that does not exist and a
+        // group further on than the stream.
+        assert!(ok(&group(&[vec![2], pending(2), pending(1), vec![1], consumer(b'a', &[2, 1]), vec![0]])));
+        assert!(ok(&group(&[vec![2], pending(1), pending(9), vec![1], consumer(b'a', &[1, 9]), vec![0]])));
+        assert!(ok(&[&[1, 1, b'g', 9, 9, 0][..], &[0, 0, 0]].concat()));
+        // An entry released: pending, owned by nobody, and listed.
+        assert!(ok(&group(&[vec![2], pending(1), pending(2), vec![1], consumer(b'a', &[1]), vec![1], id(2)])));
+        assert!(ok(&group(&[vec![2], pending(1), pending(2), vec![1], consumer(b'a', &[1]), vec![2], id(2), id(2)])));
+        for (what, groups) in [
+            ("an entry pending twice", group(&[vec![2], pending(1), pending(1), vec![1], consumer(b'a', &[1]), vec![0]])),
+            ("a consumer's entry the group does not have", group(&[vec![1], pending(1), vec![1], alice.clone(), vec![0]])),
+            ("an entry with two consumers", group(&[vec![2], pending(1), pending(2), vec![2], alice.clone(), consumer(b'b', &[2]), vec![0]])),
+            ("an entry twice for one consumer", group(&[vec![2], pending(1), pending(2), vec![1], consumer(b'a', &[1, 1, 2]), vec![0]])),
+            ("a consumer twice", group(&[vec![2], pending(1), pending(2), vec![2], consumer(b'a', &[1]), consumer(b'a', &[2]), vec![0]])),
+            ("an entry nobody owns or released", group(&[vec![2], pending(1), pending(2), vec![1], consumer(b'a', &[1]), vec![0]])),
+            ("a released entry that is not pending", group(&[vec![2], pending(1), pending(2), vec![1], alice.clone(), vec![1], id(3)])),
+            ("a released entry that has an owner", group(&[vec![2], pending(1), pending(2), vec![1], alice.clone(), vec![1], id(2)])),
+            ("more read than was ever added", [&[1, 1, b'g', 2, 1, 4][..], &[0, 0, 0]].concat()),
+            ("a group twice", [&[2, 1, b'g', 2, 1, 2, 0, 0, 0][..], &[1, b'g', 2, 1, 2, 0, 0, 0]].concat()),
+        ] {
+            assert!(!ok(&groups), "{what}");
+            assert!(bad_data(&restored(&grouped(&groups, &idmp)).0), "{what}");
+        }
+        // "Unknown" is the one count of entries read above those added.
+        let unknown = [&[1, 1, b'g', 2, 1, 0x81][..], &[0xff; 8], &[0, 0, 0]].concat();
+        assert!(ok(&unknown));
+
+        // A released entry has no delivery time, whatever the payload says.
+        let e = engine();
+        let body = grouped(&group(&[vec![2], pending(1), pending(2), vec![1], consumer(b'a', &[1]), vec![1], id(2)]), &idmp);
+        assert_eq!(raw(&e, &[b"RESTORE", b"k", b"0", &sealed(&body)]), Resp::ok());
+        let info = format!("{:?}", run(&e, "XINFO STREAM k FULL"));
+        assert!(info.contains("Bulk(b\"2-1\"), Bulk(b\"\"), Integer(0), Integer(3)"), "{info}");
+    }
+
+    #[test]
+    fn restore_reads_idempotent_producers_as_they_are_now() {
+        // 600 seconds, 50 messages; then the producers, then the counters.
+        let far = [0x81, 0, 0, 0x5a, 0xf3, 0x10, 0x7a, 0x3f, 0xff];
+        assert_eq!(u64::from_be_bytes([0, 0, 0x5a, 0xf3, 0x10, 0x7a, 0x3f, 0xff]), 99_999_999_999_999);
+        let message = |iid: &[u8], ms: &[u8]| [&[iid.len() as u8][..], iid, ms, &[1]].concat();
+        let producer = |name: u8, messages: &[Vec<u8>]| [vec![1, name, messages.len() as u8], messages.concat()].concat();
+        let idmp = |duration: &[u8], maxsize: &[u8], producers: &[Vec<u8>]| {
+            [duration, maxsize, &[producers.len() as u8], &producers.concat(), &[4, 1]].concat()
+        };
+        let tracked = |body: &[u8], now: u64| {
+            let e = engine();
+            let reply = raw_at(&e, now, &[b"RESTORE", b"k", b"0", &sealed(body)]);
+            if reply != Resp::ok() {
+                return format!("{reply:?}");
+            }
+            let info = format!("{:?}", run_at(&e, now, "XINFO STREAM k"));
+            let from = info.find("Bulk(b\"pids-tracked\")").unwrap();
+            let to = info.find(", Bulk(b\"groups\")").unwrap();
+            info[from..to].to_string()
+        };
+        let counts = |pids: i64, iids: i64| {
+            format!(
+                "Bulk(b\"pids-tracked\"), Integer({pids}), Bulk(b\"iids-tracked\"), Integer({iids}), \
+                 Bulk(b\"iids-added\"), Integer(4), Bulk(b\"iids-duplicates\"), Integer(1)"
+            )
+        };
+        let p = producer(b'p', &[message(b"one", &far), message(b"two", &far)]);
+        let q = producer(b'q', &[message(b"one", &far)]);
+        assert_eq!(tracked(&grouped(&[0], &idmp(&[60], &[50], &[p.clone(), q.clone()])), NOW), counts(2, 3));
+        // Out of order, and with an ID twice, of which the first counts.
+        let twice = producer(b'p', &[message(b"one", &far), message(b"one", &far), message(b"", &far)]);
+        assert_eq!(tracked(&grouped(&[0], &idmp(&[60], &[50], &[q.clone(), twice])), NOW), counts(2, 3));
+        // A producer twice, and settings `XCFGSET` would not take.
+        assert_eq!(tracked(&grouped(&[0], &idmp(&[60], &[50], &[p.clone(), p.clone()])), NOW), format!("{:?}", Resp::error(BAD_DATA)));
+        for (duration, maxsize) in [(&[0][..], &[50][..]), (&[0x80, 0, 1, 0x51, 0x81], &[50]), (&[60], &[0]), (&[60], &[0x80, 0, 0, 0x27, 0x11])] {
+            assert_eq!(tracked(&grouped(&[0], &idmp(duration, maxsize, &[])), NOW), format!("{:?}", Resp::error(BAD_DATA)));
+        }
+        assert_eq!(tracked(&grouped(&[0], &idmp(&[0x80, 0, 1, 0x51, 0x80], &[0x80, 0, 0, 0x27, 0x10], &[])), NOW), counts(0, 0));
+        // A message is kept until a full duration after its ID, to the
+        // millisecond, and a producer with none left is not kept.
+        let at = |ms: u64| [&[0x81][..], &ms.to_be_bytes()].concat();
+        let aged = producer(b'p', &[message(b"old", &at(NOW - 60_000)), message(b"new", &at(NOW - 59_999))]);
+        let gone = producer(b'q', &[message(b"old", &at(NOW - 60_000))]);
+        assert_eq!(tracked(&grouped(&[0], &idmp(&[60], &[50], &[aged, gone])), NOW), counts(1, 1));
+    }
+
+    /// A stream RESTOREd under a journal comes back from it with its
+    /// groups, its pending entries and its producers; the idempotent
+    /// messages that were too old when it was restored stay forgotten,
+    /// though the replay has no clock to judge them by.
+    #[test]
+    fn restored_streams_replay_from_the_journal() {
+        let dir = Journaled::new("streams");
+        let (e, journal) = dir.open();
+        let now = 99_999_999_999_999 + 30_000;
+        for (index, (_, payload, _)) in OLD_STREAMS.iter().enumerate() {
+            let key = format!("s{index}");
+            assert_eq!(raw_at(&e, now, &[b"RESTORE", key.as_bytes(), b"0", &hex(payload)]), Resp::ok());
+        }
+        // Half a minute on, with messages remembered for 20 seconds.
+        let at = |ms: u64| [&[0x81][..], &ms.to_be_bytes()].concat();
+        let aged = [
+            &[20, 50, 2][..],
+            &[1, b'p', 2, 3], b"old", &at(now - 20_000), &[1, 3], b"new", &at(now - 19_999), &[1],
+            &[1, b'q', 1, 3], b"old", &at(now - 25_000), &[1],
+            &[4, 1],
+        ]
+        .concat();
+        assert_eq!(raw_at(&e, now, &[b"RESTORE", b"aged", b"0", &sealed(&grouped(&[0], &aged))]), Resp::ok());
+        let everything = |e: &Engine| -> Vec<Vec<u8>> {
+            ["s0", "s1", "s2", "s3", "s4", "aged"].iter().map(|key| dump_of(e, key.as_bytes())).collect()
+        };
+        let before = everything(&e);
+        assert_eq!(before[4], hex(OLD_STREAMS[4].2));
+        journal.close().unwrap();
+        drop((e, journal));
+        let (recovered, journal) = dir.open();
+        assert_eq!(everything(&recovered), before);
+        let info = format!("{:?}", run(&recovered, "XINFO STREAM aged"));
+        assert!(info.contains("Bulk(b\"pids-tracked\"), Integer(1), Bulk(b\"iids-tracked\"), Integer(1)"), "{info}");
+        let full = |e: &Engine| format!("{:?}", run(e, "XINFO STREAM s4 FULL"));
+        let read = full(&recovered);
+        // And from a snapshot, which is all that is left after one.
+        journal.snapshot(recovered.store()).unwrap();
+        journal.close().unwrap();
+        drop((recovered, journal));
+        let (recovered, journal) = dir.open();
+        journal.close().unwrap();
+        assert_eq!(everything(&recovered), before);
+        assert_eq!(full(&recovered), read);
     }
 
     #[test]

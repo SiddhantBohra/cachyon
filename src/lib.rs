@@ -14,3 +14,4 @@ pub mod store;
 pub mod stream;
 pub mod transaction;
 pub mod value;
+pub mod xxh3;

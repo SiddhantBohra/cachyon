@@ -229,9 +229,10 @@ fn label(text: &'static str) -> Resp {
     Resp::Bulk(word(text))
 }
 
-/// A count or time as an integer reply; Redis keeps these in signed 64 bits.
+/// A count or time as an integer reply. Redis keeps these in signed 64
+/// bits, and what `RESTORE` read from a payload as more shows as negative.
 fn integer(value: u64) -> Resp {
-    Resp::Integer(value.min(i64::MAX as u64) as i64)
+    Resp::Integer(value as i64)
 }
 
 fn fields_reply(entry: &Entry<'_>) -> Resp {
@@ -413,7 +414,8 @@ fn parse_optional(arg: &[u8]) -> Result<Option<u64>, Resp> {
 /// * `CONSUMER key group name seen active`
 /// * `GROUP key group last-id entries-read`
 /// * `DELIVER key group consumer time id count [id count ...]`
-/// * `IDMP key producer auto iid id`: a remembered message
+/// * `IDMP key producer auto iid id`: a remembered message (`auto` said
+///   whether the ID was a digest, which no longer matters)
 /// * `IDMPDUP key`: one more duplicate was refused
 /// * `IDMPSWEEP key second`: messages too old at `second` were forgotten
 fn xjournal(store: &Store, args: &[Bytes]) -> Reply {
@@ -444,9 +446,8 @@ fn xjournal(store: &Store, args: &[Bytes]) -> Reply {
                 group.set_pending(strict_id(&pair[0])?, Some(&owner), time, parse_decimal(&pair[1])?);
             }
         }
-        (b"IDMP", [producer, auto, iid, id]) => {
-            let iid = (auto.as_ref() == b"1", owned(iid));
-            stream.idmp.record(producer, iid, strict_id(id)?);
+        (b"IDMP", [producer, _, iid, id]) => {
+            stream.idmp.record(producer, owned(iid), strict_id(id)?);
         }
         (b"IDMPDUP", []) => stream.idmp.duplicates += 1,
         (b"IDMPSWEEP", [second]) => {
@@ -635,64 +636,31 @@ fn parse_add_options(args: &[Bytes], xadd: bool) -> Result<AddOptions<'_>, Resp>
     Ok(options)
 }
 
-/// SipHash-2-4 of `data` under the key `(k0, k1)`.
-fn siphash(k0: u64, k1: u64, data: &[u8]) -> u64 {
-    let mut v = [
-        k0 ^ 0x736f_6d65_7073_6575,
-        k1 ^ 0x646f_7261_6e64_6f6d,
-        k0 ^ 0x6c79_6765_6e65_7261,
-        k1 ^ 0x7465_6462_7974_6573,
-    ];
-    fn round(v: &mut [u64; 4]) {
-        v[0] = v[0].wrapping_add(v[1]);
-        v[1] = v[1].rotate_left(13) ^ v[0];
-        v[0] = v[0].rotate_left(32);
-        v[2] = v[2].wrapping_add(v[3]);
-        v[3] = v[3].rotate_left(16) ^ v[2];
-        v[0] = v[0].wrapping_add(v[3]);
-        v[3] = v[3].rotate_left(21) ^ v[0];
-        v[2] = v[2].wrapping_add(v[1]);
-        v[1] = v[1].rotate_left(17) ^ v[2];
-        v[2] = v[2].rotate_left(32);
-    }
-    let mut blocks = data.chunks_exact(8);
-    for block in &mut blocks {
-        let mut word = [0; 8];
-        word.copy_from_slice(block);
-        let m = u64::from_le_bytes(word);
-        v[3] ^= m;
-        round(&mut v);
-        round(&mut v);
-        v[0] ^= m;
-    }
-    let mut last = [0; 8];
-    last[..blocks.remainder().len()].copy_from_slice(blocks.remainder());
-    last[7] = data.len() as u8;
-    let m = u64::from_le_bytes(last);
-    v[3] ^= m;
-    round(&mut v);
-    round(&mut v);
-    v[0] ^= m;
-    v[2] ^= 0xff;
-    for _ in 0..4 {
-        round(&mut v);
-    }
-    v[0] ^ v[1] ^ v[2] ^ v[3]
-}
-
-/// The ID `IDMPAUTO` gives a message: 128 bits that depend on its fields
-/// and values but not on the order of the pairs.
-fn content_iid(fields: &[Bytes]) -> Bytes {
-    let mut pairs: Vec<(&Bytes, &Bytes)> = fields.chunks(2).map(|pair| (&pair[0], &pair[1])).collect();
-    pairs.sort_unstable();
-    let mut canonical = Vec::with_capacity(fields.iter().map(|part| part.len() + 8).sum());
-    for part in pairs.iter().flat_map(|(field, value)| [field, value]) {
-        canonical.extend_from_slice(&(part.len() as u64).to_le_bytes());
-        canonical.extend_from_slice(part);
+/// The ID `IDMPAUTO` gives a message, which is Redis's: sixteen bytes that
+/// depend on its fields and values but not on the order of the pairs.
+///
+/// Each pair is hashed on its own (XXH3, 128 bits, of the field, the
+/// field's length as eight little-endian bytes, and the value). The low
+/// halves of those hashes are added up and the high halves likewise; each
+/// sum is then combined with the exclusive-or of the other halves, turned
+/// left one bit.
+pub(crate) fn content_iid(fields: &[Bytes]) -> Bytes {
+    let (mut sum_low, mut sum_high, mut xor_low, mut xor_high) = (0u64, 0u64, 0u64, 0u64);
+    let mut input = Vec::new();
+    for pair in fields.chunks(2) {
+        input.clear();
+        input.extend_from_slice(&pair[0]);
+        input.extend_from_slice(&(pair[0].len() as u64).to_le_bytes());
+        input.extend_from_slice(&pair[1]);
+        let (low, high) = crate::xxh3::hash128(&input);
+        sum_low = sum_low.wrapping_add(low);
+        sum_high = sum_high.wrapping_add(high);
+        xor_low ^= low;
+        xor_high ^= high;
     }
     let mut digest = Vec::with_capacity(16);
-    digest.extend_from_slice(&siphash(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908, &canonical).to_le_bytes());
-    digest.extend_from_slice(&siphash(0x6361_6368_796f_6e31, 0x6964_6d70_6175_746f, &canonical).to_le_bytes());
+    digest.extend_from_slice(&(sum_low ^ xor_high.rotate_left(1)).to_le_bytes());
+    digest.extend_from_slice(&(sum_high ^ xor_low.rotate_left(1)).to_le_bytes());
     Bytes::from(digest)
 }
 
@@ -742,11 +710,11 @@ fn xadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
         _ => return Err(Resp::error(WRONG_TYPE)),
     };
     let mut records = Vec::new();
-    let iid: Option<(&Bytes, Iid)> = options.idmp.map(|(producer, iid)| match iid {
-        Some(iid) => (producer, (false, iid.clone())),
-        None => (producer, (true, content_iid(fields))),
+    let iid: Option<(&Bytes, bool, Iid)> = options.idmp.map(|(producer, iid)| match iid {
+        Some(iid) => (producer, false, iid.clone()),
+        None => (producer, true, content_iid(fields)),
     });
-    if let Some((producer, iid)) = &iid {
+    if let Some((producer, _, iid)) = &iid {
         sweep_idmp(stream, key, now, &mut records);
         if let Some(known) = stream.idmp.lookup(producer, iid) {
             stream.idmp.duplicates += 1;
@@ -773,11 +741,11 @@ fn xadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
         record.extend_from_slice(fields);
         records.push(record);
     }
-    if let Some((producer, (auto, iid))) = iid {
+    if let Some((producer, auto, iid)) = iid {
         let mut record = journal_head("IDMP", key);
         record.extend([owned(producer), word(if auto { "1" } else { "0" }), iid.clone(), id_bytes(id)]);
         records.push(record);
-        stream.idmp.record(producer, (auto, owned(&iid)), id);
+        stream.idmp.record(producer, owned(&iid), id);
     }
     shard.mark_changed();
     // An entry for those blocked in XREAD or XREADGROUP on this key.
@@ -1005,7 +973,9 @@ fn xsetid(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let before = (stream.last_id, stream.entries_added, stream.max_deleted);
     stream.last_id = id;
     stream.entries_added = added.unwrap_or(stream.entries_added);
-    stream.max_deleted = max_deleted.unwrap_or(stream.max_deleted);
+    // Redis takes a `MAXDELETEDID` of 0-0 for none given.
+    stream.max_deleted =
+        max_deleted.filter(|id| *id != StreamId::MIN).unwrap_or(stream.max_deleted);
     let mut changed = before != (stream.last_id, stream.entries_added, stream.max_deleted);
     // No group may have read more than was ever added, from now on.
     if let Some(added) = added {
@@ -2424,10 +2394,9 @@ fn xidmprecord(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let mut records = Vec::new();
     sweep_idmp(stream, key, now, &mut records);
     let swept = !records.is_empty();
-    let iid = (false, iid.clone());
-    let known = stream.idmp.lookup(producer, &iid);
+    let known = stream.idmp.lookup(producer, iid);
     if known.is_none() {
-        stream.idmp.record(producer, (false, owned(&iid.1)), id);
+        stream.idmp.record(producer, owned(iid), id);
         records.push(args_record("XIDMPRECORD", args));
     }
     if swept || known.is_none() {
@@ -2466,7 +2435,7 @@ fn args_record(name: &'static str, args: &[Bytes]) -> Vec<Bytes> {
 //   C group consumer seen-time active-time
 //   P group (id owned owner delivery-time delivery-count)...   oldest
 //     delivery first
-//   I producer (auto iid id)...   oldest first
+//   I producer (0 iid id)...   oldest first (the 0 was once a flag)
 //   R token...   the shape of the index over the nodes, after the entries
 //     (see `Stream::radix_tokens`)
 //
@@ -2538,8 +2507,8 @@ pub(crate) fn dump(stream: &Stream, chunk: usize, emit: &mut dyn FnMut(Vec<Bytes
     for (name, producer) in &idmp.producers {
         let head = [word("I"), name.clone()];
         let mut record = head.to_vec();
-        for ((auto, iid), id) in producer.iter() {
-            record.extend([word(if *auto { "1" } else { "0" }), iid.clone(), id_bytes(*id)]);
+        for (iid, id) in producer.iter() {
+            record.extend([word("0"), iid.clone(), id_bytes(*id)]);
             flush(&mut record, &head, false);
         }
         flush(&mut record, &head, true);
@@ -2605,8 +2574,7 @@ pub(crate) fn load(stream: &mut Stream, record: &[Bytes]) -> Result<(), &'static
         }
         (b"I", [producer, data @ ..]) if data.len() % 3 == 0 => {
             for item in data.chunks(3) {
-                let iid = (item[0].as_ref() == b"1", owned(&item[1]));
-                stream.idmp.restore(producer, iid, id(&item[2])?);
+                stream.idmp.restore(producer, owned(&item[1]), id(&item[2])?);
             }
         }
         (b"R", tokens) => {

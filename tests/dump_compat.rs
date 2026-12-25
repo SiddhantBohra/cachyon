@@ -5,14 +5,14 @@
 //!
 //! Like `tests/compat.rs`, this needs a real Redis to compare against and is
 //! skipped unless `CACHYON_COMPAT_REDIS` names one (`host:port`; a disposable
-//! one: the keys `k`, `k2`, `s`, `src` and `dst` are overwritten, and
+//! one: the keys `k`, `k2`, `s`, `x`, `x2`, `x3`, `src` and `dst` are overwritten, and
 //! `sanitize-dump-payload` is set to `yes` for a while and then to `no`):
 //!
 //! ```text
 //! CACHYON_COMPAT_REDIS=127.0.0.1:6379 cargo test --release --test dump_compat -- --nocapture
 //! ```
 //!
-//! Three tests:
+//! Four tests:
 //!
 //! * `dumps_cross_restore`: several thousand values of every type, built by
 //!   the same commands on both servers. Each server's dump is restored on the
@@ -21,13 +21,21 @@
 //! * `strings_dump_identically`: many more strings of every size and
 //!   compressibility, dump against dump. This is what holds the LZF
 //!   compressor to liblzf's exact output.
+//! * `streams_dump_and_cross_restore`: streams built by random histories of
+//!   commands on both servers. Without consumers the two dumps must be equal
+//!   byte for byte. With them the dumps hold each server's own clock, so
+//!   each dump is restored on both servers, where it must dump again as
+//!   itself and read the same.
 //! * `corrupt_payloads_are_judged_alike`: valid payloads with bytes changed
 //!   or cut off (and the checksum made right again), sent to both servers
 //!   with the reference's `sanitize-dump-payload` set to `yes`. Both must
 //!   accept or both refuse, and what both accept must read back equal. (At
 //!   the reference's default `no` it accepts some corrupt listpacks and
 //!   intsets and may crash reading them back, which is why nothing is
-//!   compared in that mode.)
+//!   compared in that mode.) Streams are held to less: Cachyon refuses some
+//!   that Redis takes (see `src/commands/dump.rs`), so there what Redis
+//!   refuses Cachyon must refuse, and what Cachyon accepts Redis must accept
+//!   and read the same.
 
 use cachyon::engine::Engine;
 use cachyon::server;
@@ -638,6 +646,268 @@ async fn strings_dump_identically() {
     eprintln!("strings_dump_identically: {total} strings, {compressed} of them LZF-compressed");
 }
 
+fn words(line: &str) -> Vec<Vec<u8>> {
+    line.split(' ').map(|word| word.as_bytes().to_vec()).collect()
+}
+
+/// A random history of one stream, key `x`, as commands. Without `groups`
+/// it has no consumer in it, so nothing of it depends on a clock.
+fn stream_history(rng: &mut Rng, groups: bool) -> Vec<Vec<Vec<u8>>> {
+    // Far in the future, so that an idempotent message stays remembered.
+    let base: u64 = if groups { 99_999_999_990_000 } else { 0 };
+    let (mut ms, mut seq) = (base + 1 + rng.below(4) as u64, 0u64);
+    let mut ops: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    let mut made: Vec<&str> = Vec::new();
+    let large = rng.below(10) < 3;
+    let policies = ["KEEPREF", "DELREF", "ACKED"];
+    let names = ["g1", "g2", "7", "gggggggggggggggggggggggggggggg"];
+    let consumers = ["alice", "bob", "12", "cccccccccccccccccccccccccccccccccccccccc"];
+    let steps = rng.pick(&[3usize, 10, 40, 150, 320]);
+    for _ in 0..steps {
+        let roll = rng.below(100);
+        let some = |rng: &mut Rng, ids: &[String]| ids[rng.below(ids.len())].clone();
+        if roll < 45 || ids.is_empty() {
+            if rng.below(2) == 0 {
+                ms += 1 + rng.below(3) as u64;
+                seq = rng.below(3) as u64;
+            } else {
+                seq += 1 + rng.below(2) as u64;
+            }
+            let id = format!("{ms}-{seq}");
+            let mut op = words("XADD x");
+            if rng.below(12) == 0 {
+                if rng.below(3) == 0 {
+                    op.push(rng.pick(&policies).as_bytes().to_vec());
+                }
+                let trim = match rng.below(5) {
+                    0 => format!("MAXLEN {}", rng.below(30)),
+                    1 => format!("MAXLEN ~ {}", rng.below(120)),
+                    2 => format!("MINID {}-0", ms.saturating_sub(rng.below(30) as u64)),
+                    3 => format!("MINID ~ {}-0", ms.saturating_sub(rng.below(30) as u64)),
+                    _ => "MAXLEN ~ 50 LIMIT 10".to_string(),
+                };
+                op.extend(words(&trim));
+            }
+            op.push(id.clone().into_bytes());
+            match rng.below(8) {
+                0 | 1 => op.extend(words("a 1")),
+                2 => op.extend(words("a 2 b x")),
+                3 => op.extend(words(&format!("f{} {}", rng.below(3), rng.below(3000) as i64 - 5))),
+                4 => op.extend([b"k".to_vec(), vec![b'v'; rng.below(70)]]),
+                5 => op.extend(words("a 1 a 2")),
+                6 => op.extend([Vec::new(), Vec::new()]),
+                _ => op.extend(words(&format!("n {}", rng.next() as i64 >> rng.below(64)))),
+            }
+            if large && rng.below(2) == 0 {
+                op.truncate(op.len() - 2);
+                op.extend([b"blob".to_vec(), vec![b'z'; 100 + rng.below(1400)]]);
+            }
+            ops.push(op);
+            ids.push(id);
+        } else if roll < 53 {
+            let mut op = words("XDEL x");
+            for _ in 0..1 + rng.below(3) {
+                op.push(some(rng, &ids).into_bytes());
+            }
+            ops.push(op);
+        } else if roll < 58 {
+            let line = match rng.below(4) {
+                0 => format!("XTRIM x MAXLEN {}", rng.below(60)),
+                1 => format!("XTRIM x MAXLEN ~ {}", rng.below(200)),
+                2 => format!("XTRIM x MINID {}-0", ms.saturating_sub(rng.below(40) as u64)),
+                _ => format!("XTRIM x MAXLEN {} {}", rng.below(60), rng.pick(&policies)),
+            };
+            ops.push(words(&line));
+        } else if roll < 64 {
+            let name = rng.pick(&names);
+            let from = match rng.below(3) {
+                0 => "0".to_string(),
+                1 => "$".to_string(),
+                _ => format!("{}-0", base + rng.below((ms - base) as usize + 2) as u64),
+            };
+            let read = if rng.below(3) == 0 { format!(" ENTRIESREAD {}", rng.below(20)) } else { String::new() };
+            ops.push(words(&format!("XGROUP CREATE x {name} {from}{read}")));
+            made.push(name);
+        } else if roll < 67 {
+            let last = format!("{}-{seq}", ms + rng.below(3) as u64);
+            ms = last.split('-').next().and_then(|ms| ms.parse().ok()).unwrap();
+            let counters = match rng.below(2) {
+                0 => format!(" ENTRIESADDED {} MAXDELETEDID {}-0", rng.below(500), base + rng.below((ms - base) as usize + 1) as u64),
+                _ => String::new(),
+            };
+            ops.push(words(&format!("XSETID x {last}{counters}")));
+        } else if roll < 69 {
+            ops.push(words(&format!("XDELEX x {} IDS 1 {}", rng.pick(&policies), some(rng, &ids))));
+        } else if roll < 71 {
+            ops.push(words(&format!("XCFGSET x IDMP-DURATION {} IDMP-MAXSIZE {}", 1000 + rng.below(500), 1 + rng.below(6))));
+        } else if made.is_empty() {
+            continue;
+        } else if roll < 74 {
+            let from = if rng.below(2) == 0 { "0" } else { "$" };
+            ops.push(words(&format!("XGROUP SETID x {} {from}", rng.pick(&made))));
+        } else if roll < 75 {
+            ops.push(words(&format!("XGROUP DESTROY x {}", rng.pick(&made))));
+        } else if !groups {
+            continue;
+        } else if roll < 84 {
+            let count = 1 + rng.below(5);
+            ops.push(words(&format!("XREADGROUP GROUP {} {} COUNT {count} STREAMS x >", rng.pick(&made), rng.pick(&consumers))));
+        } else if roll < 87 {
+            ops.push(words(&format!("XACK x {} {} {}", rng.pick(&made), some(rng, &ids), some(rng, &ids))));
+        } else if roll < 91 {
+            let mut line = format!("XCLAIM x {} {} 0 {} {}", rng.pick(&made), rng.pick(&consumers), some(rng, &ids), some(rng, &ids));
+            if rng.below(5) < 3 {
+                line += &format!(" TIME {}", 1 + rng.below(9000));
+            }
+            if rng.below(5) < 2 {
+                line += &format!(" RETRYCOUNT {}", rng.below(9));
+            }
+            if rng.below(5) < 2 {
+                line += " FORCE";
+            }
+            if rng.below(3) == 0 {
+                line += " JUSTID";
+            }
+            ops.push(words(&line));
+        } else if roll < 95 {
+            let how = rng.pick(&["SILENT", "FAIL", "FATAL"]);
+            let mut line = format!("XNACK x {} {how} IDS 2 {} {}", rng.pick(&made), some(rng, &ids), some(rng, &ids));
+            if rng.below(5) < 2 {
+                line += &format!(" RETRYCOUNT {}", rng.below(9));
+            }
+            if rng.below(3) == 0 {
+                line += " FORCE";
+            }
+            ops.push(words(&line));
+        } else if roll < 96 {
+            ops.push(words(&format!("XACKDEL x {} {} IDS 1 {}", rng.pick(&made), rng.pick(&policies), some(rng, &ids))));
+        } else if roll < 97 {
+            let what = rng.pick(&["CREATECONSUMER", "DELCONSUMER"]);
+            ops.push(words(&format!("XGROUP {what} x {} {}", rng.pick(&made), rng.pick(&consumers))));
+        } else if roll < 98 {
+            let just = if rng.below(2) == 0 { " JUSTID" } else { "" };
+            ops.push(words(&format!("XAUTOCLAIM x {} {} 0 0 COUNT {}{just}", rng.pick(&made), rng.pick(&consumers), 1 + rng.below(4))));
+        } else {
+            let producer = rng.pick(&["p1", "p2", "33", "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"]);
+            let iid = match rng.below(3) {
+                0 => format!("i{}", rng.below(8)),
+                1 => rng.below(200_000).to_string(),
+                _ => "x".repeat(40),
+            };
+            ops.push(words(&format!("XIDMPRECORD x {producer} {iid} {}", some(rng, &ids))));
+        }
+    }
+    ops
+}
+
+/// What a `CLAIM` read handed over, without the idle times in it.
+fn claimed(reply: &Resp) -> Vec<Vec<u8>> {
+    let mut rows = Vec::new();
+    if let Resp::Array(streams) = reply {
+        for stream in streams {
+            let Resp::Array(parts) = stream else { continue };
+            let Some(Resp::Array(entries)) = parts.get(1) else { continue };
+            for entry in entries {
+                let Resp::Array(fields) = entry else { continue };
+                rows.push(fields.iter().take(2).chain(fields.get(3)).flat_map(Resp::to_bytes).collect());
+            }
+        }
+    } else {
+        rows.push(reply.to_bytes());
+    }
+    rows
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streams_dump_and_cross_restore() {
+    let Some(mut pair) = pair().await else { return };
+    let pair = &mut pair;
+    let mut rng = Rng(0x00dd_57ea_40f5_eed5);
+    let (mut identical, mut nodes, mut pending) = (0, 0, 0);
+    let rounds = 500;
+    for round in 0..rounds {
+        let groups = round % 2 == 1;
+        let history = stream_history(&mut rng, groups);
+        for client in [&mut pair.cachyon, &mut pair.redis] {
+            client.ok(&[b"DEL", b"x", b"x2", b"x3"]);
+        }
+        for (step, op) in history.iter().enumerate() {
+            let args: Vec<&[u8]> = op.iter().map(Vec::as_slice).collect();
+            let (theirs, ours) = (pair.redis.call(&args), pair.cachyon.call(&args));
+            let line: Vec<String> = args.iter().map(|arg| lossy(arg)).collect();
+            assert_eq!(ours, theirs, "stream {round}, step {step}: {}", line.join(" "));
+        }
+        let label = format!("stream {round} of {} commands", history.len());
+        let (theirs, ours) = (pair.redis.dump(b"x"), pair.cachyon.dump(b"x"));
+        if !groups {
+            assert!(ours == theirs, "{label}: dumps differ, {}", difference(&ours, &theirs));
+            identical += 1;
+        }
+        // Nothing of these depends on when a consumer was served.
+        for view in ["XINFO STREAM x", "XRANGE x - +", "XINFO GROUPS x", "XLEN x"] {
+            let args = words(view);
+            let args: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+            assert_eq!(pair.cachyon.call(&args), pair.redis.call(&args), "{label}: {view}");
+        }
+        if let Resp::Array(info) = pair.redis.call(&[b"XINFO", b"STREAM", b"x"]) {
+            if let Some(Resp::Integer(keys)) = info.get(3) {
+                nodes += keys;
+            }
+        }
+        // Each server's dump, restored on both, dumps again as itself and
+        // reads the same on both.
+        for (key, payload, whose) in [(&b"x2"[..], &theirs, "Redis's"), (b"x3", &ours, "Cachyon's")] {
+            let reply = pair.redis.call(&[b"RESTORE", key, b"0", payload]);
+            assert_eq!(reply, Resp::ok(), "{label}: Redis refused {whose} dump {}", hex(payload));
+            let reply = pair.cachyon.call(&[b"RESTORE", key, b"0", payload]);
+            assert_eq!(reply, Resp::ok(), "{label}: Cachyon refused {whose} dump {}", hex(payload));
+            let again = pair.redis.dump(key);
+            assert!(again == *payload, "{label}: Redis dumps {whose} dump otherwise, {}", difference(&again, payload));
+            let again = pair.cachyon.dump(key);
+            assert!(again == *payload, "{label}: Cachyon dumps {whose} dump otherwise, {}", difference(&again, payload));
+            for view in [&[&b"XINFO"[..], b"STREAM", key, b"FULL"][..], &[b"XRANGE", key, b"-", b"+"], &[b"XREVRANGE", key, b"+", b"-"]] {
+                assert_eq!(pair.cachyon.call(view), pair.redis.call(view), "{label}: {whose} dump read back");
+            }
+            if groups {
+                // Who is offered what to claim, and in which order.
+                for group in ["g1", "g2", "7", "gggggggggggggggggggggggggggggg"] {
+                    let read: [&[u8]; 11] =
+                        [b"XREADGROUP", b"GROUP", group.as_bytes(), b"zed", b"COUNT", b"7", b"CLAIM", b"0", b"STREAMS", key, b">"];
+                    let (theirs, ours) = (pair.redis.call(&read), pair.cachyon.call(&read));
+                    assert_eq!(claimed(&ours), claimed(&theirs), "{label}: claiming from {group} of {whose} dump");
+                    let summary: [&[u8]; 3] = [b"XPENDING", key, group.as_bytes()];
+                    let (theirs, ours) = (pair.redis.call(&summary), pair.cachyon.call(&summary));
+                    assert_eq!(ours, theirs, "{label}: pending in {group} of {whose} dump");
+                    if let Resp::Array(parts) = theirs {
+                        if let Some(Resp::Integer(count)) = parts.first() {
+                            pending += count;
+                        }
+                    }
+                }
+            } else {
+                // The nodes go on being filled and cut alike.
+                for step in 0..rng.pick(&[0u64, 5, 130]) {
+                    let line = match rng.below(6) {
+                        0 => format!("XTRIM x2 MAXLEN ~ {}", rng.below(150)),
+                        _ => format!("XADD x2 999999999999-{} a {step}", step + 1),
+                    };
+                    let args = words(&line.replace("x2", &lossy(key)));
+                    let args: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+                    assert_eq!(pair.cachyon.call(&args), pair.redis.call(&args), "{label}: {line}");
+                }
+                let (theirs, ours) = (pair.redis.dump(key), pair.cachyon.dump(key));
+                assert!(ours == theirs, "{label}: dumps differ after more commands, {}", difference(&ours, &theirs));
+            }
+        }
+    }
+    assert!(identical == rounds / 2 && nodes > 300 && pending > 500, "{identical} identical, {nodes} nodes, {pending} pending");
+    eprintln!(
+        "streams_dump_and_cross_restore: {rounds} streams of {nodes} nodes; {identical} dumps byte-identical, \
+         the rest (with {pending} pending entries) restored on both servers and dumped back unchanged"
+    );
+}
+
 /// CRC-64/Jones, as in `src/commands/dump.rs`.
 fn crc64(data: &[u8]) -> u64 {
     data.iter().fold(0u64, |mut crc, &byte| {
@@ -743,8 +1013,9 @@ async fn corrupt_payloads_are_judged_alike() {
         for (change, bytes) in corrupted {
             // A set whose members have an expiry of their own (34 and 35),
             // which Redis 8.12 has and Cachyon does not: a hash with field
-            // expiries reads as one when its type byte is changed.
-            if matches!(bytes.first(), Some(34 | 35)) {
+            // expiries reads as one when its type byte is changed. And a
+            // stream, which has its own rule below.
+            if matches!(bytes.first(), Some(34 | 35 | 15 | 19 | 21 | 26 | 27)) {
                 continue;
             }
             let label = format!("{} {:?}, {change}: {}", lossy(&build[0]), lossy(&build[1]), hex(&bytes));
@@ -777,5 +1048,78 @@ async fn corrupt_payloads_are_judged_alike() {
     eprintln!(
         "corrupt_payloads_are_judged_alike: {total} corrupted payloads, {accepted} accepted by both, \
          {unordered} of those sorted sets out of order"
+    );
+
+    // Streams: what Redis refuses is refused, and what is accepted here
+    // Redis accepts and reads the same. Redis also takes streams that no
+    // commands could have built, which are refused here.
+    let far = "99999999999990";
+    let streams: Vec<Vec<String>> = vec![
+        vec!["XADD src 1-1 a 1".into(), "XADD src 2-1 a 2 b x".into(), "XADD src 3-1 a 3".into(), "XDEL src 2-1".into()],
+        vec![
+            format!("XADD src {far}-1 a 1"),
+            format!("XADD src {far}-2 a 2"),
+            format!("XADD src {far}-3 a 3"),
+            "XGROUP CREATE src g 0".into(),
+            "XGROUP CREATE src h $".into(),
+            "XREADGROUP GROUP g alice COUNT 2 STREAMS src >".into(),
+            "XREADGROUP GROUP g bob COUNT 1 STREAMS src >".into(),
+            format!("XNACK src g FAIL IDS 1 {far}-2"),
+            format!("XIDMPRECORD src p first {far}-1"),
+            format!("XIDMPRECORD src q second {far}-2"),
+        ],
+        vec!["XGROUP CREATE src g $ MKSTREAM".into()],
+    ];
+    let (mut total, mut accepted, mut stricter) = (0, 0, 0);
+    for build in &streams {
+        pair.redis.ok(&[b"DEL", b"src"]);
+        for line in build {
+            let args = words(line);
+            let args: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+            pair.redis.ok(&args);
+        }
+        let payload = pair.redis.dump(b"src");
+        let body = &payload[..payload.len() - 10];
+        let mut corrupted: Vec<(String, Vec<u8>)> = Vec::new();
+        for len in 0..body.len() {
+            corrupted.push((format!("cut to {len} bytes"), body[..len].to_vec()));
+        }
+        for at in 0..body.len() {
+            let old = body[at];
+            for value in [0, 1, 2, 0x7f, 0x80, 0xff, old ^ 1, old ^ 0x80, old.wrapping_add(1), rng.next() as u8] {
+                if value != old {
+                    let mut bytes = body.to_vec();
+                    bytes[at] = value;
+                    corrupted.push((format!("byte {at} set to {value:#04x}"), bytes));
+                }
+            }
+        }
+        for (change, bytes) in corrupted {
+            let label = format!("stream, {change}: {}", hex(&bytes));
+            let payload = sealed(&bytes);
+            pair.redis.ok(&[b"DEL", b"dst"]);
+            pair.cachyon.ok(&[b"DEL", b"dst"]);
+            let theirs = pair.redis.call(&[b"RESTORE", b"dst", b"0", &payload]);
+            let ours = pair.cachyon.call(&[b"RESTORE", b"dst", b"0", &payload]);
+            total += 1;
+            if theirs != Resp::ok() {
+                assert_eq!(ours, theirs, "{label}");
+                continue;
+            }
+            if ours != Resp::ok() {
+                assert_eq!(ours, Resp::Error(b"ERR Bad data format".to_vec()), "{label}");
+                stricter += 1;
+                continue;
+            }
+            accepted += 1;
+            let full: [&[u8]; 4] = [b"XINFO", b"STREAM", b"dst", b"FULL"];
+            assert_eq!(pair.cachyon.call(&full), pair.redis.call(&full), "{label}");
+            assert!(pair.cachyon.dump(b"dst") == pair.redis.dump(b"dst"), "{label}: dumps differ");
+        }
+    }
+    assert!(total > 3_000 && accepted > 500, "{total} stream payloads, {accepted} accepted");
+    eprintln!(
+        "corrupt_payloads_are_judged_alike: {total} corrupted stream payloads, {accepted} accepted by both \
+         and read alike, {stricter} accepted by Redis alone, none by Cachyon alone"
     );
 }
