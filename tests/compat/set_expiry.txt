@@ -190,7 +190,7 @@ SPTTL sx:s MEMBERS 1
 SEXPIRETIME sx:s MEMBERS 1
 SPEXPIRETIME sx:s MEMBERS 1
 SPERSIST sx:s MEMBERS 1
-sttl sx:s members 1 a
+@within=1 sttl sx:s members 1 a
 
 # --- missing key
 STTL sx:none MEMBERS 2 a b
