@@ -82,6 +82,32 @@ impl ValueRef<'_> {
         }
     }
 
+    /// The soonest time a part of this value expires at: a field of a hash
+    /// or a member of a set that has an expiry of its own.
+    pub fn soonest_part_expiry(&self) -> Option<u64> {
+        match self {
+            ValueRef::Hash(hash) => hash.soonest_expiry(),
+            ValueRef::Set(set) => set.soonest_expiry(),
+            _ => None,
+        }
+    }
+
+    /// Whether some field of this hash or member of this set has expired by
+    /// `now` and is still here.
+    pub fn has_expired_part(&self, now: u64) -> bool {
+        self.soonest_part_expiry().is_some_and(|at| at <= now)
+    }
+
+    /// Whether this is a hash or a set whose every field or member has
+    /// expired by `now`: a key that is as good as gone.
+    pub fn all_parts_expired(&self, now: u64) -> bool {
+        match self {
+            ValueRef::Hash(hash) => hash.all_expired(now),
+            ValueRef::Set(set) => set.all_expired(now),
+            _ => false,
+        }
+    }
+
     /// An owned copy.
     pub fn to_value(&self) -> Value {
         match *self {
@@ -127,14 +153,64 @@ pub struct Hash {
     expiring: Option<Box<Expiring>>,
 }
 
-/// The fields of a hash that have an expiry.
+/// The fields of a hash, or the members of a set, that have an expiry.
 #[derive(Clone, Default)]
 struct Expiring {
-    /// Field -> the time it expires at.
+    /// Name -> the time it expires at.
     times: HashMap<Bytes, u64>,
     /// The same pairs, soonest first. Each name here and in `times` is a
-    /// handle on the allocation of the field's name in `Hash::fields`.
+    /// handle on the allocation of the name in `Hash::fields` or
+    /// `Set::positions`.
     order: BTreeSet<(u64, Bytes)>,
+}
+
+impl Expiring {
+    /// Make `name` (the handle its collection holds) expire at `at`.
+    fn set(&mut self, name: &Bytes, at: u64) {
+        match self.times.get_mut(name) {
+            Some(time) => {
+                if *time != at {
+                    let old = std::mem::replace(time, at);
+                    let (_, name) = self.order.take(&(old, name.clone())).expect("in step with `times`");
+                    self.order.insert((at, name));
+                }
+            }
+            None => {
+                self.times.insert(name.clone(), at);
+                self.order.insert((at, name.clone()));
+            }
+        }
+    }
+
+    /// Take away `name`'s expiry. Returns whether it had one.
+    fn clear(&mut self, name: &[u8]) -> bool {
+        let Some((name, at)) = self.times.remove_entry(name) else {
+            return false;
+        };
+        self.order.remove(&(at, name));
+        true
+    }
+
+    fn soonest(&self) -> Option<u64> {
+        self.order.first().map(|&(at, _)| at)
+    }
+
+    /// Whether all of `len` names have an expiry, and all have expired by
+    /// `now`.
+    fn all_expired(&self, len: usize, now: u64) -> bool {
+        self.times.len() == len && self.order.last().is_some_and(|&(at, _)| at <= now)
+    }
+
+    /// Forget the soonest name if it has expired by `now`, and return it.
+    fn pop_expired(&mut self, now: u64) -> Option<Bytes> {
+        match self.order.first() {
+            Some(&(at, _)) if at <= now => {}
+            _ => return None,
+        }
+        let (_, name) = self.order.pop_first().expect("seen above");
+        self.times.remove(&name);
+        Some(name)
+    }
 }
 
 impl Hash {
@@ -186,38 +262,18 @@ impl Hash {
         let Some((name, _)) = self.fields.get_key_value(field) else {
             return false;
         };
-        let expiring = self.expiring.get_or_insert_with(Box::default);
-        match expiring.times.get_mut(field) {
-            Some(time) => {
-                if *time != at {
-                    let old = std::mem::replace(time, at);
-                    let (_, name) = expiring.order.take(&(old, name.clone())).expect("in step with `times`");
-                    expiring.order.insert((at, name));
-                }
-            }
-            None => {
-                expiring.times.insert(name.clone(), at);
-                expiring.order.insert((at, name.clone()));
-            }
-        }
+        self.expiring.get_or_insert_with(Box::default).set(name, at);
         true
     }
 
     /// Take away `field`'s expiry. Returns whether it had one.
     pub fn persist(&mut self, field: &[u8]) -> bool {
-        let Some(expiring) = self.expiring.as_mut() else {
-            return false;
-        };
-        let Some((name, at)) = expiring.times.remove_entry(field) else {
-            return false;
-        };
-        expiring.order.remove(&(at, name));
-        true
+        self.expiring.as_mut().is_some_and(|expiring| expiring.clear(field))
     }
 
     /// The soonest time a field expires at, if any field has an expiry.
     pub fn soonest_expiry(&self) -> Option<u64> {
-        self.expiring.as_ref()?.order.first().map(|&(at, _)| at)
+        self.expiring.as_ref()?.soonest()
     }
 
     /// Whether some field has expired by `now` and is still here.
@@ -228,10 +284,7 @@ impl Hash {
     /// Whether every field has expired by `now`: the hash is as good as
     /// gone.
     pub fn all_expired(&self, now: u64) -> bool {
-        self.expiring.as_ref().is_some_and(|expiring| {
-            expiring.times.len() == self.fields.len()
-                && expiring.order.last().is_some_and(|&(at, _)| at <= now)
-        })
+        self.expiring.as_ref().is_some_and(|expiring| expiring.all_expired(self.fields.len(), now))
     }
 
     /// Remove up to `limit` of the fields that have expired by `now`,
@@ -242,12 +295,9 @@ impl Hash {
             return taken;
         };
         while taken.len() < limit {
-            match expiring.order.first() {
-                Some(&(at, _)) if at <= now => {}
-                _ => break,
-            }
-            let (_, name) = expiring.order.pop_first().expect("seen above");
-            expiring.times.remove(&name);
+            let Some(name) = expiring.pop_expired(now) else {
+                break;
+            };
             self.fields.remove(&name);
             taken.push(name);
         }
@@ -338,10 +388,22 @@ impl<'a> IntoIterator for &'a Hash {
 /// with a map from member to position, so a uniformly random member is one
 /// index away and removal swaps the last member into the hole: SPOP and
 /// SRANDMEMBER cost O(1) per member picked, not O(set size).
+///
+/// A member can have an expiry of its own (absolute milliseconds, as a
+/// key's). As in a [`Hash`], everything about that hangs off one pointer
+/// that stays null until a member of this set is first given an expiry, so
+/// a set that never uses it pays for the pointer and for testing it when a
+/// member is removed, and nothing else. A member whose time has come is
+/// still here until [`Set::take_expired`] takes it out, which the store
+/// does before it lends a set.
 #[derive(Clone, Default)]
 pub struct Set {
     members: Vec<Bytes>,
     positions: HashMap<Bytes, usize>,
+    /// `None` until a member is first given an expiry, and kept from then
+    /// on, even when no member has one any more: Redis's encoding of a
+    /// small set (`listpackex`) records the same history.
+    expiring: Option<Box<Expiring>>,
 }
 
 impl Set {
@@ -373,11 +435,15 @@ impl Set {
         }
     }
 
-    /// Remove `member`. Returns true if it was present.
+    /// Remove `member`, and its expiry with it. Returns true if it was
+    /// present.
     pub fn remove(&mut self, member: &[u8]) -> bool {
         match self.positions.remove(member) {
             Some(position) => {
                 self.detach(position);
+                if let Some(expiring) = self.expiring.as_mut() {
+                    expiring.clear(member);
+                }
                 true
             }
             None => false,
@@ -395,6 +461,9 @@ impl Set {
     pub fn swap_remove(&mut self, position: usize) -> Bytes {
         let member = self.detach(position);
         self.positions.remove(&member);
+        if let Some(expiring) = self.expiring.as_mut() {
+            expiring.clear(&member);
+        }
         member
     }
 
@@ -421,17 +490,99 @@ impl Set {
     pub fn iter(&self) -> std::slice::Iter<'_, Bytes> {
         self.members.iter()
     }
+
+    /// Whether a member of this set was ever given an expiry, whether or
+    /// not any has one now.
+    pub fn tracks_expiry(&self) -> bool {
+        self.expiring.is_some()
+    }
+
+    /// Note that this set has held a member with an expiry, without giving
+    /// one to any member: what `RESTORE` and a snapshot bring back.
+    pub fn track_expiry(&mut self) {
+        self.expiring.get_or_insert_with(Box::default);
+    }
+
+    /// The time `member` expires at, if it has one.
+    pub fn expiry_of(&self, member: &[u8]) -> Option<u64> {
+        self.expiring.as_ref()?.times.get(member).copied()
+    }
+
+    /// Make `member` expire at `at`. Returns false, and does nothing, if
+    /// there is no such member.
+    pub fn set_expiry(&mut self, member: &[u8], at: u64) -> bool {
+        let Some((name, _)) = self.positions.get_key_value(member) else {
+            return false;
+        };
+        self.expiring.get_or_insert_with(Box::default).set(name, at);
+        true
+    }
+
+    /// Take away `member`'s expiry. Returns whether it had one.
+    pub fn persist(&mut self, member: &[u8]) -> bool {
+        self.expiring.as_mut().is_some_and(|expiring| expiring.clear(member))
+    }
+
+    /// The soonest time a member expires at, if any member has an expiry.
+    pub fn soonest_expiry(&self) -> Option<u64> {
+        self.expiring.as_ref()?.soonest()
+    }
+
+    /// Whether every member has expired by `now`: the set is as good as
+    /// gone.
+    pub fn all_expired(&self, now: u64) -> bool {
+        self.expiring.as_ref().is_some_and(|expiring| expiring.all_expired(self.members.len(), now))
+    }
+
+    /// Remove up to `limit` of the members that have expired by `now`,
+    /// soonest first, and return them.
+    pub fn take_expired(&mut self, now: u64, limit: usize) -> Vec<Bytes> {
+        let mut taken = Vec::new();
+        while taken.len() < limit {
+            let Some(member) = self.expiring.as_mut().and_then(|expiring| expiring.pop_expired(now)) else {
+                break;
+            };
+            if let Some(position) = self.positions.remove(&member) {
+                self.detach(position);
+            }
+            taken.push(member);
+        }
+        taken
+    }
+
+    /// The members that have an expiry, with it, soonest first.
+    pub fn expiries(&self) -> impl Iterator<Item = (&Bytes, u64)> {
+        self.expiring.iter().flat_map(|expiring| expiring.order.iter().map(|(at, name)| (name, *at)))
+    }
+
+    /// Number of members that have an expiry.
+    pub fn expiring_len(&self) -> usize {
+        self.expiring.as_ref().map_or(0, |expiring| expiring.times.len())
+    }
 }
 
+/// Equal members, equal expiries, and the same answer to
+/// [`Set::tracks_expiry`].
 impl PartialEq for Set {
     fn eq(&self, other: &Set) -> bool {
-        self.len() == other.len() && self.iter().all(|member| other.contains(member))
+        self.len() == other.len()
+            && self.iter().all(|member| other.contains(member))
+            && self.tracks_expiry() == other.tracks_expiry()
+            && self.expiring.as_ref().map(|expiring| &expiring.times)
+                == other.expiring.as_ref().map(|expiring| &expiring.times)
     }
 }
 
 impl std::fmt::Debug for Set {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_set().entries(self.iter()).finish()
+        match &self.expiring {
+            None => f.debug_set().entries(self.iter()).finish(),
+            Some(expiring) => f
+                .debug_struct("Set")
+                .field("members", &self.members)
+                .field("expiring", &expiring.times)
+                .finish(),
+        }
     }
 }
 

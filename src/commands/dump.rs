@@ -23,7 +23,9 @@
 //! |------------|-------------------------------------------|--------------------------|
 //! | string     | 0 (integer, LZF or plain)                 |                          |
 //! | list       | 18 (quicklist of listpacks, plain nodes)  | 1 (plain list)           |
-//! | set        | 11 (intset), 20 (listpack), 2 (table)     |                          |
+//! | set        | 11 (intset), 20 (listpack), 2 (table);    |                          |
+//! |            | with member expiries 34 (listpack), 35    |                          |
+//! |            | (table)                                   |                          |
 //! | hash       | 16 (listpack), 4 (table); with field      |                          |
 //! |            | expiries 25 (listpack), 24 (table)        |                          |
 //! | sorted set | 17 (listpack), 5 (binary scores)          | 3 (scores as text)       |
@@ -118,6 +120,34 @@
 //! after such a history Redis's dump differs in those bytes (and reads back
 //! the same).
 //!
+//! # Sets with member expiries
+//!
+//! A set that has held a member with an expiry is written as Redis 8.12
+//! writes its `listpackex` encoding (34) while it is small: eight bytes of
+//! the soonest expiry (zero for none), then a listpack of member and expiry
+//! (zero for none) in pairs, the members with an expiry first and soonest
+//! first. A set too large for that is written as 35 if a member has an
+//! expiry now (the soonest expiry, the number of members, then each member
+//! behind its own expiry, counted from the soonest plus one, zero for
+//! none) and as a plain table (2) if none has. `RESTORE` keeps a member
+//! whose time has passed as it keeps any other: it expires as soon as it is
+//! looked at, so a set of nothing else is restored and is not there. With
+//! `sanitize-dump-payload yes` Redis ignores the eight bytes of 34 and
+//! refuses a listpack that is empty or not in pairs, a member named twice
+//! (the integer 12 and the string `12` are one member), an expiry that is
+//! not written as an integer, is negative or does not fit in 48 bits, and
+//! pairs that are not in the order above (equal expiries may follow each
+//! other); of 35 it refuses no members, a member twice, and an expiry that
+//! does not fit in 48 bits. So does `RESTORE` here.
+//!
+//! The set read is `listpackex` or `hashtable` by its size, which is what
+//! Redis says of every payload a `DUMP` of its own can be but for one: a set
+//! that was large or held a long member once and is small now is still a
+//! table in Redis, is dumped as 35, and restored there is a `hashtable`
+//! again, where here it is a `listpackex`. (Made-up payloads show two more:
+//! Redis calls a 34 with a member longer than 64 bytes `listpackex`, and a
+//! 35 none of whose members has an expiry `hashtable`, however small.)
+//!
 //! # Which dumps are byte for byte Redis's
 //!
 //! What Redis writes depends on the value, on how it came to be, and on the
@@ -139,7 +169,12 @@
 //!   added in order and none was removed, the order kept here being the
 //!   order of insertion until a removal; a table-encoded set is in the order
 //!   of Redis's hash table, which changes from one server start to the next,
-//!   and only reads back equal.
+//!   and only reads back equal. A small set with member expiries is
+//!   identical when no two members have the same expiry and the members
+//!   without one were added in order, with none removed and none that had
+//!   an expiry before: Redis puts the member whose expiry was set last
+//!   first among equals (here they are in the order of their bytes) and a
+//!   member that `SPERSIST` freed last among those with none.
 //! * **hashes**: identical only for a hash of one field, with or without an
 //!   expiry. Redis keeps a small hash in insertion order (one with field
 //!   expiries by expiry, then by insertion) and a large one in hash-table
@@ -211,6 +246,10 @@ const TYPE_HASH_METADATA_PRE_GA: u8 = 22;
 const TYPE_HASH_LISTPACK_EX_PRE_GA: u8 = 23;
 const TYPE_HASH_METADATA: u8 = 24;
 const TYPE_HASH_LISTPACK_EX: u8 = 25;
+/// A small set that has held a member with an expiry (Redis 8.12).
+const TYPE_SET_LISTPACK_EX: u8 = 34;
+/// A large set some of whose members have an expiry (Redis 8.12).
+const TYPE_SET_METADATA: u8 = 35;
 /// A stream as Redis 5 wrote it.
 const TYPE_STREAM: u8 = 15;
 /// With the first ID, the highest ID deleted, the entries ever added and
@@ -743,6 +782,36 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
                 }
             }
         }
+        ValueRef::Set(set) if set.tracks_expiry() => {
+            let soonest = set.soonest_expiry();
+            if set.len() <= SET_LISTPACK_ENTRIES && set.iter().all(|member| short(member)) {
+                out.push(TYPE_SET_LISTPACK_EX);
+                out.extend_from_slice(&soonest.unwrap_or(0).to_le_bytes());
+                let mut pack = Listpack::new();
+                for (member, at) in set.expiries() {
+                    pack.push(member);
+                    pack.push(at.to_string().as_bytes());
+                }
+                for member in set.iter().filter(|member| set.expiry_of(member).is_none()) {
+                    pack.push(member);
+                    pack.push(b"0");
+                }
+                write_string(&mut out, &pack.finish());
+            } else if let Some(soonest) = soonest {
+                out.push(TYPE_SET_METADATA);
+                out.extend_from_slice(&soonest.to_le_bytes());
+                write_len(&mut out, set.len() as u64);
+                for member in set {
+                    // Counted from the soonest, plus one: zero is "none".
+                    write_len(&mut out, set.expiry_of(member).map_or(0, |at| at - soonest + 1));
+                    write_string(&mut out, member);
+                }
+            } else {
+                out.push(TYPE_SET);
+                write_len(&mut out, set.len() as u64);
+                set.iter().for_each(|member| write_string(&mut out, member));
+            }
+        }
         ValueRef::Set(set) => {
             let integers = (set.len() <= SET_INTSET_ENTRIES)
                 .then(|| set.iter().map(|member| parse_i64(member)).collect::<Option<Vec<i64>>>())
@@ -1188,6 +1257,18 @@ fn stored(bytes: &[u8]) -> Bytes {
     Bytes::copy_from_slice(bytes)
 }
 
+/// Give `member` of a set being read from a payload the expiry `at`, where
+/// zero is none. As for a hash's field (see [`set_field_expiry`]).
+fn set_member_expiry(set: &mut Set, member: &[u8], at: u64) -> Decoded<()> {
+    if at >= 1 << 48 {
+        return Err(Malformed);
+    }
+    if at != 0 {
+        set.set_expiry(member, at);
+    }
+    Ok(())
+}
+
 /// Give `field` of a hash being read from a payload the expiry `at`, where
 /// zero is none. Redis refuses a time that does not fit in 48 bits (which
 /// is later than any a command would set).
@@ -1335,6 +1416,51 @@ fn decode(payload: &[u8], now: u64) -> Decoded<Value> {
             let mut set = Set::new();
             for member in listpack(&reader.string()?)? {
                 unique(set.insert(member))?;
+            }
+            Value::Set(set)
+        }
+        TYPE_SET_LISTPACK_EX => {
+            // The soonest expiry, which the members say again.
+            let _: [u8; 8] = reader.array()?;
+            let mut set = Set::new();
+            set.track_expiry();
+            let (elements, kinds) = listpack_kinds(&reader.string()?)?;
+            // Redis keeps the members soonest expiry first and those with
+            // none last, and refuses a listpack in another order, or one
+            // whose expiries are not written as integers.
+            let mut last = 0;
+            for (pair, kind) in elements.chunks(2).zip(kinds.chunks(2)) {
+                let [member, at] = pair else {
+                    return Err(Malformed);
+                };
+                if !kind[1] {
+                    return Err(Malformed);
+                }
+                let at = parse_i64(at).and_then(|at| u64::try_from(at).ok()).ok_or(Malformed)?;
+                let rank = if at == 0 { u64::MAX } else { at };
+                if rank < last {
+                    return Err(Malformed);
+                }
+                last = rank;
+                unique(set.insert(member.clone()))?;
+                set_member_expiry(&mut set, member, at)?;
+            }
+            Value::Set(set)
+        }
+        TYPE_SET_METADATA => {
+            // What each member's expiry is counted from, less one: zero is
+            // "none".
+            let base = u64::from_le_bytes(reader.array()?);
+            let mut set = Set::new();
+            for _ in 0..reader.len()? {
+                let offset = reader.len_or_encoding()?.0;
+                let member = reader.string()?;
+                unique(set.insert(member.clone()))?;
+                if offset != 0 {
+                    // The time zero is long past here, not "none".
+                    let at = (offset.checked_add(base).ok_or(Malformed)? - 1).max(1);
+                    set_member_expiry(&mut set, &member, at)?;
+                }
             }
             Value::Set(set)
         }
@@ -1690,6 +1816,12 @@ fn unique(inserted: bool) -> Decoded<()> {
 /// field its real size, every element inside it and followed by its own
 /// correct back-length, the end marker last, the count field right.
 fn listpack(blob: &[u8]) -> Decoded<Vec<Bytes>> {
+    Ok(listpack_kinds(blob)?.0)
+}
+
+/// [`listpack`], and for each element whether it is written as an integer
+/// rather than as a string.
+fn listpack_kinds(blob: &[u8]) -> Decoded<(Vec<Bytes>, Vec<bool>)> {
     let header: [u8; Listpack::HEADER] =
         blob.get(..Listpack::HEADER).and_then(|header| header.try_into().ok()).ok_or(Malformed)?;
     let total = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
@@ -1699,6 +1831,7 @@ fn listpack(blob: &[u8]) -> Decoded<Vec<Bytes>> {
     }
     let mut reader = Reader { data: &blob[Listpack::HEADER..] };
     let mut elements = Vec::new();
+    let mut integers = Vec::new();
     loop {
         let start = blob.len() - reader.data.len();
         let first = reader.byte()?;
@@ -1753,13 +1886,14 @@ fn listpack(blob: &[u8]) -> Decoded<Vec<Bytes>> {
             return Err(Malformed);
         }
         elements.push(element);
+        integers.push(matches!(first, 0x00..=0x7f | 0xc0..=0xdf | 0xf1..=0xf4));
     }
     // The end marker is the last byte, and the count is right unless it is
     // the "too many to count" marker.
     if !reader.data.is_empty() || (count != u16::MAX && usize::from(count) != elements.len()) {
         return Err(Malformed);
     }
-    Ok(elements)
+    Ok((elements, integers))
 }
 
 /// The members of the intset `blob` (see [`intset`]), which must be exactly
@@ -2167,6 +2301,53 @@ mod tests {
             ],
             payload: "05060163000000000000f07f02613200000000000000400261310000000000000040c3094041017878e03400017878000000000000f83f01649a9999999999b93f0162000000000000f0ff11002f83f90a602b960d",
         },
+        Vector {
+            name: "set with a member expiry (listpackex)",
+            identical: true,
+            build: &[
+                &[b"SADD", b"a"],
+                &[b"SPEXPIREAT", b"1999999999000", b"MEMBERS", b"1", b"a"],
+            ],
+            payload: "22181c4aa9d101000014140000000200816102f4181c4aa9d101000009ff1100818826484725d0a8",
+        },
+        Vector {
+            name: "set whose member expiry was taken away (listpackex)",
+            identical: true,
+            build: &[
+                &[b"SADD", b"a"],
+                &[b"SPEXPIREAT", b"1999999999000", b"MEMBERS", b"1", b"a"],
+                &[b"SPERSIST", b"MEMBERS", b"1", b"a"],
+            ],
+            payload: "2200000000000000000c0c00000002008161020001ff110024973be8f488793e",
+        },
+        Vector {
+            name: "set with member expiries, soonest first (listpackex)",
+            identical: true,
+            build: &[
+                &[b"SADD", b"none", b"late", b"soon"],
+                &[b"SPEXPIREAT", b"1999999999002", b"MEMBERS", b"1", b"late"],
+                &[b"SPEXPIREAT", b"1999999999001", b"MEMBERS", b"1", b"soon"],
+            ],
+            payload: "22191c4aa9d10100002f2f000000060084736f6f6e05f4191c4aa9d101000009846c61746505f41a1c4aa9d101000009846e6f6e65050001ff110051cc2c5c31a19908",
+        },
+        Vector {
+            name: "set of integers with a member expiry (listpackex)",
+            identical: true,
+            build: &[
+                &[b"SADD", b"5", b"-7", b"300"],
+                &[b"SPEXPIREAT", b"1999999999000", b"MEMBERS", b"1", b"-7"],
+            ],
+            payload: "22181c4aa9d10100001d1d0000000600dff902f4181c4aa9d10100000905010001c12c020001ff11006aa53cc97692d958",
+        },
+        Vector {
+            name: "set with a long member and its expiry (hashtable)",
+            identical: true,
+            build: &[
+                &[b"SADD", b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],
+                &[b"SPEXPIREAT", b"1999999999000", b"MEMBERS", b"1", b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],
+            ],
+            payload: "23181c4aa9d10100000101c3094046017878e039000178781100b4e3dfcb3488809a",
+        },
     ];
 
     fn hex(text: &str) -> Vec<u8> {
@@ -2204,11 +2385,30 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         };
+        // A set's members, sorted, and behind them the time each expires
+        // at if any of them does.
+        let timed = |reply: Resp| {
+            let Resp::Array(mut members) = reply.clone() else { panic!("unexpected {reply:?}") };
+            members.sort_by_key(Resp::to_bytes);
+            let names: Vec<Bytes> = members
+                .iter()
+                .map(|member| match member {
+                    Resp::Bulk(name) => name.clone(),
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect();
+            let count = names.len().to_string();
+            let mut args: Vec<&[u8]> = vec![b"SPEXPIRETIME", key, b"MEMBERS", count.as_bytes()];
+            args.extend(names.iter().map(|name| &name[..]));
+            let times = if names.is_empty() { Resp::Array(Vec::new()) } else { raw(e, &args) };
+            let plain = matches!(&times, Resp::Array(times) if times.iter().all(|time| *time == Resp::Integer(-1)));
+            if plain { sorted(reply, 1) } else { format!("{} expiring at {times:?}", sorted(reply, 1)) }
+        };
         let value = match kind.as_str() {
             "none" => String::new(),
             "string" => format!("{:?}", raw(e, &[b"GET", key])),
             "list" => format!("{:?}", raw(e, &[b"LRANGE", key, b"0", b"-1"])),
-            "set" => sorted(raw(e, &[b"SMEMBERS", key]), 1),
+            "set" => timed(raw(e, &[b"SMEMBERS", key])),
             "hash" => sorted(raw(e, &[b"HGETALL", key]), 2),
             "zset" => format!("{:?}", raw(e, &[b"ZRANGE", key, b"0", b"-1", b"WITHSCORES"])),
             "stream" => format!("{:?}", raw(e, &[b"XINFO", b"STREAM", key, b"FULL"])),
@@ -2814,10 +3014,169 @@ mod tests {
         assert_eq!(run(&e, "EXISTS gone"), Resp::Integer(0));
     }
 
+    /// Sets with member expiries, against payloads the reference wrote
+    /// (redis:8.12.2) and what it said, with `sanitize-dump-payload yes`,
+    /// to ones made up for it.
+    #[test]
+    fn sets_with_member_expiries_dump_and_restore() {
+        let ints = |values: &[i64]| Resp::Array(values.iter().map(|&value| Resp::Integer(value)).collect());
+        // `SADD k a`, `SPEXPIREAT k 1999999999000 MEMBERS 1 a`.
+        let small = hex("22181c4aa9d101000014140000000200816102f4181c4aa9d101000009ff1100818826484725d0a8");
+        let e = engine();
+        run(&e, "SADD k a");
+        run(&e, "SPEXPIREAT k 1999999999000 MEMBERS 1 a");
+        assert_eq!(dump_of(&e, b"k"), small);
+        assert_eq!(raw(&e, &[b"RESTORE", b"k2", b"0", &small]), Resp::ok());
+        assert_eq!(run(&e, "SMEMBERS k2"), bulks(&["a"]));
+        assert_eq!(run(&e, "SPEXPIRETIME k2 MEMBERS 1 a"), ints(&[1999999999000]));
+        assert_eq!(run(&e, "OBJECT ENCODING k2"), bulk("listpackex"));
+        assert_eq!(dump_of(&e, b"k2"), small);
+        // The expiry taken away: still the encoding that has room for one.
+        run(&e, "SPERSIST k MEMBERS 1 a");
+        let persisted = hex("2200000000000000000c0c00000002008161020001ff110024973be8f488793e");
+        assert_eq!(dump_of(&e, b"k"), persisted);
+        assert_eq!(raw(&e, &[b"RESTORE", b"k3", b"0", &persisted]), Resp::ok());
+        assert_eq!(run(&e, "SPEXPIRETIME k3 MEMBERS 1 a"), ints(&[-1]));
+        assert_eq!(run(&e, "OBJECT ENCODING k3"), bulk("listpackex"));
+        // Soonest first, then the members with no expiry.
+        run(&e, "SADD order none late soon");
+        run(&e, "SPEXPIREAT order 1999999999002 MEMBERS 1 late");
+        run(&e, "SPEXPIREAT order 1999999999001 MEMBERS 1 soon");
+        let order = hex("22191c4aa9d10100002f2f000000060084736f6f6e05f4191c4aa9d101000009846c61746505f41a1c4aa9d101000009846e6f6e65050001ff110051cc2c5c31a19908");
+        assert_eq!(dump_of(&e, b"order"), order);
+        // Members that are numbers are written as numbers, and the set is
+        // no intset any more.
+        run(&e, "SADD n 5 -7 300");
+        run(&e, "SPEXPIREAT n 1999999999000 MEMBERS 1 -7");
+        let numbers = hex("22181c4aa9d10100001d1d0000000600dff902f4181c4aa9d10100000905010001c12c020001ff11006aa53cc97692d958");
+        assert_eq!(dump_of(&e, b"n"), numbers);
+        assert_eq!(restored(&numbers[..numbers.len() - 10]).0, Resp::ok());
+        // A table: the soonest expiry, and each member's counted from it.
+        let long = "x".repeat(70);
+        run(&e, &format!("SADD t {long}"));
+        run(&e, &format!("SPEXPIREAT t 1999999999000 MEMBERS 1 {long}"));
+        let table = hex("23181c4aa9d10100000101c3094046017878e039000178781100b4e3dfcb3488809a");
+        assert_eq!(dump_of(&e, b"t"), table);
+        assert_eq!(run(&e, "OBJECT ENCODING t"), bulk("hashtable"));
+        assert_eq!(raw(&e, &[b"RESTORE", b"t2", b"0", &table]), Resp::ok());
+        assert_eq!(run(&e, &format!("SPEXPIRETIME t2 MEMBERS 1 {long}")), ints(&[1999999999000]));
+        assert_eq!(dump_of(&e, b"t2"), table);
+        // With no expiry left it is the table of a set that never had one.
+        run(&e, &format!("SPERSIST t MEMBERS 1 {long}"));
+        assert_eq!(dump_of(&e, b"t"), hex("0201c3094046017878e03900017878110057d435493f2056e0"));
+
+        // Made up, and judged as the reference judged them.
+        let string = |text: &[u8]| [&[text.len() as u8][..], text].concat();
+        let pack = |entries: &[&[u8]]| {
+            let mut pack = Listpack::new();
+            entries.iter().for_each(|entry| pack.push(entry));
+            pack.finish()
+        };
+        let at: u64 = 1999999999000;
+        let time = |at: u64| -> Vec<u8> { at.to_string().into_bytes() };
+        let ex = |soonest: u64, entries: &[&[u8]]| {
+            [&[TYPE_SET_LISTPACK_EX][..], &soonest.to_le_bytes(), &string(&pack(entries))].concat()
+        };
+        let table = |soonest: u64, count: u8, members: &[(u8, &[u8])]| {
+            let mut body = vec![TYPE_SET_METADATA];
+            body.extend_from_slice(&soonest.to_le_bytes());
+            body.push(count);
+            for (offset, member) in members {
+                body.push(*offset);
+                body.extend_from_slice(&string(member));
+            }
+            body
+        };
+        let (t, t1) = (time(at), time(at + 1));
+        let accepted: Vec<(Vec<u8>, &str, Resp)> = vec![
+            (ex(at, &[b"a", &t, b"b", b"0"]), "ttl then none", ints(&[at as i64, -1])),
+            (ex(at, &[b"a", &t, b"b", &t]), "equal", ints(&[at as i64, at as i64])),
+            (ex(0, &[b"a", b"0", b"b", b"0"]), "none", ints(&[-1, -1])),
+            // The eight bytes are not believed.
+            (ex(0, &[b"a", &t, b"b", b"0"]), "soonest 0", ints(&[at as i64, -1])),
+            (ex(at + 9, &[b"a", &t, b"b", b"0"]), "soonest later", ints(&[at as i64, -1])),
+            (ex(u64::MAX, &[b"a", &t, b"b", b"0"]), "soonest huge", ints(&[at as i64, -1])),
+            (ex(0, &[b"a", &time((1 << 48) - 1)]), "48 bits", ints(&[(1 << 48) - 1, -2])),
+            // One that has passed is restored, and is not there.
+            (ex(1000, &[b"a", b"1000", b"b", b"0"]), "past", ints(&[-2, -1])),
+            // A table: counted from the soonest less one, zero for none.
+            (table(at, 2, &[(5, b"a"), (0, b"b")]), "35", ints(&[at as i64 + 4, -1])),
+            (table(at, 2, &[(3, b"a"), (6, b"b")]), "35 without the soonest", ints(&[at as i64 + 2, at as i64 + 5])),
+            (table(at, 2, &[(0, b"a"), (0, b"b")]), "35 none", ints(&[-1, -1])),
+            (table(1000, 2, &[(1, b"a"), (0, b"b")]), "35 past", ints(&[-2, -1])),
+            // The time zero is a time, long past.
+            (table(0, 2, &[(1, b"a"), (0, b"b")]), "35 of 0", ints(&[-2, -1])),
+        ];
+        for (body, label, times) in accepted {
+            let e = engine();
+            assert_eq!(raw(&e, &[b"RESTORE", b"k", b"0", &sealed(&body)]), Resp::ok(), "{label}");
+            assert_eq!(run(&e, "SPEXPIRETIME k MEMBERS 2 a b"), times, "{label}");
+            let encoding = if label.ends_with("none") && body[0] == TYPE_SET_METADATA { "listpack" } else { "listpackex" };
+            assert_eq!(run(&e, "OBJECT ENCODING k"), bulk(encoding), "{label}");
+        }
+        // All of its members past: restored, and gone.
+        let e = engine();
+        assert_eq!(raw(&e, &[b"RESTORE", b"k", b"0", &sealed(&ex(1000, &[b"a", b"1000"]))]), Resp::ok());
+        assert_eq!(run(&e, "EXISTS k"), Resp::Integer(0));
+        // More than a listpack holds: a table.
+        let names: Vec<Vec<u8>> = (0..129).map(|n| format!("m{n}").into_bytes()).collect();
+        let entries: Vec<&[u8]> = names.iter().flat_map(|name| [&name[..], &t[..]]).collect();
+        let mut body = vec![TYPE_SET_LISTPACK_EX];
+        body.extend_from_slice(&at.to_le_bytes());
+        let blob = pack(&entries);
+        body.extend_from_slice(&[0x40 | (blob.len() >> 8) as u8, blob.len() as u8]);
+        body.extend_from_slice(&blob);
+        assert_eq!(raw(&e, &[b"RESTORE", b"big", b"0", &sealed(&body)]), Resp::ok());
+        assert_eq!(run(&e, "OBJECT ENCODING big"), bulk("hashtable"));
+        assert_eq!(run(&e, "SCARD big"), Resp::Integer(129));
+        assert_eq!(dump_of(&e, b"big")[0], TYPE_SET_METADATA);
+
+        // A listpack whose second element is the text of a number written
+        // as a string (a 14-character string, not an integer).
+        let text_time = {
+            let mut blob = vec![0u8; 6];
+            blob.extend_from_slice(b"\x81a\x02");
+            blob.push(0x80 | t.len() as u8);
+            blob.extend_from_slice(&t);
+            blob.push(t.len() as u8 + 1);
+            blob.push(0xff);
+            let total = blob.len() as u32;
+            blob[..4].copy_from_slice(&total.to_le_bytes());
+            blob[4] = 2;
+            [&[TYPE_SET_LISTPACK_EX][..], &[0; 8], &string(&blob)].concat()
+        };
+        let refused: Vec<(Vec<u8>, &str)> = vec![
+            (ex(0, &[b"a", b"0", b"b", &t]), "none then ttl"),
+            (ex(0, &[b"a", &t1, b"b", &t]), "descending"),
+            (ex(0, &[b"a", &t, b"b"]), "odd"),
+            (ex(0, &[b"a"]), "one element"),
+            (ex(0, &[]), "empty"),
+            (ex(0, &[b"a", b"0", b"a", b"0"]), "twice"),
+            (ex(0, &[b"a", &t, b"a", &t1]), "twice with expiries"),
+            (ex(0, &[b"a", b"x"]), "expiry not a number"),
+            (text_time, "expiry a string of digits"),
+            (ex(0, &[b"a", b"-5"]), "negative"),
+            (ex(0, &[b"a", &time(1 << 48)]), "49 bits"),
+            (table(0, 0, &[]), "35 of none"),
+            (table(at, 0, &[]), "35 of none, with a soonest"),
+            (table(at, 2, &[(1, b"a"), (2, b"a")]), "35 twice"),
+            (table(1 << 48, 1, &[(1, b"a")]), "35 of 49 bits"),
+            (table(u64::MAX, 1, &[(2, b"a")]), "35 past the end of time"),
+            // The types after them are no types.
+            ([&[36][..], &ex(0, &[b"a", &t])[1..]].concat(), "36"),
+            ([&[37][..], &table(at, 1, &[(1, b"a")])[1..]].concat(), "37"),
+            // And a plain listpack set is not read as one with expiries.
+            ([&[TYPE_SET_LISTPACK][..], &ex(0, &[b"a", &t])[1..]].concat(), "20"),
+        ];
+        for (body, label) in refused {
+            assert!(bad_data(&restored(&body).0), "{label}");
+        }
+    }
+
     #[test]
     fn restore_refuses_types_this_server_does_not_have() {
         // Modules, ziplists, zipmaps, and numbers that are no type at all.
-        for kind in (6..=10).chain(12..=14).chain(28..=40).chain([255]) {
+        for kind in (6..=10).chain(12..=14).chain(28..=33).chain(36..=40).chain([255]) {
             assert!(bad_data(&restored(&[&[kind][..], b"\x05hello"].concat()).0), "{kind}");
         }
         // A stream under a type that is not a stream's, as the reference
@@ -3392,6 +3751,11 @@ mod tests {
             if reply == Resp::ok() {
                 accepted += 1;
                 let value = contents(&e, b"k");
+                // A set whose every member had expired is gone once it is
+                // looked at.
+                if value.starts_with("none") {
+                    return;
+                }
                 let again = dump_of(&e, b"k");
                 assert_eq!(raw(&e, &[b"RESTORE", b"k2", b"0", &again]), Resp::ok(), "{what}");
                 assert_eq!(contents(&e, b"k2"), value, "{what}");

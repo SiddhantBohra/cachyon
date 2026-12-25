@@ -32,7 +32,12 @@
 //!   accept or both refuse, and what both accept must read back equal. (At
 //!   the reference's default `no` it accepts some corrupt listpacks and
 //!   intsets and may crash reading them back, which is why nothing is
-//!   compared in that mode.) Streams are held to less: Cachyon refuses some
+//!   compared in that mode: a set with member expiries whose listpack has
+//!   an odd number of elements is restored there, and `SMEMBERS` of it
+//!   ends the server.) Sets with member expiries (types 34 and 35) are not
+//!   corrupted at random: they are sent as some fifty payloads made up
+//!   with one fault each, all of which the reference has been seen to
+//!   survive. Streams are held to less: Cachyon refuses some
 //!   that Redis takes (see `src/commands/dump.rs`), so there what Redis
 //!   refuses Cachyon must refuse, and what Cachyon accepts Redis must accept
 //!   and read the same.
@@ -159,12 +164,16 @@ impl Client {
     }
 
     /// The value under `key` as commands show it, sets and hashes sorted,
-    /// and each field of a hash with the time it expires at.
+    /// and each field of a hash and member of a set with the time it
+    /// expires at.
     fn contents(&mut self, key: &[u8]) -> Vec<Vec<u8>> {
         let mut kind = self.call(&[b"TYPE", key]).to_bytes();
         // Redis still has, for a moment, a hash whose every field has
-        // expired; it shows no field of it.
+        // expired, or a set whose every member has; it shows nothing of it.
         if kind.as_slice() == b"+hash\r\n" && self.call(&[b"HGETALL", key]) == Resp::Array(Vec::new()) {
+            kind = b"+none\r\n".to_vec();
+        }
+        if kind.as_slice() == b"+set\r\n" && self.call(&[b"SMEMBERS", key]) == Resp::Array(Vec::new()) {
             kind = b"+none\r\n".to_vec();
         }
         let reply = match kind.as_slice() {
@@ -186,6 +195,23 @@ impl Client {
             for row in &mut rows {
                 let Some((Resp::Bulk(field), _)) = parse_reply(row) else { panic!("a field of a hash") };
                 row.extend(self.call(&[b"HPEXPIRETIME", key, b"FIELDS", b"1", &field]).to_bytes());
+            }
+        }
+        if kind.as_slice() == b"+set\r\n" {
+            let members: Vec<Vec<u8>> = rows
+                .iter()
+                .map(|row| match parse_reply(row) {
+                    Some((Resp::Bulk(member), _)) => member,
+                    _ => panic!("a member of a set"),
+                })
+                .collect();
+            let count = members.len().to_string();
+            let mut args: Vec<&[u8]> = vec![b"SPEXPIRETIME", key, b"MEMBERS", count.as_bytes()];
+            args.extend(members.iter().map(Vec::as_slice));
+            let Resp::Array(times) = self.call(&args) else { panic!("SPEXPIRETIME of {} members", members.len()) };
+            assert_eq!(times.len(), rows.len());
+            for (row, time) in rows.iter_mut().zip(times) {
+                row.extend(time.to_bytes());
             }
         }
         if matches!(kind.as_slice(), b"+set\r\n" | b"+hash\r\n") {
@@ -564,6 +590,86 @@ async fn dumps_cross_restore() {
         }
     }
 
+    // Sets with member expiries. Identical while no two members have the
+    // same expiry, those without one were added in order, and none was
+    // removed or had an expiry before: Redis keeps the members soonest
+    // first, then those with none as they came.
+    let expire = |seconds: u64, members: &[Vec<u8>]| {
+        let mut args = vec![at(seconds), b"MEMBERS".to_vec(), members.len().to_string().into_bytes()];
+        args.extend_from_slice(members);
+        command("SEXPIREAT", &args)
+    };
+    let members_word = |count: usize| vec![b"MEMBERS".to_vec(), count.to_string().into_bytes()];
+    for member in [b"m".to_vec(), b"12345".to_vec(), b"-7".to_vec(), vec![b'm'; 64], vec![b'm'; 65], b"abcdefghijklmnopqrstuvwxyz".repeat(40)] {
+        let label = format!("set of one expiring member of {} bytes", member.len());
+        let add = command("SADD", std::slice::from_ref(&member));
+        case(pair, tally, &label, Identical, &[add.clone(), expire(7, std::slice::from_ref(&member))]);
+        let persist = command("SPERSIST", &[members_word(1), vec![member.clone()]].concat());
+        case(pair, tally, &format!("{label}, made to stay"), Identical, &[add, expire(7, std::slice::from_ref(&member)), persist]);
+        let mut addex = vec![b"PXAT".to_vec(), b"4000000000123".to_vec()];
+        addex.extend(members_word(1));
+        addex.push(member);
+        case(pair, tally, &format!("{label}, added with it"), Identical, &[command("SADDEX", &addex)]);
+    }
+    let mut ascending = Vec::new();
+    for i in 0..20u64 {
+        let member = format!("member-{i}").into_bytes();
+        ascending.push(command("SADD", std::slice::from_ref(&member)));
+        ascending.push(expire(i * 10, &[member]));
+    }
+    case(pair, tally, "set of members with ever later expiries", Identical, &ascending);
+    let ten: Vec<Vec<u8>> = (0..10).map(|i| format!("member-{i}").into_bytes()).collect();
+    let mut some_of_ten = vec![command("SADD", &ten)];
+    for (seconds, index) in [(50, 7usize), (10, 2), (30, 9), (20, 0)] {
+        some_of_ten.push(expire(seconds, &ten[index..=index]));
+    }
+    case(pair, tally, "set of ten members, four expiring", Identical, &some_of_ten);
+    case(pair, tally, "set of integers, one expiring", Identical, &[
+        command("SADD", &text(&["5", "-7", "300"])),
+        expire(3, &text(&["-7"])),
+    ]);
+    for count in [2usize, 5, 100, 128, 129, 600] {
+        for longest in [12usize, 64, 65] {
+            let mut all = Vec::new();
+            let mut some = Vec::new();
+            for i in 0..count {
+                let mut member = format!("member-{i}-").into_bytes();
+                member.extend(rng.text());
+                member.truncate(longest);
+                if rng.below(3) != 0 {
+                    some.push(member.clone());
+                }
+                all.push(member);
+            }
+            let label = format!("set of {count} members up to {longest} bytes");
+            let add = command("SADD", &all);
+            case(pair, tally, &format!("{label}, all expiring"), RoundTrip, &[add.clone(), expire(5, &all)]);
+            if !some.is_empty() {
+                let mut builds = vec![add.clone(), expire(50, &some)];
+                // Other times for some of them, and none again for a few.
+                for (round, member) in some.iter().enumerate().filter(|(round, _)| round % 3 == 0).take(40) {
+                    builds.push(expire(round as u64, std::slice::from_ref(member)));
+                }
+                let stay: Vec<Vec<u8>> = some.iter().step_by(7).cloned().collect();
+                builds.push(command("SPERSIST", &[members_word(stay.len()), stay].concat()));
+                case(pair, tally, &format!("{label}, some expiring"), RoundTrip, &builds);
+                // Carried into a set made from this one.
+                builds.push(command("SUNIONSTORE", &[b"k".to_vec()]));
+                case(pair, tally, &format!("{label}, some expiring, stored"), RoundTrip, &builds);
+                // Every expiry taken away again: Redis remembers there were some.
+                let persist = command("SPERSIST", &[members_word(some.len()), some.clone()].concat());
+                case(pair, tally, &format!("{label}, none expiring any more"), RoundTrip, &[add, expire(50, &some), persist]);
+            }
+        }
+    }
+    // Sets of integers, which stop being intsets.
+    for count in [3usize, 128, 129, 512] {
+        let numbers: Vec<Vec<u8>> = (0..count).map(|i| (i as i64 * 7919 - 100_000).to_string().into_bytes()).collect();
+        let timed: Vec<Vec<u8>> = numbers.iter().step_by(5).cloned().collect();
+        let label = format!("set of {count} integers, some expiring");
+        case(pair, tally, &label, RoundTrip, &[command("SADD", &numbers), expire(9, &timed)]);
+    }
+
     // Sorted sets: ordered by score in both encodings, so always identical.
     for count in [1usize, 3, 20, 128, 129, 400, 3000] {
         for longest in [10usize, 64, 65] {
@@ -927,6 +1033,158 @@ fn sealed(body: &[u8]) -> Vec<u8> {
     payload
 }
 
+/// An element of a listpack to be written.
+enum Packed {
+    Number(i64),
+    Text(Vec<u8>),
+}
+
+/// A listpack of `elements`, each in the shortest encoding it has.
+fn listpack(elements: &[Packed]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for element in elements {
+        let start = body.len();
+        match element {
+            Packed::Number(n @ 0..=127) => body.push(*n as u8),
+            Packed::Number(n @ -4096..=4095) => {
+                let bits = (*n as u16) & 0x1fff;
+                body.extend([0xc0 | (bits >> 8) as u8, bits as u8]);
+            }
+            Packed::Number(n @ -32768..=32767) => {
+                body.push(0xf1);
+                body.extend(&(*n as i16).to_le_bytes());
+            }
+            Packed::Number(n @ -8_388_608..=8_388_607) => {
+                body.push(0xf2);
+                body.extend(&n.to_le_bytes()[..3]);
+            }
+            Packed::Number(n @ -2_147_483_648..=2_147_483_647) => {
+                body.push(0xf3);
+                body.extend(&(*n as i32).to_le_bytes());
+            }
+            Packed::Number(n) => {
+                body.push(0xf4);
+                body.extend(&n.to_le_bytes());
+            }
+            Packed::Text(text) => {
+                match text.len() {
+                    len @ 0..=63 => body.push(0x80 | len as u8),
+                    len => body.extend([0xe0 | (len >> 8) as u8, len as u8]),
+                }
+                body.extend(text);
+            }
+        }
+        let len = body.len() - start;
+        if len < 128 {
+            body.push(len as u8);
+        } else {
+            body.extend([(len >> 7) as u8, (len & 0x7f) as u8 | 0x80]);
+        }
+    }
+    let mut pack = ((6 + body.len() + 1) as u32).to_le_bytes().to_vec();
+    pack.extend((elements.len() as u16).to_le_bytes());
+    pack.extend(body);
+    pack.push(0xff);
+    pack
+}
+
+/// A length as RDB writes it.
+fn rdb_len(len: u64) -> Vec<u8> {
+    match len {
+        0..=63 => vec![len as u8],
+        64..=16383 => vec![0x40 | (len >> 8) as u8, len as u8],
+        _ if len < 1 << 32 => [&[0x80][..], &(len as u32).to_be_bytes()].concat(),
+        _ => [&[0x81][..], &len.to_be_bytes()].concat(),
+    }
+}
+
+/// Payloads of sets with member expiries (types 34 and 35), each with one
+/// thing wrong or one thing unusual about it. The reference, sanitizing,
+/// refuses the first kind and reads the second.
+fn made_up_sets() -> Vec<(&'static str, Vec<u8>)> {
+    use Packed::{Number, Text};
+    const T: i64 = 4_000_000_000_000;
+    let text = |text: &str| Text(text.as_bytes().to_vec());
+    // 34: the soonest expiry, then a listpack of members and expiries.
+    let pack = |kind: u8, soonest: u64, elements: Vec<Packed>| {
+        let blob = listpack(&elements);
+        [&[kind][..], &soonest.to_le_bytes(), &rdb_len(blob.len() as u64), &blob].concat()
+    };
+    let small = |soonest: i64, elements: Vec<Packed>| pack(34, soonest as u64, elements);
+    // 35: the soonest expiry, a count, then each member behind its expiry
+    // counted from the soonest, plus one.
+    let table_of = |kind: u8, soonest: u64, count: u64, members: &[(u64, &[u8])]| {
+        let mut body = vec![kind];
+        body.extend(soonest.to_le_bytes());
+        body.extend(rdb_len(count));
+        for (offset, member) in members {
+            body.extend(rdb_len(*offset));
+            body.extend(rdb_len(member.len() as u64));
+            body.extend_from_slice(member);
+        }
+        body
+    };
+    let table = |soonest: u64, members: &[(u64, &[u8])]| table_of(35, soonest, members.len() as u64, members);
+    let t = T as u64;
+    let many: Vec<Packed> = (0..129i64).flat_map(|i| [Text(format!("m{i}").into_bytes()), Number(T + 1 + i)]).collect();
+    let mut integer_member = table(t, &[(1, b"a")]);
+    integer_member.truncate(integer_member.len() - 2);
+    integer_member.extend([0xc0, 0x0c]);
+    vec![
+        ("34 as it should be", small(T + 1, vec![text("a"), Number(T + 1), text("b"), Number(T + 5), text("c"), Number(0)])),
+        ("34 with no expiry at all", small(0, vec![text("a"), Number(0), text("b"), Number(0)])),
+        ("34 with no soonest, but expiries", small(0, vec![text("a"), Number(T + 1), text("b"), Number(0)])),
+        ("34 with a soonest too late", small(T + 9, vec![text("a"), Number(T + 1), text("b"), Number(0)])),
+        ("34 with a soonest too soon", small(T - 9, vec![text("a"), Number(T + 1), text("b"), Number(0)])),
+        ("34 with a soonest and no expiries", small(T, vec![text("a"), Number(0), text("b"), Number(0)])),
+        ("34 with a huge soonest", pack(34, u64::MAX, vec![text("a"), Number(T + 1), text("b"), Number(0)])),
+        ("34 later first", small(T + 1, vec![text("a"), Number(T + 5), text("b"), Number(T + 1)])),
+        ("34 none first", small(T + 1, vec![text("a"), Number(0), text("b"), Number(T + 1)])),
+        ("34 equal expiries", small(T + 1, vec![text("a"), Number(T + 1), text("b"), Number(T + 1)])),
+        ("34 of three elements", small(T + 1, vec![text("a"), Number(T + 1), text("b")])),
+        ("34 of one element", small(0, vec![text("a")])),
+        ("34 empty", small(0, vec![])),
+        ("34 a member twice", small(0, vec![text("a"), Number(0), text("a"), Number(0)])),
+        ("34 a member twice, with expiries", small(T + 1, vec![text("a"), Number(T + 1), text("a"), Number(T + 2)])),
+        ("34 an expiry that is text", small(0, vec![text("a"), text("x")])),
+        ("34 an expiry that is the text of a number", small(T + 1, vec![text("a"), text("4000000000001")])),
+        ("34 an expiry that is the text 0", small(0, vec![text("a"), text("0")])),
+        ("34 a negative expiry", small(0, vec![text("a"), Number(-5)])),
+        ("34 an expiry of 48 bits", pack(34, (1 << 48) - 1, vec![text("a"), Number((1 << 48) - 1)])),
+        ("34 an expiry of 49 bits", pack(34, 1 << 48, vec![text("a"), Number(1 << 48)])),
+        ("34 an expiry of 2^46", pack(34, 1 << 46, vec![text("a"), Number(1 << 46)])),
+        ("34 an expiry in the past", small(1000, vec![text("a"), Number(1000), text("b"), Number(0)])),
+        ("34 every expiry in the past", small(1000, vec![text("a"), Number(1000)])),
+        ("34 members that are integers", small(T + 1, vec![Number(12), Number(T + 1), Number(-7), Number(0)])),
+        ("34 an integer and its text", small(0, vec![Number(12), Number(0), text("12"), Number(0)])),
+        ("34 a member that is the text of a number", small(0, vec![text("12"), Number(0)])),
+        ("34 a member of 65 bytes", small(T + 1, vec![Text(vec![b'x'; 65]), Number(T + 1), text("b"), Number(0)])),
+        ("34 of 129 members", small(T + 1, many)),
+        ("34 an empty member", small(T + 1, vec![text(""), Number(T + 1)])),
+        ("35 as it should be", table(t, &[(1, b"a"), (6, b"b"), (0, b"c")])),
+        ("35 counted from 0", table(0, &[(1, b"a"), (6, b"b"), (0, b"c")])),
+        ("35 with no expiry and no soonest", table(0, &[(0, b"a"), (0, b"b")])),
+        ("35 with no expiry and a soonest", table(t, &[(0, b"a"), (0, b"b")])),
+        ("35 without the soonest", table(t, &[(3, b"a"), (6, b"b")])),
+        ("35 of no members", table(0, &[])),
+        ("35 of no members, with a soonest", table(t, &[])),
+        ("35 a member twice", table(t, &[(1, b"a"), (2, b"a")])),
+        ("35 fewer members than it says", table_of(35, t, 2, &[(1, b"a")])),
+        ("35 more members than it says", table_of(35, t, 1, &[(1, b"a"), (2, b"b")])),
+        ("35 an expiry of 48 bits", table(t, &[((1 << 48) - t, b"a")])),
+        ("35 an expiry of 49 bits", table(t, &[((1 << 48) - t + 1, b"a")])),
+        ("35 a soonest of 49 bits", table(1 << 48, &[(1, b"a")])),
+        ("35 a huge expiry", table(t, &[(u64::MAX, b"a")])),
+        ("35 an expiry in the past", table(1000, &[(1, b"a"), (0, b"b")])),
+        ("35 every expiry in the past", table(1000, &[(1, b"a")])),
+        ("35 a member written as an integer", integer_member),
+        ("35 a long member", table(t, &[(1, b"a"), (0, &[b'y'; 70])])),
+        ("36 with the body of 34", pack(36, t + 1, vec![text("a"), Number(T + 1)])),
+        ("37 with the body of 35", table_of(37, t, 1, &[(1, b"a")])),
+        ("20 with the body of 34", pack(20, t + 1, vec![text("a"), Number(T + 1)])),
+    ]
+}
+
 /// Sets the reference's `sanitize-dump-payload` back to `no` when dropped,
 /// also when the test fails.
 struct Sanitizing {
@@ -1012,9 +1270,9 @@ async fn corrupt_payloads_are_judged_alike() {
 
         for (change, bytes) in corrupted {
             // A set whose members have an expiry of their own (34 and 35),
-            // which Redis 8.12 has and Cachyon does not: a hash with field
-            // expiries reads as one when its type byte is changed. And a
-            // stream, which has its own rule below.
+            // which a hash with field expiries reads as when its type byte
+            // is changed, is left to the payloads made up for it below.
+            // And a stream, which has its own rule below.
             if matches!(bytes.first(), Some(34 | 35 | 15 | 19 | 21 | 26 | 27)) {
                 continue;
             }
@@ -1048,6 +1306,28 @@ async fn corrupt_payloads_are_judged_alike() {
     eprintln!(
         "corrupt_payloads_are_judged_alike: {total} corrupted payloads, {accepted} accepted by both, \
          {unordered} of those sorted sets out of order"
+    );
+
+    // Sets with member expiries: payloads made up one fault at a time, and
+    // a few without fault that no `DUMP` writes.
+    let cases = made_up_sets();
+    let (total, mut accepted) = (cases.len(), 0);
+    for (label, body) in cases {
+        let payload = sealed(&body);
+        pair.redis.ok(&[b"DEL", b"dst"]);
+        pair.cachyon.ok(&[b"DEL", b"dst"]);
+        let theirs = pair.redis.call(&[b"RESTORE", b"dst", b"0", &payload]);
+        let ours = pair.cachyon.call(&[b"RESTORE", b"dst", b"0", &payload]);
+        assert_eq!(ours, theirs, "{label}: {}", hex(&body));
+        if ours == Resp::ok() {
+            accepted += 1;
+            assert_eq!(pair.cachyon.contents(b"dst"), pair.redis.contents(b"dst"), "{label}");
+        }
+    }
+    assert!(accepted > 10 && total - accepted > 10, "{total} payloads, {accepted} accepted");
+    eprintln!(
+        "corrupt_payloads_are_judged_alike: {total} made-up payloads of sets with member expiries, \
+         {accepted} accepted by both and read alike, the others refused by both"
     );
 
     // Streams: what Redis refuses is refused, and what is accepted here
