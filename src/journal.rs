@@ -159,6 +159,21 @@
 //!
 //! The snapshot holds the physical contents, expired-but-unswept keys
 //! included, each with its absolute expiry, and is loaded as-is.
+//!
+//! # Libraries of functions
+//!
+//! The libraries `FUNCTION LOAD` keeps are not in the store, and outlive a
+//! restart all the same. `FUNCTION LOAD`, `DELETE`, `FLUSH` and `RESTORE`
+//! are logged as themselves when they changed the libraries: each does the
+//! same again to the same libraries (the text of a library decides alone
+//! what loading it does). They change the libraries under the lock of
+//! shard 0 and mark that shard changed, which is all it takes for them to
+//! be logged like any command, in a record of their own or in a
+//! transaction's, and in the order they happened. A snapshot asks for the
+//! libraries at its cut ([`Journal::set_libraries`]), when every shard is
+//! locked and so no library can change, and holds each as one record.
+//! Replay loads a library without the time limit a client's `FUNCTION
+//! LOAD` has: it loaded once.
 
 use crate::commands::owned;
 use crate::engine::Engine;
@@ -297,7 +312,13 @@ pub struct Journal {
     /// Woken each time a waiter has written the log for the others: see
     /// [`Journal::wait`].
     led: Arc<tokio::sync::Notify>,
+    /// Gives the texts of the libraries of functions: see
+    /// [`Journal::set_libraries`].
+    libraries: Mutex<Option<Libraries>>,
 }
+
+/// What gives a snapshot the libraries of functions.
+type Libraries = Box<dyn Fn() -> Vec<Bytes> + Send + Sync>;
 
 /// What [`Journal::snapshot`] did.
 #[derive(Debug, Clone, Copy)]
@@ -351,6 +372,7 @@ impl Journal {
             wake: Condvar::new(),
             thread: Mutex::new(None),
             led: Arc::new(tokio::sync::Notify::new()),
+            libraries: Mutex::new(None),
         };
         let led = Arc::clone(&journal.led);
         journal.dir.wal().on_led(move || led.notify_waiters());
@@ -359,6 +381,15 @@ impl Journal {
 
     pub fn policy(&self) -> FsyncPolicy {
         self.policy
+    }
+
+    /// From now on a snapshot also holds the libraries of functions
+    /// (`FUNCTION LOAD`), which are not in the store: `libraries` gives
+    /// their texts. It is called at the snapshot's cut, with every shard
+    /// locked; the libraries are only changed under the lock of a shard
+    /// (see [`crate::scripting`]), so it gives those there are at the cut.
+    pub fn set_libraries(&self, libraries: impl Fn() -> Vec<Bytes> + Send + Sync + 'static) {
+        *self.libraries.lock() = Some(Box::new(libraries));
     }
 
     pub fn dir(&self) -> &DataDir {
@@ -599,7 +630,7 @@ impl Journal {
 
         let (sender, receiver) = mpsc::channel();
         let cut = Instant::now();
-        let mut snapshot = {
+        let (mut snapshot, libraries) = {
             let _all = store.lock_all();
             let snapshot = self.dir.begin_snapshot()?;
             *self.dumps.lock() = Some(sender);
@@ -607,7 +638,8 @@ impl Journal {
                 pending.store(true, Ordering::Relaxed);
             }
             self.dumping.store(true, Ordering::Release);
-            snapshot
+            let libraries = self.libraries.lock().as_ref().map_or_else(Vec::new, |libraries| libraries());
+            (snapshot, libraries)
         };
         let pause = cut.elapsed();
         // However this ends, stop copying shards.
@@ -622,6 +654,8 @@ impl Journal {
             }
             Ok(())
         };
+        let libraries = libraries.into_iter().map(|code| vec![Bytes::from_static(LIBRARY), code]).collect();
+        write(&mut snapshot, libraries)?;
         for index in 0..store.shard_count() {
             // Copies the shard unless someone else already has.
             let copy = Instant::now();
@@ -1185,6 +1219,10 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
     let Some((db, record)) = database_of(record) else {
         return Resp::error("ERR bad record (no such database, or nothing in it)");
     };
+    // A library is loaded again however long that takes.
+    if record.first().is_some_and(|name| name.as_ref() == b"FUNCTION") {
+        return engine.replay_function(record);
+    }
     if let [name, key, at] = record {
         if name.as_ref() == b"PEXPIREAT" {
             let at = std::str::from_utf8(at).ok().and_then(|at| at.parse::<u64>().ok());
@@ -1220,6 +1258,13 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
 //
 // A record of a database other than 0 has `SELECT db` before all that (see
 // "Databases" in the module docs).
+//
+// A library of functions is one record, `LIBRARY code`, which is about no
+// database and no key: it is told from the others by having two elements.
+
+/// The first element of the snapshot record that holds a library of
+/// functions; the second is the library's text.
+const LIBRARY: &[u8] = b"LIBRARY";
 
 /// Add to `records` those that rebuild everything `shard` holds of database
 /// `db`, which is open, expired keys included.
@@ -1300,6 +1345,14 @@ fn dump_database(shard: &Shard, db: u32, records: &mut Vec<Vec<Bytes>>) {
 
 /// Apply one snapshot record to `engine`'s store (not yet journaled).
 fn load_record(engine: &Engine, record: &[Bytes]) -> io::Result<()> {
+    if let [kind, code] = record {
+        if kind.as_ref() == LIBRARY {
+            return engine.restore_library(code).map_err(|refused| match refused {
+                Resp::Error(message) => corrupt_record(&String::from_utf8_lossy(&message)),
+                _ => corrupt_record("library"),
+            });
+        }
+    }
     let (db, record) = database_of(record).ok_or_else(|| corrupt_record("no such database"))?;
     let store = engine.database(db);
     let [kind, key, expiry, data @ ..] = record else {

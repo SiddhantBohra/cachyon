@@ -47,6 +47,9 @@ const F_REPLICATE_COMMANDS: u32 = 9;
 const F_BREAKPOINT: u32 = 10;
 const F_DEBUG: u32 = 11;
 const F_ACL_CHECK_CMD: u32 = 12;
+/// `redis.register_function`, which only a library that is loading has:
+/// see [`super::functions`].
+pub(super) const F_REGISTER_FUNCTION: u32 = 13;
 
 /// How deep a reply may nest before the conversion gives up.
 const MAX_REPLY_DEPTH: usize = 1000;
@@ -74,6 +77,8 @@ struct Kept {
     /// Its place among the scripts `EVAL` compiled; none for a script that
     /// came by `SCRIPT LOAD`, which is kept until a flush.
     place: Option<u32>,
+    /// What its first line says it may do.
+    flags: Flags,
 }
 
 const NOWHERE: u32 = u32::MAX;
@@ -258,16 +263,148 @@ fn number_argument(n: f64) -> Vec<u8> {
     crate::commands::zsets::format_score(n).into_bytes()
 }
 
-/// The state of one run: where commands go, and the script's protocol.
-struct Run<'a> {
-    call: &'a mut dyn FnMut(&[&[u8]]) -> Resp,
-    resp3: bool,
-    deadline: Option<Instant>,
-    kill: &'a AtomicBool,
-    stopped: Option<&'static str>,
+/// What a script was written to be allowed: the flags of its first line,
+/// `#!lua flags=no-writes,allow-stale`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Flags {
+    /// The script begins with `#!lua`. One that does not is run the way
+    /// scripts were before there were flags: it may write, unless the
+    /// command that runs it says otherwise (`EVAL_RO`).
+    pub shebang: bool,
+    /// `no-writes`: the script calls no command that writes.
+    pub no_writes: bool,
+    /// `allow-oom`, `allow-stale`, `no-cluster` and
+    /// `allow-cross-slot-keys`, which are accepted and change nothing here.
+    pub others: u8,
 }
 
-fn error_table(lua: &mut Lua, msg: &[u8]) -> Value {
+/// The flags a shebang line may name, in the reference's order, with the
+/// bit each has in [`Flags::others`] (`no-writes` has a field of its own).
+pub(super) const FLAG_NAMES: &[(&str, u8)] =
+    &[("no-writes", 0), ("allow-oom", 1), ("allow-stale", 2), ("no-cluster", 4), ("allow-cross-slot-keys", 8)];
+
+/// The flags of `script`'s first line and where what is compiled begins:
+/// at the end of that line, so that the lines keep their numbers. The
+/// error is the reference's, without its `ERR `.
+fn shebang(script: &[u8]) -> Result<(Flags, usize), String> {
+    if !script.starts_with(b"#!") {
+        return Ok((Flags::default(), 0));
+    }
+    // The reference reads the script as a C string here.
+    let text = match script.iter().position(|&b| b == 0) {
+        Some(nul) => &script[..nul],
+        None => script,
+    };
+    let Some(end) = text.iter().position(|&b| b == b'\n') else {
+        return Err("Invalid script shebang".to_string());
+    };
+    let parts = match crate::resp::split_inline(&text[..end]) {
+        Ok(parts) if !parts.is_empty() => parts,
+        _ => return Err("Invalid engine in script shebang".to_string()),
+    };
+    if &parts[0][..] != b"#!lua" {
+        return Err(format!("Unexpected engine in script shebang: {}", String::from_utf8_lossy(&parts[0])));
+    }
+    let mut flags = Flags { shebang: true, ..Flags::default() };
+    for part in &parts[1..] {
+        let Some(list) = part.strip_prefix(b"flags=") else {
+            return Err(format!("Unknown lua shebang option: {}", String::from_utf8_lossy(part)));
+        };
+        if list.is_empty() {
+            continue;
+        }
+        for name in list.split(|&b| b == b',') {
+            match FLAG_NAMES.iter().find(|(known, _)| known.as_bytes() == name) {
+                Some((_, 0)) => flags.no_writes = true,
+                Some((_, bit)) => flags.others |= bit,
+                None => return Err(format!("Unexpected flag in script shebang: {}", String::from_utf8_lossy(name))),
+            }
+        }
+    }
+    Ok((flags, end))
+}
+
+/// What a running script needs of whoever runs it: the server, or a test.
+pub trait ScriptHost {
+    /// Runs a command for `redis.call` or `redis.pcall`, its name first. An
+    /// error reply is raised in the script (`call`) or handed to it
+    /// (`pcall`). `resp3` is the protocol the script has chosen with
+    /// `redis.setresp`, which is the one its commands are run for.
+    fn command(&mut self, args: &[Bytes], resp3: bool) -> Resp;
+
+    /// Asked every `check_every` instructions ([`Limits`]): whether the
+    /// script has been killed (`SCRIPT KILL`). Once it answers `true` it is
+    /// not asked again for this run.
+    fn killed(&mut self) -> bool {
+        false
+    }
+
+    /// `redis.acl_check_cmd`: whether the script's caller may run this
+    /// command, or the error to raise.
+    fn permitted(&mut self, _args: &[Bytes]) -> Result<bool, &'static str> {
+        Ok(true)
+    }
+}
+
+/// A host that is a closure taking the command as slices: what
+/// [`ScriptEnv::eval`] is given.
+struct ByClosure<'a>(&'a mut dyn FnMut(&[&[u8]]) -> Resp);
+
+impl ScriptHost for ByClosure<'_> {
+    fn command(&mut self, args: &[Bytes], _resp3: bool) -> Resp {
+        // Up to eight arguments are passed without a vector of their own.
+        let mut small: [&[u8]; 8] = [&[]; 8];
+        if args.len() <= small.len() {
+            for (slot, b) in small.iter_mut().zip(args) {
+                *slot = b;
+            }
+            (self.0)(&small[..args.len()])
+        } else {
+            let refs: Vec<&[u8]> = args.iter().map(|b| &b[..]).collect();
+            (self.0)(&refs)
+        }
+    }
+}
+
+/// What the reference raises in a script that `SCRIPT KILL` stops.
+const KILLED: &[u8] = b"ERR Script killed by user with SCRIPT KILL...";
+
+/// The state of one run: where commands go, and the script's protocol.
+pub(super) struct Run<'a> {
+    pub(super) host: &'a mut dyn ScriptHost,
+    pub(super) resp3: bool,
+    pub(super) deadline: Option<Instant>,
+    /// What the run is stopped with once the deadline has passed.
+    pub(super) late: &'static str,
+    pub(super) kill: &'a AtomicBool,
+    pub(super) stopped: Option<&'static str>,
+    /// Set once the script has been killed: where each function on the
+    /// call stack was when the kill was last raised or looked for. See
+    /// [`Run::tick`].
+    pub(super) killed: Option<Vec<Option<(u32, i32)>>>,
+    /// The functions a library that is loading has registered so far;
+    /// `None` for anything else that runs.
+    pub(super) registering: Option<&'a mut Vec<super::functions::Registered>>,
+}
+
+impl<'a> Run<'a> {
+    /// A run of a script or a function for `host`, with nothing yet
+    /// decided by the script.
+    pub(super) fn new(host: &'a mut dyn ScriptHost, kill: &'a AtomicBool) -> Run<'a> {
+        Run {
+            host,
+            resp3: false,
+            deadline: None,
+            late: "ERR Script exceeded its time limit",
+            kill,
+            stopped: None,
+            killed: None,
+            registering: None,
+        }
+    }
+}
+
+pub(super) fn error_table(lua: &mut Lua, msg: &[u8]) -> Value {
     let t = lua.new_table(0, 1);
     let s = lua.new_string(msg);
     lua.raw_set_str(t, "err", s);
@@ -399,7 +536,7 @@ fn resp_to_lua(lua: &mut Lua, r: &Resp, resp3: bool) -> Value {
 }
 
 /// A line of a status or error reply: line breaks become spaces.
-fn one_line(b: &[u8]) -> Bytes {
+pub(super) fn one_line(b: &[u8]) -> Bytes {
     Bytes::from(b.iter().map(|&c| if c == b'\r' || c == b'\n' { b' ' } else { c }).collect::<Vec<u8>>())
 }
 
@@ -412,7 +549,7 @@ fn str_field(lua: &mut Lua, t: TableId, name: &str) -> Option<Bytes> {
 
 /// A script's return value as a reply. `script3` is the protocol the
 /// script chose with `redis.setresp`, `caller3` the one its caller speaks.
-fn lua_to_resp(lua: &mut Lua, v: Value, script3: bool, caller3: bool, depth: usize) -> Result<Resp, Resp> {
+pub(super) fn lua_to_resp(lua: &mut Lua, v: Value, script3: bool, caller3: bool, depth: usize) -> Result<Resp, Resp> {
     Ok(match v {
         Value::Str(_) => Resp::Bulk(lua.to_bytes(v).unwrap_or_default()),
         Value::Num(n) => Resp::Integer(number::to_i64(n)),
@@ -516,17 +653,7 @@ impl Run<'_> {
                 _ => return Err(error_table(lua, b"ERR Lua redis lib command arguments must be strings or integers")),
             }
         }
-        // Up to eight arguments are passed without a vector of their own.
-        let mut small: [&[u8]; 8] = [&[]; 8];
-        let reply = if owned.len() <= small.len() {
-            for (slot, b) in small.iter_mut().zip(&owned) {
-                *slot = b;
-            }
-            (self.call)(&small[..owned.len()])
-        } else {
-            let refs: Vec<&[u8]> = owned.iter().map(|b| &b[..]).collect();
-            (self.call)(&refs)
-        };
+        let reply = self.host.command(&owned, self.resp3);
         match &reply {
             Resp::Error(e) => Err(command_error(lua, e)),
             other => Ok(resp_to_lua(lua, other, self.resp3)),
@@ -633,25 +760,64 @@ impl Host for Run<'_> {
             F_REPLICATE_COMMANDS => rets.push(Value::Bool(true)),
             F_BREAKPOINT => rets.push(Value::Bool(false)),
             F_DEBUG => {}
+            F_REGISTER_FUNCTION => match self.registering.as_deref_mut() {
+                Some(registered) => super::functions::register(lua, args, registered)?,
+                None => {
+                    return Err(error_table(lua, b"ERR redis.register_function can only be called on FUNCTION LOAD command"))
+                }
+            },
             F_ACL_CHECK_CMD => {
                 if args.is_empty() {
                     return Err(error_table(lua, b"ERR Please specify at least one argument for this redis lib call"));
                 }
-                if !args.iter().all(|a| matches!(a, Value::Str(_) | Value::Num(_))) {
-                    return Err(error_table(lua, b"ERR Lua redis lib command arguments must be strings or integers"));
+                let mut owned: Vec<Bytes> = Vec::with_capacity(args.len());
+                for a in args {
+                    match a {
+                        Value::Str(_) => owned.push(lua.to_bytes(*a).unwrap_or_default()),
+                        Value::Num(n) => owned.push(Bytes::from(number_argument(*n))),
+                        _ => {
+                            return Err(error_table(lua, b"ERR Lua redis lib command arguments must be strings or integers"))
+                        }
+                    }
                 }
-                rets.push(Value::Bool(true));
+                match self.host.permitted(&owned) {
+                    Ok(allowed) => rets.push(Value::Bool(allowed)),
+                    Err(message) => return Err(error_table(lua, message.as_bytes())),
+                }
             }
             _ => {}
         }
         Ok(())
     }
 
+    /// The clock and the kill switch.
+    ///
+    /// A kill is an error the script can catch, as on the reference, which
+    /// from then on raises it again each time the script comes to another
+    /// line: when a function is entered, on a jump backwards, and when the
+    /// instruction about to run is of another line than the one before it
+    /// (Lua's line hook). So from the kill on this is called before every
+    /// instruction, and tells those three apart by where each function on
+    /// the call stack was the last time.
     fn tick(&mut self, lua: &mut Lua) -> HookAction {
-        if self.kill.load(Ordering::Relaxed) {
-            self.stopped = Some("ERR Error running script, Script killed by user with SCRIPT KILL.");
-        } else if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            self.stopped = Some("ERR Script exceeded its time limit");
+        if let Some(seen) = &mut self.killed {
+            let places = lua.places();
+            let top = places.len() - 1;
+            let event = match (places[top], seen.get(top).copied().flatten()) {
+                (Some((pc, line)), Some((last_pc, last_line))) => pc <= last_pc || line != last_line,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            *seen = places;
+            return if event { HookAction::Error(error_table(lua, KILLED)) } else { HookAction::Continue };
+        }
+        if self.kill.load(Ordering::Relaxed) || self.host.killed() {
+            self.killed = Some(lua.places());
+            lua.set_hook(1);
+            return HookAction::Error(error_table(lua, KILLED));
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            self.stopped = Some(self.late);
         }
         match self.stopped {
             Some(msg) => HookAction::Abort(lua.new_string(msg.as_bytes())),
@@ -660,48 +826,97 @@ impl Host for Run<'_> {
     }
 }
 
+/// A read-only `redis` table with the fields `order` names, which `pairs`
+/// walks in that order: the functions of this module, the levels of
+/// `redis.log`, the replication flags and the version.
+pub(super) fn redis_table(lua: &mut Lua, order: &[&str]) -> TableId {
+    let redis = lua.new_table(0, order.len());
+    let funcs: &[(&str, u32)] = &[
+        ("call", F_CALL),
+        ("pcall", F_PCALL),
+        ("error_reply", F_ERROR_REPLY),
+        ("status_reply", F_STATUS_REPLY),
+        ("sha1hex", F_SHA1HEX),
+        ("log", F_LOG),
+        ("setresp", F_SETRESP),
+        ("set_repl", F_SET_REPL),
+        ("replicate_commands", F_REPLICATE_COMMANDS),
+        ("breakpoint", F_BREAKPOINT),
+        ("debug", F_DEBUG),
+        ("acl_check_cmd", F_ACL_CHECK_CMD),
+        ("register_function", F_REGISTER_FUNCTION),
+    ];
+    for (name, id) in funcs {
+        if order.contains(name) {
+            let f = lua.host_function(*id);
+            lua.raw_set_str(redis, name, f);
+        }
+    }
+    let numbers: &[(&str, f64)] = &[
+        ("LOG_DEBUG", 0.0),
+        ("LOG_VERBOSE", 1.0),
+        ("LOG_NOTICE", 2.0),
+        ("LOG_WARNING", 3.0),
+        ("REPL_NONE", 0.0),
+        ("REPL_AOF", 1.0),
+        ("REPL_SLAVE", 2.0),
+        ("REPL_REPLICA", 2.0),
+        ("REPL_ALL", 3.0),
+        ("REDIS_VERSION_NUM", 527362.0),
+    ];
+    for (name, n) in numbers {
+        if order.contains(name) {
+            lua.raw_set_str(redis, name, Value::Num(*n));
+        }
+    }
+    if order.contains(&"REDIS_VERSION") {
+        let version = lua.new_string(b"8.12.2");
+        lua.raw_set_str(redis, "REDIS_VERSION", version);
+    }
+    lua.set_iteration_order(redis, order);
+    lua.set_readonly(redis, true);
+    redis
+}
+
+/// The reply for a script or a function that failed: the message, then
+/// what failed (`label`: a script's SHA-1 in hexadecimal, a function's
+/// name) and the line that raised it.
+pub(super) fn error_reply(lua: &mut Lua, label: &[u8], e: &ScriptError) -> Resp {
+    if e.aborted {
+        return Resp::Error(lua.display(e.value));
+    }
+    let mut msg = error_message(lua, e);
+    if let Some((source, line)) = &e.position {
+        msg.extend_from_slice(b" script: ");
+        msg.extend_from_slice(label);
+        msg.extend_from_slice(b", on ");
+        msg.extend_from_slice(source);
+        msg.extend_from_slice(format!(":{}.", line).as_bytes());
+    }
+    Resp::Error(one_line(&msg))
+}
+
+/// What an error a script raised says: the `err` of an error table, and
+/// anything else behind the generic code.
+pub(super) fn error_message(lua: &mut Lua, e: &ScriptError) -> Vec<u8> {
+    match e.value {
+        Value::Table(t) => match lua.raw_get_str(t, "err") {
+            v @ (Value::Str(_) | Value::Num(_)) => lua.display(v).to_vec(),
+            _ => b"ERR unknown error".to_vec(),
+        },
+        other => {
+            let mut m = b"ERR ".to_vec();
+            m.extend_from_slice(&lua.display(other));
+            m
+        }
+    }
+}
+
 impl ScriptEnv {
     /// A fresh interpreter with the sandbox and the `redis` table.
     pub fn new() -> ScriptEnv {
         let mut lua = Lua::new();
-        let redis = lua.new_table(0, REDIS_ORDER.len());
-        let funcs: &[(&str, u32)] = &[
-            ("call", F_CALL),
-            ("pcall", F_PCALL),
-            ("error_reply", F_ERROR_REPLY),
-            ("status_reply", F_STATUS_REPLY),
-            ("sha1hex", F_SHA1HEX),
-            ("log", F_LOG),
-            ("setresp", F_SETRESP),
-            ("set_repl", F_SET_REPL),
-            ("replicate_commands", F_REPLICATE_COMMANDS),
-            ("breakpoint", F_BREAKPOINT),
-            ("debug", F_DEBUG),
-            ("acl_check_cmd", F_ACL_CHECK_CMD),
-        ];
-        for (name, id) in funcs {
-            let f = lua.host_function(*id);
-            lua.raw_set_str(redis, name, f);
-        }
-        let numbers: &[(&str, f64)] = &[
-            ("LOG_DEBUG", 0.0),
-            ("LOG_VERBOSE", 1.0),
-            ("LOG_NOTICE", 2.0),
-            ("LOG_WARNING", 3.0),
-            ("REPL_NONE", 0.0),
-            ("REPL_AOF", 1.0),
-            ("REPL_SLAVE", 2.0),
-            ("REPL_REPLICA", 2.0),
-            ("REPL_ALL", 3.0),
-            ("REDIS_VERSION_NUM", 527362.0),
-        ];
-        for (name, n) in numbers {
-            lua.raw_set_str(redis, name, Value::Num(*n));
-        }
-        let version = lua.new_string(b"8.12.2");
-        lua.raw_set_str(redis, "REDIS_VERSION", version);
-        lua.set_iteration_order(redis, REDIS_ORDER);
-        lua.set_readonly(redis, true);
+        let redis = redis_table(&mut lua, REDIS_ORDER);
         lua.set_global("redis", Value::Table(redis));
         ScriptEnv { lua, scripts: HashMap::new(), recent: Recent::new(), limits: Limits::default(), kill: Arc::new(AtomicBool::new(false)) }
     }
@@ -759,7 +974,11 @@ impl ScriptEnv {
         if self.scripts.contains_key(&sha) {
             return Ok(sha);
         }
-        let f = match self.lua.load(script, b"@user_script") {
+        let (flags, from) = match shebang(script) {
+            Ok(found) => found,
+            Err(message) => return Err(Resp::Error(one_line(format!("ERR {message}").as_bytes()))),
+        };
+        let f = match self.lua.load(&script[from..], b"@user_script") {
             Ok(f) => f,
             Err(msg) => {
                 let mut e = b"ERR Error compiling script (new function): ".to_vec();
@@ -781,7 +1000,7 @@ impl ScriptEnv {
         } else {
             None
         };
-        self.scripts.insert(sha, Kept { pin, place });
+        self.scripts.insert(sha, Kept { pin, place, flags });
         Ok(sha)
     }
 
@@ -798,6 +1017,17 @@ impl ScriptEnv {
     /// Whether a script with this SHA-1 is kept (`SCRIPT EXISTS`).
     pub fn exists(&self, sha: &[u8; 20]) -> bool {
         self.scripts.contains_key(sha)
+    }
+
+    /// Finds the script `EVAL` was given, or compiles and keeps it as one
+    /// of the scripts `EVAL` compiled. The error is the reply to send.
+    pub fn prepare(&mut self, script: &[u8]) -> Result<[u8; 20], Resp> {
+        self.keep(script, true)
+    }
+
+    /// The flags of a kept script; `None` when there is none.
+    pub fn flags(&self, sha: &[u8; 20]) -> Option<Flags> {
+        self.scripts.get(sha).map(|kept| kept.flags)
     }
 
     /// Runs a script (`EVAL`). `resp3` says which protocol the caller
@@ -828,21 +1058,34 @@ impl ScriptEnv {
         let f = self.function(sha)?;
         let keys: Vec<Bytes> = keys.iter().map(|k| Bytes::copy_from_slice(k.as_ref())).collect();
         let args: Vec<Bytes> = args.iter().map(|a| Bytes::copy_from_slice(a.as_ref())).collect();
-        Some(self.run(sha, f, &keys, &args, resp3, call))
+        Some(self.run(sha, f, &keys, &args, resp3, &mut ByClosure(call)))
     }
 
     /// Like [`ScriptEnv::eval_sha`] with the keys and arguments already
     /// held as `Bytes`, which the script then shares instead of copying.
     pub fn eval_sha_bytes(&mut self, sha: &[u8; 20], keys: &[Bytes], args: &[Bytes], resp3: bool, call: &mut dyn FnMut(&[&[u8]]) -> Resp) -> Option<Resp> {
         let f = self.function(sha)?;
-        Some(self.run(sha, f, keys, args, resp3, call))
+        Some(self.run(sha, f, keys, args, resp3, &mut ByClosure(call)))
     }
 
-    fn run(&mut self, sha: &[u8; 20], f: Value, keys: &[Bytes], args: &[Bytes], resp3: bool, call: &mut dyn FnMut(&[&[u8]]) -> Resp) -> Resp {
+    /// Runs a kept script for `host`, which is given the commands the
+    /// script calls as they are, and is asked whether the script has been
+    /// killed; `None` when there is no such script.
+    pub fn run_sha(&mut self, sha: &[u8; 20], keys: &[Bytes], args: &[Bytes], resp3: bool, host: &mut dyn ScriptHost) -> Option<Resp> {
+        let f = self.function(sha)?;
+        Some(self.run(sha, f, keys, args, resp3, host))
+    }
+
+    fn run(&mut self, sha: &[u8; 20], f: Value, keys: &[Bytes], args: &[Bytes], resp3: bool, host: &mut dyn ScriptHost) -> Resp {
         self.lua.set_keys_argv(keys, args);
-        let mut run = Run { call, resp3: false, deadline: self.limits.time.map(|t| Instant::now() + t), kill: &self.kill, stopped: None };
+        let mut run = Run::new(host, &self.kill);
+        run.deadline = self.limits.time.map(|t| Instant::now() + t);
         let result = self.lua.call(&mut run, f, &[]);
         let script3 = run.resp3;
+        if run.killed.is_some() {
+            // The kill made the hook run before every instruction.
+            self.lua.set_hook(self.limits.check_every.unwrap_or(0));
+        }
         match result {
             Ok(values) => {
                 let v = values.first().copied().unwrap_or(Value::Nil);
@@ -850,34 +1093,7 @@ impl ScriptEnv {
                     Ok(r) | Err(r) => r,
                 }
             }
-            Err(e) => self.error_reply(sha, &e),
+            Err(e) => error_reply(&mut self.lua, hex(sha).as_bytes(), &e),
         }
-    }
-
-    /// The reply for a script that failed: the message, then the script
-    /// and the line that raised it.
-    fn error_reply(&mut self, sha: &[u8; 20], e: &ScriptError) -> Resp {
-        if e.aborted {
-            return Resp::Error(self.lua.display(e.value));
-        }
-        let mut msg: Vec<u8> = match e.value {
-            Value::Table(t) => match self.lua.raw_get_str(t, "err") {
-                v @ (Value::Str(_) | Value::Num(_)) => self.lua.display(v).to_vec(),
-                _ => b"ERR unknown error".to_vec(),
-            },
-            other => {
-                let mut m = b"ERR ".to_vec();
-                m.extend_from_slice(&self.lua.display(other));
-                m
-            }
-        };
-        if let Some((source, line)) = &e.position {
-            msg.extend_from_slice(b" script: ");
-            msg.extend_from_slice(hex(sha).as_bytes());
-            msg.extend_from_slice(b", on ");
-            msg.extend_from_slice(source);
-            msg.extend_from_slice(format!(":{}.", line).as_bytes());
-        }
-        Resp::Error(one_line(&msg))
     }
 }

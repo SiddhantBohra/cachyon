@@ -1448,6 +1448,41 @@ impl Deref for PaddedShard {
     }
 }
 
+/// How long a lock that a script may be holding is waited for before the
+/// waiting thread tells its runtime that it is stuck: see [`patiently`].
+const PATIENCE: Duration = Duration::from_millis(50);
+
+/// Lock `mutex`, a shard or anything else that a script may be holding for
+/// as long as it runs (see `crate::scripting`).
+///
+/// A connection's thread that waits for a lock keeps its runtime's worker
+/// from running anything else, and a script can run for seconds; were every
+/// worker to wait for it, nobody would be left to read the `SCRIPT KILL`
+/// that ends it. So a wait that turns out long is declared to the runtime
+/// (`block_in_place`), which hands the worker's other connections to
+/// another thread. Uncontended this is one attempt, as locking always is.
+#[inline]
+pub(crate) fn patiently<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.try_lock() {
+        Some(guard) => guard,
+        None => wait_for(mutex),
+    }
+}
+
+#[cold]
+fn wait_for<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    if let Some(guard) = mutex.try_lock_for(PATIENCE) {
+        return guard;
+    }
+    let on_worker = tokio::runtime::Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if on_worker {
+        tokio::task::block_in_place(|| mutex.lock())
+    } else {
+        mutex.lock()
+    }
+}
+
 /// Callbacks a [`Store`] makes as shard locks are taken and released, so
 /// that persistence can log each change while the lock that ordered it is
 /// still held (see `crate::journal`). Installed with [`Store::set_hooks`].
@@ -1604,7 +1639,7 @@ impl Store {
                 return guard;
             }
         }
-        let mut shard = self.shards[index].lock();
+        let mut shard = patiently(&self.shards[index]);
         let hooks = self.hooks();
         if let Some(hooks) = hooks {
             hooks.locked(index, &mut shard);
@@ -1624,7 +1659,7 @@ impl Store {
                 return guard;
             }
         }
-        let mut shard = self.shards[index].lock();
+        let mut shard = patiently(&self.shards[index]);
         shard.open(self.db);
         ShardGuard::owned(shard, &self.shards[index], index, None)
     }
@@ -1655,7 +1690,7 @@ impl Store {
         }
         let mut locked = Locked::empty(self, true);
         for index in 0..self.shards.len() {
-            locked.push_locked(index, self.shards[index].lock());
+            locked.push_locked(index, patiently(&self.shards[index]));
         }
         locked
     }
@@ -1671,7 +1706,7 @@ impl Store {
         let mut locked = Locked::empty(self, true);
         locked.shards.reserve_exact(indexes.len());
         for index in indexes {
-            let shard = locked.push_locked(index, self.shards[index].lock());
+            let shard = locked.push_locked(index, patiently(&self.shards[index]));
             if let Some(hooks) = hooks {
                 hooks.locked(index, shard);
             }
@@ -2445,6 +2480,16 @@ pub fn hold_stats() -> (usize, usize) {
         let held = held.borrow();
         (held.borrows, held.unheld)
     })
+}
+
+/// Make `stats` what [`hold_stats`] answers on this thread: those of a hold
+/// that another thread made for this one (see
+/// `crate::scripting::on_script_stack`).
+pub(crate) fn note_hold_stats(stats: (usize, usize)) {
+    HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        (held.borrows, held.unheld) = stats;
+    });
 }
 
 /// Shards locked for a transaction by [`Store::hold`]; dropping it releases

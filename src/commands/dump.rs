@@ -363,6 +363,45 @@ fn verify(payload: &[u8]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Libraries of functions
+// ---------------------------------------------------------------------------
+
+/// What comes before each library in the payload of `FUNCTION DUMP`.
+const LIBRARY: u8 = 245;
+/// What came before one in the release candidates of Redis 7.
+const LIBRARY_PRE_GA: u8 = 246;
+
+/// The payload of `FUNCTION DUMP` for libraries with these texts: each as
+/// a string behind [`LIBRARY`], then the footer of every payload.
+pub(crate) fn dump_libraries<'a>(codes: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut body = Vec::new();
+    for code in codes {
+        body.push(LIBRARY);
+        write_string(&mut body, code);
+    }
+    seal(body)
+}
+
+/// The texts of the libraries in a payload of `FUNCTION DUMP`, or what the
+/// reference says of a payload that is not one.
+pub(crate) fn dumped_libraries(payload: &[u8]) -> Result<Vec<Bytes>, &'static str> {
+    if !verify(payload) {
+        return Err(BAD_PAYLOAD);
+    }
+    let mut reader = Reader { data: &payload[..payload.len() - FOOTER_LEN] };
+    let mut codes = Vec::new();
+    while !reader.data.is_empty() {
+        match reader.byte() {
+            Ok(LIBRARY) => {}
+            Ok(LIBRARY_PRE_GA) => return Err("ERR Pre-GA function format not supported"),
+            _ => return Err("ERR given type is not a function"),
+        }
+        codes.push(reader.string().map_err(|Malformed| "ERR Failed loading library payload")?);
+    }
+    Ok(codes)
+}
+
+// ---------------------------------------------------------------------------
 // LZF
 // ---------------------------------------------------------------------------
 

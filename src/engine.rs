@@ -4,6 +4,7 @@ use crate::commands;
 use crate::journal::{self, Journal};
 use crate::persist::Ticket;
 use crate::resp::Resp;
+use crate::scripting::{self, Scripting};
 use crate::store::{now_ms, Store, DATABASES};
 use crate::value::{Value, ValueRef};
 use bytes::{Bytes, BytesMut};
@@ -58,6 +59,8 @@ pub struct Engine {
     /// The store of each database, by index.
     databases: Box<[Store]>,
     journal: Option<Arc<Journal>>,
+    /// The script interpreter and what is known of the script it runs.
+    scripting: Scripting,
 }
 
 impl Default for Engine {
@@ -71,7 +74,14 @@ impl Engine {
         Engine {
             databases: (0..DATABASES as u32).map(|db| store.database(db)).collect(),
             journal: None,
+            scripting: Scripting::new(),
         }
+    }
+
+    /// What the server keeps for scripts: see [`crate::scripting`].
+    #[inline]
+    pub(crate) fn scripting(&self) -> &Scripting {
+        &self.scripting
     }
 
     /// The store of database 0.
@@ -92,6 +102,8 @@ impl Engine {
         for store in self.databases.iter_mut() {
             store.set_hooks(Arc::clone(&journal) as _);
         }
+        // A snapshot keeps the libraries of functions too.
+        journal.set_libraries(self.scripting.libraries());
         self.journal = Some(journal);
     }
 
@@ -124,6 +136,15 @@ impl Engine {
     /// # Panics
     /// If there is no such database.
     pub fn execute_in(&self, db: u32, args: &[Bytes], now: u64) -> Resp {
+        // A script is not logged as a command is: see `crate::scripting`.
+        if let Some(kind) = args.first().and_then(|name| scripting::Kind::of(name)) {
+            let (mut reply, ticket) = self.script_command(kind, db, args, false, &mut scripting::nobody, Some(now));
+            if let (Some(ticket), Some(journal)) = (ticket, &self.journal) {
+                journal.wait_blocking(ticket);
+            }
+            reply.make_resp2();
+            return reply;
+        }
         let mut reply = match &self.journal {
             None => self.dispatch(db, args, now),
             Some(journal) => {
@@ -151,6 +172,9 @@ impl Engine {
     /// # Panics
     /// If there is no such database.
     pub fn execute_deferred_in(&self, db: u32, args: &[Bytes]) -> (Resp, Option<Ticket>) {
+        if let Some(kind) = args.first().and_then(|name| scripting::Kind::of(name)) {
+            return self.script_command(kind, db, args, crate::resp::for_resp3(), &mut scripting::nobody, None);
+        }
         let now = now_ms();
         let done = match &self.journal {
             None => (self.dispatch(db, args, now), None),
@@ -229,6 +253,19 @@ impl Engine {
             b"PERSIST" => self.persist(store, rest, now),
             b"DBSIZE" => self.dbsize(store, rest),
             b"TIME" => self.time_(rest),
+            // Only a transaction brings `SCRIPT` here: a connection's own
+            // goes to `script_command`.
+            b"SCRIPT" => self.script(rest, true),
+            // A script holds every shard and has a record of its own, so
+            // it is run by whoever can give it both: `script_command`, or
+            // `EXEC`. Nothing else sends one here.
+            b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO" | b"FCALL" | b"FCALL_RO" => {
+                Err(Resp::error("ERR a script cannot be run from inside another command"))
+            }
+            // Under the locks of whoever sends it here, and logged by it:
+            // `function_command`, a transaction, or a script, which may
+            // only ask for the help.
+            b"FUNCTION" => self.function(rest, Some(scripting::LOAD_TIMEOUT)),
             other => commands::dispatch(store, other, rest, now)
                 .or_else(|| crate::transaction::without_connection(other, rest))
                 .unwrap_or_else(|| Err(unknown_command(name, rest))),

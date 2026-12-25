@@ -1,0 +1,1165 @@
+# Scripts: EVAL EVAL_RO EVALSHA EVALSHA_RO and SCRIPT.
+#
+# The language itself is checked elsewhere (tests/lua*); this is about what
+# the server does with a script: the commands, the script cache, what a
+# script may call and how the replies travel in each direction.
+#
+# No script here loops without a bound, builds a large reply or depends on
+# the processor (a number too large for an integer, the sign of a NaN).
+
+# ---------------------------------------------------------------------------
+# Part 1: the commands and their arguments
+# ---------------------------------------------------------------------------
+
+EVAL
+EVAL "return 1"
+EVAL_RO
+EVAL_RO "return 1"
+EVALSHA
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db
+EVALSHA_RO
+EVALSHA_RO e0e1f9fabfc9d4800c877a703b823ac0578ff8db
+eval "return 1" 0
+Eval_Ro "return 1" 0
+
+# --- the number of keys
+EVAL "return 1" x
+EVAL "return 1" 1.0
+EVAL "return 1" ""
+EVAL "return 1" " 1"
+EVAL "return 1" +0
+EVAL "return 1" 99999999999999999999
+EVAL "return 1" -1
+EVAL "return 1" -9223372036854775808
+EVAL "return 1" 1
+EVAL "return 1" 3 a b
+EVAL "return 1" 9223372036854775807 a
+EVAL "return 1" 0 a b
+EVAL_RO "return 1" x
+EVAL_RO "return 1" -1
+EVAL_RO "return 1" 2 a
+# The number of keys is looked at before the script is.
+EVAL "return +" x
+EVAL "return +" -1
+EVAL "return +" 2 a
+EVAL "return +" 0
+
+# --- KEYS and ARGV
+EVAL "return {KEYS[1], KEYS[2], ARGV[1], ARGV[2], ARGV[3]}" 2 k1 k2 a1 a2 a3
+EVAL "return {#KEYS, #ARGV}" 0
+EVAL "return {#KEYS, #ARGV}" 0 a b c
+EVAL "return {#KEYS, #ARGV}" 3 a b c
+EVAL "return KEYS[1]" 1 "bin\x00ary\xff\r\n"
+EVAL "return ARGV[1]" 0 ""
+EVAL "return {type(KEYS[1]), type(ARGV[1])}" 1 1 2
+EVAL "return ARGV[1] + 1" 0 41
+EVAL "KEYS[1] = 'changed' return KEYS" 2 a b
+EVAL "return KEYS" 2 a b
+EVAL "KEYS = nil return 1" 0
+EVAL "return #KEYS" 1 a
+
+# --- what does not compile
+EVAL "return +" 0
+EVAL "this is not lua" 0
+EVAL "" 0
+EVAL "\n\n\nreturn nosuch.field" 0
+EVAL "return 'unfinished" 0
+EVAL_RO "return +" 0
+
+# ---------------------------------------------------------------------------
+# Part 2: the script cache
+# ---------------------------------------------------------------------------
+
+SCRIPT
+SCRIPT FOO
+SCRIPT FOO a b
+script help
+SCRIPT HELP
+SCRIPT HELP x
+SCRIPT LOAD
+SCRIPT LOAD "return 1" x
+SCRIPT EXISTS
+SCRIPT KILL x
+SCRIPT DEBUG
+SCRIPT DEBUG maybe
+SCRIPT DEBUG NO
+SCRIPT DEBUG no
+SCRIPT DEBUG NO x
+SCRIPT FLUSH FOO
+SCRIPT FLUSH ASYNC SYNC
+SCRIPT FLUSH SYNC x
+SCRIPT KILL
+script kill
+
+# --- LOAD, EXISTS, EVALSHA
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+SCRIPT LOAD "return 1"
+script load "return 1"
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db
+SCRIPT EXISTS E0E1F9FABFC9D4800C877A703B823AC0578FF8DB e0e1f9fabfc9d4800c877a703b823ac0578ff8dB
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db ffffffffffffffffffffffffffffffffffffffff abc "" e0e1f9fabfc9d4800c877a703b823ac0578ff8dbb
+SCRIPT EXISTS "e0e1f9fabfc9d4800c877a703b823ac0578ff8d " zze1f9fabfc9d4800c877a703b823ac0578ff8db
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+EVALSHA E0E1F9FABFC9D4800C877A703B823AC0578FF8DB 0
+EVALSHA e0e1F9FABFC9D4800C877a703b823ac0578ff8db 0
+evalsha e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+EVALSHA_RO e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 1 k
+EVALSHA ffffffffffffffffffffffffffffffffffffffff 0
+EVALSHA_RO ffffffffffffffffffffffffffffffffffffffff 0
+EVALSHA zze1f9fabfc9d4800c877a703b823ac0578ff8db 0
+# A SHA-1 of the wrong length is no script's, whatever else is wrong.
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8d 0
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8dbb 0
+EVALSHA "" 0
+EVALSHA abc x
+EVALSHA abc -1
+EVALSHA_RO abc x
+# One of the right length has its number of keys checked first.
+EVALSHA ffffffffffffffffffffffffffffffffffffffff x
+EVALSHA ffffffffffffffffffffffffffffffffffffffff -1
+EVALSHA ffffffffffffffffffffffffffffffffffffffff 2 a
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db x
+
+# --- EVAL caches what it runs
+SCRIPT EXISTS 7f923f79fe76194c868d7e1d0820de36700eb649
+EVAL "return 2" 0
+SCRIPT EXISTS 7f923f79fe76194c868d7e1d0820de36700eb649
+EVALSHA 7f923f79fe76194c868d7e1d0820de36700eb649 0
+# A script that fails when it runs is cached; one that does not compile is not.
+EVAL "error('x')" 0
+SCRIPT EXISTS 9851144f39f03a0d597a980c5aa79c80cb696891
+SCRIPT LOAD "return +"
+SCRIPT LOAD "error('at load time')"
+SCRIPT LOAD ""
+EVALSHA da39a3ee5e6b4b0d3255bfef95601890afd80709 0
+# The same text with another byte is another script.
+SCRIPT LOAD "return 1 "
+SCRIPT LOAD "return  1"
+SCRIPT LOAD "RETURN 1"
+
+# --- the cache is the server's, not the connection's
+@conn=2 EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+@conn=2 SCRIPT LOAD "return 'from two'"
+EVALSHA 41a98b92e63b219d4d6c8b4858e78dddc946b75e 0
+@conn=2 SCRIPT EXISTS 7f923f79fe76194c868d7e1d0820de36700eb649
+
+# --- FLUSH
+SCRIPT FLUSH
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db 7f923f79fe76194c868d7e1d0820de36700eb649
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+SCRIPT LOAD "return 1"
+SCRIPT FLUSH ASYNC
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db
+SCRIPT LOAD "return 1"
+script flush sync
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db
+SCRIPT FLUSH
+SCRIPT FLUSH
+# Globals a script may not make, so nothing outlives a script but the cache.
+EVAL "x = 1 return x" 0
+EVAL "return x" 0
+
+# --- keys are not flushed with scripts, nor scripts with keys
+SET ev:s 1
+SCRIPT LOAD "return 1"
+SCRIPT FLUSH
+GET ev:s
+SCRIPT LOAD "return 1"
+FLUSHALL
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db
+FLUSHDB
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db
+
+# ---------------------------------------------------------------------------
+# Part 3: what a script returns
+# ---------------------------------------------------------------------------
+
+EVAL "return 1" 0
+EVAL "return -7" 0
+EVAL "return 3.99" 0
+EVAL "return -3.99" 0
+EVAL "return 0.5" 0
+EVAL "return 'text'" 0
+EVAL "return ''" 0
+EVAL "return 'a\\0b'" 0
+EVAL "return true" 0
+EVAL "return false" 0
+EVAL "return nil" 0
+EVAL "return" 0
+EVAL "local x = 1" 0
+EVAL "return {}" 0
+EVAL "return {1, 2, 3}" 0
+EVAL "return {1, 'two', 3.7, true, false}" 0
+EVAL "return {1, nil, 3}" 0
+EVAL "return {1, 2, nil}" 0
+EVAL "return {nil, 2}" 0
+EVAL "return {a = 1, b = 2}" 0
+EVAL "return {1, 2, x = 3}" 0
+EVAL "return {{1, {2, {3}}}, {}}" 0
+EVAL "return 1, 2, 3" 0
+EVAL "return {ok = 'fine'}" 0
+EVAL "return {ok = 'two\r\nlines'}" 0
+EVAL "return {ok = ''}" 0
+EVAL "return {ok = 1}" 0
+EVAL "return {err = 'broken'}" 0
+EVAL "return {err = 'MYCODE with a code'}" 0
+EVAL "return {err = 'two\r\nlines'}" 0
+EVAL "return {err = ''}" 0
+EVAL "return {err = 5}" 0
+EVAL "return {ok = 'both', err = 'both'}" 0
+EVAL "return {1, {err = 'inside'}, {ok = 'inside'}}" 0
+EVAL "return redis.status_reply('fine')" 0
+EVAL "return redis.status_reply('')" 0
+EVAL "return redis.status_reply(1)" 0
+EVAL "return redis.status_reply()" 0
+EVAL "return redis.error_reply('broken')" 0
+EVAL "return redis.error_reply('MY CODE')" 0
+EVAL "return redis.error_reply('-NOCODE')" 0
+EVAL "return redis.error_reply('')" 0
+EVAL "return redis.error_reply(1)" 0
+EVAL "return redis.error_reply()" 0
+EVAL "return function() end" 0
+EVAL "return coroutine.create(function() end)" 0
+EVAL "return {function() end, 1}" 0
+EVAL "return 100000000000000" 0
+EVAL "return -100000000000000" 0
+EVAL "return tostring(1e15)" 0
+EVAL "return {double = 3.5}" 0
+EVAL "return {double = 'x'}" 0
+EVAL "return {map = {a = 1}}" 0
+EVAL "return {set = {a = true}}" 0
+EVAL "return {big_number = '123456789012345678901234567890'}" 0
+EVAL "return {verbatim_string = {string = 'text', format = 'txt'}}" 0
+EVAL "return {map = 1}" 0
+EVAL "return {set = 1}" 0
+
+# --- the same, from a script that has chosen RESP3
+EVAL "redis.setresp(3) return true" 0
+EVAL "redis.setresp(3) return false" 0
+EVAL "redis.setresp(3) return nil" 0
+EVAL "redis.setresp(3) return {true, false, 1}" 0
+EVAL "redis.setresp(3) return {double = 3.5}" 0
+EVAL "redis.setresp(3) return {double = 3}" 0
+EVAL "redis.setresp(3) return {double = -0.25}" 0
+EVAL "redis.setresp(3) return {double = 1e100}" 0
+EVAL "redis.setresp(3) return {double = math.huge}" 0
+EVAL "redis.setresp(3) return {double = -math.huge}" 0
+EVAL "redis.setresp(3) return {map = {a = 1}}" 0
+EVAL "redis.setresp(3) return {map = {}}" 0
+EVAL "redis.setresp(3) return {set = {a = true}}" 0
+EVAL "redis.setresp(3) return {set = {}}" 0
+EVAL "redis.setresp(3) return {map = {a = {set = {b = true}}}}" 0
+EVAL "redis.setresp(3) return {big_number = '123456789012345678901234567890'}" 0
+EVAL "redis.setresp(3) return {big_number = 'not a number'}" 0
+EVAL "redis.setresp(3) return {verbatim_string = {string = 'text', format = 'txt'}}" 0
+EVAL "redis.setresp(3) return {verbatim_string = {string = 'text', format = 'markdown'}}" 0
+EVAL "redis.setresp(3) return {verbatim_string = {string = 'text'}}" 0
+EVAL "redis.setresp(3) return {1, 2, 3}" 0
+EVAL "redis.setresp(2) return true" 0
+EVAL "redis.setresp(3) redis.setresp(2) return false" 0
+EVAL "redis.setresp(4)" 0
+EVAL "redis.setresp()" 0
+EVAL "redis.setresp(2, 3)" 0
+EVAL "redis.setresp('3') return true" 0
+EVAL "return redis.setresp(3)" 0
+# The choice is the script's, and gone with it.
+EVAL "return true" 0
+
+# ---------------------------------------------------------------------------
+# Part 4: what redis.call gives a script
+# ---------------------------------------------------------------------------
+
+SET ev:str hello
+RPUSH ev:list a b c
+HSET ev:hash f1 v1 f2 v2
+SADD ev:set m1
+ZADD ev:zset 1.5 one 2 two
+
+EVAL "return redis.call('GET', KEYS[1])" 1 ev:str
+EVAL "return redis.call('get', KEYS[1])" 1 ev:missing
+EVAL "return type(redis.call('GET', KEYS[1]))" 1 ev:missing
+EVAL "return redis.call('GET', KEYS[1]) == false" 1 ev:missing
+EVAL "return type(redis.call('SET', KEYS[1], 'v'))" 1 ev:tmp
+EVAL "return redis.call('SET', KEYS[1], 'v')" 1 ev:tmp
+EVAL "return redis.call('SET', KEYS[1], 'v').ok" 1 ev:tmp
+EVAL "return redis.call('PING')" 0
+EVAL "return redis.call('PING').ok" 0
+EVAL "return redis.call('PING', 'hi')" 0
+EVAL "return redis.call('ECHO', 'hi')" 0
+EVAL "return type(redis.call('INCR', KEYS[1]))" 1 ev:n
+EVAL "return redis.call('INCR', KEYS[1]) + 10" 1 ev:n
+EVAL "return redis.call('LRANGE', KEYS[1], 0, -1)" 1 ev:list
+EVAL "return #redis.call('LRANGE', KEYS[1], 0, -1)" 1 ev:list
+EVAL "return redis.call('LRANGE', KEYS[1], 0, -1)" 1 ev:missing
+EVAL "return redis.call('LPOP', KEYS[1], 2)" 1 ev:missing
+EVAL "return type(redis.call('LPOP', KEYS[1], 2))" 1 ev:missing
+EVAL "return redis.call('MGET', 'ev:str', 'ev:missing', 'ev:str')" 0
+EVAL "local r = redis.call('MGET', 'ev:str', 'ev:missing') return {type(r[1]), type(r[2]), #r}" 0
+@pairs EVAL "return redis.call('HGETALL', KEYS[1])" 1 ev:hash
+EVAL "return #redis.call('HGETALL', KEYS[1])" 1 ev:hash
+EVAL "return redis.call('HGETALL', KEYS[1])" 1 ev:missing
+EVAL "return redis.call('SMEMBERS', KEYS[1])" 1 ev:set
+EVAL "return redis.call('SISMEMBER', KEYS[1], 'm1')" 1 ev:set
+EVAL "return redis.call('ZSCORE', KEYS[1], 'one')" 1 ev:zset
+EVAL "return type(redis.call('ZSCORE', KEYS[1], 'one'))" 1 ev:zset
+EVAL "return redis.call('ZRANGE', KEYS[1], 0, -1, 'WITHSCORES')" 1 ev:zset
+EVAL "return redis.call('ZINCRBY', KEYS[1], 1, 'one')" 1 ev:zset
+EVAL "return redis.call('EXISTS', KEYS[1])" 1 ev:str
+EVAL "return redis.call('TYPE', KEYS[1])" 1 ev:list
+EVAL "return redis.call('TYPE', KEYS[1]).ok" 1 ev:list
+EVAL "return redis.call('TTL', KEYS[1])" 1 ev:str
+EVAL "return redis.call('INCRBYFLOAT', KEYS[1], '0.5')" 1 ev:f
+
+# --- the same replies in RESP3, which a script asks for
+EVAL "redis.setresp(3) return redis.call('GET', KEYS[1])" 1 ev:missing
+EVAL "redis.setresp(3) return type(redis.call('GET', KEYS[1]))" 1 ev:missing
+EVAL "redis.setresp(3) return redis.call('HGETALL', KEYS[1])" 1 ev:missing
+@unordered EVAL "redis.setresp(3) return redis.call('HGETALL', KEYS[1])" 1 ev:hash
+EVAL "redis.setresp(3) return redis.call('HGETALL', KEYS[1]).map.f1" 1 ev:hash
+EVAL "redis.setresp(3) local r = redis.call('HGETALL', KEYS[1]) return {type(r), type(r.map), r[1] == nil}" 1 ev:hash
+EVAL "redis.setresp(3) return redis.call('SMEMBERS', KEYS[1])" 1 ev:set
+EVAL "redis.setresp(3) return redis.call('SMEMBERS', KEYS[1]).set.m1" 1 ev:set
+EVAL "redis.setresp(3) return redis.call('SISMEMBER', KEYS[1], 'm1')" 1 ev:set
+EVAL "redis.setresp(3) return redis.call('ZSCORE', KEYS[1], 'two')" 1 ev:zset
+EVAL "redis.setresp(3) return redis.call('ZSCORE', KEYS[1], 'two').double" 1 ev:zset
+EVAL "redis.setresp(3) return type(redis.call('ZSCORE', KEYS[1], 'two').double)" 1 ev:zset
+EVAL "redis.setresp(3) return redis.call('ZRANGE', KEYS[1], 0, -1, 'WITHSCORES')" 1 ev:zset
+EVAL "redis.setresp(3) return redis.call('ZRANGE', KEYS[1], 0, -1, 'WITHSCORES')[1][2].double" 1 ev:zset
+EVAL "redis.setresp(3) return redis.call('ZPOPMIN', KEYS[1])" 1 ev:missing
+EVAL "redis.setresp(3) return redis.call('MGET', 'ev:str', 'ev:missing')" 0
+EVAL "redis.setresp(3) return redis.call('LPOP', KEYS[1], 2)" 1 ev:missing
+EVAL "redis.setresp(3) return redis.call('INCRBYFLOAT', KEYS[1], '0.5')" 1 ev:f
+EVAL "redis.setresp(3) return redis.call('ZINCRBY', KEYS[1], 1, 'two')" 1 ev:zset
+EVAL "redis.setresp(3) return redis.call('EXISTS', KEYS[1])" 1 ev:str
+EVAL "redis.setresp(3) return redis.call('PING')" 0
+EVAL "redis.setresp(3) return redis.call('CONFIG', 'GET', 'x')" 0
+@unordered EVAL "redis.setresp(3) return redis.call('XINFO', 'STREAM', KEYS[1])" 1 ev:missing
+EVAL "redis.setresp(3) return redis.call('ZRANDMEMBER', KEYS[1], 1, 'WITHSCORES')" 1 ev:missing
+EVAL "redis.setresp(3) return redis.call('HRANDFIELD', KEYS[1], 1, 'WITHVALUES')" 1 ev:missing
+# What a script gets in RESP3 and hands back as it is, to a caller of either.
+EVAL "redis.setresp(3) return {redis.call('ZSCORE', KEYS[1], 'two'), redis.call('GET', 'ev:missing')}" 1 ev:zset
+@pairs EVAL "redis.setresp(3) local r = redis.call('HGETALL', KEYS[1]) redis.setresp(2) return r" 1 ev:hash
+EVAL "local r = redis.call('ZSCORE', KEYS[1], 'two') redis.setresp(3) return r" 1 ev:zset
+
+# --- arguments: strings and numbers, and nothing else
+EVAL "return redis.call('SET', KEYS[1], 5)" 1 ev:arg
+GET ev:arg
+EVAL "return redis.call('SET', KEYS[1], 1.5)" 1 ev:arg
+GET ev:arg
+EVAL "return redis.call('SET', KEYS[1], -0.25)" 1 ev:arg
+GET ev:arg
+EVAL "return redis.call('SET', KEYS[1], 1e15)" 1 ev:arg
+GET ev:arg
+EVAL "return redis.call('SET', KEYS[1], 2^53)" 1 ev:arg
+GET ev:arg
+EVAL "return redis.call('SET', KEYS[1], 1e100)" 1 ev:arg
+GET ev:arg
+EVAL "return redis.call('SET', KEYS[1], 0.1)" 1 ev:arg
+GET ev:arg
+EVAL "return redis.call('SET', KEYS[1], 1/3)" 1 ev:arg
+GET ev:arg
+EVAL "return redis.call('SET', KEYS[1], math.huge)" 1 ev:arg
+GET ev:arg
+EVAL "return redis.call('SET', KEYS[1], -math.huge)" 1 ev:arg
+GET ev:arg
+EVAL "return redis.call('SET', KEYS[1], '')" 1 ev:arg
+GET ev:arg
+EVAL "return redis.call('SET', KEYS[1], 'a\\0b')" 1 ev:arg
+GET ev:arg
+EVAL "return redis.call(5, 6)" 0
+EVAL "return redis.call('SET', KEYS[1], true)" 1 ev:arg
+EVAL "return redis.call('SET', KEYS[1], nil)" 1 ev:arg
+EVAL "return redis.call('SET', KEYS[1], {})" 1 ev:arg
+EVAL "return redis.call('SET', KEYS[1], function() end)" 1 ev:arg
+EVAL "return redis.call({})" 0
+EVAL "return redis.call(nil)" 0
+EVAL "return redis.call()" 0
+EVAL "return redis.pcall()" 0
+EVAL "return redis.pcall({})" 0
+EVAL "return redis.call('')" 0
+EVAL "return redis.call('GET')" 0
+EVAL "return redis.call('GET', 'a', 'b')" 0
+EVAL "return redis.call('NOSUCH')" 0
+EVAL "return redis.call('NOSUCH', 'a', 'b')" 0
+EVAL "return redis.call('CLIENT')" 0
+EVAL "return redis.call('CLIENT', 'FOO')" 0
+EVAL "return redis.call('OBJECT', 'FOO', 'k')" 0
+EVAL "return redis.call('get\\0x', 'k')" 0
+EVAL "return redis.call('GET ', 'k')" 0
+
+# ---------------------------------------------------------------------------
+# Part 5: errors
+# ---------------------------------------------------------------------------
+
+# --- raised by the script
+EVAL "error('boom')" 0
+EVAL "error('boom', 0)" 0
+EVAL "error('boom', 2)" 0
+EVAL "\n\nerror('on line three')" 0
+EVAL "error({err = 'boom in a table'})" 0
+EVAL "error({err = 'MYCODE boom'})" 0
+EVAL "error({})" 0
+EVAL "error({ok = 'not an error'})" 0
+EVAL "error()" 0
+EVAL "error(nil)" 0
+EVAL "error(42)" 0
+EVAL "error(true)" 0
+EVAL "error('two\r\nlines')" 0
+EVAL "error(redis.error_reply('made by error_reply'))" 0
+EVAL "return nosuch" 0
+EVAL "return nosuch.field" 0
+EVAL "return 1 + nil" 0
+EVAL "return #5" 0
+EVAL "local function f() error('deep') end\nlocal function g() f() end\ng()" 0
+EVAL "assert(false)" 0
+EVAL "assert(false, 'with a message')" 0
+EVAL "assert(nil, {err = 'a table'})" 0
+EVAL "return string.rep()" 0
+EVAL "local t = setmetatable({}, {__index = function() error('from a metamethod') end}) return t.x" 0
+
+# --- raised by redis.call, returned by redis.pcall
+EVAL "return redis.call('INCR', KEYS[1])" 1 ev:str
+EVAL "return redis.pcall('INCR', KEYS[1])" 1 ev:str
+EVAL "return redis.call('LPUSH', KEYS[1], 'x')" 1 ev:str
+EVAL "return redis.pcall('LPUSH', KEYS[1], 'x')" 1 ev:str
+EVAL "\n\nreturn redis.call('LPUSH', KEYS[1], 'x')" 1 ev:str
+EVAL "return redis.pcall('LPUSH', KEYS[1], 'x').err" 1 ev:str
+EVAL "return type(redis.pcall('LPUSH', KEYS[1], 'x'))" 1 ev:str
+EVAL "return redis.pcall('NOSUCH')" 0
+EVAL "return redis.pcall('NOSUCH').err" 0
+EVAL "return redis.pcall('GET')" 0
+EVAL "return redis.pcall('GET').err" 0
+EVAL "return redis.pcall('SET', 'k', {})" 0
+EVAL "return {redis.pcall('INCR', KEYS[1]), redis.pcall('GET', KEYS[1])}" 1 ev:str
+EVAL "local ok, e = pcall(redis.call, 'INCR', KEYS[1]) return {tostring(ok), type(e), tostring(e)}" 1 ev:str
+EVAL "local ok, e = pcall(redis.call, 'NOSUCH') return {tostring(ok), type(e), tostring(e)}" 0
+EVAL "local ok, e = pcall(redis.call) return {tostring(ok), type(e), tostring(e)}" 0
+EVAL "local ok, e = pcall(error, {err = 'mine'}) return {tostring(ok), type(e), tostring(e)}" 0
+EVAL "local ok, e = pcall(error, 'plain') return {tostring(ok), type(e), tostring(e)}" 0
+EVAL "local r = redis.pcall('INCR', KEYS[1]) return r" 1 ev:str
+EVAL "local r = redis.pcall('INCR', KEYS[1]) error(r)" 1 ev:str
+EVAL "local r = redis.pcall('INCR', KEYS[1]) error(r.err)" 1 ev:str
+EVAL "return redis.call('SET', KEYS[1], 'v', 'BADOPTION')" 1 ev:tmp
+EVAL "return redis.call('EXPIRE', KEYS[1], 'soon')" 1 ev:str
+EVAL "return redis.call('HSET', KEYS[1], 'f')" 1 ev:hash
+EVAL "return redis.call('ZADD', KEYS[1], 'x', 'm')" 1 ev:zset
+EVAL "return redis.call('XADD', KEYS[1], 'bad-id', 'f', 'v')" 1 ev:x
+EVAL "return redis.call('SELECT', 99)" 0
+EVAL "return redis.call('SELECT', 'x')" 0
+EVAL "return redis.call('OBJECT', 'ENCODING', KEYS[1])" 1 ev:missing
+EVAL "return redis.pcall('OBJECT', 'FREQ', KEYS[1])" 1 ev:str
+
+# --- a script that fails keeps what it wrote before
+DEL ev:half
+EVAL "redis.call('SET', KEYS[1], 'written') error('after the write')" 1 ev:half
+GET ev:half
+EVAL "redis.call('SET', KEYS[1], 'again') return redis.call('INCR', KEYS[1])" 1 ev:half
+GET ev:half
+EVAL "redis.call('RPUSH', KEYS[1], 'a') redis.call('RPUSH', KEYS[1], 'b') return redis.call('NOSUCH')" 1 ev:half2
+LRANGE ev:half2 0 -1
+EVAL "redis.pcall('INCR', KEYS[1]) redis.call('SET', KEYS[2], 'after') return 'done'" 2 ev:half ev:half3
+GET ev:half3
+
+# ---------------------------------------------------------------------------
+# Part 6: the redis table
+# ---------------------------------------------------------------------------
+
+EVAL "return redis.sha1hex('')" 0
+EVAL "return redis.sha1hex('abc')" 0
+EVAL "return redis.sha1hex(5)" 0
+EVAL "return redis.sha1hex()" 0
+EVAL "return redis.sha1hex('a', 'b')" 0
+EVAL "return redis.sha1hex('return 1')" 0
+EVAL "return redis.log(redis.LOG_DEBUG, 'a line for the log')" 0
+EVAL "return redis.log(redis.LOG_WARNING, 'a', 'b', 3)" 0
+EVAL "return redis.log(9, 'x')" 0
+EVAL "return redis.log('x', 'x')" 0
+EVAL "return redis.log(1)" 0
+EVAL "return redis.log()" 0
+EVAL "return {redis.LOG_DEBUG, redis.LOG_VERBOSE, redis.LOG_NOTICE, redis.LOG_WARNING}" 0
+EVAL "return {redis.REPL_NONE, redis.REPL_AOF, redis.REPL_SLAVE, redis.REPL_REPLICA, redis.REPL_ALL}" 0
+EVAL "return redis.REDIS_VERSION" 0
+EVAL "return redis.REDIS_VERSION_NUM" 0
+EVAL "return redis.replicate_commands()" 0
+EVAL "return redis.set_repl(redis.REPL_ALL)" 0
+EVAL "return redis.set_repl(redis.REPL_NONE)" 0
+EVAL "return redis.set_repl(redis.REPL_AOF)" 0
+EVAL "return redis.set_repl(redis.REPL_REPLICA)" 0
+EVAL "return redis.set_repl(5)" 0
+EVAL "return redis.set_repl(-1)" 0
+EVAL "return redis.set_repl()" 0
+EVAL "return redis.set_repl(1, 2)" 0
+# A script that turns replication off still writes.
+EVAL "redis.set_repl(redis.REPL_NONE) return redis.call('SET', KEYS[1], 'kept')" 1 ev:repl
+GET ev:repl
+EVAL "return redis.breakpoint()" 0
+EVAL "return redis.debug('x')" 0
+EVAL "return redis.acl_check_cmd('set', 'k', 'v')" 0
+EVAL "return redis.acl_check_cmd('SET', 'k', 'v')" 0
+EVAL "return redis.acl_check_cmd('get', 'k')" 0
+EVAL "return redis.acl_check_cmd('nosuch')" 0
+EVAL "return redis.acl_check_cmd('get')" 0
+EVAL "return redis.acl_check_cmd('client', 'id')" 0
+EVAL "return redis.acl_check_cmd('client', 'nosuch')" 0
+EVAL "return redis.acl_check_cmd('eval', 'return 1', '0')" 0
+EVAL "return redis.acl_check_cmd()" 0
+EVAL "return redis.acl_check_cmd({})" 0
+EVAL "return redis.acl_check_cmd('set', 'k', 5)" 0
+EVAL "redis.nosuch()" 0
+EVAL "redis.call = nil" 0
+EVAL "redis.x = 1" 0
+EVAL "redis = nil" 0
+EVAL "return type(redis.setresp)" 0
+EVAL "return redis.register_function" 0
+EVAL "local n = 0 for k in pairs(redis) do n = n + 1 end return n" 0
+
+# ---------------------------------------------------------------------------
+# Part 7: what a script may not call
+# ---------------------------------------------------------------------------
+
+EVAL "return redis.call('MULTI')" 0
+EVAL "return redis.call('EXEC')" 0
+EVAL "return redis.call('DISCARD')" 0
+EVAL "return redis.call('WATCH', 'k')" 0
+EVAL "return redis.call('UNWATCH')" 0
+EVAL "return redis.call('SUBSCRIBE', 'c')" 0
+EVAL "return redis.call('PSUBSCRIBE', 'c')" 0
+EVAL "return redis.call('SSUBSCRIBE', 'c')" 0
+EVAL "return redis.call('UNSUBSCRIBE')" 0
+EVAL "return redis.call('PUNSUBSCRIBE')" 0
+EVAL "return redis.call('SUNSUBSCRIBE')" 0
+EVAL "return redis.call('CLIENT', 'ID')" 0
+EVAL "return redis.call('CLIENT', 'LIST')" 0
+EVAL "return redis.call('CLIENT', 'SETNAME', 'x')" 0
+EVAL "return redis.call('CLIENT', 'GETNAME')" 0
+EVAL "return redis.call('CLIENT', 'INFO')" 0
+EVAL "return redis.call('CLIENT', 'KILL', 'ID', '1')" 0
+EVAL "return redis.call('CLIENT', 'REPLY', 'OFF')" 0
+EVAL "return redis.call('CLIENT', 'HELP')" 0
+EVAL "return redis.call('HELLO')" 0
+EVAL "return redis.call('HELLO', '3')" 0
+EVAL "return redis.call('AUTH', 'x')" 0
+EVAL "return redis.call('RESET')" 0
+EVAL "return redis.call('QUIT')" 0
+EVAL "return redis.call('EVAL', 'return 1', '0')" 0
+EVAL "return redis.call('EVAL_RO', 'return 1', '0')" 0
+EVAL "return redis.call('EVALSHA', 'e0e1f9fabfc9d4800c877a703b823ac0578ff8db', '0')" 0
+EVAL "return redis.call('EVALSHA_RO', 'e0e1f9fabfc9d4800c877a703b823ac0578ff8db', '0')" 0
+EVAL "return redis.call('SCRIPT', 'LOAD', 'return 1')" 0
+EVAL "return redis.call('SCRIPT', 'EXISTS', 'x')" 0
+EVAL "return redis.call('SCRIPT', 'FLUSH')" 0
+EVAL "return redis.call('SCRIPT', 'KILL')" 0
+EVAL "return redis.call('SCRIPT', 'DEBUG', 'NO')" 0
+EVAL "return #redis.call('SCRIPT', 'HELP')" 0
+EVAL "return redis.call('CONFIG', 'GET', 'maxmemory')" 0
+EVAL "return redis.call('CONFIG', 'SET', 'maxmemory', '0')" 0
+EVAL "return redis.pcall('MULTI')" 0
+EVAL "return redis.pcall('MULTI').err" 0
+EVAL "local ok, e = pcall(redis.call, 'MULTI') return {tostring(ok), tostring(e)}" 0
+# What is wrong with such a command itself is said first.
+EVAL "return redis.call('MULTI', 'x')" 0
+EVAL "return redis.call('WATCH')" 0
+EVAL "return redis.call('SCRIPT')" 0
+EVAL "return redis.call('SCRIPT', 'NOSUCH')" 0
+EVAL "return redis.call('EVAL')" 0
+
+# --- and what it may, of the commands that are about more than keys
+EVAL "return redis.call('PING')" 0
+EVAL "return redis.call('ECHO', 'x')" 0
+EVAL "return #redis.call('TIME')" 0
+EVAL "return type(redis.call('INFO'))" 0
+EVAL "return type(redis.call('COMMAND', 'COUNT'))" 0
+EVAL "return redis.call('COMMAND', 'GETKEYS', 'GET', 'k')" 0
+EVAL "return redis.call('DBSIZE')" 0
+EVAL "return redis.call('PUBLISH', 'ev:chan', 'x')" 0
+EVAL "return redis.call('SPUBLISH', 'ev:chan', 'x')" 0
+EVAL "return redis.call('PUBSUB', 'CHANNELS')" 0
+EVAL "return redis.call('PUBSUB', 'NUMSUB', 'ev:chan')" 0
+EVAL "return redis.call('PUBSUB', 'NUMPAT')" 0
+EVAL "return redis.call('PUBSUB', 'SHARDCHANNELS')" 0
+EVAL "return redis.call('PUBSUB', 'SHARDNUMSUB', 'ev:chan')" 0
+EVAL "return #redis.call('OBJECT', 'HELP')" 0
+EVAL "return redis.call('PUBLISH', 'ev:chan')" 0
+EVAL "return redis.call('PUBSUB', 'NOSUCH')" 0
+
+# --- a script publishes to those subscribed
+@conn=3 SUBSCRIBE ev:chan
+EVAL "return redis.call('PUBLISH', KEYS[1], ARGV[1])" 1 ev:chan first
+@conn=3 @read 1
+EVAL "return {redis.call('PUBLISH', KEYS[1], 'second'), redis.call('PUBLISH', KEYS[1], 'third'), redis.call('PUBSUB', 'NUMSUB', KEYS[1])}" 1 ev:chan
+@conn=3 @read 2
+EVAL "return redis.call('PUBSUB', 'CHANNELS', 'ev:*')" 0
+@conn=3 UNSUBSCRIBE ev:chan
+@conn=4 @type HELLO 3
+@conn=4 @type SSUBSCRIBE ev:shard
+EVAL "return redis.call('SPUBLISH', KEYS[1], 'to the shard channel')" 1 ev:shard
+@conn=4 @read 1
+@conn=4 SUNSUBSCRIBE
+
+# ---------------------------------------------------------------------------
+# Part 8: read-only scripts
+# ---------------------------------------------------------------------------
+
+SET ev:ro value
+RPUSH ev:rolist a b
+EVAL_RO "return redis.call('GET', KEYS[1])" 1 ev:ro
+EVAL_RO "return redis.call('LRANGE', KEYS[1], 0, -1)" 1 ev:rolist
+EVAL_RO "return redis.call('TTL', KEYS[1])" 1 ev:ro
+EVAL_RO "return redis.call('EXISTS', KEYS[1])" 1 ev:ro
+EVAL_RO "return redis.call('DBSIZE')" 0
+EVAL_RO "return redis.call('PING')" 0
+EVAL_RO "return redis.call('SELECT', 1)" 0
+EVAL_RO "return redis.call('SORT_RO', KEYS[1], 'ALPHA')" 1 ev:rolist
+EVAL_RO "return redis.call('PUBSUB', 'NUMPAT')" 0
+EVAL_RO "return redis.call('SET', KEYS[1], 'x')" 1 ev:ro
+EVAL_RO "return redis.pcall('SET', KEYS[1], 'x')" 1 ev:ro
+EVAL_RO "return redis.pcall('SET', KEYS[1], 'x').err" 1 ev:ro
+EVAL_RO "return redis.call('DEL', KEYS[1])" 1 ev:ro
+EVAL_RO "return redis.call('DEL', KEYS[1])" 1 ev:missing
+EVAL_RO "return redis.call('EXPIRE', KEYS[1], 100)" 1 ev:ro
+EVAL_RO "return redis.call('LPOP', KEYS[1])" 1 ev:rolist
+EVAL_RO "return redis.call('RPUSH', KEYS[1], 'c')" 1 ev:rolist
+EVAL_RO "return redis.call('GETEX', KEYS[1])" 1 ev:ro
+EVAL_RO "return redis.call('GETDEL', KEYS[1])" 1 ev:ro
+EVAL_RO "return redis.call('SORT', KEYS[1], 'ALPHA')" 1 ev:rolist
+EVAL_RO "return redis.call('FLUSHALL')" 0
+EVAL_RO "return redis.call('FLUSHDB')" 0
+EVAL_RO "return redis.call('SWAPDB', 0, 1)" 0
+EVAL_RO "return redis.call('PUBLISH', 'ev:chan', 'x')" 0
+EVAL_RO "return redis.call('SPUBLISH', 'ev:chan', 'x')" 0
+EVAL_RO "return redis.call('PFCOUNT', KEYS[1])" 1 ev:missing
+EVAL_RO "return redis.call('PFADD', KEYS[1], 'a')" 1 ev:hll
+EVAL_RO "return redis.call('BLPOP', KEYS[1], 0)" 1 ev:rolist
+EVAL_RO "return redis.call('XREADGROUP', 'GROUP', 'g', 'c', 'STREAMS', KEYS[1], '>')" 1 ev:missing
+EVAL_RO "return redis.call('XREAD', 'STREAMS', KEYS[1], '0')" 1 ev:missing
+EVAL_RO "return redis.call('GEORADIUS', KEYS[1], 0, 0, 1, 'km')" 1 ev:missing
+EVAL_RO "return redis.call('GEORADIUS_RO', KEYS[1], 0, 0, 1, 'km')" 1 ev:missing
+EVAL_RO "return redis.call('BITFIELD', KEYS[1], 'GET', 'u8', 0)" 1 ev:ro
+EVAL_RO "return redis.call('BITFIELD_RO', KEYS[1], 'GET', 'u8', 0)" 1 ev:ro
+EVAL_RO "return redis.call('SPOP', KEYS[1])" 1 ev:missing
+EVAL_RO "return redis.call('SRANDMEMBER', KEYS[1])" 1 ev:missing
+EVAL_RO "return redis.call('INCR', KEYS[1])" 1 ev:n
+EVAL_RO "return redis.call('HSET', KEYS[1], 'f', 'v')" 1 ev:hash
+EVAL_RO "return redis.call('HGETEX', KEYS[1], 'FIELDS', 1, 'f1')" 1 ev:hash
+EVAL_RO "return redis.call('COPY', KEYS[1], KEYS[2])" 2 ev:ro ev:ro2
+EVAL_RO "return redis.call('MOVE', KEYS[1], 1)" 1 ev:ro
+# What is wrong with the command itself, or with calling it from a script,
+# comes before that it writes.
+EVAL_RO "return redis.call('SET')" 0
+EVAL_RO "return redis.call('NOSUCH')" 0
+EVAL_RO "return redis.call('MULTI')" 0
+# Nothing of all that was written.
+GET ev:ro
+LRANGE ev:rolist 0 -1
+EXISTS ev:hll ev:ro2
+# A refused write does not stop a script that catches it.
+EVAL_RO "local r = redis.pcall('SET', KEYS[1], 'x') return {r.err, redis.call('GET', KEYS[1])}" 1 ev:ro
+SCRIPT LOAD "return redis.call('SET', KEYS[1], ARGV[1])"
+EVALSHA_RO d8f2fad9f8e86a53d2a6ebd960b33c4972cacc37 1 ev:ro x
+EVALSHA d8f2fad9f8e86a53d2a6ebd960b33c4972cacc37 1 ev:ro written
+GET ev:ro
+# The same script is read-only or not by the command that runs it.
+EVAL "return redis.call('SET', KEYS[1], 'by eval')" 1 ev:ro
+EVAL_RO "return redis.call('SET', KEYS[1], 'by eval')" 1 ev:ro
+GET ev:ro
+
+# ---------------------------------------------------------------------------
+# Part 9: the first line of a script
+# ---------------------------------------------------------------------------
+
+EVAL "#!lua\nreturn 1" 0
+EVAL "#!lua\nreturn redis.call('SET', KEYS[1], 'shebang')" 1 ev:sb
+GET ev:sb
+EVAL "#!lua" 0
+EVAL "#!lua\n" 0
+EVAL "#!lua \nreturn 2" 0
+EVAL "#!lua\r\nreturn 3" 0
+EVAL "#! lua\nreturn 1" 0
+EVAL "#!\nreturn 1" 0
+EVAL "#!python\nreturn 1" 0
+EVAL "#!LUA\nreturn 1" 0
+EVAL "#!luax\nreturn 1" 0
+EVAL "#!lua name=mylib\nreturn 1" 0
+EVAL "#!lua foo\nreturn 1" 0
+EVAL "#!lua flags\nreturn 1" 0
+EVAL "#!lua flags=\nreturn 4" 0
+EVAL "#!lua flags=no-writes\nreturn 5" 0
+EVAL "#!lua flags=no-writes,allow-oom,allow-stale,no-cluster,allow-cross-slot-keys\nreturn 6" 0
+EVAL "#!lua flags=no-writes flags=allow-oom\nreturn 7" 0
+EVAL "#!lua flags=no-writes,\nreturn 1" 0
+EVAL "#!lua flags=,no-writes\nreturn 1" 0
+EVAL "#!lua flags=NO-WRITES\nreturn 1" 0
+EVAL "#!lua flags=nosuch\nreturn 1" 0
+EVAL "#!lua flags=no-writes,nosuch\nreturn 1" 0
+EVAL "#!lua flags=no-writes nosuch\nreturn 1" 0
+EVAL "#!lua \"flags=no-writes\"\nreturn 8" 0
+EVAL "#!lua \"flags=no-writes\nreturn 1" 0
+EVAL "#!lua 'flags=allow-oom'\nreturn 9" 0
+EVAL "#!lua\tflags=no-writes\nreturn 10" 0
+EVAL " #!lua\nreturn 1" 0
+EVAL "\n#!lua\nreturn 1" 0
+EVAL "-- a comment\n#!lua\nreturn 1" 0
+# The lines keep their numbers.
+EVAL "#!lua\nerror('on line two')" 0
+EVAL "#!lua\n\n\nreturn redis.call('NOSUCH')" 0
+EVAL "#!lua\nreturn +" 0
+
+# --- a script that says it does not write may not
+EVAL "#!lua flags=no-writes\nreturn redis.call('GET', KEYS[1])" 1 ev:sb
+EVAL "#!lua flags=no-writes\nreturn redis.call('SET', KEYS[1], 'x')" 1 ev:sb
+EVAL "#!lua flags=no-writes\nreturn redis.pcall('SET', KEYS[1], 'x')" 1 ev:sb
+EVAL "#!lua flags=no-writes\nreturn redis.call('PUBLISH', 'ev:chan', 'x')" 0
+EVAL "#!lua flags=allow-oom\nreturn redis.call('SET', KEYS[1], 'allowed')" 1 ev:sb
+GET ev:sb
+EVAL_RO "#!lua flags=no-writes\nreturn redis.call('GET', KEYS[1])" 1 ev:sb
+EVAL_RO "#!lua flags=no-writes\nreturn redis.call('SET', KEYS[1], 'x')" 1 ev:sb
+# One that does not say so is not run by a read-only command at all.
+EVAL_RO "#!lua\nreturn 1" 0
+EVAL_RO "#!lua flags=allow-oom\nreturn 1" 0
+EVAL_RO "#!lua\nreturn redis.call('GET', KEYS[1])" 1 ev:sb
+EVAL_RO "#!lua flags=nosuch\nreturn 1" 0
+EVAL_RO "#!lua\nreturn +" 0
+# The flags are the script's, however it is run.
+SCRIPT LOAD "#!lua flags=no-writes\nreturn redis.call('SET', KEYS[1], 'x')"
+EVALSHA 0501c41b1b519ca249ecc10303c0a81fdc7ba127 1 ev:sb
+SCRIPT LOAD "#!lua\nreturn redis.call('GET', KEYS[1])"
+SCRIPT LOAD "#!lua flags=nosuch\nreturn 1"
+SCRIPT LOAD "#!python\nreturn 1"
+SCRIPT LOAD "#!lua"
+SCRIPT LOAD "#!lua\n"
+GET ev:sb
+
+# ---------------------------------------------------------------------------
+# Part 10: databases
+# ---------------------------------------------------------------------------
+
+FLUSHALL
+SET ev:db zero
+SELECT 1
+SET ev:db one
+EVAL "return redis.call('GET', KEYS[1])" 1 ev:db
+SELECT 0
+# A script starts in its caller's database, moves as it likes, and leaves
+# the caller where it was.
+EVAL "return redis.call('GET', KEYS[1])" 1 ev:db
+EVAL "redis.call('SELECT', 1) return redis.call('GET', KEYS[1])" 1 ev:db
+GET ev:db
+EVAL "redis.call('SELECT', 1) redis.call('SET', KEYS[1], 'one, by a script') redis.call('SELECT', 0) return redis.call('GET', KEYS[1])" 1 ev:db
+GET ev:db
+SELECT 1
+GET ev:db
+EVAL "local a = redis.call('GET', KEYS[1]) redis.call('SELECT', 0) local b = redis.call('GET', KEYS[1]) redis.call('SELECT', 15) return {a, b, redis.call('DBSIZE')}" 1 ev:db
+GET ev:db
+EVAL "return redis.call('SELECT', 16)" 0
+EVAL "return redis.call('SELECT', -1)" 0
+EVAL "return redis.call('SELECT', 'x')" 0
+EVAL "return redis.call('SELECT')" 0
+EVAL "redis.call('SELECT', 2) redis.call('SET', KEYS[1], 'two') error('after moving')" 1 ev:db
+GET ev:db
+SELECT 2
+GET ev:db
+SELECT 0
+EVAL "return redis.call('MOVE', KEYS[1], 3)" 1 ev:db
+EVAL "redis.call('SELECT', 3) return redis.call('GET', KEYS[1])" 1 ev:db
+EVAL "return redis.call('COPY', KEYS[1], KEYS[1], 'DB', 4)" 1 ev:missing
+EVAL "redis.call('SELECT', 3) return redis.call('COPY', KEYS[1], KEYS[2], 'DB', 0)" 2 ev:db ev:copy
+GET ev:copy
+EVAL "return redis.call('SWAPDB', 0, 3)" 0
+GET ev:db
+EVAL "return redis.call('SWAPDB', 0, 3)" 0
+EVAL "redis.call('SELECT', 1) return redis.call('FLUSHDB')" 0
+GET ev:copy
+SELECT 1
+DBSIZE
+SELECT 0
+EVAL "return redis.call('FLUSHALL')" 0
+DBSIZE
+SELECT 2
+DBSIZE
+SELECT 0
+
+# ---------------------------------------------------------------------------
+# Part 11: the commands of every family, from a script
+# ---------------------------------------------------------------------------
+
+FLUSHALL
+
+# --- strings
+EVAL "return {redis.call('SET', KEYS[1], 'v'), redis.call('APPEND', KEYS[1], 'w'), redis.call('STRLEN', KEYS[1]), redis.call('GETRANGE', KEYS[1], 0, 0), redis.call('SETRANGE', KEYS[1], 1, 'xyz'), redis.call('GET', KEYS[1])}" 1 ev:s
+EVAL "return {redis.call('MSET', KEYS[1], 1, KEYS[2], 2), redis.call('MGET', KEYS[1], KEYS[2], 'ev:none'), redis.call('MSETNX', KEYS[1], 9, 'ev:m3', 3), redis.call('SETNX', KEYS[1], 9), redis.call('GETSET', KEYS[1], 5), redis.call('GETDEL', KEYS[2])}" 2 ev:m1 ev:m2
+EVAL "return {redis.call('INCR', KEYS[1]), redis.call('INCRBY', KEYS[1], 10), redis.call('DECR', KEYS[1]), redis.call('DECRBY', KEYS[1], 3), redis.call('INCRBYFLOAT', KEYS[1], 0.5)}" 1 ev:n
+EVAL "return {redis.call('SET', KEYS[1], 'a', 'NX'), redis.call('SET', KEYS[1], 'b', 'NX'), redis.call('SET', KEYS[1], 'c', 'XX', 'GET'), redis.call('SETEX', KEYS[1], 100, 'd'), redis.call('PSETEX', KEYS[1], 100000, 'e'), redis.call('SUBSTR', KEYS[1], 0, -1)}" 1 ev:s2
+@within=2 TTL ev:s2
+EVAL "return {redis.call('SET', KEYS[1], 'ohmytext'), redis.call('SET', KEYS[2], 'mynewtext'), redis.call('LCS', KEYS[1], KEYS[2]), redis.call('LCS', KEYS[1], KEYS[2], 'LEN')}" 2 ev:l1 ev:l2
+EVAL "return {redis.call('SET', KEYS[1], 'x', 'IFEQ', 'nomatch'), redis.call('DELEX', KEYS[1], 'IFEQ', 'ohmytext'), redis.call('EXISTS', KEYS[1])}" 1 ev:l1
+MGET ev:s ev:m1 ev:m2 ev:m3 ev:n ev:s2 ev:l1 ev:l2
+
+# --- keys and expiry
+EVAL "return {redis.call('SET', KEYS[1], 1), redis.call('EXPIRE', KEYS[1], 100), redis.call('TTL', KEYS[1]) > 90, redis.call('PERSIST', KEYS[1]), redis.call('TTL', KEYS[1]), redis.call('PEXPIRE', KEYS[1], 100000), redis.call('PTTL', KEYS[1]) > 90000}" 1 ev:e
+EVAL "return {redis.call('EXPIREAT', KEYS[1], 4000000000), redis.call('EXPIRETIME', KEYS[1]), redis.call('PEXPIREAT', KEYS[1], 4000000000001), redis.call('PEXPIRETIME', KEYS[1]), redis.call('EXPIRE', KEYS[1], 10, 'GT'), redis.call('EXPIRE', KEYS[1], 10, 'NX')}" 1 ev:e
+EXPIRETIME ev:e
+EVAL "return {redis.call('GETEX', KEYS[1], 'PERSIST'), redis.call('TTL', KEYS[1]), redis.call('GETEX', KEYS[1], 'EX', 100), redis.call('TTL', KEYS[1]) > 90}" 1 ev:e
+EVAL "redis.call('SET', KEYS[1], 'gone', 'PX', 1) return redis.call('EXPIRE', KEYS[1], -1)" 1 ev:e2
+EXISTS ev:e2
+EVAL "return {redis.call('RENAME', KEYS[1], KEYS[2]), redis.call('RENAMENX', KEYS[2], KEYS[1]), redis.call('EXISTS', KEYS[1], KEYS[2]), redis.call('TYPE', KEYS[1]).ok, redis.call('TOUCH', KEYS[1], KEYS[2]), redis.call('UNLINK', KEYS[2]), redis.call('DEL', KEYS[1], KEYS[2])}" 2 ev:e ev:e3
+EVAL "return redis.call('RENAME', KEYS[1], KEYS[2])" 2 ev:none ev:e3
+EVAL "redis.call('MSET', 'ev:k1', 1, 'ev:k2', 2, 'ev:k3', 3) local keys = redis.call('KEYS', 'ev:k*') table.sort(keys) return keys" 0
+EVAL "local seen = {} local cursor = '0' repeat local r = redis.call('SCAN', cursor, 'MATCH', 'ev:k*', 'COUNT', 1000) cursor = r[1] for _, k in ipairs(r[2]) do seen[#seen + 1] = k end until cursor == '0' table.sort(seen) return seen" 0
+EVAL "return {redis.call('DBSIZE') >= 3, type(redis.call('RANDOMKEY')), redis.call('OBJECT', 'ENCODING', 'ev:k1'), redis.call('COPY', 'ev:k1', 'ev:k4'), redis.call('GET', 'ev:k4')}" 0
+EVAL "local d = redis.call('DUMP', KEYS[1]) return {redis.call('RESTORE', KEYS[2], 0, d), redis.call('GET', KEYS[2]), redis.pcall('RESTORE', KEYS[2], 0, d).err, redis.call('RESTORE', KEYS[2], 0, d, 'REPLACE')}" 2 ev:k1 ev:k5
+EVAL "return redis.call('DUMP', KEYS[1])" 1 ev:none
+EVAL "redis.call('RPUSH', KEYS[1], 3, 1, 2) return {redis.call('SORT', KEYS[1]), redis.call('SORT', KEYS[1], 'DESC', 'STORE', KEYS[2]), redis.call('LRANGE', KEYS[2], 0, -1), redis.call('SORT_RO', KEYS[1], 'LIMIT', 0, 1)}" 2 ev:sort ev:sorted
+EVAL "return redis.call('DIGEST', KEYS[1]) == redis.call('DIGEST', KEYS[2])" 2 ev:k1 ev:k5
+
+# --- hashes
+EVAL "return {redis.call('HSET', KEYS[1], 'a', 1, 'b', 2), redis.call('HGET', KEYS[1], 'a'), redis.call('HMGET', KEYS[1], 'a', 'x', 'b'), redis.call('HLEN', KEYS[1]), redis.call('HEXISTS', KEYS[1], 'a'), redis.call('HINCRBY', KEYS[1], 'a', 5), redis.call('HINCRBYFLOAT', KEYS[1], 'b', 0.5), redis.call('HSETNX', KEYS[1], 'a', 9), redis.call('HSTRLEN', KEYS[1], 'a'), redis.call('HDEL', KEYS[1], 'b', 'x')}" 1 ev:h
+EVAL "local function sorted(t) table.sort(t) return t end return {redis.call('HMSET', KEYS[1], 'c', 3), sorted(redis.call('HKEYS', KEYS[1])), sorted(redis.call('HVALS', KEYS[1])), sorted(redis.call('HGETALL', KEYS[1])), sorted(redis.call('HSCAN', KEYS[1], 0)[2]), redis.call('HRANDFIELD', KEYS[1], -1) ~= nil}" 1 ev:h
+EVAL "return {redis.call('HGETDEL', KEYS[1], 'FIELDS', 1, 'c'), redis.call('HGETDEL', KEYS[1], 'FIELDS', 1, 'a'), redis.call('EXISTS', KEYS[1])}" 1 ev:h
+
+# --- hash fields that expire
+EVAL "redis.call('HSET', KEYS[1], 'f', 'v', 'g', 'w') return {redis.call('HEXPIRE', KEYS[1], 100, 'FIELDS', 1, 'f'), redis.call('HTTL', KEYS[1], 'FIELDS', 2, 'f', 'g')[2], redis.call('HPEXPIRE', KEYS[1], 100000, 'FIELDS', 1, 'g'), redis.call('HPERSIST', KEYS[1], 'FIELDS', 2, 'f', 'nosuch'), redis.call('HEXPIREAT', KEYS[1], 4000000000, 'FIELDS', 1, 'f'), redis.call('HEXPIRETIME', KEYS[1], 'FIELDS', 1, 'f'), redis.call('HPEXPIREAT', KEYS[1], 4000000000001, 'FIELDS', 1, 'f'), redis.call('HPEXPIRETIME', KEYS[1], 'FIELDS', 1, 'f')}" 1 ev:hx
+EVAL "return {redis.call('HSETEX', KEYS[1], 'EX', 100, 'FIELDS', 1, 'h', 'x'), redis.call('HGETEX', KEYS[1], 'PERSIST', 'FIELDS', 1, 'h'), redis.call('HTTL', KEYS[1], 'FIELDS', 1, 'h'), redis.call('HPTTL', KEYS[1], 'FIELDS', 1, 'nosuch')}" 1 ev:hx
+# A field that has expired is gone for the script's next command, and the
+# hash with its last field.
+EVAL "redis.call('HSET', KEYS[1], 'f', 'v') return redis.call('HPEXPIRE', KEYS[1], 1, 'FIELDS', 1, 'f')" 1 ev:hx2
+@sleep 30
+EVAL "return {redis.call('HGET', KEYS[1], 'f'), redis.call('HLEN', KEYS[1]), redis.call('EXISTS', KEYS[1]), redis.call('HSET', KEYS[1], 'new', 1), redis.call('HGETALL', KEYS[1])}" 1 ev:hx2
+EVAL "redis.call('HSET', KEYS[1], 'f', 'v') return redis.call('HEXPIRE', KEYS[1], 0, 'FIELDS', 1, 'f')" 1 ev:hx3
+EXISTS ev:hx3
+
+# --- lists
+EVAL "return {redis.call('RPUSH', KEYS[1], 'a', 'b', 'c'), redis.call('LPUSH', KEYS[1], 'z'), redis.call('LLEN', KEYS[1]), redis.call('LINDEX', KEYS[1], 0), redis.call('LINSERT', KEYS[1], 'BEFORE', 'b', 'x'), redis.call('LSET', KEYS[1], 0, 'y'), redis.call('LPOS', KEYS[1], 'b'), redis.call('LREM', KEYS[1], 0, 'x'), redis.call('LRANGE', KEYS[1], 0, -1)}" 1 ev:li
+EVAL "return {redis.call('LPOP', KEYS[1]), redis.call('RPOP', KEYS[1]), redis.call('LPUSHX', KEYS[1], 'p'), redis.call('RPUSHX', 'ev:none', 'p'), redis.call('LTRIM', KEYS[1], 0, 1), redis.call('LMOVE', KEYS[1], KEYS[2], 'LEFT', 'RIGHT'), redis.call('RPOPLPUSH', KEYS[1], KEYS[2]), redis.call('LRANGE', KEYS[2], 0, -1), redis.call('EXISTS', KEYS[1])}" 2 ev:li ev:li2
+EVAL "return {redis.call('LMPOP', 2, 'ev:none', KEYS[1], 'LEFT', 'COUNT', 5), redis.call('LMPOP', 1, KEYS[1], 'LEFT'), redis.call('LPOP', KEYS[1], 3)}" 1 ev:li2
+
+# --- blocking commands do not wait in a script
+EVAL "return redis.call('BLPOP', KEYS[1], 0)" 1 ev:none
+EVAL "return redis.call('BRPOP', KEYS[1], KEYS[1], 0)" 1 ev:none
+EVAL "return redis.call('BLMOVE', KEYS[1], KEYS[2], 'LEFT', 'RIGHT', 0)" 2 ev:none ev:none2
+EVAL "return redis.call('BRPOPLPUSH', KEYS[1], KEYS[2], 0)" 2 ev:none ev:none2
+EVAL "return redis.call('BLMPOP', 0, 1, KEYS[1], 'LEFT')" 1 ev:none
+EVAL "return redis.call('BZPOPMIN', KEYS[1], 0)" 1 ev:none
+EVAL "return redis.call('BZPOPMAX', KEYS[1], 0)" 1 ev:none
+EVAL "return redis.call('BZMPOP', 0, 1, KEYS[1], 'MIN')" 1 ev:none
+EVAL "return redis.call('XREAD', 'BLOCK', 0, 'STREAMS', KEYS[1], '$')" 1 ev:none
+EVAL "redis.setresp(3) return redis.call('BLPOP', KEYS[1], 0)" 1 ev:none
+EVAL "redis.setresp(3) return redis.call('XREAD', 'BLOCK', 0, 'STREAMS', KEYS[1], '$')" 1 ev:none
+EVAL "redis.call('RPUSH', KEYS[1], 'a') return {redis.call('BLPOP', KEYS[1], 0), redis.call('BLPOP', KEYS[1], 0)}" 1 ev:bl
+EVAL "return redis.call('BLPOP', KEYS[1], 'x')" 1 ev:none
+EVAL "return redis.call('BLPOP', KEYS[1], -1)" 1 ev:none
+
+# --- sets
+EVAL "return {redis.call('SADD', KEYS[1], 'a', 'b', 'c'), redis.call('SADD', KEYS[2], 'b', 'c', 'd'), redis.call('SCARD', KEYS[1]), redis.call('SISMEMBER', KEYS[1], 'a'), redis.call('SMISMEMBER', KEYS[1], 'a', 'x'), redis.call('SREM', KEYS[1], 'a', 'x'), redis.call('SMOVE', KEYS[1], KEYS[2], 'b'), redis.call('SINTERCARD', 2, KEYS[1], KEYS[2])}" 2 ev:set1 ev:set2
+EVAL "local function sorted(t) table.sort(t) return t end return {sorted(redis.call('SMEMBERS', KEYS[2])), sorted(redis.call('SINTER', KEYS[1], KEYS[2])), sorted(redis.call('SUNION', KEYS[1], KEYS[2])), sorted(redis.call('SDIFF', KEYS[2], KEYS[1])), redis.call('SINTERSTORE', KEYS[3], KEYS[1], KEYS[2]), redis.call('SUNIONSTORE', KEYS[3], KEYS[1], KEYS[2]), redis.call('SDIFFSTORE', KEYS[3], KEYS[2], KEYS[1]), sorted(redis.call('SSCAN', KEYS[3], 0)[2])}" 3 ev:set1 ev:set2 ev:set3
+EVAL "local m = redis.call('SPOP', KEYS[1]) return {redis.call('SISMEMBER', KEYS[1], m), redis.call('SCARD', KEYS[1]), #redis.call('SRANDMEMBER', KEYS[1], 2), #redis.call('SPOP', KEYS[1], 10), redis.call('EXISTS', KEYS[1])}" 1 ev:set2
+
+# --- sorted sets
+EVAL "return {redis.call('ZADD', KEYS[1], 1, 'a', 2, 'b', 3, 'c'), redis.call('ZCARD', KEYS[1]), redis.call('ZSCORE', KEYS[1], 'b'), redis.call('ZMSCORE', KEYS[1], 'a', 'x'), redis.call('ZRANK', KEYS[1], 'c'), redis.call('ZREVRANK', KEYS[1], 'c'), redis.call('ZINCRBY', KEYS[1], 2.5, 'a'), redis.call('ZCOUNT', KEYS[1], 2, 3), redis.call('ZLEXCOUNT', KEYS[1], '-', '+')}" 1 ev:z
+EVAL "return {redis.call('ZRANGE', KEYS[1], 0, -1, 'WITHSCORES'), redis.call('ZREVRANGE', KEYS[1], 0, 0), redis.call('ZRANGEBYSCORE', KEYS[1], '(2', '+inf'), redis.call('ZREVRANGEBYSCORE', KEYS[1], '+inf', 3, 'WITHSCORES'), redis.call('ZRANGE', KEYS[1], 0, 10, 'BYSCORE', 'LIMIT', 0, 1), redis.call('ZRANDMEMBER', KEYS[1], -1) ~= nil, redis.call('ZSCAN', KEYS[1], 0)}" 1 ev:z
+EVAL "redis.call('ZADD', KEYS[2], 10, 'b', 20, 'z') return {redis.call('ZUNIONSTORE', KEYS[3], 2, KEYS[1], KEYS[2]), redis.call('ZINTERSTORE', KEYS[3], 2, KEYS[1], KEYS[2], 'WEIGHTS', 2, 1), redis.call('ZRANGE', KEYS[3], 0, -1, 'WITHSCORES'), redis.call('ZDIFF', 2, KEYS[1], KEYS[2]), redis.call('ZUNION', 2, KEYS[1], KEYS[2], 'WITHSCORES'), redis.call('ZINTER', 2, KEYS[1], KEYS[2]), redis.call('ZINTERCARD', 2, KEYS[1], KEYS[2]), redis.call('ZDIFFSTORE', KEYS[3], 2, KEYS[1], KEYS[2]), redis.call('ZRANGESTORE', KEYS[3], KEYS[1], 0, 0)}" 3 ev:z ev:z2 ev:z3
+EVAL "return {redis.call('ZPOPMIN', KEYS[1]), redis.call('ZPOPMAX', KEYS[1], 5), redis.call('ZMPOP', 1, KEYS[2], 'MIN'), redis.call('ZREM', KEYS[2], 'z', 'x'), redis.call('ZREMRANGEBYRANK', KEYS[3], 0, -1), redis.call('EXISTS', KEYS[1], KEYS[2], KEYS[3])}" 3 ev:z ev:z2 ev:z3
+EVAL "redis.call('ZADD', KEYS[1], 0, 'a', 0, 'b', 0, 'c', 0, 'd') return {redis.call('ZRANGEBYLEX', KEYS[1], '[b', '+'), redis.call('ZREVRANGEBYLEX', KEYS[1], '(c', '-'), redis.call('ZREMRANGEBYLEX', KEYS[1], '[a', '[b'), redis.call('ZREMRANGEBYSCORE', KEYS[1], 0, 0)}" 1 ev:zl
+EVAL "return redis.call('ZADD', KEYS[1], 'INCR', 1, 'm')" 1 ev:zi
+EVAL "redis.setresp(3) return redis.call('ZADD', KEYS[1], 'INCR', 1, 'm')" 1 ev:zi
+EVAL "return redis.call('ZADD', KEYS[1], 'nan', 'm')" 1 ev:zi
+
+# --- streams
+EVAL "return {redis.call('XADD', KEYS[1], '1-1', 'f', 'v'), redis.call('XADD', KEYS[1], '2-1', 'g', 'w'), redis.call('XLEN', KEYS[1]), redis.call('XRANGE', KEYS[1], '-', '+'), redis.call('XREVRANGE', KEYS[1], '+', '-', 'COUNT', 1), redis.call('XREAD', 'STREAMS', KEYS[1], '1-1'), redis.call('XREAD', 'STREAMS', KEYS[1], '$')}" 1 ev:x
+EVAL "redis.setresp(3) return redis.call('XREAD', 'STREAMS', KEYS[1], '0')" 1 ev:x
+EVAL "return {redis.call('XGROUP', 'CREATE', KEYS[1], 'g', 0), redis.call('XGROUP', 'CREATECONSUMER', KEYS[1], 'g', 'c0'), redis.call('XREADGROUP', 'GROUP', 'g', 'c1', 'COUNT', 1, 'STREAMS', KEYS[1], '>'), redis.call('XPENDING', KEYS[1], 'g'), redis.call('XACK', KEYS[1], 'g', '1-1'), redis.call('XREADGROUP', 'GROUP', 'g', 'c1', 'STREAMS', KEYS[1], '>'), redis.call('XCLAIM', KEYS[1], 'g', 'c2', 0, '2-1', 'JUSTID'), redis.call('XAUTOCLAIM', KEYS[1], 'g', 'c3', 0, 0, 'JUSTID'), redis.call('XINFO', 'GROUPS', KEYS[1])[1][2]}" 1 ev:x
+EVAL "return {redis.call('XDEL', KEYS[1], '1-1'), redis.call('XTRIM', KEYS[1], 'MAXLEN', 0), redis.call('XLEN', KEYS[1]), redis.call('XSETID', KEYS[1], '9-9'), redis.call('XADD', KEYS[1], '10-1', 'a', 'b'), redis.pcall('XADD', KEYS[1], '5-1', 'a', 'b').err, redis.call('XGROUP', 'DELCONSUMER', KEYS[1], 'g', 'c1'), redis.call('XGROUP', 'SETID', KEYS[1], 'g', '$'), redis.call('XGROUP', 'DESTROY', KEYS[1], 'g')}" 1 ev:x
+EVAL "return redis.call('XREADGROUP', 'GROUP', 'g', 'c', 'STREAMS', KEYS[1], '>')" 1 ev:x
+EVAL "return redis.call('XREADGROUP', 'GROUP', 'g', 'c', 'BLOCK', 0, 'STREAMS', KEYS[1], '>')" 1 ev:none
+EVAL "local id = redis.call('XADD', KEYS[1], '*', 'f', 'v') return {type(id), #id > 3, redis.call('XLEN', KEYS[1])}" 1 ev:x2
+
+# --- bitmaps
+EVAL "return {redis.call('SETBIT', KEYS[1], 7, 1), redis.call('GETBIT', KEYS[1], 7), redis.call('BITCOUNT', KEYS[1]), redis.call('BITPOS', KEYS[1], 1), redis.call('BITFIELD', KEYS[1], 'SET', 'u8', 8, 255, 'GET', 'u4', 0, 'INCRBY', 'u2', 100, 1), redis.call('BITFIELD_RO', KEYS[1], 'GET', 'u8', 8), redis.call('SET', KEYS[2], 'abc'), redis.call('BITOP', 'AND', KEYS[3], KEYS[1], KEYS[2]), redis.call('BITOP', 'NOT', KEYS[3], KEYS[2]), redis.call('STRLEN', KEYS[3])}" 3 ev:b1 ev:b2 ev:b3
+
+# --- geo
+EVAL "return {redis.call('GEOADD', KEYS[1], '13.361389', '38.115556', 'Palermo', '15.087269', '37.502669', 'Catania'), redis.call('GEODIST', KEYS[1], 'Palermo', 'Catania', 'km'), redis.call('GEOHASH', KEYS[1], 'Palermo', 'nosuch'), redis.call('GEOPOS', KEYS[1], 'Palermo', 'nosuch'), redis.call('GEOSEARCH', KEYS[1], 'FROMLONLAT', 15, 37, 'BYRADIUS', 200, 'km', 'ASC', 'WITHDIST'), redis.call('GEOSEARCHSTORE', KEYS[2], KEYS[1], 'FROMMEMBER', 'Palermo', 'BYRADIUS', 300, 'km'), redis.call('GEORADIUS', KEYS[1], 15, 37, 100, 'km'), redis.call('GEORADIUSBYMEMBER_RO', KEYS[1], 'Catania', 300, 'km', 'COUNT', 1)}" 2 ev:geo ev:geo2
+EVAL "redis.setresp(3) return {redis.call('GEODIST', KEYS[1], 'Palermo', 'Catania'), redis.call('GEOPOS', KEYS[1], 'Palermo')}" 1 ev:geo
+
+# --- HyperLogLog
+EVAL "return {redis.call('PFADD', KEYS[1], 'a', 'b', 'c'), redis.call('PFADD', KEYS[1], 'a'), redis.call('PFCOUNT', KEYS[1]), redis.call('PFADD', KEYS[2], 'c', 'd'), redis.call('PFMERGE', KEYS[3], KEYS[1], KEYS[2]), redis.call('PFCOUNT', KEYS[3]), redis.call('PFCOUNT', KEYS[1], KEYS[2])}" 3 ev:hll1 ev:hll2 ev:hll3
+
+# --- a key that expires is gone for the script as for anyone
+SET ev:px soon PX 1
+@sleep 30
+EVAL "return {redis.call('GET', KEYS[1]), redis.call('EXISTS', KEYS[1]), redis.call('TTL', KEYS[1]), redis.call('SET', KEYS[1], 'again', 'NX'), redis.call('GET', KEYS[1])}" 1 ev:px
+GET ev:px
+# A key the script gives a time to live does not expire under it: the time
+# of a script is the time it started.
+EVAL "redis.call('SET', KEYS[1], 'v', 'PX', 1) local n = 0 for i = 1, 3000000 do n = n + i end return {redis.call('GET', KEYS[1]), redis.call('EXISTS', KEYS[1])}" 1 ev:px2
+@sleep 30
+GET ev:px2
+
+# --- the whole key space
+FLUSHALL
+EVAL "redis.call('MSET', 'ev:a', 1, 'ev:b', 2) local before = redis.call('DBSIZE') redis.call('FLUSHDB') return {before, redis.call('DBSIZE'), redis.call('SET', 'ev:c', 3), redis.call('DBSIZE')}" 0
+EVAL "return redis.call('KEYS', '*')" 0
+EVAL "return redis.call('FLUSHALL', 'SYNC')" 0
+DBSIZE
+# Keys the script did not declare, in as many shards as there are.
+EVAL "for i = 1, 200 do redis.call('SET', 'ev:u:' .. i, i) end local sum = 0 for i = 1, 200 do sum = sum + redis.call('GET', 'ev:u:' .. i) end return {sum, redis.call('DBSIZE'), #redis.call('KEYS', 'ev:u:*')}" 0
+EVAL "local n = 0 for _, k in ipairs(redis.call('KEYS', 'ev:u:*')) do n = n + redis.call('DEL', k) end return {n, redis.call('DBSIZE')}" 0
+
+# ---------------------------------------------------------------------------
+# Part 12: scripts in transactions
+# ---------------------------------------------------------------------------
+
+FLUSHALL
+MULTI
+SET ev:t 1
+EVAL "return redis.call('INCR', KEYS[1])" 1 ev:t
+EVAL "return {redis.call('GET', KEYS[1]), redis.call('DBSIZE')}" 1 ev:t
+INCR ev:t
+EXEC
+GET ev:t
+
+# --- what is wrong with a queued script
+MULTI
+EVAL
+EXEC
+MULTI
+EVAL "return 1" x
+EVAL "return +" 0
+EVALSHA ffffffffffffffffffffffffffffffffffffffff 0
+EVALSHA abc 0
+EVAL "error('in a transaction')" 0
+EVAL "return redis.call('NOSUCH')" 0
+EVAL_RO "return redis.call('SET', KEYS[1], 2)" 1 ev:t
+EVAL "redis.call('SET', KEYS[1], 'half') error('then fails')" 1 ev:t2
+SET ev:t3 after
+EXEC
+MGET ev:t ev:t2 ev:t3
+
+# --- SCRIPT in a transaction
+MULTI
+SCRIPT LOAD "return 'loaded in a transaction'"
+EVALSHA 70e79c4fd982810f358ba5e5115e635f5c69e438 0
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db
+SCRIPT FLUSH
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db
+SCRIPT KILL
+SCRIPT HELP x
+SCRIPT NOSUCH
+EXEC
+MULTI
+SCRIPT LOAD "return 1"
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+SCRIPT DEBUG NO
+SCRIPT DEBUG maybe
+SCRIPT DEBUG
+SCRIPT DEBUG NO x
+EXEC
+MULTI
+SCRIPT LOAD "return 1"
+DISCARD
+
+# --- a script may not start or end one
+MULTI
+EVAL "return redis.call('MULTI')" 0
+EVAL "return redis.call('EXEC')" 0
+EVAL "return redis.call('DISCARD')" 0
+SET ev:t4 still
+EXEC
+GET ev:t4
+
+# --- the database, in and around a transaction
+MULTI
+SELECT 1
+EVAL "return redis.call('SET', KEYS[1], 'in one')" 1 ev:t5
+EVAL "redis.call('SELECT', 2) return redis.call('SET', KEYS[1], 'in two')" 1 ev:t5
+GET ev:t5
+SELECT 0
+EVAL "return redis.call('GET', KEYS[1])" 1 ev:t5
+EXEC
+GET ev:t5
+SELECT 2
+GET ev:t5
+SELECT 0
+
+# --- the protocol of the caller, in a transaction
+MULTI
+EVAL "redis.setresp(3) return {redis.call('HGETALL', KEYS[1]), true, {double = 1.5}}" 1 ev:none
+EVAL "return {true, false}" 0
+EXEC
+
+# ---------------------------------------------------------------------------
+# Part 13: scripts and the other connections
+# ---------------------------------------------------------------------------
+
+# --- a write by a script spoils a WATCH
+FLUSHALL
+SET ev:w 1
+WATCH ev:w
+@conn=2 EVAL "return redis.call('INCR', KEYS[1])" 1 ev:w
+MULTI
+GET ev:w
+EXEC
+# A script that only reads does not.
+WATCH ev:w
+@conn=2 EVAL "return redis.call('GET', KEYS[1])" 1 ev:w
+@conn=2 EVAL_RO "return redis.call('GET', KEYS[1])" 1 ev:w
+MULTI
+GET ev:w
+EXEC
+# Nor one that fails before it writes, or writes another key.
+WATCH ev:w
+@conn=2 EVAL "error('before writing') redis.call('INCR', KEYS[1])" 1 ev:w
+@conn=2 EVAL "return redis.call('INCR', KEYS[1])" 1 ev:w:other
+MULTI
+GET ev:w
+EXEC
+# One that fails after it writes does.
+WATCH ev:w
+@conn=2 EVAL "redis.call('INCR', KEYS[1]) error('after writing')" 1 ev:w
+MULTI
+GET ev:w
+EXEC
+# A key the script did not declare, made and deleted again, in another database.
+WATCH ev:w2
+@conn=2 EVAL "redis.call('SET', 'ev:w2', 1) return redis.call('DEL', 'ev:w2')" 0
+MULTI
+GET ev:w2
+EXEC
+WATCH ev:w
+@conn=2 EVAL "redis.call('SELECT', 1) return redis.call('SET', KEYS[1], 'elsewhere')" 1 ev:w
+MULTI
+GET ev:w
+EXEC
+WATCH ev:w
+@conn=2 EVAL "return redis.call('FLUSHALL')" 0
+MULTI
+GET ev:w
+EXEC
+# The connection's own script spoils its own WATCH.
+SET ev:w 1
+WATCH ev:w
+EVAL "return redis.call('INCR', KEYS[1])" 1 ev:w
+MULTI
+GET ev:w
+EXEC
+# A queued script runs or not with the rest.
+WATCH ev:w
+@conn=2 SET ev:w changed
+MULTI
+EVAL "return redis.call('SET', KEYS[1], 'by the script')" 1 ev:w
+EXEC
+GET ev:w
+# WATCH and UNWATCH are not for scripts.
+EVAL "return redis.pcall('WATCH', KEYS[1])" 1 ev:w
+UNWATCH
+
+# --- a script serves those blocked on what it pushes
+@conn=5 @replies=0 BLPOP ev:q 0
+@sleep 50
+EVAL "return redis.call('RPUSH', KEYS[1], 'a', 'b')" 1 ev:q
+@conn=5 @read 1
+LRANGE ev:q 0 -1
+# What the script takes back before it ends was never there for them.
+@conn=5 @replies=0 BLPOP ev:q2 0
+@sleep 50
+EVAL "redis.call('RPUSH', KEYS[1], 'x') return redis.call('LPOP', KEYS[1])" 1 ev:q2
+EVAL "return redis.call('RPUSH', KEYS[1], 'y')" 1 ev:q2
+@conn=5 @read 1
+EXISTS ev:q2
+# Two waiters, one push of two: both are served once the script is over.
+@conn=5 @replies=0 BLPOP ev:q3 0
+@sleep 50
+@conn=6 @replies=0 BRPOP ev:q3 0
+@sleep 50
+EVAL "redis.call('RPUSH', KEYS[1], 1) redis.call('RPUSH', KEYS[1], 2) return redis.call('LLEN', KEYS[1])" 1 ev:q3
+@conn=5 @read 1
+@conn=6 @read 1
+EXISTS ev:q3
+# A sorted set and a stream.
+@conn=5 @replies=0 BZPOPMIN ev:qz 0
+@sleep 50
+EVAL "return redis.call('ZADD', KEYS[1], 1, 'm', 2, 'n')" 1 ev:qz
+@conn=5 @read 1
+@conn=5 @replies=0 XREAD BLOCK 0 STREAMS ev:qx $
+@sleep 50
+EVAL "return redis.call('XADD', KEYS[1], '5-1', 'f', 'v')" 1 ev:qx
+@conn=5 @read 1
+# A script inside a transaction.
+@conn=5 @replies=0 BLMOVE ev:q4 ev:q5 LEFT RIGHT 0
+@sleep 50
+MULTI
+EVAL "return redis.call('RPUSH', KEYS[1], 'moved')" 1 ev:q4
+EXEC
+@conn=5 @read 1
+LRANGE ev:q5 0 -1
+# One that fails after the push.
+@conn=5 @replies=0 BLPOP ev:q6 0
+@sleep 50
+EVAL "redis.call('RPUSH', KEYS[1], 'pushed') error('and then fails')" 1 ev:q6
+@conn=5 @read 1
+
+# ---------------------------------------------------------------------------
+# Part 14: where a command is called from
+# ---------------------------------------------------------------------------
+
+FLUSHALL
+# From deep inside protected calls, from a coroutine, from a metamethod and
+# from the comparison of a sort.
+EVAL "local function f(n) if n == 0 then return redis.call('INCR', KEYS[1]) end local ok, r = pcall(f, n - 1) return r end return f(150)" 1 ev:deep
+EVAL "local co = coroutine.wrap(function() coroutine.yield(redis.call('INCR', KEYS[1])) return redis.call('INCR', KEYS[1]) end) return {co(), co()}" 1 ev:deep
+EVAL "local t = setmetatable({}, {__index = function(_, k) return redis.call('INCRBY', KEYS[1], k) end}) return {t[10], t[20]}" 1 ev:deep
+EVAL "local t = {3, 1, 2} table.sort(t, function(a, b) redis.call('INCR', KEYS[1]) return a < b end) return t" 1 ev:deep2
+EVAL "return redis.call('GET', KEYS[1]) ~= false" 1 ev:deep2
+EVAL "local t = {} for i = 1, 300 do t[i] = redis.call('INCR', KEYS[1]) end return {t[1], t[300], #t}" 1 ev:deep3
+EVAL "local s = string.gsub('a b c', '%a', function(w) return redis.call('APPEND', KEYS[1], w) end) return s" 1 ev:deep4
+GET ev:deep
+GET ev:deep4
+# An error raised by a command deep inside comes out as the command's.
+EVAL "local function f(n) if n == 0 then return redis.call('INCR', KEYS[1]) end return f(n - 1) end return f(50)" 1 ev:deep4
+EVAL "local co = coroutine.wrap(function() return redis.call('INCR', KEYS[1]) end) return co()" 1 ev:deep4
+EVAL "local co = coroutine.create(function() return redis.call('INCR', KEYS[1]) end) local ok, e = coroutine.resume(co) return {tostring(ok), type(e), tostring(e)}" 1 ev:deep4
+
+# ---------------------------------------------------------------------------
+# Part 15: the commands in the table of commands
+# ---------------------------------------------------------------------------
+
+# --- the keys of a script are the ones it is told it has
+COMMAND GETKEYS eval s 2 a b c
+COMMAND GETKEYS evalsha s 1 a b
+COMMAND GETKEYS eval_ro s 1 a b
+COMMAND GETKEYS evalsha_ro s 1 a b
+COMMAND GETKEYS EVAL "return 1" 3 a b c d e
+# A script need not have keys, and a number of keys that is none is not an
+# error here.
+COMMAND GETKEYS eval s 0 a b
+COMMAND GETKEYS eval s 0
+COMMAND GETKEYS eval s 3 a b
+COMMAND GETKEYS eval s x a b
+COMMAND GETKEYS eval s -1 a b
+COMMAND GETKEYS eval s
+COMMAND GETKEYS script load x
+COMMAND GETKEYS script
+COMMAND GETKEYSANDFLAGS eval s 2 a b c
+COMMAND GETKEYSANDFLAGS eval_ro s 2 a b c
+COMMAND GETKEYSANDFLAGS evalsha s 1 a
+COMMAND GETKEYSANDFLAGS evalsha_ro s 1 a
+COMMAND GETKEYSANDFLAGS eval s 0
+
+# --- what the table says of them
+COMMAND INFO eval
+COMMAND INFO evalsha
+COMMAND INFO eval_ro
+COMMAND INFO evalsha_ro
+COMMAND INFO script|load script|exists script|flush script|kill script|debug script|help
+@unordered COMMAND INFO script
+COMMAND INFO script|nosuch
+
+# ---------------------------------------------------------------------------
+# Part 16: the clock of a script
+# ---------------------------------------------------------------------------
+
+# The time does not move while a script runs: every TIME it calls is the same.
+EVAL "local a = redis.call('TIME') local b = redis.call('TIME') return {a[1] == b[1], a[2] == b[2]}" 0
+EVAL "local a = redis.call('TIME') local n = 0 for i = 1, 200000 do n = n + i end local b = redis.call('TIME') return {a[1] == b[1], a[2] == b[2], #a, type(a[1]), #a[2] <= 6}" 0
+EVAL "redis.call('SET', KEYS[1], 'v', 'PX', 100000) local a = redis.call('PTTL', KEYS[1]) local n = 0 for i = 1, 200000 do n = n + i end return a == redis.call('PTTL', KEYS[1])" 1 clock:k
+DEL clock:k

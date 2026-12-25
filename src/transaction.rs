@@ -48,6 +48,7 @@ use crate::engine::{wrong_arity, Engine, Reply};
 use crate::journal::{transaction_fits, Journal, TransactionLog};
 use crate::persist::Ticket;
 use crate::resp::Resp;
+use crate::scripting::{self, Kind, Outside};
 use crate::store::{now_ms, Hold, UnheldShard, Watch};
 use bytes::Bytes;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -113,7 +114,7 @@ impl Engine {
         &self,
         queue: &[Vec<Bytes>],
         watches: &mut Vec<Watch>,
-        connection: impl FnMut(&[Bytes]) -> Option<Resp>,
+        connection: impl FnMut(&[Bytes]) -> Option<Resp> + Send,
     ) -> (Resp, Option<Ticket>) {
         self.exec_at(queue, watches, connection, now_ms())
     }
@@ -124,7 +125,7 @@ impl Engine {
         &self,
         queue: &[Vec<Bytes>],
         watches: &mut Vec<Watch>,
-        mut connection: impl FnMut(&[Bytes]) -> Option<Resp>,
+        mut connection: impl FnMut(&[Bytes]) -> Option<Resp> + Send,
         now: u64,
     ) -> (Resp, Option<Ticket>) {
         self.exec_with(queue, watches, 0, |args| connection(args).map_or(Turn::Run(0), Turn::Answered), now)
@@ -140,14 +141,40 @@ impl Engine {
         queue: &[Vec<Bytes>],
         watches: &mut Vec<Watch>,
         db: u32,
-        connection: impl FnMut(&[Bytes]) -> Turn,
+        connection: impl FnMut(&[Bytes]) -> Turn + Send,
         now: u64,
     ) -> (Resp, Option<Ticket>) {
-        let done = self.exec_held(queue, watches, db, connection, now);
-        // Once the transaction is over and its shards are released, those
-        // blocked on keys it wrote to are served: see `crate::blocking`.
-        self.serve_blocked();
-        done
+        self.exec_for(queue, watches, db, connection, &mut scripting::nobody, now)
+    }
+
+    /// [`Engine::exec_with`] for a connection of a server: `outside`
+    /// answers what a queued script calls that only the server can answer
+    /// (see [`Outside`]).
+    pub fn exec_for(
+        &self,
+        queue: &[Vec<Bytes>],
+        watches: &mut Vec<Watch>,
+        db: u32,
+        connection: impl FnMut(&[Bytes]) -> Turn + Send,
+        outside: Outside<'_>,
+        now: u64,
+    ) -> (Resp, Option<Ticket>) {
+        let run = move || {
+            let done = self.exec_held(queue, watches, db, connection, outside, now);
+            // Once the transaction is over and its shards are released,
+            // those blocked on keys it wrote to are served: see
+            // `crate::blocking`.
+            self.serve_blocked();
+            done
+        };
+        // A queued script runs on the thread that holds the shards, which
+        // must then have the stack for it.
+        let scripted = queue.iter().any(|args| args.first().is_some_and(|name| Kind::runs_script(name)));
+        if scripted {
+            scripting::on_script_stack(run)
+        } else {
+            run()
+        }
     }
 
     /// [`Engine::exec_at`], up to the release of the shards.
@@ -157,6 +184,7 @@ impl Engine {
         watches: &mut Vec<Watch>,
         db: u32,
         mut connection: impl FnMut(&[Bytes]) -> Turn,
+        outside: Outside<'_>,
         now: u64,
     ) -> (Resp, Option<Ticket>) {
         let store = self.store();
@@ -201,6 +229,23 @@ impl Engine {
                 Turn::Run(db) => *db,
                 Turn::Answered(_) => 0,
             };
+            // A script logs each command it calls as a step of its own, in
+            // this transaction's record.
+            if let Turn::Run(db) = &turn {
+                let resp3 = crate::resp::for_resp3();
+                match args.first().and_then(|name| Kind::of(name)) {
+                    Some(Kind::Run(runner)) => {
+                        replies.push(self.run_script(&mut running, runner, *db, args, resp3, &mut *outside, now));
+                        continue;
+                    }
+                    Some(Kind::Call(caller)) => {
+                        replies.push(self.run_function(&mut running, caller, *db, args, resp3, &mut *outside, now));
+                        continue;
+                    }
+                    // `SCRIPT` and `FUNCTION` are run as any command is.
+                    _ => {}
+                }
+            }
             let run = || match turn {
                 Turn::Answered(reply) => reply,
                 Turn::Run(db) => self.dispatch_held(db, args, now),

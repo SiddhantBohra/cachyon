@@ -51,9 +51,9 @@
 //!   Redis is how the scripts themselves are checked: that run must show no
 //!   mismatch, otherwise a script depends on ordering, timing or chance.
 //!
-//! The reference Redis (and the target, if one is given) is sent `FLUSHALL`
-//! before each script: never point these variables at a server whose data
-//! matters.
+//! The reference Redis (and the target, if one is given) is sent `FLUSHALL`,
+//! `SCRIPT FLUSH` and `FUNCTION FLUSH` before each script: never point these
+//! variables at a server whose data, scripts or functions matter.
 //!
 //! # Script syntax
 //!
@@ -1067,12 +1067,19 @@ fn load_known(scripts: &[(String, Vec<Line>)]) -> Known {
 /// an empty reference there is nothing to compare with.
 async fn flushed(addr: &str) -> Conn {
     let mut conn = Conn::new(addr);
-    let reply = conn.run(&[b"FLUSHALL".to_vec()]).await;
-    assert!(
-        matches!(&reply, Outcome::Reply { raw, .. } if raw == b"+OK\r\n"),
-        "compat: FLUSHALL on the server at {addr} failed: {}",
-        reply.show()
-    );
+    // The keys, the scripts the server has cached and the libraries of
+    // functions it keeps (which FLUSHALL leaves): a script must find the
+    // server as a new one, whatever ran before it.
+    for flush in [&["FLUSHALL"][..], &["SCRIPT", "FLUSH"], &["FUNCTION", "FLUSH"]] {
+        let command: Vec<Vec<u8>> = flush.iter().map(|word| word.as_bytes().to_vec()).collect();
+        let reply = conn.run(&command).await;
+        assert!(
+            matches!(&reply, Outcome::Reply { raw, .. } if raw == b"+OK\r\n"),
+            "compat: {} on the server at {addr} failed: {}",
+            flush.join(" "),
+            reply.show()
+        );
+    }
     conn
 }
 

@@ -1,0 +1,748 @@
+# Functions: FUNCTION LOAD, DELETE, FLUSH, LIST, STATS, KILL, DUMP, RESTORE and HELP,
+# FCALL and FCALL_RO, and what a library and its functions may do.
+#
+# FUNCTION LIST gives libraries and functions in the order of a hash table on the
+# reference, so every such line is compared without regard to order; FUNCTION DUMP
+# is compared byte for byte only where there is one library.
+
+# ---------------------------------------------------------------------------
+# Part 1: loading a library, calling a function, and what redis.register_function refuses
+# ---------------------------------------------------------------------------
+FUNCTION LOAD "#!lua name=mylib\nredis.register_function('f', function(keys, args) return 1 end)"
+FUNCTION LOAD "#!lua name=mylib\nredis.register_function('f', function(keys, args) return 1 end)"
+FUNCTION LOAD REPLACE "#!lua name=mylib\nredis.register_function('f', function(keys, args) return {keys[1], args[1], #keys, #args} end)"
+function load replace "#!lua name=mylib\nredis.register_function('f', function(keys, args) return {keys[1], args[1], #keys, #args} end)"
+FCALL f 1 k a
+FCALL f 0
+fcall f 0 a b c
+FCALL F 0
+FCALL nosuch 0
+FCALL f
+FCALL
+FCALL f x
+FCALL f -1
+FCALL f 2 a
+FCALL f 1.0 a
+FCALL_RO f 0
+FCALL_RO nosuch 0
+FCALL nosuch x
+FCALL nosuch -1
+FCALL nosuch 3 a
+FCALL_RO f x
+FUNCTION LOAD "#!lua name=lib2\nredis.register_function{function_name='g', callback=function(keys, args) return redis.call('GET', keys[1]) end, flags={'no-writes'}, description='reads a key'}"
+SET fk v
+FCALL g 1 fk
+FCALL_RO g 1 fk
+FUNCTION LOAD "#!lua name=lib3\nredis.register_function{function_name='w', callback=function(keys, args) return redis.call('SET', keys[1], 'x') end, flags={'no-writes'}}"
+FCALL w 1 fk
+FCALL_RO w 1 fk
+FUNCTION LOAD "#!lua name=lib4\nredis.register_function('w2', function(keys, args) return redis.call('SET', keys[1], args[1]) end)"
+FCALL w2 1 fk new
+FCALL_RO w2 1 fk new
+GET fk
+FUNCTION LOAD "#!lua name=e1\nredis.register_function()"
+FUNCTION LOAD "#!lua name=e2\nredis.register_function('x')"
+FUNCTION LOAD "#!lua name=e3\nredis.register_function('x', 5)"
+FUNCTION LOAD "#!lua name=e4\nredis.register_function(5, function() end)"
+FUNCTION LOAD "#!lua name=e5\nredis.register_function('a b', function() end)"
+FUNCTION LOAD "#!lua name=e6\nredis.register_function('', function() end)"
+FUNCTION LOAD "#!lua name=e7\nredis.register_function('x', function() end, 'extra')"
+FUNCTION LOAD "#!lua name=e8\nredis.register_function{}"
+FUNCTION LOAD "#!lua name=e9\nredis.register_function{function_name='x'}"
+FUNCTION LOAD "#!lua name=e10\nredis.register_function{callback=function() end}"
+FUNCTION LOAD "#!lua name=e11\nredis.register_function{function_name='x', callback=function() end, bogus=1}"
+FUNCTION LOAD "#!lua name=e12\nredis.register_function{function_name='x', callback=function() end, flags='no-writes'}"
+FUNCTION LOAD "#!lua name=e13\nredis.register_function{function_name='x', callback=function() end, flags={'nosuch'}}"
+FUNCTION LOAD "#!lua name=e14\nredis.register_function{function_name='x', callback=function() end, flags={1}}"
+FUNCTION LOAD "#!lua name=e15\nredis.register_function{function_name='x', callback=function() end, description=5}"
+FUNCTION LOAD "#!lua name=e16\nredis.register_function{function_name='x', callback=5}"
+FUNCTION LOAD "#!lua name=e17\nredis.register_function{function_name=5, callback=function() end}"
+FUNCTION LOAD "#!lua name=e18\nredis.register_function{'x', function() end}"
+FUNCTION LOAD "#!lua name=e19\nredis.register_function('x', function() end)\nredis.register_function('x', function() end)"
+FUNCTION LOAD "#!lua name=e20\nredis.register_function('f', function() end)"
+FUNCTION LOAD "#!lua name=e21\nredis.register_function('ok1', function() end)\nredis.register_function('f', function() end)"
+FCALL ok1 0
+FUNCTION LOAD "#!lua name=e22\nredis.register_function{function_name='x', callback=function() end, flags={'no-writes', 'allow-oom', 'allow-stale', 'no-cluster', 'allow-cross-slot-keys'}}"
+FUNCTION LOAD "#!lua name=e23\nredis.register_function{function_name='y', callback=function() end, flags={'no-writes', 'no-writes'}}"
+FUNCTION LOAD "#!lua name=e24\nredis.register_function{function_name='z', callback=function() end, flags={}}"
+FUNCTION LOAD "#!lua name=e25\nredis.register_function('x-y', function() end)"
+FUNCTION LOAD "#!lua name=e26\nredis.register_function('X_9', function() end)"
+FUNCTION LOAD "#!lua name=e27\nreturn redis.call('PING')"
+FUNCTION LOAD "#!lua name=e28\nredis.call('PING')\nredis.register_function('q', function() end)"
+FUNCTION LOAD "#!lua name=e29\nlocal s = string.rep('x', 2)\nredis.register_function('q', function() end)"
+FUNCTION LOAD "#!lua name=e30\nredis.setresp(3)\nredis.register_function('q', function() end)"
+FUNCTION LOAD "#!lua name=e31\nredis.log(redis.LOG_WARNING, 'loading')\nredis.register_function('q1', function() end)"
+FUNCTION LOAD "#!lua name=e32\nlocal v = redis.REDIS_VERSION\nlocal n = redis.REDIS_VERSION_NUM\nredis.register_function('q2', function() return {v, n} end)"
+FCALL q2 0
+FUNCTION LOAD "#!lua name=e33\nx = 1\nredis.register_function('q3', function() end)"
+FUNCTION LOAD "#!lua name=e34\nlocal y = x\nredis.register_function('q3', function() end)"
+FUNCTION LOAD "#!lua name=e35\nlocal y = nil + 1\nredis.register_function('q3', function() end)"
+FUNCTION LOAD "#!lua name=e36\nredis.register_function('q3', function() end)\nlocal y = nil + 1"
+FCALL q3 0
+FUNCTION LOAD "#!lua name=e37\nlocal t = {} for k in pairs(redis) do end\nredis.register_function('q4', function() end)"
+FUNCTION LOAD "#!lua name=e38\nredis.register_function('q5', function() end)\nredis.nosuch()"
+FUNCTION LOAD "#!lua name=e39\nredis.x = 1\nredis.register_function('q5', function() end)"
+FUNCTION LOAD "#!lua name=e40\nlocal r = redis.register_function('q6', function() end)\nredis.register_function('q7', function() return tostring(r) end)"
+FCALL q7 0
+FUNCTION LOAD "#!lua name=e41\nredis.register_function('q8', function() return 1 end)\nreturn 5"
+FUNCTION LOAD "#!lua name=e42\nredis.register_function('q9', function() return redis.error_reply('x') end)"
+FUNCTION LOAD "#!lua name=e43\nlocal function loader() return redis.status_reply('ok') end\nredis.register_function('q10', loader)\nloader()"
+FUNCTION LOAD "#!lua name=e44\nlocal a = math\nredis.register_function('q11', function() end)"
+FUNCTION LOAD "#!lua name=e45\nlocal a = pcall\nredis.register_function('q11', function() end)"
+FUNCTION LOAD "#!lua name=e46\nlocal a = redis.sha1hex\nredis.register_function('q11', function() return tostring(a) end)"
+FCALL q11 0
+FUNCTION LOAD "#!lua name=e47\nlocal a = redis.error_reply\nlocal b = redis.pcall\nlocal c = redis.setresp\nlocal d = redis.set_repl\nlocal e = redis.LOG_DEBUG\nredis.register_function('q12', function() return {tostring(a), tostring(b), tostring(c), tostring(d), tostring(e)} end)"
+FCALL q12 0
+
+# ---------------------------------------------------------------------------
+# Part 2: names, what a function sees and may call, functions in MULTI, the first line
+# ---------------------------------------------------------------------------
+FUNCTION FLUSH
+FLUSHALL
+FUNCTION LOAD "#!lua name=dup\nredis.register_function('same', function() end)\nredis.register_function('same', function() end)"
+FUNCTION LOAD "#!lua name=dup2\nredis.register_function('Same', function() return 'upper' end)\nredis.register_function('same', function() return 'lower' end)"
+FCALL same 0
+FCALL Same 0
+FCALL SAME 0
+FUNCTION LOAD "#!lua name=Dup2\nredis.register_function('other', function() return 'x' end)"
+FUNCTION LOAD "#!lua name=rt\nlocal n = 0\nlocal function count() n = n + 1 return n end\nredis.register_function('count', count)\nredis.register_function('boom', function() error('boom') end)\nredis.register_function('boomt', function() error({err='MYERR table'}) end)\nredis.register_function('callerr', function(keys) return redis.call('INCR', keys[1]) end)\nredis.register_function('pcallerr', function(keys) return redis.pcall('INCR', keys[1]) end)\nredis.register_function('reterr', function() return redis.error_reply('MY returned') end)\nredis.register_function('glob', function() x = 1 end)\nredis.register_function('rglob', function() return y end)\nredis.register_function('reg', function() return redis.register_function('late', function() end) end)\nredis.register_function('keysg', function() return KEYS end)\nredis.register_function('r3', function(keys) redis.setresp(3) return redis.call('HGETALL', keys[1]) end)\nredis.register_function('types', function(keys, args) return {type(keys), type(args), #keys, #args, tostring(keys[1]), tostring(args[1])} end)\nredis.register_function('nargs', function(...) return select('#', ...) end)\nredis.register_function('lib', function() return {type(string), type(math), type(cjson), type(redis.call), type(redis.register_function), type(redis.setresp), type(redis.sha1hex)} end)\nredis.register_function('unk', function() return redis.call('NOSUCH') end)\nredis.register_function('multi', function() return redis.call('MULTI') end)\nredis.register_function('nested', function() return redis.call('FCALL', 'count', 0) end)\nredis.register_function('evalin', function() return redis.call('EVAL', 'return 1', 0) end)\nredis.register_function('fnlist', function() return redis.call('FUNCTION', 'LIST') end)\nredis.register_function('sel', function() redis.call('SELECT', 1) return redis.call('SET', 'insel', 1) end)\nredis.register_function('deep', function() local function f(n) if n == 0 then error('deep boom') end return f(n - 1) end return f(3) end)"
+FCALL count 0
+FCALL count 0
+FCALL_RO count 0
+FCALL boom 0
+FCALL boomt 0
+SET fs str
+FCALL callerr 1 fs
+FCALL pcallerr 1 fs
+FCALL reterr 0
+FCALL glob 0
+FCALL rglob 0
+FCALL reg 0
+FCALL late 0
+FCALL keysg 0
+HSET fh a 1
+FCALL r3 1 fh
+FCALL types 2 k1 k2 a1
+FCALL types 0
+FCALL nargs 1 k a b
+FCALL lib 0
+FCALL unk 0
+FCALL multi 0
+FCALL nested 0
+FCALL evalin 0
+FCALL fnlist 0
+FCALL sel 0
+GET insel
+FCALL deep 0
+EVAL "return redis.call('FCALL', 'count', 0)" 0
+EVAL "return redis.call('FCALL_RO', 'count', 0)" 0
+EVAL "return redis.call('FUNCTION', 'LIST')" 0
+EVAL "return redis.call('FUNCTION', 'STATS')" 0
+EVAL "return redis.call('FUNCTION', 'LOAD', 'x')" 0
+EVAL "return redis.call('FUNCTION', 'KILL')" 0
+EVAL "return redis.call('FUNCTION', 'FLUSH')" 0
+EVAL "return redis.call('FUNCTION', 'DUMP')" 0
+EVAL "return redis.call('FUNCTION', 'DELETE', 'rt')" 0
+EVAL "return #redis.call('FUNCTION', 'HELP')" 0
+EVAL "return redis.call('FUNCTION', 'NOSUCH')" 0
+EVAL "return redis.call('FCALL')" 0
+EVAL "return count" 0
+MULTI
+FCALL count 0
+FCALL boom 0
+FCALL nosuch 0
+FCALL count x
+FUNCTION LOAD "#!lua name=inmulti\nredis.register_function('im', function() return 'in multi' end)"
+FCALL im 0
+FUNCTION DELETE inmulti
+FCALL im 0
+FUNCTION STATS
+FUNCTION KILL
+EXEC
+FCALL count 0
+FUNCTION DELETE rt
+FUNCTION DELETE rt
+FUNCTION DELETE
+FUNCTION DELETE a b
+FCALL count 0
+FUNCTION KILL
+FUNCTION KILL x
+FUNCTION STATS
+FUNCTION STATS x
+FUNCTION
+FUNCTION NOSUCH
+FUNCTION LOAD
+FUNCTION LOAD a b
+FUNCTION LOAD REPLACE
+FUNCTION LOAD REPLACE a b
+FUNCTION LOAD replace "#!lua name=rp\nredis.register_function('rpf', function() return 1 end)"
+FUNCTION LOAD REPLACE "#!lua name=rp\nredis.register_function('rpg', function() return 2 end)"
+FCALL rpf 0
+FCALL rpg 0
+FUNCTION LOAD REPLACE "#!lua name=rp\nredis.register_function('same', function() return 2 end)"
+FCALL rpg 0
+FUNCTION LOAD REPLACE "#!lua name=rp\nreturn +"
+FCALL rpg 0
+FUNCTION LOAD ""
+FUNCTION LOAD "x"
+FUNCTION LOAD "#!lua"
+FUNCTION LOAD "#!lua\n"
+FUNCTION LOAD "#!lua name=\nredis.register_function('n1', function() end)"
+FUNCTION LOAD "#!lua name=a b\nredis.register_function('n1', function() end)"
+FUNCTION LOAD "#!lua name=a name=b\nredis.register_function('n1', function() end)"
+FUNCTION LOAD "#!lua foo=bar name=x\nredis.register_function('n1', function() end)"
+FUNCTION LOAD "#!lua name=x foo=bar\nredis.register_function('n1', function() end)"
+FUNCTION LOAD "#!lua name=my-lib\nredis.register_function('n1', function() end)"
+FUNCTION LOAD "#!lua name=x flags=no-writes\nredis.register_function('n1', function() end)"
+FUNCTION LOAD "#!python name=x\nredis.register_function('n1', function() end)"
+FUNCTION LOAD "#!LUA name=x\nredis.register_function('n1', function() end)"
+FUNCTION LOAD "#!lua NAME=x\nredis.register_function('n1', function() end)"
+FUNCTION LOAD "#!lua name=x"
+FUNCTION LOAD "#!lua name=x\n"
+FUNCTION LOAD "#!lua name=x\r\nredis.register_function('n2', function() return 'crlf' end)"
+FCALL n2 0
+FUNCTION LOAD " #!lua name=y\nredis.register_function('n3', function() end)"
+FUNCTION LOAD "#!lua  name=y\nredis.register_function('n3', function() return 'two spaces' end)"
+FUNCTION LOAD "#!lua name=z \nredis.register_function('n4', function() return 'trailing' end)"
+FUNCTION LOAD "#!lua \"name=q\"\nredis.register_function('n5', function() return 'quoted' end)"
+FUNCTION LOAD "#!lua name=u_9A\nredis.register_function('n6', function() end)"
+FUNCTION LOAD "#!lua name=bad\nreturn +"
+FUNCTION LOAD "#!lua name=bad\n\n\nnosuch()"
+FUNCTION LOAD "#!lua name=bad\nlocal function f() end"
+@unordered FUNCTION LIST
+
+# ---------------------------------------------------------------------------
+# Part 3: LIST, STATS, FLUSH, REPLACE, and the environment at load and at run time
+# ---------------------------------------------------------------------------
+FUNCTION FLUSH
+FLUSHALL
+# --- names: duplicates within a library, case of function and library names
+FUNCTION LOAD "#!lua name=dupin\nredis.register_function('same', function() return 1 end)\nredis.register_function('same', function() return 2 end)"
+@unordered FUNCTION LIST
+FUNCTION LOAD "#!lua name=casefn\nredis.register_function('Fn', function() return 1 end)\nredis.register_function('fn', function() return 2 end)"
+FUNCTION LOAD "#!lua name=lower\nredis.register_function('lowerf', function() return 'lower' end)"
+FUNCTION LOAD "#!lua name=LOWER\nredis.register_function('lowerg', function() return 'LOWER' end)"
+FUNCTION LOAD "#!lua name=other\nredis.register_function('LOWERF', function() return 'other' end)"
+FCALL lowerf 0
+FCALL LOWERF 0
+FCALL LowerF 0
+FUNCTION DELETE Lower
+FUNCTION DELETE LOWER
+FCALL lowerg 0
+FUNCTION LOAD "#!LUA name=upper\nredis.register_function('upperf', function() return 1 end)"
+FUNCTION LOAD "#!lua NAME=upper2\nredis.register_function('upperf2', function() return 1 end)"
+FUNCTION LOAD "#!Lua name=upper3 \nredis.register_function('upperf3', function() return 1 end)"
+FUNCTION LOAD "#!lua name=crlf\r\nredis.register_function('crlff', function() return 1 end)"
+FUNCTION LOAD "#!lua name=nul\x00x\nredis.register_function('nulf', function() return 1 end)"
+FUNCTION LOAD "#!lua name=tab\tx=y\nredis.register_function('tabf', function() return 1 end)"
+FUNCTION LOAD "#!lua name=u_1\nredis.register_function('f_9A', function() return 1 end)"
+FUNCTION LOAD "#!lua name=1\nredis.register_function('1', function() return 1 end)"
+FCALL 1 0
+FUNCTION FLUSH
+# --- LIST: shapes, WITHCODE, LIBRARYNAME
+FUNCTION LOAD "#!lua name=mylib\nredis.register_function('f1', function() return 1 end)\nredis.register_function{function_name='f2', callback=function() return 2 end, description='the second', flags={'no-writes', 'allow-stale'}}"
+@unordered FUNCTION LIST
+@unordered FUNCTION LIST WITHCODE
+@unordered FUNCTION LIST LIBRARYNAME my
+@unordered FUNCTION LIST LIBRARYNAME my*
+@unordered FUNCTION LIST LIBRARYNAME MYLIB
+@unordered FUNCTION LIST LIBRARYNAME lib
+@unordered FUNCTION LIST LIBRARYNAME nosuch
+@unordered FUNCTION LIST LIBRARYNAME
+@unordered FUNCTION LIST WITHCODE WITHCODE
+@unordered FUNCTION LIST LIBRARYNAME a LIBRARYNAME b
+@unordered FUNCTION LIST withcode libraryname mylib
+@unordered FUNCTION LIST nosuch
+@unordered FUNCTION LIST LIBRARYNAME mylib extra
+FUNCTION STATS
+FUNCTION STATS extra
+FUNCTION DUMP
+FUNCTION DUMP extra
+# --- flags in LIST
+FUNCTION LOAD "#!lua name=flaglib\nredis.register_function{function_name='allflags', callback=function() return 2 end, flags={'allow-cross-slot-keys', 'no-cluster', 'allow-stale', 'allow-oom', 'no-writes', 'no-writes'}}\nredis.register_function{function_name='noflags', callback=function() return 2 end, flags={}}\nredis.register_function{function_name='numdesc', callback=function() return 2 end, description=5}"
+@unordered FUNCTION LIST LIBRARYNAME flaglib
+# --- FLUSH
+FUNCTION FLUSH ASYNC
+@unordered FUNCTION LIST
+FUNCTION FLUSH SYNC
+FUNCTION FLUSH sync
+FUNCTION FLUSH NOSUCH
+FUNCTION FLUSH SYNC extra
+FUNCTION DELETE
+FUNCTION DELETE a b
+FUNCTION LOAD
+FUNCTION LOAD REPLACE
+FUNCTION LOAD replace "#!lua name=r\nredis.register_function('rf', function() return 1 end)"
+FUNCTION LOAD REPLACE "#!lua name=r\nredis.register_function('rf', function() return 2 end)"
+FUNCTION LOAD REPLACE "#!lua name=r\nredis.register_function('rf2', function() return 3 end)"
+FCALL rf 0
+FCALL rf2 0
+FUNCTION LOAD "#!lua name=r2\nredis.register_function('rf2', function() return 3 end)"
+FUNCTION LOAD REPLACE "#!lua name=r2\nredis.register_function('rf2', function() return 3 end)"
+FUNCTION LOAD REPLACE "#!lua name=r\nredis.register_function('rf2', function() return 4 end) error('late')"
+FCALL rf2 0
+FUNCTION LOAD REPLACE REPLACE "#!lua name=r\nredis.register_function('rf2', function() return 3 end)"
+FUNCTION LOAD "#!lua name=r\nredis.register_function('rf2', function() return 3 end)" REPLACE
+# --- the redis table and globals of a function, when it runs
+FUNCTION LOAD "#!lua name=env\nredis.register_function('rkeys', function() local t = {} for k in pairs(redis) do t[#t+1] = k end return t end)\nredis.register_function('gkeys', function() local t = {} for k in pairs(_G) do t[#t+1] = k end return t end)\nredis.register_function('probe', function(keys, args) return {type(redis.breakpoint), type(redis.debug), type(redis.replicate_commands), type(redis.set_repl), type(redis.acl_check_cmd), type(redis.setresp), type(redis.register_function), type(redis.REPL_ALL), tostring(redis.nosuch), type(keys), type(args), tostring(_G == getfenv and 1 or 0)} end)\nredis.register_function('nargs', function(...) return select('#', ...) end)\nredis.register_function('kv', function(keys, args) return {keys, args} end)\nredis.register_function('gmeta', function() return {type(getmetatable(_G)), tostring(rawget(_G, 'KEYS')), tostring(rawget(_G, 'redis') == redis)} end)\nredis.register_function('setg', function() rawset(_G, 'zz', 1) return zz end)\nredis.register_function('mathr', function() return {type(math.random), type(os.clock), type(cjson.encode), type(cmsgpack.pack), type(struct.pack), type(bit.band), type(string.format), type(table.concat), type(coroutine.create), type(loadstring), type(pcall), type(print), type(dofile), type(require), type(io), type(debug)} end)"
+FCALL rkeys 0
+FCALL gkeys 0
+FCALL probe 0
+FCALL nargs 0
+FCALL nargs 2 a b c
+FCALL kv 2 a b c d
+FCALL gmeta 0
+FCALL setg 0
+FCALL mathr 0
+# --- load-time environment in more detail
+FUNCTION LOAD "#!lua name=lt1\nlocal t = {} for k in pairs(redis) do t[#t+1] = k end redis.register_function('lt1f', function() return t end)"
+FCALL lt1f 0
+FUNCTION LOAD "#!lua name=lt2\nlocal v = redis.REDIS_VERSION local n = redis.REDIS_VERSION_NUM local l = redis.LOG_WARNING redis.log(redis.LOG_DEBUG, 'x') redis.register_function('lt2f', function() return {v, n, l} end)"
+FCALL lt2f 0
+FUNCTION LOAD "#!lua name=lt3\nlocal x = _G"
+FUNCTION LOAD "#!lua name=lt4\nlocal x = redis.setresp"
+FUNCTION LOAD "#!lua name=lt5\nredis.register_function('lt5f', function() return 1 end) return redis.register_function('lt5g', function() return 1 end)"
+FUNCTION LOAD "#!lua name=lt6\nredis.register_function('lt6f', function() return 1 end) local x = 1 .. {}"
+FUNCTION LOAD "#!lua name=lt7\nredis.register_function('lt7f', function() return 1 end) error({err='MYERR custom'})"
+FUNCTION LOAD "#!lua name=lt8\nredis.register_function('lt8f', function() return 1 end) error('plain', 0)"
+FUNCTION LOAD "#!lua name=lt9\nredis.register_function('lt9f', function() return 1 end) error()"
+FUNCTION LOAD "#!lua name=lt10\nredis.register_function('lt10f', function() return 1 end) error(5)"
+FUNCTION LOAD "#!lua name=lt11\nredis.log()"
+FUNCTION LOAD "#!lua name=lt12\nredis.register_function('lt12f', redis.log)"
+FCALL lt12f 0
+FUNCTION LOAD "#!lua name=lt13\nredis.register_function{function_name='lt13f', callback=function() return 1 end, description={}}"
+FUNCTION LOAD "#!lua name=lt14\nredis.register_function{function_name={}, callback=function() return 1 end}"
+FUNCTION LOAD "#!lua name=lt15\nredis.register_function{function_name='lt15f', callback=function() return 1 end, flags={'no-writes'}, [1]='x'}"
+FUNCTION LOAD "#!lua name=lt16\nredis.register_function{function_name='lt16f', callback=function() return 1 end, flags={x='no-writes'}}"
+FUNCTION LOAD "#!lua name=lt17\nredis.register_function{function_name='lt17f', callback=function() return 1 end, flags={'NO-WRITES'}}"
+FUNCTION LOAD "#!lua name=lt18\nredis.register_function('lt18f', function() return 1 end, 'extra')"
+FUNCTION LOAD "#!lua name=lt19\nredis.register_function(nil, function() return 1 end)"
+FUNCTION LOAD "#!lua name=lt20\nredis.register_function({function_name='lt20f', callback=function() return 1 end}, 5)"
+FUNCTION LOAD "#!lua name=lt21\nredis.register_function('lt21_long_name_that_is_fine_0123456789', function() return 1 end)"
+@unordered FUNCTION LIST
+FUNCTION STATS
+FLUSHALL
+@unordered FUNCTION LIST LIBRARYNAME mylib
+FUNCTION STATS
+FUNCTION FLUSH
+FUNCTION STATS
+
+# ---------------------------------------------------------------------------
+# Part 4: duplicates, the order of the checks of the first line, FCALL, DUMP
+# ---------------------------------------------------------------------------
+FUNCTION FLUSH
+FLUSHALL
+# --- duplicates within one library: which wins
+FUNCTION LOAD "#!lua name=dupin\nredis.register_function('same', function() return 1 end)\nredis.register_function('same', function() return 2 end)"
+FCALL same 0
+FUNCTION LOAD "#!lua name=casefn\nredis.register_function('Fn', function() return 1 end)\nredis.register_function('fn', function() return 2 end)"
+FCALL fn 0
+FCALL Fn 0
+FCALL FN 0
+@unordered FUNCTION LIST LIBRARYNAME casefn
+FUNCTION STATS
+FUNCTION DELETE casefn
+FCALL fn 0
+FUNCTION STATS
+FUNCTION LOAD "#!lua name=dup3\nredis.register_function{function_name='d3', callback=function() return 1 end, description='first'}\nredis.register_function{function_name='d3', callback=function() return 2 end, description='second', flags={'no-writes'}}"
+FCALL d3 0
+FCALL_RO d3 0
+@unordered FUNCTION LIST LIBRARYNAME dup3
+FUNCTION FLUSH
+# --- metadata: order of the checks
+FUNCTION LOAD "#!python name=bad-name\nx"
+FUNCTION LOAD "#!python\nx"
+FUNCTION LOAD "#!python name=ok\nx"
+FUNCTION LOAD "#!\nx"
+FUNCTION LOAD "#! name=x\nx"
+FUNCTION LOAD "#!lua name=bad-name\n+"
+FUNCTION LOAD "#!lua name=ok\n+"
+FUNCTION LOAD "#!lua name=\"unbalanced\nredis.register_function('u', function() return 1 end)"
+FUNCTION LOAD "#!lua 'name=sq'\nredis.register_function('sq', function() return 1 end)"
+FUNCTION LOAD "#!lua name=a=b\nredis.register_function('ab', function() return 1 end)"
+FUNCTION LOAD "#!lua name\nredis.register_function('ab', function() return 1 end)"
+FUNCTION LOAD "#!lua name=x name=y\nredis.register_function('ab', function() return 1 end)"
+FUNCTION LOAD "#!lua foo=1 name=x\nredis.register_function('ab', function() return 1 end)"
+FUNCTION LOAD "#!luax name=x\nredis.register_function('ab', function() return 1 end)"
+FUNCTION LOAD "#!lu name=x\nredis.register_function('ab', function() return 1 end)"
+FUNCTION LOAD "#lua name=x\nredis.register_function('ab', function() return 1 end)"
+FUNCTION LOAD "#!lua name=exists\nredis.register_function('ex1', function() return 1 end)"
+FUNCTION LOAD "#!lua name=exists\n+"
+FUNCTION LOAD "#!lua name=exists\nlocal x = nosuch"
+FUNCTION LOAD "#!lua name=other\nredis.register_function('ex1', function() return 1 end) local x = nosuch"
+FUNCTION LOAD "#!lua name=other\nredis.register_function('ex1', function() return 1 end)"
+FUNCTION LOAD "#!lua name=other\nredis.register_function('ok1', function() return 1 end)\nredis.register_function('ex1', function() return 1 end)"
+FCALL ok1 0
+FUNCTION LOAD REPLACE "#!lua name=exists\n+"
+FCALL ex1 0
+FUNCTION LOAD REPLACE "#!lua name=exists\nlocal x = 1"
+FCALL ex1 0
+FUNCTION LOAD "#!lua name=emptyfn\nlocal x = 1"
+FUNCTION LOAD "#!lua name=multi\nredis.register_function('m1', function() return 1 end)\n\n\nlocal x = 1 +"
+FUNCTION LOAD "#!lua name=long\nredis.register_function('01234567890123456789012345678901234567890123456789012345678901234567890123456789', function() return 1 end)"
+FUNCTION LOAD "#!lua name=01234567890123456789012345678901234567890123456789012345678901234567890123456789\nredis.register_function('longlib', function() return 1 end)"
+FUNCTION FLUSH
+# --- register_function, the rest of its checks
+FUNCTION LOAD "#!lua name=r1\nredis.register_function{FUNCTION_NAME='r1f', CALLBACK=function() return 1 end}"
+FUNCTION LOAD "#!lua name=r2\nredis.register_function{function_name='r2f', callback=function() return 1 end, [true]=1}"
+FUNCTION LOAD "#!lua name=r3\nredis.register_function{function_name='r3f', callback=function() return 1 end, flags={1}}"
+FUNCTION LOAD "#!lua name=r4\nredis.register_function{function_name='r4f', callback=function() return 1 end, flags={'no-writes', nil, 'bogus'}}"
+FUNCTION LOAD "#!lua name=r5\nredis.register_function{function_name='r5f', callback=function() return 1 end, flags='no-writes'}"
+FUNCTION LOAD "#!lua name=r6\nredis.register_function{function_name=5.5, callback=function() return 1 end}"
+FUNCTION LOAD "#!lua name=r7\nredis.register_function(7, function() return 7 end)"
+FCALL 7 0
+FUNCTION LOAD "#!lua name=r8\nredis.register_function('r8f', 'notafunction')"
+FUNCTION LOAD "#!lua name=r9\nredis.register_function('r9f', redis.register_function)"
+FCALL r9f 0
+FUNCTION LOAD "#!lua name=r10\nlocal reg = redis.register_function redis.register_function('r10f', function() return reg('late', function() return 1 end) end)"
+FCALL r10f 0
+FUNCTION LOAD "#!lua name=r11\nlocal log = redis.log redis.register_function('r11f', function() return log(redis.LOG_DEBUG, 'x') end)"
+FCALL r11f 0
+FUNCTION LOAD "#!lua name=r12\nredis.register_function('r12f', function() return 1 end)\nredis.REDIS_VERSION = 1"
+FUNCTION LOAD "#!lua name=r13\nredis = 1"
+FUNCTION LOAD "#!lua name=r14\nx = 1"
+FUNCTION LOAD "#!lua name=r15\nlocal s = ('x'):rep(3) redis.register_function('r15f', function() return s end)"
+FCALL r15f 0
+FUNCTION LOAD "#!lua name=r16\nredis.register_function('r16f', function() return 1 end, nil)"
+FUNCTION LOAD "#!lua name=r17\nredis.register_function{function_name='r17f', callback=function() return 1 end, description=''}"
+@unordered FUNCTION LIST LIBRARYNAME r17
+FUNCTION LOAD "#!lua name=r18\nredis.register_function{function_name='r18f', callback=function() return 1 end, description='has\nnewline'}"
+@unordered FUNCTION LIST LIBRARYNAME r18
+FUNCTION LOAD "#!lua name=r19\nredis.setresp(3)"
+FUNCTION LOAD "#!lua name=r20\nredis.register_function('r20f', function() return 1 end) redis.register_function('bad name', function() return 1 end)"
+FCALL r20f 0
+FUNCTION FLUSH
+# --- FCALL
+FUNCTION LOAD "#!lua name=c\nredis.register_function('echo', function(keys, args) return {keys, args} end)\nredis.register_function{function_name='ro', callback=function(keys, args) return redis.call('GET', keys[1]) end, flags={'no-writes'}}\nredis.register_function{function_name='rw', callback=function(keys, args) return redis.call('SET', keys[1], args[1]) end}\nredis.register_function{function_name='row', callback=function(keys, args) return redis.call('SET', keys[1], args[1]) end, flags={'no-writes'}}\nredis.register_function('r3', function() redis.setresp(3) return redis.call('HGETALL', 'fh') end)\nredis.register_function('err', function() return redis.error_reply('MY bad') end)\nredis.register_function('raise', function() error('raised') end)\nredis.register_function('raiset', function() error({err='TABLE raised'}) end)\nredis.register_function('callerr', function() return redis.call('NOSUCH') end)\nredis.register_function('pubsub', function() return redis.call('PUBLISH', 'ch', 'm') end)\nredis.register_function('sel', function() redis.call('SELECT', 3) redis.call('SET', 'fsel', 1) return redis.call('DBSIZE') end)\nredis.register_function('nested', function() return redis.call('FCALL', 'echo', 0) end)\nredis.register_function('evl', function() return redis.call('EVAL', 'return 1', 0) end)\nredis.register_function('fl', function() return redis.call('FUNCTION', 'LIST') end)\nredis.register_function('fh', function() return #redis.call('FUNCTION', 'HELP') end)\nredis.register_function('fst', function() return redis.call('FUNCTION', 'STATS') end)\nredis.register_function('sl', function() return redis.call('SCRIPT', 'LOAD', 'return 1') end)\nredis.register_function('multi', function() return redis.call('MULTI') end)"
+FCALL
+FCALL echo
+FCALL echo 0
+FCALL ECHO 2 a b c
+FCALL echo x
+FCALL echo -1
+FCALL echo 3 a
+FCALL echo 1.0 a
+FCALL echo " 1" a
+FCALL nosuch x
+FCALL nosuch
+FCALL_RO echo 0
+FCALL_RO ro 1 fk
+FCALL_RO ro x
+FCALL_RO nosuch 0
+FCALL_RO row 1 fk v
+FCALL row 1 fk v
+FCALL rw 1 fk v
+FCALL_RO ro 1 fk
+FCALL ro 1 fk
+FCALL_RO rw 1 fk v
+HSET fh a 1
+FCALL r3 0
+FCALL err 0
+FCALL raise 0
+FCALL raiset 0
+FCALL callerr 0
+FCALL pubsub 0
+FCALL sel 0
+DBSIZE
+FCALL nested 0
+FCALL evl 0
+FCALL fl 0
+FCALL fh 0
+FCALL fst 0
+FCALL sl 0
+FCALL multi 0
+EVAL "return redis.call('FCALL', 'echo', 0)" 0
+EVAL "return redis.pcall('FUNCTION', 'STATS')" 0
+EVAL "return redis.pcall('FUNCTION', 'DUMP')" 0
+EVAL "return redis.pcall('FUNCTION', 'KILL')" 0
+EVAL "return #redis.pcall('FUNCTION', 'HELP')" 0
+EVAL "return redis.pcall('FCALL_RO', 'ro', 1, 'fk')" 0
+# --- DUMP and RESTORE
+FUNCTION FLUSH
+FUNCTION DUMP
+FUNCTION LOAD "#!lua name=d1\nredis.register_function('d1f', function() return 1 end)"
+FUNCTION DUMP
+FUNCTION RESTORE
+FUNCTION RESTORE x
+FUNCTION RESTORE "\x11\x00\x1b\xf9\x8d\x93\xd9\x97\xa9\xbe"
+FUNCTION RESTORE "\x11\x00\x1b\xf9\x8d\x93\xd9\x97\xa9\xbe" FLUSH
+@unordered FUNCTION LIST
+FUNCTION RESTORE "\x11\x00\x1b\xf9\x8d\x93\xd9\x97\xa9\xbe" NOSUCH
+FUNCTION RESTORE "\x11\x00\x1b\xf9\x8d\x93\xd9\x97\xa9\xbe" flush
+FUNCTION RESTORE "\x11\x00\x1b\xf9\x8d\x93\xd9\x97\xa9\xbe" APPEND
+FUNCTION RESTORE "\x11\x00\x1b\xf9\x8d\x93\xd9\x97\xa9\xbe" REPLACE
+FUNCTION RESTORE "\x11\x00\x1b\xf9\x8d\x93\xd9\x97\xa9\xbe" REPLACE extra
+FUNCTION RESTORE "\x11\x00\x1b\xf9\x8d\x93\xd9\x97\xa9\xbf"
+FUNCTION RESTORE ""
+FUNCTION STATS
+FUNCTION HELP
+FUNCTION
+FUNCTION NOSUCH
+FUNCTION KILL
+FUNCTION KILL x
+FUNCTION FLUSH
+
+# ---------------------------------------------------------------------------
+# Part 5: shapes in both protocols, and the commands in the table of commands
+# ---------------------------------------------------------------------------
+FUNCTION FLUSH
+FUNCTION STATS
+@unordered FUNCTION LIST
+FUNCTION LOAD "#!lua name=r3\nredis.register_function{function_name='r3f', callback=function(keys, args) return redis.call('HGETALL', keys[1]) end, description='d', flags={'no-writes','allow-stale'}}\nredis.register_function('r3g', function(keys, args) redis.setresp(3) return redis.call('HGETALL', keys[1]) end)\nredis.register_function('r3h', function(keys, args) return {map={a=1}, set={b=true}, double=1.5} end)\nredis.register_function('r3i', function(keys, args) redis.setresp(3) return {map={a=1}} end)\nredis.register_function('r3j', function(keys, args) redis.setresp(3) return {double=1.5} end)"
+FUNCTION STATS
+@unordered FUNCTION LIST LIBRARYNAME r3
+@unordered FUNCTION LIST WITHCODE LIBRARYNAME r3* WITHCODE
+@unordered FUNCTION LIST WITHCODE WITHCODE
+@unordered FUNCTION LIST LIBRARYNAME r3 LIBRARYNAME r3
+@unordered FUNCTION LIST LIBRARYNAME
+@unordered FUNCTION LIST LIBRARYNAME "r[0-9]"
+@unordered FUNCTION LIST LIBRARYNAME "R?"
+@unordered FUNCTION LIST nosuch
+HSET r3:h f v
+FCALL r3f 1 r3:h
+FCALL r3g 1 r3:h
+FCALL_RO r3f 1 r3:h
+FCALL_RO r3g 1 r3:h
+FCALL r3h 0
+FCALL r3i 0
+FCALL r3j 0
+FUNCTION DUMP
+FUNCTION HELP
+FUNCTION DELETE r3
+DEL r3:h
+FUNCTION DELETE
+FUNCTION DELETE a b
+FUNCTION FLUSH a b
+FUNCTION STATS x
+@unordered FUNCTION LIST WITHCODE x
+FUNCTION RESTORE
+FUNCTION RESTORE x y z
+FUNCTION DUMP x
+FCALL
+FCALL f
+FCALL_RO f
+FCALL_RO nosuch 0
+FCALL nosuch x
+function load
+FUNCTION LOAD replace
+FUNCTION LOAD "#!lua name=CaSe\nredis.register_function('CaSeF', function() return 1 end)"
+@unordered FUNCTION LIST
+fcall casef 0
+FUNCTION DELETE case
+FUNCTION DELETE CaSe
+COMMAND GETKEYS FCALL f 2 a b c
+COMMAND GETKEYS FCALL_RO f 0 a
+COMMAND GETKEYS FCALL f
+COMMAND GETKEYS FUNCTION LOAD x
+@unordered COMMAND INFO fcall fcall_ro
+@unordered COMMAND INFO function|load function|delete function|flush function|list function|stats function|kill function|dump function|restore function|help
+COMMAND GETKEYSANDFLAGS FCALL f 1 a b
+COMMAND GETKEYSANDFLAGS FCALL_RO f 1 a b
+
+# ---------------------------------------------------------------------------
+# Part 6: RESTORE of payloads that are dumps, and of payloads that only look like one
+# ---------------------------------------------------------------------------
+FUNCTION FLUSH
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x53\xc4\x59\x03\x65\x4c\x69\xe2"
+FCALL af 0
+# a library that is there: refused, unless it is to be replaced
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x53\xc4\x59\x03\x65\x4c\x69\xe2"
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x53\xc4\x59\x03\x65\x4c\x69\xe2" APPEND
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x53\xc4\x59\x03\x65\x4c\x69\xe2" append
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x53\xc4\x59\x03\x65\x4c\x69\xe2" replace
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x62\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x62\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x0b\xc3\x6c\x42\xd0\xe6\xae\x13"
+@unordered FUNCTION LIST
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x62\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x62\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x0b\xc3\x6c\x42\xd0\xe6\xae\x13" REPLACE
+FUNCTION STATS
+FCALL bf 0
+FUNCTION FLUSH
+# a function another library has: refused whatever the policy, and nothing is kept
+FUNCTION LOAD "#!lua name=o\nredis.register_function('af', function() return 'o' end)"
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x53\xc4\x59\x03\x65\x4c\x69\xe2"
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x53\xc4\x59\x03\x65\x4c\x69\xe2" REPLACE
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x62\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x62\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x0b\xc3\x6c\x42\xd0\xe6\xae\x13" REPLACE
+FUNCTION STATS
+FCALL af 0
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x53\xc4\x59\x03\x65\x4c\x69\xe2" FLUSH
+@unordered FUNCTION LIST WITHCODE
+FCALL af 0
+# a dump of nothing
+FUNCTION RESTORE "\x11\x00\xca\x21\x4b\xd4\xe3\x74\xe0\x66"
+FUNCTION STATS
+FUNCTION RESTORE "\x11\x00\xca\x21\x4b\xd4\xe3\x74\xe0\x66" FLUSH
+FUNCTION STATS
+# what is not a library
+FUNCTION RESTORE "\x00\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x54\x36\xfd\x3b\x14\x02\x1d\x2f"
+FUNCTION RESTORE "\xf6\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\xb7\x79\xcb\x07\xb4\x7c\x57\xe4"
+FUNCTION RESTORE "\xf5\x40\xff\x61\x62\x63\x11\x00\x42\xc0\x54\x77\x31\x72\x5e\x6f"
+FUNCTION RESTORE "\xf5\x11\x00\xa8\x2d\x62\xb5\x68\xd2\x1e\x18"
+FUNCTION RESTORE "\xf5\x10\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x62\x61\x64\x0a\x2b\x11\x00\x89\xf6\x85\xed\xcc\xf3\x21\xb2"
+FUNCTION RESTORE "\xf5\x08\x72\x65\x74\x75\x72\x6e\x20\x31\x11\x00\x36\x35\xae\x28\x7b\x2e\x73\x25"
+FUNCTION RESTORE "\xf5\x1b\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x6e\x6f\x6e\x65\x0a\x6c\x6f\x63\x61\x6c\x20\x78\x20\x3d\x20\x31\x11\x00\xec\x49\x04\xf1\xe5\xd7\xa7\xf4"
+FUNCTION RESTORE "\xf5\x21\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x66\x61\x69\x6c\x73\x0a\x6c\x6f\x63\x61\x6c\x20\x78\x20\x3d\x20\x6e\x6f\x73\x75\x63\x68\x11\x00\xe9\x0c\xf9\x98\x90\xd4\xd9\x9b"
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\xf5\x40\x44\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x32\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x11\x34\x0b\x0b\xeb\xf2\x18\x23"
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x62\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x74\x7c\x42\xad\x6e\x29\x94\xe5"
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x62\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x41\x46\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x11\x00\x74\xd4\x6d\x70\xe9\xfe\xc4\xf0"
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x00\x11\x00\x17\xe2\x48\x2e\xb5\x0d\x30\x5f"
+FUNCTION STATS
+# a failed FLUSH keeps what there was
+FUNCTION LOAD "#!lua name=keep\nredis.register_function('keepf', function() return 'kept' end)"
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x00\x11\x00\x17\xe2\x48\x2e\xb5\x0d\x30\x5f" FLUSH
+FUNCTION RESTORE "\xf5\x10\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x62\x61\x64\x0a\x2b\x11\x00\x89\xf6\x85\xed\xcc\xf3\x21\xb2" FLUSH
+FCALL keepf 0
+# the version of the payload: any up to this server's
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x12\x00\x83\x36\x08\xcf\x31\xca\x0a\x53"
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x61\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x61\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x09\x00\x14\x8c\x1f\x5b\xdd\xc1\x48\xef"
+FUNCTION STATS
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x7a\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x7a\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29\x01\x00\x84\xac\x7b\x6b\x50\xd6\x1c\x3f" FLUSH
+@unordered FUNCTION LIST
+FUNCTION RESTORE "\xf5\xc0\x05\x11\x00\x82\xb0\x63\x7a\x1e\x7c\xed\x8a"
+FUNCTION RESTORE "\xf5\x40\x43\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x74\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x27\x74\x66\x27\x2c\x20\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x29\x20\x72\x65\x74\x75\x72\x6e\x20\x31\x20\x65\x6e\x64\x29"
+# a dump restored is the dump again
+FUNCTION FLUSH
+FUNCTION LOAD "#!lua name=round\nlocal n = 0\nredis.register_function{function_name='trip', callback=function(keys, args) n = n + 1 return n end, description='counts its calls', flags={'no-writes', 'allow-stale'}}"
+FCALL trip 0
+FCALL trip 0
+FUNCTION DUMP
+FUNCTION RESTORE "\xf5\x40\xc4\x23\x21\x6c\x75\x61\x20\x6e\x61\x6d\x65\x3d\x72\x6f\x75\x6e\x64\x0a\x6c\x6f\x63\x61\x6c\x20\x6e\x20\x3d\x20\x30\x0a\x72\x65\x64\x69\x73\x2e\x72\x65\x67\x69\x73\x74\x65\x72\x5f\x66\x75\x6e\x63\x74\x69\x6f\x6e\x7b\x66\x75\x6e\x63\x74\x69\x6f\x6e\x5f\x6e\x61\x6d\x65\x3d\x27\x74\x72\x69\x70\x27\x2c\x20\x63\x61\x6c\x6c\x62\x61\x63\x6b\x3d\x66\x75\x6e\x63\x74\x69\x6f\x6e\x28\x6b\x65\x79\x73\x2c\x20\x61\x72\x67\x73\x29\x20\x6e\x20\x3d\x20\x6e\x20\x2b\x20\x31\x20\x72\x65\x74\x75\x72\x6e\x20\x6e\x20\x65\x6e\x64\x2c\x20\x64\x65\x73\x63\x72\x69\x70\x74\x69\x6f\x6e\x3d\x27\x63\x6f\x75\x6e\x74\x73\x20\x69\x74\x73\x20\x63\x61\x6c\x6c\x73\x27\x2c\x20\x66\x6c\x61\x67\x73\x3d\x7b\x27\x6e\x6f\x2d\x77\x72\x69\x74\x65\x73\x27\x2c\x20\x27\x61\x6c\x6c\x6f\x77\x2d\x73\x74\x61\x6c\x65\x27\x7d\x7d\x11\x00\x5d\xdb\x76\x04\x84\xcf\x14\x51" REPLACE
+# replaced: it counts from the start
+FCALL trip 0
+FUNCTION DUMP
+FUNCTION FLUSH
+
+# ---------------------------------------------------------------------------
+# Part 7: functions with the rest of the server
+# ---------------------------------------------------------------------------
+FUNCTION LOAD "#!lua name=srv\nlocal calls = 0\nredis.register_function('put', function(keys, args) calls = calls + 1 return redis.call('SET', keys[1], args[1]) end)\nredis.register_function{function_name='get', callback=function(keys, args) return redis.call('GET', keys[1]) end, flags={'no-writes'}}\nredis.register_function('calls', function() return calls end)\nredis.register_function('push', function(keys, args) return redis.call('RPUSH', keys[1], unpack(args)) end)\nredis.register_function('halfway', function(keys, args) redis.call('SET', keys[1], 'written') error('after the write') end)\nredis.register_function('expire', function(keys, args) redis.call('SET', keys[1], 'v', 'PX', 100000) return redis.call('PTTL', keys[1]) > 0 end)\nredis.register_function('time', function() local a = redis.call('TIME') local b = redis.call('TIME') return {a[1] == b[1], a[2] == b[2]} end)\nredis.register_function('conv', function() return {1, 2.9, 'three', true, false, {4, {5}}, redis.status_reply('FINE'), nil, 'unreached'} end)\nredis.register_function('big', function() return 9007199254740993 end)\nredis.register_function('neg', function() return -3.99 end)\nredis.register_function('tbl', function() return {a=1} end)\nredis.register_function('none', function() end)\nredis.register_function('blocking', function(keys) return redis.call('BLPOP', keys[1], 0) end)\nredis.register_function('sha', function(keys, args) return redis.sha1hex(args[1]) end)\nredis.register_function('acl', function() return redis.acl_check_cmd('SET', 'k', 'v') end)\nredis.register_function('repl', function() return {redis.set_repl(redis.REPL_ALL), redis.REPL_NONE, redis.REPL_AOF, redis.REPL_SLAVE, redis.REPL_REPLICA, redis.REPL_ALL} end)\nredis.register_function('pc', function() local ok, err = pcall(function() error('inner') end) return {tostring(ok), tostring(err)} end)\nredis.register_function('pcallcmd', function(keys) local r = redis.pcall('INCR', keys[1]) return {type(r), r.err} end)\nredis.register_function('errobj', function(keys) local ok, err = pcall(redis.call, 'INCR', keys[1]) return {tostring(ok), type(err), err.err, tostring(err.source), tostring(err.line), tostring(err.ignore_error_stats_update)} end)"
+# FLUSHALL leaves the libraries; FLUSHDB too
+FCALL put 1 srv:k v
+FLUSHALL
+FCALL get 1 srv:k
+FCALL calls 0
+FLUSHDB
+FCALL calls 0
+FUNCTION STATS
+SCRIPT FLUSH
+FCALL calls 0
+# keys and arguments, and what comes back
+FCALL put 1 srv:k "a value"
+FCALL_RO get 1 srv:k
+FCALL get 1 srv:missing
+FCALL push 1 srv:l a b c
+LRANGE srv:l 0 -1
+FCALL conv 0
+FCALL big 0
+FCALL neg 0
+FCALL tbl 0
+FCALL none 0
+FCALL sha 0 abc
+FCALL sha 0 ""
+FCALL acl 0
+FCALL repl 0
+FCALL pc 0
+SET srv:s str
+FCALL pcallcmd 1 srv:s
+FCALL errobj 1 srv:s
+FCALL time 0
+FCALL expire 1 srv:e
+# a function that fails after it wrote has written
+FCALL halfway 1 srv:h
+GET srv:h
+# a command that would wait answers at once
+FCALL blocking 1 srv:nolist
+# the wrong type, from the command
+FCALL push 1 srv:s x
+# WATCH sees what a function writes, and not what it only reads
+WATCH srv:w
+@conn=2 FCALL put 1 srv:w other
+MULTI
+GET srv:w
+EXEC
+WATCH srv:w
+@conn=2 FCALL get 1 srv:w
+MULTI
+GET srv:w
+EXEC
+# in a transaction: queued, run in order, and a failure is that command's
+MULTI
+FCALL put 1 srv:t 1
+FCALL get 1 srv:t
+FCALL nosuch 0
+FCALL halfway 1 srv:t
+FCALL get 1 srv:t
+FCALL_RO put 1 srv:t 2
+EXEC
+# one that cannot be queued spoils the transaction
+MULTI
+FCALL put 1 srv:t spoiled
+FCALL
+FUNCTION
+FUNCTION NOSUCH
+FUNCTION DELETE
+EXEC
+GET srv:t
+MULTI
+FCALL put 1 srv:t 2
+FUNCTION DELETE srv
+FCALL put 1 srv:t 3
+FUNCTION LOAD "#!lua name=srv2\nredis.register_function('put2', function(keys, args) return redis.call('SET', keys[1], args[1]) end)"
+FCALL put2 1 srv:t 4
+FUNCTION FLUSH
+FCALL put2 1 srv:t 5
+@unordered FUNCTION LIST
+EXEC
+GET srv:t
+FUNCTION STATS
+# discarded: nothing was loaded
+MULTI
+FUNCTION LOAD "#!lua name=never\nredis.register_function('never', function() return 1 end)"
+DISCARD
+FCALL never 0
+# another database: a function runs in the caller's
+FUNCTION LOAD "#!lua name=dbs\nredis.register_function('where', function(keys, args) redis.call('SET', keys[1], 'here') return redis.call('DBSIZE') end)\nredis.register_function('hop', function(keys, args) redis.call('SELECT', 5) redis.call('SET', keys[1], 'there') return redis.call('DBSIZE') end)"
+FLUSHALL
+SELECT 2
+FCALL where 1 dbs:k
+GET dbs:k
+FCALL hop 1 dbs:k
+GET dbs:k
+SELECT 5
+GET dbs:k
+SELECT 0
+GET dbs:k
+FLUSHALL
+# the libraries are the server's, not a connection's
+@conn=2 FCALL where 1 dbs:k2
+@conn=2 FUNCTION DELETE dbs
+FCALL where 1 dbs:k2
+# RESP3 and a function's own protocol
+HSET srv:hash f v
+FUNCTION LOAD "#!lua name=p3\nredis.register_function('h2', function(keys) return redis.call('HGETALL', keys[1]) end)\nredis.register_function('h3', function(keys) redis.setresp(3) return redis.call('HGETALL', keys[1]) end)\nredis.register_function('h3t', function(keys) redis.setresp(3) local r = redis.call('HGETALL', keys[1]) return {type(r.map), r.map.f} end)\nredis.register_function('dbl', function(keys) redis.setresp(3) return redis.call('ZINCRBY', keys[1], 1.5, 'm') end)\nredis.register_function('nul', function(keys) redis.setresp(3) return redis.call('GET', keys[1]) end)\nredis.register_function('boolean', function() redis.setresp(3) return {true, false} end)\nredis.register_function('bad', function() return redis.setresp(4) end)\nredis.register_function('big3', function() redis.setresp(3) return {big_number='123456789012345678901234567890'} end)\nredis.register_function('verb', function() redis.setresp(3) return {verbatim_string={format='txt', string='text'}} end)"
+FCALL h2 1 srv:hash
+FCALL h3 1 srv:hash
+FCALL h3t 1 srv:hash
+FCALL dbl 1 srv:z
+FCALL nul 1 srv:none
+FCALL boolean 0
+FCALL bad 0
+FCALL big3 0
+FCALL verb 0
+@type HELLO 3
+FCALL h2 1 srv:hash
+FCALL h3 1 srv:hash
+FCALL boolean 0
+FCALL nul 1 srv:none
+FUNCTION STATS
+@unordered FUNCTION LIST LIBRARYNAME p3
+@type HELLO 2
+FCALL h3 1 srv:hash
+# the cache of EVAL and the libraries know nothing of each other
+EVAL "return type(redis.register_function)" 0
+EVAL "return redis.pcall('FCALL', 'h2', 1, 'srv:hash')" 0
+EVALSHA 0000000000000000000000000000000000000000 0
+FUNCTION LOAD "#!lua name=iso\nredis.register_function('iso', function() return {type(KEYS), type(ARGV)} end)"
+FCALL iso 0
+EVAL "iso_global = 1" 0
+FCALL iso 0
+FUNCTION FLUSH
+FLUSHALL

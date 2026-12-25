@@ -86,13 +86,20 @@ pub(crate) fn open(l: &mut Lua) {
 
     // Reading a global that does not exist is an error, and so is any
     // store into the global table.
+    guard(l, g);
+    l.set_iteration_order(g, GLOBAL_ORDER);
+}
+
+/// Makes `t` a table of globals as scripts know them: reading a field it
+/// does not have is an error that names the field as a global variable,
+/// and nothing can be stored into it.
+pub(crate) fn guard(l: &mut Lua, t: TableId) {
     let mt = l.new_table(0, 1);
     let index = l.native(global_index);
     l.raw_set_str(mt, "__index", index);
     l.set_readonly(mt, true);
-    l.set_metatable(g, Some(mt));
-    l.set_iteration_order(g, GLOBAL_ORDER);
-    l.set_readonly(g, true);
+    l.set_metatable(t, Some(mt));
+    l.set_readonly(t, true);
 }
 
 fn global_index(vm: &mut Vm) -> R<usize> {

@@ -66,13 +66,40 @@ fn run(engine: &Engine, now: u64, line: &str) -> Resp {
 /// database and key.
 type Contents = BTreeMap<(u32, Vec<u8>), (String, Option<u64>)>;
 
-/// Everything the store holds in every database, expired keys included.
+/// Everything the store holds in every database, expired keys included,
+/// and the libraries of functions, which are in no database: each is here
+/// as if it were a key of a database there is not.
 fn contents(engine: &Engine) -> Contents {
     let mut all = BTreeMap::new();
     for db in 0..DATABASES as u32 {
         contents_of(engine, db, &mut all);
     }
+    for (name, code) in libraries(engine) {
+        all.insert((u32::MAX, name), (format!("library {:?}", String::from_utf8_lossy(&code)), None));
+    }
     all
+}
+
+/// The libraries of functions `engine` has: the name and the text of each.
+fn libraries(engine: &Engine) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let Resp::Array(listed) = engine.execute(&[Bytes::from("FUNCTION"), Bytes::from("LIST"), Bytes::from("WITHCODE")])
+    else {
+        panic!("FUNCTION LIST did not list");
+    };
+    let text = |reply: &Resp| match reply {
+        Resp::Bulk(text) => text.to_vec(),
+        other => panic!("{other:?}"),
+    };
+    let described = |library: &Resp| {
+        let (Resp::Array(fields) | Resp::Map(fields)) = library else { panic!("{library:?}") };
+        let of = |wanted: &str| {
+            let name = Resp::Bulk(Bytes::copy_from_slice(wanted.as_bytes()));
+            let at = fields.iter().position(|field| *field == name).expect(wanted);
+            text(&fields[at + 1])
+        };
+        (of("library_name"), of("library_code"))
+    };
+    listed.iter().map(described).collect()
 }
 
 fn contents_of(engine: &Engine, db: u32, all: &mut Contents) {
@@ -778,9 +805,45 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
         line.push_str(rest);
         line
     };
+    // A script of a few of the same commands, in databases of its choosing.
+    // A command that fails stops the script if it was made with `call`, and
+    // so does an `error` on the way: what came before stays done.
+    let script = |rng: &mut rand::rngs::StdRng| {
+        let mut text = String::new();
+        for _ in 0..rng.gen_range(1..8) {
+            match rng.gen_range(0..16) {
+                0..=2 => text.push_str(&format!("redis.call('SELECT', {})\n", rng.gen_range(0..databases))),
+                3 => text.push_str("error('half way')\n"),
+                4 => text.push_str(&format!("redis.pcall('{}')\n", fill(rng, &rare).replace(' ', "', '"))),
+                kind => {
+                    let call = if kind < 8 { "call" } else { "pcall" };
+                    text.push_str(&format!("redis.{call}('{}')\n", fill(rng, &templates).replace(' ', "', '")));
+                }
+            }
+        }
+        vec![Bytes::from("EVAL"), Bytes::from(text), Bytes::from("0")]
+    };
+    // A library whose one function is such a script, to be called with
+    // `FCALL fn<n> 0`: loaded over the library of its name if there is one.
+    let library = |rng: &mut rand::rngs::StdRng| {
+        let n = rng.gen_range(0..4);
+        let Ok([_, body, _]) = <[Bytes; 3]>::try_from(script(rng)) else { unreachable!() };
+        let code = format!(
+            "#!lua name=lib{n}\nredis.register_function('fn{n}', function(keys, args)\n{}end)",
+            String::from_utf8_lossy(&body)
+        );
+        vec![Bytes::from("FUNCTION"), Bytes::from("LOAD"), Bytes::from("REPLACE"), Bytes::from(code)]
+    };
+    let call = |rng: &mut rand::rngs::StdRng| {
+        vec![Bytes::from("FCALL"), Bytes::from(format!("fn{}", rng.gen_range(0..4))), Bytes::from("0")]
+    };
     let mut now = T;
     // The database the "connection" has selected.
     let mut db = 0;
+    let mut scripts = 0;
+    let mut calls = 0;
+    // A dump of the libraries there were at some point, to restore later.
+    let mut dump: Option<Bytes> = None;
     for step in 0..20_000 {
         match rng.gen_range(0..400) {
             // SELECT.
@@ -794,9 +857,26 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
             23..=30 => {
                 let mut queue: Vec<Vec<Bytes>> = Vec::new();
                 for _ in 0..rng.gen_range(1..8) {
-                    let line = match rng.gen_range(0..12) {
+                    let line = match rng.gen_range(0..14) {
                         0..=2 => format!("SELECT {}", rng.gen_range(0..databases)),
                         3 => fill(&mut rng, &rare),
+                        // A script among the commands: its changes are part
+                        // of the transaction's record.
+                        4 | 5 => {
+                            queue.push(script(&mut rng));
+                            continue;
+                        }
+                        // And a function called or a library loaded: the
+                        // one is its changes, the other is itself, in the
+                        // same record.
+                        6 => {
+                            queue.push(call(&mut rng));
+                            continue;
+                        }
+                        7 if rng.gen_range(0..3) == 0 => {
+                            queue.push(library(&mut rng));
+                            continue;
+                        }
                         _ => fill(&mut rng, &templates),
                     };
                     queue.push(line.split(' ').map(|part| Bytes::copy_from_slice(part.as_bytes())).collect());
@@ -821,6 +901,64 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
                     "a transaction is one record: {queue:?}"
                 );
             }
+            // A script: one record at most, whatever it did and however
+            // it ended, and the connection stays in its database.
+            31..=50 => {
+                let args = script(&mut rng);
+                let records = journal.dir().wal().stats().records;
+                engine.execute_in(db, &args, now);
+                assert!(
+                    journal.dir().wal().stats().records <= records + 1,
+                    "a script is one record: {:?}",
+                    args[1]
+                );
+                scripts += journal.dir().wal().stats().records - records;
+            }
+            // A function, which is a script the server keeps: the same.
+            51..=65 => {
+                let args = call(&mut rng);
+                let records = journal.dir().wal().stats().records;
+                engine.execute_in(db, &args, now);
+                assert!(journal.dir().wal().stats().records <= records + 1, "a function call is one record");
+                calls += journal.dir().wal().stats().records - records;
+            }
+            // The libraries: loaded, loaded over, deleted, dumped, restored
+            // each way, and now and then all forgotten.
+            66..=73 => {
+                let args = match rng.gen_range(0..16) {
+                    0..=8 => library(&mut rng),
+                    9 | 10 => {
+                        let name = format!("lib{}", rng.gen_range(0..4));
+                        vec![Bytes::from("FUNCTION"), Bytes::from("DELETE"), Bytes::from(name)]
+                    }
+                    11 | 12 => {
+                        let Resp::Bulk(payload) = engine.execute(&[Bytes::from("FUNCTION"), Bytes::from("DUMP")])
+                        else {
+                            panic!("FUNCTION DUMP did not dump");
+                        };
+                        dump = Some(payload);
+                        continue;
+                    }
+                    13 | 14 => match &dump {
+                        Some(payload) => {
+                            let policy = ["APPEND", "REPLACE", "FLUSH"][rng.gen_range(0..3)];
+                            vec![Bytes::from("FUNCTION"), Bytes::from("RESTORE"), payload.clone(), Bytes::from(policy)]
+                        }
+                        None => continue,
+                    },
+                    _ => vec![Bytes::from("FUNCTION"), Bytes::from("FLUSH")],
+                };
+                let (records, before) = (journal.dir().wal().stats().records, libraries(&engine));
+                let reply = engine.execute_in(db, &args, now);
+                let logged = journal.dir().wal().stats().records - records;
+                assert!(logged <= 1, "a change to the libraries is one record: {args:?}");
+                // Logged if it changed them, and not if it was refused.
+                if matches!(reply, Resp::Error(_)) {
+                    assert_eq!((logged, libraries(&engine) == before), (0, true), "{args:?}: {reply:?}");
+                } else if libraries(&engine) != before {
+                    assert_eq!(logged, 1, "{args:?}");
+                }
+            }
             _ => {
                 let line = fill(&mut rng, &templates);
                 run_in(&engine, db, now, &line);
@@ -839,6 +977,319 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
             journal.snapshot(engine.store()).unwrap();
         }
     }
+    assert!(scripts > 300, "only {scripts} scripts changed anything");
+    assert!(calls > 100, "only {calls} function calls changed anything");
+    // Whatever the last change to the libraries was, there is one to
+    // recover.
+    if libraries(&engine).is_empty() {
+        engine.execute_in(db, &library(&mut rng), now);
+    }
+    assert!(!libraries(&engine).is_empty());
+    reopen_matches(dir.path(), engine, journal);
+}
+
+/// Run a script with no keys declared, in database `db` at time `now`.
+fn eval(engine: &Engine, db: u32, now: u64, script: &str) -> Resp {
+    engine.execute_in(db, &[Bytes::from("EVAL"), Bytes::copy_from_slice(script.as_bytes()), Bytes::from("0")], now)
+}
+
+/// A script is logged as one record, whatever it did: writes in several
+/// databases, relative expiries, random pops, expired keys and expired hash
+/// fields met on the way, commands that fail. The script itself is not
+/// logged: the reopened store is identical without running anything.
+#[test]
+fn a_script_is_one_record_and_replays_exactly() {
+    let dir = TempDir::new("script");
+    let (engine, journal) = open(dir.path(), 0);
+    let members: Vec<String> = (0..200).map(|i| format!("m{i}")).collect();
+    run(&engine, T, &format!("SADD s {}", members.join(" ")));
+    run(&engine, T, "SET gone old PX 10");
+    run(&engine, T, "SET stale old PX 10");
+    run(&engine, T, "HSET h keep 1 fade 2");
+    run(&engine, T, "HPEXPIRE h 10 FIELDS 1 fade");
+    run(&engine, T, "RPUSH l a b c");
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    let later = T + 100;
+    let reply = eval(
+        &engine,
+        0,
+        later,
+        "redis.call('SET', 'a', 'v', 'EX', 10)
+         redis.call('PEXPIRE', 'a', 4000)
+         local popped = redis.call('SPOP', 's', 17)
+         -- Meets an expired key and writes over it; one only read; and a
+         -- field that has expired.
+         local set = redis.call('SETNX', 'gone', 'new')
+         local stale = redis.call('GET', 'stale')
+         local fields = redis.call('HLEN', 'h')
+         -- Fails, and changes nothing.
+         local failed = redis.pcall('INCR', 'l')
+         redis.call('RPOPLPUSH', 'l', 'l2')
+         redis.call('INCRBYFLOAT', 'f', '1.5')
+         redis.call('SELECT', 3)
+         redis.call('SET', 'elsewhere', #popped)
+         redis.call('EXPIRE', 'elsewhere', 100)
+         redis.call('SELECT', 0)
+         redis.call('MOVE', 'f', 5)
+         return {#popped, set, stale, fields, failed.err ~= nil}",
+    );
+    assert_eq!(
+        reply,
+        Resp::Array(vec![Resp::Integer(17), Resp::Integer(1), Resp::Null, Resp::Integer(1), Resp::Integer(1)])
+    );
+    assert_eq!(records(), before + 1, "a script is one record");
+
+    // One that reads, one that fails before it writes and one whose only
+    // command changes nothing log nothing.
+    eval(&engine, 0, later, "return redis.call('GET', 'a')");
+    eval(&engine, 0, later, "error('first thing') redis.call('SET', 'never', 1)");
+    eval(&engine, 0, later, "return redis.call('DEL', 'nothing')");
+    eval(&engine, 0, later, "return redis.call('NOSUCH')");
+    assert!(matches!(eval(&engine, 0, later, "return +"), Resp::Error(_)));
+    assert_eq!(records(), before + 1);
+    // One that only met an expired key logs its removal.
+    run(&engine, later, "SET brief v PX 10");
+    assert_eq!(records(), before + 2);
+    assert_eq!(eval(&engine, 0, later + 50, "return redis.call('EXISTS', 'brief')"), Resp::Integer(0));
+    assert_eq!(records(), before + 3);
+
+    // One that fails half way has done what it did before, in one record.
+    let reply = eval(
+        &engine,
+        2,
+        later,
+        "redis.call('SET', 'first', 1)
+         redis.call('SELECT', 4)
+         redis.call('RPUSH', 'second', 'x', 'y')
+         redis.call('INCR', 'second')
+         redis.call('SET', 'third', 3)",
+    );
+    assert!(matches!(&reply, Resp::Error(text) if text.starts_with(b"WRONGTYPE")), "{reply:?}");
+    assert_eq!(records(), before + 4);
+    let reply = eval(&engine, 2, later, "redis.call('SET', 'fourth', 4) error('then this')");
+    assert!(matches!(&reply, Resp::Error(text) if text.starts_with(b"ERR user_script:1: then this")), "{reply:?}");
+    assert_eq!(records(), before + 5);
+
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    // Expiries count from the script's time, not from the replay.
+    let much_later = later + 3_000;
+    assert_eq!(run(&recovered, much_later, "PTTL a"), Resp::Integer(1_000));
+    assert_eq!(run(&recovered, much_later, "SCARD s"), Resp::Integer(183));
+    assert_eq!(run(&recovered, much_later, "GET gone"), Resp::bulk("new"));
+    assert_eq!(run(&recovered, much_later, "EXISTS stale brief never f"), Resp::Integer(0));
+    assert_eq!(run(&recovered, much_later, "HKEYS h"), Resp::bulk_array(["keep"]));
+    assert_eq!(run(&recovered, much_later, "LRANGE l2 0 -1"), Resp::bulk_array(["c"]));
+    assert_eq!(run_in(&recovered, 3, much_later, "GET elsewhere"), Resp::bulk("17"));
+    assert_eq!(run_in(&recovered, 3, much_later, "TTL elsewhere"), Resp::Integer(97));
+    assert_eq!(run_in(&recovered, 5, much_later, "GET f"), Resp::bulk("1.5"));
+    assert_eq!(run_in(&recovered, 2, much_later, "MGET first fourth third"), {
+        Resp::Array(vec![Resp::bulk("1"), Resp::bulk("4"), Resp::Null])
+    });
+    assert_eq!(run_in(&recovered, 4, much_later, "LRANGE second 0 -1"), Resp::bulk_array(["x", "y"]));
+    assert_eq!(run_in(&recovered, 4, much_later, "EXISTS third"), Resp::Integer(0));
+}
+
+/// A script inside a transaction adds to the transaction's record, and what
+/// it did before it failed stays done with the rest.
+#[test]
+fn a_script_in_a_transaction_is_in_the_transactions_record() {
+    let dir = TempDir::new("script-transaction");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "SET stale old PX 10");
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    let line = |line: &str| -> Vec<Bytes> {
+        line.split_whitespace().map(|part| Bytes::copy_from_slice(part.as_bytes())).collect()
+    };
+    let script = |text: &str| vec![Bytes::from("EVAL"), Bytes::copy_from_slice(text.as_bytes()), Bytes::from("0")];
+    let queue = vec![
+        line("SET a 1"),
+        script("redis.call('INCR', 'a') redis.call('SELECT', 2) redis.call('SET', 'b', 'two') return redis.call('GET', 'b')"),
+        // The transaction is still in its own database.
+        line("INCR a"),
+        script("redis.call('RPUSH', 'l', 'x') redis.call('GET', 'stale') error('half way') redis.call('SET', 'never', 1)"),
+        line("RPUSH l y"),
+    ];
+    let (reply, ticket) = engine.exec_at(&queue, &mut Vec::new(), |_| None, T + 100);
+    journal.wait_blocking(ticket.expect("the transaction wrote"));
+    let Resp::Array(replies) = reply else { panic!("{reply:?}") };
+    assert_eq!(replies[1], Resp::bulk("two"));
+    assert_eq!(replies[2], Resp::Integer(3));
+    assert!(matches!(replies[3], Resp::Error(_)));
+    assert_eq!(replies[4], Resp::Integer(2));
+    assert_eq!(records(), before + 1, "a transaction with scripts in it is one record");
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run(&recovered, T + 100, "GET a"), Resp::bulk("3"));
+    assert_eq!(run(&recovered, T + 100, "LRANGE l 0 -1"), Resp::bulk_array(["x", "y"]));
+    assert_eq!(run(&recovered, T + 100, "EXISTS stale never b"), Resp::Integer(0));
+    assert_eq!(run_in(&recovered, 2, T + 100, "GET b"), Resp::bulk("two"));
+}
+
+/// Run `words` as one command in database 0 at `T`: for arguments that
+/// have spaces in them, such as the text of a library.
+fn command(engine: &Engine, words: &[&str]) -> Resp {
+    let args: Vec<Bytes> = words.iter().map(|word| Bytes::copy_from_slice(word.as_bytes())).collect();
+    engine.execute_at(&args, T)
+}
+
+/// The libraries of functions outlive a restart: through the log alone,
+/// through a snapshot, and through both. A change to them is one record,
+/// which is the command itself; a command that changed nothing, or was
+/// refused, is not logged. A function called is logged as what it wrote.
+#[test]
+fn libraries_survive_a_reopen() {
+    let dir = TempDir::new("libraries");
+    let (engine, journal) = open(dir.path(), 0);
+    let records = || journal.dir().wal().stats().records;
+    let counter = "#!lua name=counter\nlocal calls = 0\n\
+        redis.register_function('bump', function(keys, args) calls = calls + 1 return redis.call('INCRBY', keys[1], args[1]) end)\n\
+        redis.register_function{function_name='calls', callback=function() return calls end, flags={'no-writes'}}";
+    let before = records();
+    assert_eq!(command(&engine, &["FUNCTION", "LOAD", counter]), Resp::bulk("counter"));
+    assert_eq!(records(), before + 1);
+    // Refused, or nothing to do: not logged.
+    assert!(matches!(command(&engine, &["FUNCTION", "LOAD", counter]), Resp::Error(_)));
+    assert!(matches!(command(&engine, &["FUNCTION", "LOAD", "#!lua name=bad\n+"]), Resp::Error(_)));
+    assert!(matches!(command(&engine, &["FUNCTION", "LOAD", "REPLACE", "#!lua name=counter\nlocal x = 1"]), Resp::Error(_)));
+    assert!(matches!(command(&engine, &["FUNCTION", "DELETE", "nosuch"]), Resp::Error(_)));
+    assert!(matches!(command(&engine, &["FUNCTION", "RESTORE", "not a dump"]), Resp::Error(_)));
+    command(&engine, &["FUNCTION", "LIST"]);
+    command(&engine, &["FUNCTION", "STATS"]);
+    command(&engine, &["FUNCTION", "DUMP"]);
+    assert_eq!(records(), before + 1);
+
+    // A call is logged as what it wrote, in one record; one that only
+    // reads is not logged.
+    assert_eq!(command(&engine, &["FCALL", "bump", "1", "n", "5"]), Resp::Integer(5));
+    assert_eq!(command(&engine, &["FCALL", "bump", "1", "n", "2"]), Resp::Integer(7));
+    assert_eq!(records(), before + 3);
+    assert_eq!(command(&engine, &["FCALL_RO", "calls", "0"]), Resp::Integer(2));
+    assert_eq!(records(), before + 3);
+
+    // The other keys go, the libraries stay.
+    run(&engine, T, "FLUSHALL");
+    assert_eq!(command(&engine, &["FCALL", "calls", "0"]), Resp::Integer(2));
+    assert_eq!(command(&engine, &["FCALL", "bump", "1", "n", "1"]), Resp::Integer(1));
+
+    // Through the log alone.
+    let engine = reopen_matches(dir.path(), engine, journal);
+    // The library was loaded anew: what its functions kept is gone, as
+    // after a restart of the reference.
+    assert_eq!(command(&engine, &["FCALL", "calls", "0"]), Resp::Integer(0));
+    assert_eq!(command(&engine, &["GET", "n"]), Resp::bulk("1"));
+    drop(engine);
+
+    // Through a snapshot, and what the log says happened after it: a
+    // library loaded over, one deleted, one that came in a transaction
+    // with a write, one restored from a dump.
+    let (engine, journal) = open(dir.path(), 0);
+    let other = |name: &str, answer: &str| {
+        format!("#!lua name={name}\nredis.register_function('{name}_f', function() return '{answer}' end)")
+    };
+    for name in ["kept", "replaced", "deleted", "flushed"] {
+        assert_eq!(command(&engine, &["FUNCTION", "LOAD", &other(name, "before")]), Resp::bulk(name));
+    }
+    let Resp::Bulk(dump) = command(&engine, &["FUNCTION", "DUMP"]) else { panic!("no dump") };
+    journal.snapshot(engine.store()).unwrap();
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    assert_eq!(command(&engine, &["FUNCTION", "LOAD", "REPLACE", &other("replaced", "after")]), Resp::bulk("replaced"));
+    assert_eq!(command(&engine, &["FUNCTION", "DELETE", "deleted"]), Resp::ok());
+    assert_eq!(records(), before + 2);
+    let words = |words: &[&str]| -> Vec<Bytes> { words.iter().map(|word| Bytes::copy_from_slice(word.as_bytes())).collect() };
+    let queue = vec![
+        words(&["SET", "with", "a library"]),
+        words(&["FUNCTION", "LOAD", &other("queued", "in a transaction")]),
+        words(&["FCALL", "bump", "1", "n", "10"]),
+        words(&["FUNCTION", "DELETE", "flushed"]),
+        // Refused: the transaction goes on, and this is not in its record.
+        words(&["FUNCTION", "DELETE", "flushed"]),
+    ];
+    let (reply, ticket) = engine.exec_at(&queue, &mut Vec::new(), |_| None, T);
+    journal.wait_blocking(ticket.expect("the transaction wrote"));
+    let Resp::Array(replies) = reply else { panic!("{reply:?}") };
+    assert_eq!(replies[1], Resp::bulk("queued"));
+    assert_eq!(replies[2], Resp::Integer(11));
+    assert_eq!(replies[3], Resp::ok());
+    assert!(matches!(replies[4], Resp::Error(_)));
+    assert_eq!(records(), before + 3, "a transaction that loads a library is one record");
+    // The dump has `deleted` and `flushed` again, and the old `replaced`
+    // (and `counter` and `kept`, which are there as they were).
+    let restore = [Bytes::from("FUNCTION"), Bytes::from("RESTORE"), dump.clone(), Bytes::from("REPLACE")];
+    assert_eq!(engine.execute_at(&restore, T), Resp::ok());
+    assert_eq!(records(), before + 4);
+    assert_eq!(command(&engine, &["FCALL", "replaced_f", "0"]), Resp::bulk("before"));
+    assert_eq!(command(&engine, &["FUNCTION", "LOAD", "REPLACE", &other("replaced", "last")]), Resp::bulk("replaced"));
+
+    let engine = reopen_matches(dir.path(), engine, journal);
+    let names: Vec<Vec<u8>> = libraries(&engine).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, [&b"counter"[..], b"deleted", b"flushed", b"kept", b"queued", b"replaced"]);
+    assert_eq!(command(&engine, &["FCALL", "replaced_f", "0"]), Resp::bulk("last"));
+    assert_eq!(command(&engine, &["FCALL", "queued_f", "0"]), Resp::bulk("in a transaction"));
+    assert_eq!(command(&engine, &["GET", "n"]), Resp::bulk("11"));
+    assert_eq!(command(&engine, &["GET", "with"]), Resp::bulk("a library"));
+    drop(engine);
+
+    // FLUSH is logged, and a restore that flushes is one record that does
+    // both; what is flushed stays flushed.
+    let (engine, journal) = open(dir.path(), 0);
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    assert_eq!(command(&engine, &["FUNCTION", "FLUSH"]), Resp::ok());
+    assert_eq!(command(&engine, &["FUNCTION", "FLUSH"]), Resp::ok());
+    assert_eq!(records(), before + 1, "a flush of nothing is not logged");
+    assert!(libraries(&engine).is_empty());
+    assert_eq!(command(&engine, &["FUNCTION", "LOAD", &other("gone", "soon")]), Resp::bulk("gone"));
+    let restore = [Bytes::from("FUNCTION"), Bytes::from("RESTORE"), dump, Bytes::from("FLUSH")];
+    assert_eq!(engine.execute_at(&restore, T), Resp::ok());
+    assert_eq!(records(), before + 3);
+    let engine = reopen_matches(dir.path(), engine, journal);
+    let names: Vec<Vec<u8>> = libraries(&engine).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, [&b"counter"[..], b"deleted", b"flushed", b"kept", b"replaced"]);
+    assert_eq!(command(&engine, &["FCALL", "replaced_f", "0"]), Resp::bulk("before"));
+    assert!(matches!(command(&engine, &["FCALL", "gone_f", "0"]), Resp::Error(_)));
+}
+
+/// A snapshot taken while libraries are loaded and deleted holds the
+/// libraries there were at its cut, and the log the changes after it:
+/// whenever the cut falls, the reopened server has what the server had.
+#[test]
+fn snapshot_while_libraries_change() {
+    let dir = TempDir::new("libraries-snapshot");
+    let (engine, journal) = open(dir.path(), 0);
+    let engine = Arc::new(engine);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (0..3)
+        .map(|writer| {
+            let (engine, stop) = (Arc::clone(&engine), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut round = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    round += 1;
+                    let name = format!("w{writer}_{}", round % 5);
+                    let code = format!(
+                        "#!lua name={name}\nredis.register_function('{name}', function(keys) return redis.call('SET', keys[1], '{round}') end)"
+                    );
+                    command(&engine, &["FUNCTION", "LOAD", "REPLACE", &code]);
+                    command(&engine, &["FCALL", &name, "1", &format!("k{writer}")]);
+                    if round.is_multiple_of(3) {
+                        command(&engine, &["FUNCTION", "DELETE", &format!("w{writer}_{}", (round + 2) % 5)]);
+                    }
+                }
+            })
+        })
+        .collect();
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        journal.snapshot(engine.store()).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    assert!(!libraries(&engine).is_empty());
+    let Ok(engine) = Arc::try_unwrap(engine) else { panic!("a writer still holds the engine") };
     reopen_matches(dir.path(), engine, journal);
 }
 

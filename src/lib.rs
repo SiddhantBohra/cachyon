@@ -8,6 +8,7 @@ pub mod lua;
 pub mod persist;
 pub mod pubsub;
 pub mod resp;
+pub mod scripting;
 pub mod server;
 pub mod store;
 pub mod stream;
