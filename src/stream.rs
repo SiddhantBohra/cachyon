@@ -189,6 +189,11 @@ struct Node {
     data: Vec<u8>,
     /// What Redis's listpack for these entries would measure.
     lp_bytes: usize,
+    /// Whether the entries are in the order of their IDs. They are unless
+    /// `XSETID` took the stream's last ID back below an entry that a trim
+    /// had deleted without recording it, and an entry was added after:
+    /// the entries not deleted are in order even then.
+    sorted: bool,
 }
 
 fn put(data: &mut Vec<u8>, text: &[u8]) {
@@ -222,7 +227,7 @@ impl Node {
             + lp_int_size(fields.len() as i64)
             + fields.iter().map(|field| lp_string_size(field)).sum::<usize>()
             + lp_int_size(0);
-        Node { master, fields, slots: Vec::new(), live: 0, data: Vec::new(), lp_bytes }
+        Node { master, fields, slots: Vec::new(), live: 0, data: Vec::new(), lp_bytes, sorted: true }
     }
 
     /// Whether Redis would start a new listpack rather than add an entry
@@ -256,13 +261,31 @@ impl Node {
         }
         lp += lp_int_size((count + 3 + if same { 0 } else { count + 1 }) as i64);
         self.lp_bytes += lp;
+        if self.slots.last().is_some_and(|last| last.id >= id) {
+            self.sorted = false;
+        }
         self.slots.push(Slot { id, offset, flags: if same { SAME_FIELDS } else { 0 } });
         self.live += 1;
     }
 
-    /// The index of the first slot whose ID is at least `id`.
+    /// The index of the first slot whose ID is at least `id` (the first
+    /// such entry not deleted, in a node out of order).
     fn lower_bound(&self, id: StreamId) -> usize {
-        self.slots.partition_point(|slot| slot.id < id)
+        if self.sorted {
+            return self.slots.partition_point(|slot| slot.id < id);
+        }
+        let live = |slot: &Slot| slot.flags & DELETED == 0 && slot.id >= id;
+        self.slots.iter().position(live).unwrap_or(self.slots.len())
+    }
+
+    /// The index after the last slot whose ID is at most `id` (the last
+    /// such entry not deleted, in a node out of order).
+    fn upper_bound(&self, id: StreamId) -> usize {
+        if self.sorted {
+            return self.slots.partition_point(|slot| slot.id <= id);
+        }
+        let live = |slot: &Slot| slot.flags & DELETED == 0 && slot.id <= id;
+        self.slots.iter().rposition(live).map_or(0, |at| at + 1)
     }
 
     fn find(&self, id: StreamId) -> Option<usize> {
@@ -325,6 +348,12 @@ impl<'a> Entry<'a> {
             flat.push(Bytes::copy_from_slice(value));
         });
         flat
+    }
+
+    /// Whether the entry's fields are those of the first entry its node was
+    /// given, which Redis then does not store again.
+    pub fn same_fields(&self) -> bool {
+        self.node.slots[self.slot].flags & SAME_FIELDS != 0
     }
 
     /// The bytes of the fields and values together.
@@ -424,6 +453,12 @@ impl Group {
     /// The pending IDs, least recently delivered first.
     pub fn pending_by_time(&self) -> impl Iterator<Item = (u64, StreamId)> + '_ {
         self.by_time.iter().map(|&(_, time, _, id)| (time, id))
+    }
+
+    /// The pending IDs no consumer owns, in the order `XNACK` released
+    /// them.
+    pub fn released(&self) -> impl Iterator<Item = StreamId> + '_ {
+        self.by_time.iter().take_while(|(owned, ..)| !owned).map(|&(.., id)| id)
     }
 
     /// The named consumer, created (seen at `now`, never active) if it is
@@ -537,8 +572,9 @@ impl Group {
 // ---------------------------------------------------------------------------
 
 /// What identifies a message of one producer: the ID it gave (`IDMP`), or a
-/// digest of the message's content (`IDMPAUTO`). The two never meet.
-pub type Iid = (bool, Bytes);
+/// digest of the message's content (`IDMPAUTO`). Redis keeps the two in one
+/// table, so an ID given that happens to be a digest names the same message.
+pub type Iid = Bytes;
 
 /// The messages one producer is remembered to have added, oldest first.
 #[derive(Clone, PartialEq, Default)]
@@ -685,6 +721,49 @@ impl Idmp {
         self.record(producer, iid, id);
         self.added = added;
     }
+
+    /// Give `producer` the messages a `DUMP` payload lists for it, oldest
+    /// first, as Redis loads them: of two with one ID the first counts, and
+    /// more than [`Idmp::maxsize`] are all kept. Returns `false`, changing
+    /// nothing, if the producer is already there.
+    pub fn load(&mut self, producer: &[u8], messages: Vec<(Iid, StreamId)>) -> bool {
+        if self.producers.contains_key(producer) {
+            return false;
+        }
+        let mut entry = Producer::default();
+        for (iid, id) in messages {
+            if !entry.ids.contains_key(&iid) {
+                entry.ids.insert(iid.clone(), id);
+                entry.order.push_back((iid, id));
+            }
+        }
+        self.producers.insert(Bytes::copy_from_slice(producer), entry);
+        true
+    }
+
+    /// Whether a message with entry ID `id` is too old for `DUMP` to write
+    /// or `RESTORE` to keep at `now`: unlike the timer, both go by the
+    /// millisecond.
+    pub fn stale(&self, id: StreamId, now: u64) -> bool {
+        now.saturating_sub(id.ms) >= self.duration.saturating_mul(1000)
+    }
+
+    /// The producers `DUMP` writes at `now`, each with those of its
+    /// messages that are not [`Idmp::stale`]. A producer the timer would
+    /// have dropped by now is left out; one whose messages are all stale
+    /// but which the timer has yet to visit is written with none.
+    pub fn dumped(&self, now: u64) -> Vec<(&Bytes, Vec<&(Iid, StreamId)>)> {
+        let due = self.sweep_due(now);
+        let mut producers = Vec::with_capacity(self.producers.len());
+        for (name, producer) in &self.producers {
+            if due && producer.order.iter().all(|(_, id)| self.expired(*id, now / 1000)) {
+                continue;
+            }
+            let fresh = producer.order.iter().filter(|(_, id)| !self.stale(*id, now)).collect();
+            producers.push((name, fresh));
+        }
+        producers
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -815,7 +894,7 @@ impl Stream {
                 (rest.next_back().map(|(_, node)| node), rest)
             }
         };
-        let slot = first.map_or(0, |node| node.slots.partition_point(|slot| slot.id <= end));
+        let slot = first.map_or(0, |node| node.upper_bound(end));
         RevIter { node: first, slot, rest }
     }
 
@@ -1019,6 +1098,13 @@ impl Stream {
         None
     }
 
+    /// What Redis takes a group to have read when a payload written before
+    /// Redis 7 does not say: its guess at how many entries were ever added
+    /// up to and including `id`.
+    pub fn estimate_read(&self, id: StreamId) -> Option<u64> {
+        self.entries_up_to(id, self.first_id())
+    }
+
     /// How many entries a group has read (`entries-read` as it counts
     /// towards the lag), when that can be told.
     fn read_by(&self, group: &Group, first: StreamId) -> Option<u64> {
@@ -1088,6 +1174,11 @@ impl Stream {
     /// order): what [`Stream::restore_node`] needs to rebuild it.
     pub fn nodes(&self) -> impl Iterator<Item = NodeView<'_>> {
         self.iter_nodes_from(StreamId::MIN).map(|node| NodeView { node })
+    }
+
+    /// The node last started, if there is any.
+    pub fn last_node(&self) -> Option<NodeView<'_>> {
+        self.tail.as_ref().map(|node| NodeView { node })
     }
 
     /// Start a new node, as a snapshot recorded it, with the entry it was
@@ -1368,6 +1459,28 @@ pub struct NodeView<'a> {
 }
 
 impl<'a> NodeView<'a> {
+    /// The ID of the first entry ever put in the node: its key.
+    pub fn master(&self) -> StreamId {
+        self.node.master
+    }
+
+    /// The field names of that first entry.
+    pub fn fields(&self) -> &'a [Bytes] {
+        &self.node.fields
+    }
+
+    /// How many of the node's entries are not deleted, and how many are.
+    pub fn counts(&self) -> (u64, u64) {
+        let live = u64::from(self.node.live);
+        (live, self.node.slots.len() as u64 - live)
+    }
+
+    /// What Redis's listpack for the node measures, as worked out while
+    /// the node was filled.
+    pub fn listpack_len(&self) -> usize {
+        self.node.lp_bytes
+    }
+
     /// Every entry ever put in the node, with whether it was deleted since.
     pub fn entries(&self) -> impl Iterator<Item = (Entry<'a>, bool)> + 'a {
         let node = self.node;
@@ -1693,14 +1806,13 @@ mod tests {
     #[test]
     fn idempotent_messages_are_forgotten_by_count_and_by_age() {
         let mut idmp = Idmp { maxsize: 2, duration: 1, ..Idmp::default() };
-        let iid = |name: &str| (false, Bytes::copy_from_slice(name.as_bytes()));
+        let iid = |name: &str| Bytes::copy_from_slice(name.as_bytes());
         idmp.sweep(10);
         idmp.record(b"p", iid("a"), StreamId::new(10_000, 0));
         idmp.record(b"p", iid("b"), StreamId::new(10_500, 0));
         idmp.record(b"p", iid("c"), StreamId::new(10_900, 0));
         assert_eq!(idmp.lookup(b"p", &iid("a")), None);
         assert_eq!(idmp.lookup(b"p", &iid("b")), Some(StreamId::new(10_500, 0)));
-        assert_eq!(idmp.lookup(b"p", &(true, Bytes::from_static(b"b"))), None);
         assert_eq!((idmp.added, idmp.tracked(10_999)), (3, (1, 2)));
         // Nothing is forgotten until the second turns.
         assert!(!idmp.sweep_due(10_999));
@@ -1712,5 +1824,66 @@ mod tests {
         assert!(idmp.sweep(12));
         assert_eq!(idmp.lookup(b"p", &iid("b")), None);
         assert!(idmp.producers.is_empty());
+    }
+
+    /// `XSETID` can take the last ID back below an entry that was deleted
+    /// (by a trim that keeps no record of it), and what is added then
+    /// comes after that entry with a lower ID.
+    #[test]
+    fn entries_are_found_past_a_deleted_one_with_a_higher_id() {
+        let id = |ms: u64| StreamId::new(ms, 0);
+        let mut stream = Stream::new();
+        stream.append(id(5), &pairs(&["a", "b"]));
+        stream.append(id(10), &pairs(&["a", "b"]));
+        assert!(stream.delete(id(10)));
+        stream.last_id = id(6);
+        stream.append(id(7), &pairs(&["a", "b"]));
+        stream.append(id(10), &pairs(&["a", "c"]));
+        assert_eq!(stream.radix_tree_keys(), 1);
+        assert_eq!(ids(&stream), [id(5), id(7), id(10)]);
+        assert!(stream.contains(id(7)) && stream.contains(id(10)) && !stream.contains(id(8)));
+        assert_eq!(stream.iter_from(id(6)).map(|entry| entry.id).collect::<Vec<_>>(), [id(7), id(10)]);
+        assert_eq!(stream.iter_from(id(8)).map(|entry| entry.id).collect::<Vec<_>>(), [id(10)]);
+        assert_eq!(stream.iter_back_from(id(8)).map(|entry| entry.id).collect::<Vec<_>>(), [id(7), id(5)]);
+        assert_eq!(stream.iter_back_from(id(4)).count(), 0);
+        assert_eq!(stream.get(id(10)).map(|entry| entry.to_vec()), Some(pairs(&["a", "c"])));
+        assert!(stream.delete(id(7)));
+        assert!(!stream.delete(id(7)));
+        assert_eq!(ids(&stream), [id(5), id(10)]);
+    }
+
+    #[test]
+    fn idempotent_messages_are_dumped_and_loaded_by_the_millisecond() {
+        let mut idmp = Idmp { duration: 1, ..Idmp::default() };
+        let iid = |name: &str| Bytes::copy_from_slice(name.as_bytes());
+        idmp.sweep(10);
+        idmp.record(b"p", iid("a"), StreamId::new(10_000, 0));
+        idmp.record(b"p", iid("b"), StreamId::new(10_500, 0));
+        idmp.record(b"q", iid("c"), StreamId::new(10_100, 0));
+        let names = |idmp: &Idmp, now: u64| -> Vec<(Bytes, usize)> {
+            idmp.dumped(now).into_iter().map(|(name, kept)| (name.clone(), kept.len())).collect()
+        };
+        assert_eq!(names(&idmp, 10_999), [(iid("p"), 2), (iid("q"), 1)]);
+        // A message is stale a full duration after its ID, to the
+        // millisecond; its producer is written until the timer drops it.
+        assert!(!idmp.stale(StreamId::new(10_000, 0), 10_999));
+        assert!(idmp.stale(StreamId::new(10_000, 0), 11_000));
+        assert_eq!(names(&idmp, 11_000), [(iid("p"), 1), (iid("q"), 1)]);
+        assert_eq!(names(&idmp, 11_100), [(iid("p"), 1), (iid("q"), 0)]);
+        // The timer, at second 12, finds every message over a second old.
+        assert_eq!(names(&idmp, 12_000), []);
+
+        // Loading keeps the first of two messages with one ID, and any number.
+        let mut loaded = Idmp { maxsize: 1, ..Idmp::default() };
+        let messages = vec![
+            (iid("x"), StreamId::new(5, 0)),
+            (iid("y"), StreamId::new(6, 0)),
+            (iid("x"), StreamId::new(7, 0)),
+        ];
+        assert!(loaded.load(b"p", messages));
+        assert!(!loaded.load(b"p", Vec::new()));
+        assert_eq!(loaded.lookup(b"p", &iid("x")), Some(StreamId::new(5, 0)));
+        assert_eq!(loaded.producers[&iid("p")].len(), 2);
+        assert_eq!(loaded.added, 0);
     }
 }

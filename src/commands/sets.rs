@@ -1,14 +1,48 @@
 //! Set commands.
+//!
+//! A member can have an expiry of its own (`SEXPIRE` and its kin, and
+//! `SADDEX`). The store takes expired members out of a set before it lends
+//! the set (see [`crate::value::Set`]), so no command here ever sees one,
+//! and a set whose last member expired is a missing key. Redis removes
+//! expired members in the background instead, some tens of milliseconds
+//! late, and until then is of two minds about them: `SISMEMBER`,
+//! `SMEMBERS`, `SSCAN`, `SRANDMEMBER`, `SPOP` and the set algebra already
+//! hide them, while `SCARD` still counts them, `SREM` still removes them
+//! (and says so), and `EXISTS`, `TYPE` and `DBSIZE` still find a set made
+//! of nothing else. Here a member is gone for every command at the moment
+//! it expires. (All but `DBSIZE`, which counts a set whose last member
+//! expired until a command or the sweeper has met it, as it counts a key
+//! that expired.) Redis is late in `INFO` too: its `subexpiry` goes on
+//! counting a set whose only member with an expiry was removed or moved
+//! away until that member's time has come, where the count here is of the
+//! sets that have such a member now.
+//!
+//! What the other commands do to a member's expiry: `SADD` leaves an
+//! existing member's alone, `SADDEX` without `KEEPTTL` replaces it (with
+//! none, if no time is given), `SREM` and `SPOP` take it with the member.
+//! `SMOVE` carries it: the member has in the destination the expiry, or the
+//! lack of one, that it had in the source, whatever it had there before.
+//! `SUNIONSTORE`, `SINTERSTORE` and `SDIFFSTORE` carry it too. A member of
+//! a union expires when the last of its expiries in the sets it came from
+//! would have, and of an intersection at the soonest of them, the sets
+//! where it has none not counting either way; one of a difference keeps
+//! what it had in the first set. A key's own expiry and its members' are
+//! independent, and `RENAME`, `COPY` and `DUMP`/`RESTORE` carry them along.
 
-use crate::engine::{c_str, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
+use crate::commands::hashes::{
+    conditioned, counted, field_count, field_deadline, unknown_argument, Base, Counted, Unit,
+    MISSING_EXPIRE, UNCOUNTED_ARGUMENTS,
+};
 use crate::commands::keyspace::glob_match;
 use crate::commands::owned;
+use crate::engine::{c_str, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
+use crate::journal;
 use crate::resp::Resp;
 use crate::store::{Locked, Shard, Store};
 use crate::value::{Set, Value, ValueRef};
 use bytes::Bytes;
 use rand::Rng;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 
 const SPOP_COUNT: &str = "ERR value is out of range, must be positive";
@@ -26,6 +60,22 @@ const SINTERCARD_LIMIT: &str = "ERR LIMIT can't be negative";
 const NOVALUES_ONLY_HSCAN: &str = "ERR NOVALUES option can only be used in HSCAN";
 /// Members one `SSCAN` call examines by default.
 const SSCAN_COUNT: usize = 10;
+
+/// `MEMBERS nummembers member [member ...]` in the commands about the
+/// expiry of members, and what Redis says when it is misused.
+const MEMBERS: Counted = Counted {
+    keyword: b"MEMBERS",
+    missing: "ERR Mandatory argument MEMBERS is missing or not at the right position",
+    count: "ERR Number of members must be a positive integer",
+    mismatch: "ERR The `nummembers` parameter must match the number of arguments",
+    unfollowed: "ERR MEMBERS requires at least nummembers and one member argument",
+    not_positive: "ERR Parameter `numMembers` should be greater than 0",
+    twice: "ERR MEMBERS keyword specified multiple times",
+    absent: "ERR missing MEMBERS argument",
+};
+const INVALID_MEMBER_COUNT: &str = "ERR invalid number of members";
+const ONE_EXPIRY: &str = "ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified";
+const ONE_EXISTENCE: &str = "ERR Only one of MXX or MNX arguments can be specified";
 
 /// Run `name` (already upper-cased) if it is one of this module's commands;
 /// return `None` if it is not.
@@ -50,6 +100,16 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"SUNIONCARD" => card(store, "sunioncard", Combine::Union, args, now),
         b"SDIFFCARD" => card(store, "sdiffcard", Combine::Diff, args, now),
         b"SSCAN" => sscan(store, args, now),
+        b"SEXPIRE" => sexpire(store, "sexpire", Unit::Seconds, Base::Now, args, now),
+        b"SPEXPIRE" => sexpire(store, "spexpire", Unit::Millis, Base::Now, args, now),
+        b"SEXPIREAT" => sexpire(store, "sexpireat", Unit::Seconds, Base::Epoch, args, now),
+        b"SPEXPIREAT" => sexpire(store, "spexpireat", Unit::Millis, Base::Epoch, args, now),
+        b"STTL" => member_times(store, "sttl", args, now, |at, now| (at - now + 999) / 1000),
+        b"SPTTL" => member_times(store, "spttl", args, now, |at, now| at - now),
+        b"SEXPIRETIME" => member_times(store, "sexpiretime", args, now, |at, _| (at + 999) / 1000),
+        b"SPEXPIRETIME" => member_times(store, "spexpiretime", args, now, |at, _| at),
+        b"SPERSIST" => spersist(store, args, now),
+        b"SADDEX" => saddex(store, args, now),
         _ => return None,
     })
 }
@@ -115,10 +175,13 @@ fn srem(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Ok(Resp::Integer(0));
     };
     let removed = members.iter().filter(|member| set.remove(member)).count();
+    let refile = set.tracks_expiry();
     if removed > 0 {
         shard.mark_changed();
     }
-    shard.remove_if_empty(key);
+    if !shard.remove_if_empty(key) && refile && removed > 0 {
+        shard.refile_fields(key);
+    }
     Ok(Resp::Integer(removed as i64))
 }
 
@@ -142,7 +205,9 @@ fn smismember(store: &Store, args: &[Bytes], now: u64) -> Reply {
 }
 
 /// `SMOVE src dst member`: 1 when the member was taken out of `src` and put
-/// into `dst`, 0 when there was nothing to move.
+/// into `dst`, 0 when there was nothing to move. The member's expiry moves
+/// with it: in `dst` it has the one it had in `src`, or none if it had none
+/// there, also when `dst` held the member already.
 fn smove(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let [src, dst, member] = args else {
         return Err(wrong_arity("smove"));
@@ -154,6 +219,7 @@ fn smove(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Ok(Resp::Integer(0));
     };
     let present = source.contains(member);
+    let expiry = source.expiry_of(member);
     // Once the source exists, the destination must be a set too, even when the
     // member is not there to move.
     read_set(locked.shard(dst), dst, now)?;
@@ -164,20 +230,30 @@ fn smove(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if !present {
         return Ok(Resp::Integer(0));
     }
+    let mut refile = false;
     if let Some(set) = write_set(locked.shard(src), src, now)? {
         set.remove(member);
+        refile = set.tracks_expiry();
     }
     locked.shard(src).mark_changed();
     // An empty set must not be left behind as `src`.
-    locked.shard(src).remove_if_empty(src);
+    if !locked.shard(src).remove_if_empty(src) && refile {
+        locked.shard(src).refile_fields(src);
+    }
     let shard = locked.shard(dst);
     let Value::Set(set) = shard.get_or_insert_with(dst, now, || Value::Set(Set::new())) else {
         // Unreachable: the destination was type-checked above.
         return Err(Resp::error(WRONG_TYPE));
     };
-    let added = set.insert(owned(member));
-    if added {
+    let mut changed = set.insert(owned(member));
+    match expiry {
+        Some(at) if set.expiry_of(member) != Some(at) => changed |= set.set_expiry(member, at),
+        Some(_) => {}
+        None => changed |= set.persist(member),
+    }
+    if changed {
         shard.mark_changed();
+        shard.refile_fields(dst);
     }
     Ok(Resp::Integer(1))
 }
@@ -235,11 +311,14 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let Some(count) = count else {
         // A stored set is never empty, but do not rely on it for the index.
         let member = (!set.is_empty()).then(|| set.swap_remove(rng.gen_range(0..set.len())));
+        let refile = set.tracks_expiry();
         if let Some(member) = &member {
             log_popped(key, std::slice::from_ref(member));
             shard.mark_changed();
         }
-        shard.remove_if_empty(key);
+        if !shard.remove_if_empty(key) && refile {
+            shard.refile_fields(key);
+        }
         return Ok(member.map_or(Resp::Null, Resp::Bulk));
     };
     if count >= set.len() {
@@ -253,9 +332,13 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let popped: Vec<Bytes> = (0..count)
         .map(|_| set.swap_remove(rng.gen_range(0..set.len())))
         .collect();
+    let refile = set.tracks_expiry();
     if !popped.is_empty() {
         log_popped(key, &popped);
         shard.mark_changed();
+        if refile {
+            shard.refile_fields(key);
+        }
     }
     Ok(Resp::Set(popped.into_iter().map(Resp::Bulk).collect()))
 }
@@ -391,8 +474,30 @@ fn store_combine(store: &Store, name: &str, how: Combine, args: &[Bytes], now: u
         return Err(wrong_arity(name));
     }
     let mut locked = store.lock_many(args);
+    // Which of the sets count for the expiry of a member of the result.
+    let timed = match how {
+        Combine::Diff => &keys[..1],
+        Combine::Union | Combine::Inter => keys,
+    };
+    let latest = matches!(how, Combine::Union);
     let result = combine_members(&mut locked, how, keys, now)?;
     let len = result.len();
+    // The expiries the members of the result bring with them (see the
+    // module documentation).
+    let mut expiries: HashMap<Bytes, u64> = HashMap::new();
+    if len > 0 {
+        for key in timed {
+            let Some(set) = read_set(locked.shard(key), key, now)? else {
+                continue;
+            };
+            for (member, at) in set.expiries().filter(|(member, _)| result.contains(*member)) {
+                expiries
+                    .entry(member.clone())
+                    .and_modify(|kept| *kept = if latest { at.max(*kept) } else { at.min(*kept) })
+                    .or_insert(at);
+            }
+        }
+    }
     let shard = locked.shard(dst);
     if len == 0 {
         // An empty result leaves no key behind, whatever `dst` held before:
@@ -401,9 +506,309 @@ fn store_combine(store: &Store, name: &str, how: Combine, args: &[Bytes], now: u
     } else {
         // The destination is replaced outright, so the old value's expiry goes
         // with the old value.
-        shard.set(dst, Value::Set(result.into_iter().collect()), None);
+        let mut set: Set = result.into_iter().collect();
+        for (member, at) in expiries {
+            set.set_expiry(&member, at);
+        }
+        shard.set(dst, Value::Set(set), None);
     }
     Ok(Resp::Integer(len as i64))
+}
+
+// ---------------------------------------------------------------------------
+// Member expiry
+// ---------------------------------------------------------------------------
+
+/// `SEXPIRE key seconds [NX|XX|GT|LT] MEMBERS nummembers member [member
+/// ...]`, and `SPEXPIRE` (milliseconds), `SEXPIREAT` and `SPEXPIREAT` (a
+/// Unix time): give each named member an expiry. The reply has one integer
+/// for each: -2 if there is no such member (or no such key), 0 if the
+/// condition kept its expiry as it was, 1 if it was set, and 2 if the time
+/// had already been reached, in which case the member was removed instead.
+///
+/// The key's type is looked at first, then the time, then the rest of the
+/// arguments, and only then whether the key exists.
+fn sexpire(store: &Store, name: &'static str, unit: Unit, base: Base, args: &[Bytes], now: u64) -> Reply {
+    let [key, amount, options @ ..] = args else {
+        return Err(wrong_arity(name));
+    };
+    if options.len() < 3 {
+        return Err(wrong_arity(name));
+    }
+    let mut shard = store.lock(key);
+    read_set(&mut shard, key, now)?;
+    let at = field_deadline(name, amount, unit, base, now)?;
+    let (condition, members) = conditioned(&MEMBERS, options)?;
+    let Some(set) = write_set(&mut shard, key, now)? else {
+        return Ok(Resp::Array(members.iter().map(|_| Resp::Integer(-2)).collect()));
+    };
+    let mut codes = Vec::with_capacity(members.len());
+    let mut set_to = Vec::new();
+    let mut deleted = Vec::new();
+    // In order, so a member named twice meets what its first naming did.
+    for member in members {
+        let code = if !set.contains(member) {
+            -2
+        } else if !condition.is_none_or(|condition| condition.allows(set.expiry_of(member), at)) {
+            0
+        } else if at <= now {
+            set.remove(member);
+            deleted.push(member.clone());
+            2
+        } else {
+            // Counts as a change even when the time is the one it had.
+            set.set_expiry(member, at);
+            set_to.push(member.clone());
+            1
+        };
+        codes.push(Resp::Integer(code));
+    }
+    if !set_to.is_empty() || !deleted.is_empty() {
+        shard.mark_changed();
+        if journal::recording() {
+            // What was done, whatever the clock and the set say on replay:
+            // no condition, an absolute time, and the members it changed.
+            let mut records = Vec::new();
+            if !set_to.is_empty() {
+                let mut record = vec![
+                    Bytes::from_static(b"SPEXPIREAT"),
+                    key.clone(),
+                    Bytes::from(at.to_string()),
+                    Bytes::from_static(b"MEMBERS"),
+                    Bytes::from(set_to.len().to_string()),
+                ];
+                record.extend(set_to);
+                records.push(record);
+            }
+            if !deleted.is_empty() {
+                let mut record = vec![Bytes::from_static(b"SREM"), key.clone()];
+                record.extend(deleted);
+                records.push(record);
+            }
+            journal::set_effect(records);
+        }
+        if !shard.remove_if_empty(key) {
+            shard.refile_fields(key);
+        }
+    }
+    Ok(Resp::Array(codes))
+}
+
+/// `STTL key MEMBERS nummembers member [member ...]` and `SPTTL`,
+/// `SEXPIRETIME`, `SPEXPIRETIME`: for each named member -2 if there is no
+/// such member (or no such key), -1 if it has no expiry, and otherwise
+/// `show` of its expiry and the time now, both in milliseconds. Seconds are
+/// rounded up, in the time left and in the Unix time alike.
+fn member_times(store: &Store, name: &'static str, args: &[Bytes], now: u64, show: fn(i64, i64) -> i64) -> Reply {
+    let [key, keyword, count, members @ ..] = args else {
+        return Err(wrong_arity(name));
+    };
+    if members.is_empty() {
+        return Err(wrong_arity(name));
+    }
+    let mut shard = store.lock(key);
+    let set = read_set(&mut shard, key, now)?;
+    counted(&MEMBERS, keyword, count, members)?;
+    let times = members.iter().map(|member| {
+        let time = match set {
+            Some(set) if set.contains(member) => match set.expiry_of(member) {
+                Some(at) => show(at as i64, now as i64),
+                None => -1,
+            },
+            _ => -2,
+        };
+        Resp::Integer(time)
+    });
+    Ok(Resp::Array(times.collect()))
+}
+
+/// `SPERSIST key MEMBERS nummembers member [member ...]`: take the expiry
+/// away from each named member. For each: -2 if there is no such member (or
+/// no such key), -1 if it had no expiry, 1 if it had one.
+fn spersist(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, keyword, count, members @ ..] = args else {
+        return Err(wrong_arity("spersist"));
+    };
+    if members.is_empty() {
+        return Err(wrong_arity("spersist"));
+    }
+    let mut shard = store.lock(key);
+    read_set(&mut shard, key, now)?;
+    counted(&MEMBERS, keyword, count, members)?;
+    let mut codes = Vec::with_capacity(members.len());
+    let mut persisted = false;
+    match write_set(&mut shard, key, now)? {
+        Some(set) => {
+            for member in members {
+                let code = if !set.contains(member) {
+                    -2
+                } else if set.persist(member) {
+                    persisted = true;
+                    1
+                } else {
+                    -1
+                };
+                codes.push(Resp::Integer(code));
+            }
+        }
+        None => codes.extend(members.iter().map(|_| Resp::Integer(-2))),
+    }
+    if persisted {
+        shard.mark_changed();
+        shard.refile_fields(key);
+    }
+    Ok(Resp::Array(codes))
+}
+
+/// What `SADDEX` does to the expiry of its members.
+#[derive(Clone, Copy)]
+enum MemberExpire {
+    /// `EX`, `PX`, `EXAT` or `PXAT`: expire at this time (absolute
+    /// milliseconds), which may have passed already.
+    At(u64),
+    /// `KEEPTTL`: the one the member has.
+    Keep,
+    /// No option: none.
+    Never,
+}
+
+/// `SADDEX key [MNX|MXX] [EX seconds|PX milliseconds|EXAT unix-seconds|PXAT
+/// unix-milliseconds|KEEPTTL] MEMBERS nummembers member [member ...]`: add
+/// the members and set their expiry together. `MNX` does nothing if one of
+/// them is a member already and `MXX` if one of them is not, both asked of
+/// the set as it is before the command.
+///
+/// The reply is 1 if the set is not what it was and 0 if it is: a member
+/// that was added, one whose expiry is another than it was (also when it
+/// had none and has one now, or the other way round), or one that was
+/// removed. For a time already reached removes the members that are there
+/// and adds none.
+///
+/// Unlike `SEXPIRE`, the arguments are read before the key's type is looked
+/// at.
+fn saddex(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [key, options @ ..] = args else {
+        return Err(wrong_arity("saddex"));
+    };
+    if options.len() < 3 {
+        return Err(wrong_arity("saddex"));
+    }
+    // `Some(true)` for `MXX`, `Some(false)` for `MNX`.
+    let mut existence = None;
+    let mut expire = None;
+    let mut members = None;
+    let mut rest = options;
+    while let [option, tail @ ..] = rest {
+        let word = c_str(option).to_ascii_uppercase();
+        rest = tail;
+        match word.as_slice() {
+            b"MEMBERS" => {
+                if members.is_some() {
+                    return Err(Resp::error(MEMBERS.twice));
+                }
+                let [count, named @ ..] = tail else {
+                    return Err(wrong_arity("saddex"));
+                };
+                let count = field_count(count).ok_or_else(|| Resp::error(INVALID_MEMBER_COUNT))?;
+                if count > named.len() {
+                    return Err(Resp::error(UNCOUNTED_ARGUMENTS));
+                }
+                members = Some(&named[..count]);
+                rest = &named[count..];
+            }
+            b"EX" | b"PX" | b"EXAT" | b"PXAT" => {
+                if expire.is_some() {
+                    return Err(Resp::error(ONE_EXPIRY));
+                }
+                let [amount, tail @ ..] = tail else {
+                    return Err(Resp::error(MISSING_EXPIRE));
+                };
+                let unit = if word.starts_with(b"E") { Unit::Seconds } else { Unit::Millis };
+                let base = if word.ends_with(b"AT") { Base::Epoch } else { Base::Now };
+                expire = Some(MemberExpire::At(field_deadline("saddex", amount, unit, base, now)?));
+                rest = tail;
+            }
+            b"KEEPTTL" => {
+                if expire.is_some() {
+                    return Err(Resp::error(ONE_EXPIRY));
+                }
+                expire = Some(MemberExpire::Keep);
+            }
+            b"MNX" | b"MXX" => {
+                if existence.is_some() {
+                    return Err(Resp::error(ONE_EXISTENCE));
+                }
+                existence = Some(word.as_slice() == b"MXX");
+            }
+            _ => return Err(unknown_argument(option)),
+        }
+    }
+    let members = members.ok_or_else(|| Resp::error(MEMBERS.absent))?;
+    let expire = expire.unwrap_or(MemberExpire::Never);
+
+    let mut shard = store.lock(key);
+    let existing = read_set(&mut shard, key, now)?;
+    let has = |member: &Bytes| existing.is_some_and(|set| set.contains(member));
+    let refused = match existence {
+        None => false,
+        Some(false) => members.iter().any(has),
+        Some(true) => !members.iter().all(has),
+    };
+    let past = matches!(expire, MemberExpire::At(at) if at <= now);
+    // Nothing to remove from a set that is not there.
+    if refused || (past && existing.is_none()) {
+        return Ok(Resp::Integer(0));
+    }
+    let Value::Set(set) = shard.get_or_insert_with(key, now, || Value::Set(Set::new())) else {
+        return Err(Resp::error(WRONG_TYPE));
+    };
+    let mut changed = false;
+    let mut removed = Vec::new();
+    for member in members {
+        if past {
+            if set.remove(member) {
+                removed.push(member.clone());
+            }
+            continue;
+        }
+        if !set.contains(member) {
+            changed |= set.insert(owned(member));
+        }
+        match expire {
+            MemberExpire::At(at) if set.expiry_of(member) != Some(at) => changed |= set.set_expiry(member, at),
+            MemberExpire::At(_) | MemberExpire::Keep => {}
+            MemberExpire::Never => changed |= set.persist(member),
+        }
+    }
+    if changed || !removed.is_empty() {
+        shard.mark_changed();
+        if journal::recording() {
+            // What was done, whatever the clock and the set say on replay:
+            // no condition, and an absolute time or the removal it came to.
+            let mut record = Vec::with_capacity(members.len() + 6);
+            if past {
+                record.extend([Bytes::from_static(b"SREM"), key.clone()]);
+                record.append(&mut removed);
+            } else {
+                record.extend([Bytes::from_static(b"SADDEX"), key.clone()]);
+                match expire {
+                    MemberExpire::At(at) => {
+                        record.extend([Bytes::from_static(b"PXAT"), Bytes::from(at.to_string())]);
+                    }
+                    MemberExpire::Keep => record.push(Bytes::from_static(b"KEEPTTL")),
+                    MemberExpire::Never => {}
+                }
+                record.extend([Bytes::from_static(b"MEMBERS"), Bytes::from(members.len().to_string())]);
+                record.extend_from_slice(members);
+            }
+            journal::set_effect(vec![record]);
+        }
+        if !shard.remove_if_empty(key) {
+            shard.refile_fields(key);
+        }
+        return Ok(Resp::Integer(1));
+    }
+    Ok(Resp::Integer(0))
 }
 
 /// `SINTERCARD numkeys key [key ...] [LIMIT limit]`, and `SDIFFCARD` and
@@ -1614,4 +2019,399 @@ mod tests {
         assert_eq!(run_at(&e, later, "SMEMBERS s"), bulks(&["c"]));
         assert_eq!(run_at(&e, later, "TTL s"), Resp::Integer(-1));
     }
+    // ------------------------------------------------------ member expiry
+
+    /// What a command says, as text, for tables of them.
+    fn said(e: &Engine, now: u64, line: &str) -> String {
+        match run_at(e, now, line) {
+            Resp::Error(text) => String::from_utf8(text.to_vec()).unwrap(),
+            Resp::Integer(n) => n.to_string(),
+            Resp::Array(items) => {
+                let items: Vec<String> = items
+                    .iter()
+                    .map(|item| match item {
+                        Resp::Integer(n) => n.to_string(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect();
+                format!("[{}]", items.join(" "))
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_set_without_member_expiry_keeps_nothing_for_it() {
+        use crate::value::{Set, Value};
+        use std::collections::HashMap;
+        assert_eq!(
+            std::mem::size_of::<Set>(),
+            std::mem::size_of::<Vec<bytes::Bytes>>()
+                + std::mem::size_of::<HashMap<bytes::Bytes, usize>>()
+                + std::mem::size_of::<usize>()
+        );
+        let e = engine();
+        for line in [
+            "SADD s a b c d",
+            "SREM s b",
+            "SPERSIST s MEMBERS 1 a",
+            "STTL s MEMBERS 1 a",
+            "SEXPIRE s 100 XX MEMBERS 1 a",
+            "SEXPIRE s 100 GT MEMBERS 1 a",
+            "SEXPIRE s 100 MEMBERS 1 nope",
+            "SEXPIRE s 0 MEMBERS 1 c",
+            "SEXPIRE s abc MEMBERS 1 a",
+            "SADDEX s MEMBERS 2 a e",
+            "SADDEX s KEEPTTL MEMBERS 2 a f",
+            "SADDEX s PXAT 1 MEMBERS 2 f nope",
+            "SADDEX s MNX EX 100 MEMBERS 2 a new",
+            "SADDEX s MXX EX 100 MEMBERS 2 a new",
+            "SADD other a x",
+            "SMOVE other s x",
+            "SUNIONSTORE s s other",
+            "SINTERSTORE s s s",
+            "SDIFFSTORE s s nope",
+            "COPY s s2",
+            "RENAME s2 s",
+        ] {
+            run(&e, line);
+            let mut shard = e.store().lock(b"s");
+            let Some(Value::Set(set)) = shard.get_mut(b"s", NOW) else { panic!("{line}") };
+            assert!(!set.tracks_expiry(), "{line}");
+        }
+        assert_eq!(run(&e, "OBJECT ENCODING s"), bulk("listpack"));
+        // One expiry, and it does; taking it away again changes nothing.
+        run(&e, "SEXPIRE s 100 MEMBERS 1 a");
+        assert_eq!(run(&e, "OBJECT ENCODING s"), bulk("listpackex"));
+        run(&e, "SPERSIST s MEMBERS 1 a");
+        run(&e, "SREM s a");
+        assert_eq!(run(&e, "OBJECT ENCODING s"), bulk("listpackex"));
+        // A set of numbers is no intset once it does, and a large one is a
+        // table either way.
+        run(&e, "SADD n 1 2 3");
+        assert_eq!(run(&e, "OBJECT ENCODING n"), bulk("intset"));
+        run(&e, "SEXPIRE n 100 MEMBERS 1 2");
+        assert_eq!(run(&e, "OBJECT ENCODING n"), bulk("listpackex"));
+        let many: Vec<String> = (0..129).map(|n| n.to_string()).collect();
+        run(&e, &format!("SADD big {}", many.join(" ")));
+        assert_eq!(run(&e, "OBJECT ENCODING big"), bulk("intset"));
+        run(&e, "SEXPIRE big 100 MEMBERS 1 2");
+        assert_eq!(run(&e, "OBJECT ENCODING big"), bulk("hashtable"));
+        run(&e, &format!("SADD n {}", "x".repeat(65)));
+        assert_eq!(run(&e, "OBJECT ENCODING n"), bulk("hashtable"));
+    }
+
+    #[test]
+    fn member_expiry_arguments_are_refused_as_redis_refuses_them() {
+        let e = engine();
+        run(&e, "SADD s a b c");
+        run(&e, "SET str v");
+        let arity = |name: &str| format!("ERR wrong number of arguments for '{name}' command");
+        let members = "ERR Mandatory argument MEMBERS is missing or not at the right position";
+        let count = "ERR Number of members must be a positive integer";
+        let mismatch = "ERR The `nummembers` parameter must match the number of arguments";
+        let positive = "ERR Parameter `numMembers` should be greater than 0";
+        let unfollowed = "ERR MEMBERS requires at least nummembers and one member argument";
+        let one_expiry = "ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified";
+        let cases: Vec<(&str, String)> = vec![
+            // SEXPIRE and its kin: the type, the time, the rest, the key.
+            ("SEXPIRE s 100 MEMBERS 1", arity("sexpire")),
+            ("SPEXPIREAT s 100 MEMBERS 1", arity("spexpireat")),
+            ("SEXPIRE str abc bad bad bad", WRONG_TYPE.into()),
+            ("SEXPIRE s abc bad bad bad", NOT_INTEGER.into()),
+            ("SEXPIRE none abc MEMBERS 1 a", NOT_INTEGER.into()),
+            ("SEXPIRE s -1 MEMBERS 1 a", "ERR invalid expire time, must be >= 0".into()),
+            ("SEXPIRE s 70368744177664 MEMBERS 1 a", "ERR invalid expire time in 'sexpire' command".into()),
+            ("SPEXPIREAT s 70368744177664 MEMBERS 1 a", "ERR invalid expire time in 'spexpireat' command".into()),
+            ("SEXPIRE s 100 MEMBERS 0 a", positive.into()),
+            ("SEXPIRE s 100 MEMBERS abc a", positive.into()),
+            ("SEXPIRE s 100 MEMBERS 2147483648 a", positive.into()),
+            ("SEXPIRE s 100 MEMBERS 2 a", "ERR wrong number of arguments".into()),
+            ("SEXPIRE s 100 NX XX MEMBERS", unfollowed.into()),
+            ("SEXPIRE s 100 NX XX MEMBERS 0", unfollowed.into()),
+            ("SEXPIRE s 100 MEMBERS 1 a MEMBERS 1 b", "ERR MEMBERS keyword specified multiple times".into()),
+            ("SEXPIRE s 100 NX XX GT", "ERR missing MEMBERS argument".into()),
+            ("SEXPIRE s 100 MEMBERS 1 a b", "ERR unknown argument: b".into()),
+            ("SEXPIRE s 100 FIELDS 1 a", "ERR unknown argument: FIELDS".into()),
+            ("SEXPIRE s 100 NX XX MEMBERS 1 a", "ERR Multiple condition flags specified".into()),
+            ("SEXPIRE s 100 NX XX MEMBERS 1 a bad", "ERR unknown argument: bad".into()),
+            ("SEXPIRE none 100 NX XX MEMBERS 1 a", "ERR Multiple condition flags specified".into()),
+            ("SEXPIRE none 100 nx NX members 2 a b", "[-2 -2]".into()),
+            // The five that only name members.
+            ("STTL s MEMBERS 1", arity("sttl")),
+            ("SPERSIST s MEMBERS 1", arity("spersist")),
+            ("STTL str bad bad bad", WRONG_TYPE.into()),
+            ("SPERSIST str bad bad bad", WRONG_TYPE.into()),
+            ("STTL s FIELDS 1 a", members.into()),
+            ("SPTTL none FIELDS 1 a", members.into()),
+            ("SEXPIRETIME s MEMBERS 0 a", count.into()),
+            ("SPEXPIRETIME s MEMBERS abc a", count.into()),
+            ("SPERSIST s MEMBERS 2 a", mismatch.into()),
+            ("SPERSIST s MEMBERS 1 a b", mismatch.into()),
+            ("STTL none members 2 a b", "[-2 -2]".into()),
+            // SADDEX: the arguments in the order they come, then the type.
+            ("SADDEX s MEMBERS 1", arity("saddex")),
+            ("SADDEX str EX abc MEMBERS 1 a", NOT_INTEGER.into()),
+            ("SADDEX str MEMBERS 1 a", WRONG_TYPE.into()),
+            ("SADDEX str MNX MEMBERS 1 a", WRONG_TYPE.into()),
+            ("SADDEX s EX 100 a MEMBERS", "ERR unknown argument: a".into()),
+            ("SADDEX s EX 100 MNX MEMBERS", arity("saddex")),
+            ("SADDEX s MEMBERS 0 a b", "ERR invalid number of members".into()),
+            ("SADDEX s MEMBERS abc a b", "ERR invalid number of members".into()),
+            ("SADDEX s MEMBERS 3 a b", "ERR wrong number of arguments".into()),
+            ("SADDEX s MEMBERS 1 a MEMBERS 1 b", "ERR MEMBERS keyword specified multiple times".into()),
+            ("SADDEX s EX 1 PX 1 MEMBERS 1 a", one_expiry.into()),
+            ("SADDEX s EX 1 EX 1 MEMBERS 1 a", one_expiry.into()),
+            ("SADDEX s KEEPTTL KEEPTTL MEMBERS 1 a", one_expiry.into()),
+            ("SADDEX s MEMBERS 1 a EX", "ERR missing expire time".into()),
+            ("SADDEX s MEMBERS 1 a EX -1", "ERR invalid expire time, must be >= 0".into()),
+            ("SADDEX s MEMBERS 1 a PXAT 70368744177664", "ERR invalid expire time in 'saddex' command".into()),
+            ("SADDEX s MNX MXX MEMBERS 1 a", "ERR Only one of MXX or MNX arguments can be specified".into()),
+            ("SADDEX s MNX MNX MEMBERS 1 a", "ERR Only one of MXX or MNX arguments can be specified".into()),
+            ("SADDEX s NX MEMBERS 1 a", "ERR unknown argument: NX".into()),
+            ("SADDEX s EX 100 MNX KEEPTTL", one_expiry.into()),
+            ("SADDEX s EX 100 MNX mxx", "ERR Only one of MXX or MNX arguments can be specified".into()),
+            ("SADDEX s EX 100 MNX x", "ERR unknown argument: x".into()),
+            ("SADDEX s ex 100 mnx a", "ERR unknown argument: a".into()),
+            ("SADDEX s PX 100 MNX", "ERR missing MEMBERS argument".into()),
+        ];
+        for (line, reply) in cases {
+            assert_eq!(said(&e, NOW, line), reply, "{line}");
+        }
+        // None of that touched anything.
+        assert_eq!(said(&e, NOW, "STTL s MEMBERS 3 a b c"), "[-1 -1 -1]");
+        assert_eq!(run(&e, "OBJECT ENCODING s"), bulk("listpack"));
+        assert_eq!(run(&e, "EXISTS none"), Resp::Integer(0));
+    }
+
+    #[test]
+    fn member_expiry_commands_work_through_their_members_in_order() {
+        let e = engine();
+        run(&e, "SADD s a b c d");
+        let at = NOW + 100_000;
+        let cases: Vec<(&str, String)> = vec![
+            ("SEXPIRE s 100 MEMBERS 3 a nope a", "[1 -2 1]".into()),
+            ("SPEXPIRETIME s MEMBERS 3 a b nope", format!("[{at} -1 -2]")),
+            ("SEXPIRETIME s MEMBERS 1 a", format!("[{}]", at.div_ceil(1000))),
+            ("STTL s MEMBERS 2 a b", "[100 -1]".into()),
+            ("SPTTL s MEMBERS 2 a b", "[100000 -1]".into()),
+            // The conditions, on a member with an expiry and on one without.
+            ("SEXPIRE s 200 NX MEMBERS 2 a b", "[0 1]".into()),
+            ("SEXPIRE s 300 XX MEMBERS 2 a c", "[1 0]".into()),
+            ("SEXPIRE s 300 GT MEMBERS 2 a c", "[0 0]".into()),
+            ("SEXPIRE s 301 GT MEMBERS 1 a", "[1]".into()),
+            ("SEXPIRE s 301 LT MEMBERS 2 a c", "[0 1]".into()),
+            ("SEXPIRE s 50 LT MEMBERS 1 a", "[1]".into()),
+            ("STTL s MEMBERS 4 a b c d", "[50 200 301 -1]".into()),
+            // A time that has come removes the member, if the condition lets
+            // it; named twice, it is gone the second time.
+            ("SEXPIRE s 0 NX MEMBERS 1 a", "[0]".into()),
+            ("SEXPIRE s 0 MEMBERS 2 a a", "[2 -2]".into()),
+            ("SPEXPIREAT s 1 GT MEMBERS 1 b", "[0]".into()),
+            ("SPEXPIREAT s 1 LT MEMBERS 2 b d", "[2 2]".into()),
+            ("SCARD s", "1".into()),
+            ("SPERSIST s MEMBERS 3 c c nope", "[1 -1 -2]".into()),
+            ("STTL s MEMBERS 1 c", "[-1]".into()),
+            // The last member taken by one takes the key.
+            ("SEXPIREAT s 1 MEMBERS 1 c", "[2]".into()),
+            ("EXISTS s", "0".into()),
+            // SADDEX says whether the set changed.
+            ("SADDEX s EX 100 MEMBERS 2 a b", "1".into()),
+            ("SADDEX s EX 100 MEMBERS 2 a b", "0".into()),
+            ("SADDEX s EX 101 MEMBERS 1 a", "1".into()),
+            ("SADDEX s KEEPTTL MEMBERS 2 a b", "0".into()),
+            ("SADDEX s KEEPTTL MEMBERS 2 a c", "1".into()),
+            ("STTL s MEMBERS 3 a b c", "[101 100 -1]".into()),
+            ("SADDEX s MEMBERS 1 c", "0".into()),
+            ("SADDEX s MEMBERS 2 b c", "1".into()),
+            ("STTL s MEMBERS 3 a b c", "[101 -1 -1]".into()),
+            // MNX wants none of them there, MXX all of them.
+            ("SADDEX s MNX EX 5 MEMBERS 2 new a", "0".into()),
+            ("SADDEX s MXX EX 5 MEMBERS 2 new a", "0".into()),
+            ("SISMEMBER s new", "0".into()),
+            ("SADDEX s MXX EX 5 MEMBERS 2 b a", "1".into()),
+            ("SADDEX s MNX EX 6 MEMBERS 2 new newer", "1".into()),
+            ("SADDEX none MXX MEMBERS 1 a", "0".into()),
+            ("STTL s MEMBERS 5 a b c new newer", "[5 5 -1 6 6]".into()),
+            // A time that has come removes what is there and adds nothing.
+            ("SADDEX s PXAT 1 MEMBERS 2 a never", "1".into()),
+            ("SADDEX s EX 0 MEMBERS 1 never", "0".into()),
+            ("SADDEX none EX 0 MEMBERS 1 a", "0".into()),
+            ("EXISTS none", "0".into()),
+            ("SADDEX s EXAT 1 MEMBERS 4 b c new newer", "1".into()),
+            ("EXISTS s", "0".into()),
+            // SADD keeps an expiry, SREM takes it away.
+            ("SADDEX s EX 100 MEMBERS 1 a", "1".into()),
+            ("SADD s a b", "1".into()),
+            ("STTL s MEMBERS 2 a b", "[100 -1]".into()),
+            ("SREM s a", "1".into()),
+            ("SADD s a", "1".into()),
+            ("STTL s MEMBERS 1 a", "[-1]".into()),
+        ];
+        for (line, reply) in cases {
+            assert_eq!(said(&e, NOW, line), reply, "{line}");
+        }
+        // Seconds are rounded up, in the time left and in the Unix time.
+        run(&e, &format!("SPEXPIREAT s {} MEMBERS 1 a", NOW + 1_001));
+        assert_eq!(said(&e, NOW, "STTL s MEMBERS 1 a"), "[2]");
+        assert_eq!(said(&e, NOW + 1, "STTL s MEMBERS 1 a"), "[1]");
+        assert_eq!(said(&e, NOW + 1_000, "SPTTL s MEMBERS 1 a"), "[1]");
+        assert_eq!(said(&e, NOW, "SEXPIRETIME s MEMBERS 1 a"), format!("[{}]", (NOW + 1_001).div_ceil(1000)));
+    }
+
+    #[test]
+    fn a_member_is_gone_at_the_millisecond_it_expires() {
+        let fresh = || {
+            let e = engine();
+            run(&e, "SADD s a b");
+            run(&e, "SPEXPIRE s 100 MEMBERS 1 a");
+            run(&e, "SADDEX only PX 100 MEMBERS 2 x y");
+            run(&e, "SADD other a z");
+            e
+        };
+        let e = fresh();
+        let last = NOW + 99;
+        assert_eq!(run_at(&e, last, "SCARD s"), Resp::Integer(2));
+        assert_eq!(run_at(&e, last, "SISMEMBER s a"), Resp::Integer(1));
+        assert_eq!(run_at(&e, last, "EXISTS only"), Resp::Integer(1));
+        assert_eq!(said(&e, last, "SPTTL s MEMBERS 1 a"), "[1]");
+        let gone = NOW + 100;
+        for (line, reply) in [
+            ("SCARD s", "1"),
+            ("SISMEMBER s a", "0"),
+            ("SMISMEMBER s a b", "[0 1]"),
+            ("STTL s MEMBERS 2 a b", "[-2 -1]"),
+            ("SPERSIST s MEMBERS 1 a", "[-2]"),
+            ("SEXPIRE s 100 MEMBERS 1 a", "[-2]"),
+            ("SREM s a", "0"),
+            ("SADD s a", "1"),
+            ("SMOVE s other a", "0"),
+            ("SADDEX s MXX MEMBERS 1 a", "0"),
+            ("SADDEX s MNX MEMBERS 1 a", "1"),
+            ("SADDEX s KEEPTTL MEMBERS 1 a", "1"),
+            ("SINTERCARD 2 s other", "0"),
+            ("SINTERSTORE dst s other", "0"),
+            ("SUNIONSTORE dst s other", "3"),
+            ("SDIFFSTORE dst other s", "2"),
+            ("EXISTS only", "0"),
+            ("TYPE only", "Simple(b\"none\")"),
+            ("SCARD only", "0"),
+            ("STTL only MEMBERS 1 x", "[-2]"),
+            ("SADDEX only MXX MEMBERS 1 x", "0"),
+            ("COPY only dst", "0"),
+            ("PERSIST only", "0"),
+            ("OBJECT ENCODING only", "Null"),
+            ("SETNX only v", "1"),
+        ] {
+            let e = fresh();
+            assert_eq!(said(&e, gone, line), reply, "{line}");
+        }
+        let e = fresh();
+        assert_eq!(sorted(run_at(&e, gone, "SMEMBERS s")), ["b"]);
+        assert_eq!(sorted(run_at(&e, gone, "SUNION s only other")), ["a", "b", "z"]);
+        assert_eq!(run_at(&e, gone, "SPOP s"), bulk("b"));
+        assert_eq!(run_at(&e, gone, "EXISTS s"), Resp::Integer(0));
+        // A key's own expiry and its members' do not touch each other.
+        let e = fresh();
+        run(&e, "PEXPIRE s 50");
+        assert_eq!(said(&e, NOW, "SPTTL s MEMBERS 1 a"), "[100]");
+        run(&e, "SPERSIST s MEMBERS 1 a");
+        assert_eq!(run(&e, "PTTL s"), Resp::Integer(50));
+        run(&e, "PERSIST s");
+        run(&e, "SPEXPIRE s 70 MEMBERS 1 a");
+        assert_eq!(run(&e, "PTTL s"), Resp::Integer(-1));
+        assert_eq!(run_at(&e, NOW + 70, "SCARD s"), Resp::Integer(1));
+    }
+
+    #[test]
+    fn member_expiries_travel_with_their_members() {
+        let e = engine();
+        let times = |e: &Engine, key: &str, members: &str| {
+            let count = members.split(' ').count();
+            said(e, NOW, &format!("SPTTL {key} MEMBERS {count} {members}"))
+        };
+        // SMOVE: what the member had in the source, also over what it had
+        // in the destination.
+        run(&e, "SADD src plain timed both");
+        run(&e, "SPEXPIRE src 500 MEMBERS 2 timed both");
+        run(&e, "SADD dst both plain");
+        run(&e, "SPEXPIRE dst 900 MEMBERS 2 both plain");
+        assert_eq!(run(&e, "SMOVE src dst timed"), Resp::Integer(1));
+        assert_eq!(run(&e, "SMOVE src dst both"), Resp::Integer(1));
+        assert_eq!(run(&e, "SMOVE src dst plain"), Resp::Integer(1));
+        assert_eq!(times(&e, "dst", "timed both plain"), "[500 500 -1]");
+        assert_eq!(run(&e, "EXISTS src"), Resp::Integer(0));
+        // Onto itself it changes nothing.
+        assert_eq!(run(&e, "SMOVE dst dst timed"), Resp::Integer(1));
+        assert_eq!(times(&e, "dst", "timed"), "[500]");
+        // Into a set that kept nothing for expiries, a member without one
+        // brings nothing.
+        run(&e, "SADD fresh x");
+        run(&e, "SMOVE dst fresh plain");
+        assert_eq!(run(&e, "OBJECT ENCODING fresh"), bulk("listpack"));
+        run(&e, "SMOVE dst fresh timed");
+        assert_eq!(run(&e, "OBJECT ENCODING fresh"), bulk("listpackex"));
+        assert_eq!(times(&e, "fresh", "x plain timed"), "[-1 -1 500]");
+
+        // The STORE forms: the latest in a union, the soonest in an
+        // intersection, the first set's in a difference.
+        run(&e, "SADD a m n o p");
+        run(&e, "SADD b m n o q");
+        run(&e, "SADD c m n");
+        run(&e, "SPEXPIRE a 100 MEMBERS 2 m p");
+        run(&e, "SPEXPIRE b 300 MEMBERS 2 m n");
+        run(&e, "SPEXPIRE c 200 MEMBERS 1 m");
+        assert_eq!(run(&e, "SUNIONSTORE u a b c"), Resp::Integer(5));
+        assert_eq!(times(&e, "u", "m n o p q"), "[300 300 -1 100 -1]");
+        assert_eq!(run(&e, "SINTERSTORE i a b c"), Resp::Integer(2));
+        assert_eq!(times(&e, "i", "m n"), "[100 300]");
+        assert_eq!(run(&e, "SDIFFSTORE d a c"), Resp::Integer(2));
+        assert_eq!(times(&e, "d", "o p"), "[-1 100]");
+        assert_eq!(run(&e, "SDIFFSTORE d2 b a"), Resp::Integer(1));
+        assert_eq!(run(&e, "OBJECT ENCODING d2"), bulk("listpack"));
+        assert_eq!(run(&e, "SDIFFSTORE d3 a b"), Resp::Integer(1));
+        assert_eq!(run(&e, "OBJECT ENCODING d3"), bulk("listpackex"));
+        // Over a source, and over the old expiries of the destination.
+        assert_eq!(run(&e, "SUNIONSTORE a a b"), Resp::Integer(5));
+        assert_eq!(times(&e, "a", "m n o p q"), "[300 300 -1 100 -1]");
+        // What has expired is in none of them.
+        assert_eq!(run_at(&e, NOW + 100, "SUNIONSTORE late a"), Resp::Integer(4));
+        assert_eq!(run_at(&e, NOW + 200, "SINTERSTORE late a c"), Resp::Integer(1));
+        assert_eq!(said(&e, NOW + 200, "SPTTL late MEMBERS 2 m n"), "[-2 100]");
+        // COPY and RENAME take them along.
+        run(&e, "COPY u copy");
+        run(&e, "RENAME u moved");
+        assert_eq!(times(&e, "copy", "m o"), "[300 -1]");
+        assert_eq!(times(&e, "moved", "m o"), "[300 -1]");
+        assert_eq!(run(&e, "OBJECT ENCODING copy"), bulk("listpackex"));
+    }
+
+    /// `INFO` counts a set with a member expiry among the keys with
+    /// "subexpiry", as Redis does. (Redis goes on counting a set whose only
+    /// such member was removed or moved away until that member's time has
+    /// come; here the count is exact.)
+    #[test]
+    fn info_counts_sets_with_member_expiries() {
+        let e = engine();
+        let subexpiry = |e: &Engine, now: u64| match run_at(e, now, "INFO keyspace") {
+            Resp::Bulk(text) => {
+                let text = String::from_utf8(text.to_vec()).unwrap();
+                text.split("subexpiry=").nth(1).map(|rest| rest.trim().to_string())
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        run(&e, "SADD s a b");
+        run(&e, "SADD t a");
+        assert_eq!(subexpiry(&e, NOW).as_deref(), Some("0"));
+        run(&e, "SPEXPIRE s 100 MEMBERS 1 a");
+        run(&e, "SADDEX t PX 200 MEMBERS 1 b");
+        assert_eq!(subexpiry(&e, NOW).as_deref(), Some("2"));
+        run(&e, "SPERSIST t MEMBERS 1 b");
+        assert_eq!(subexpiry(&e, NOW).as_deref(), Some("1"));
+        // (Counted until a command or the sweeper has met the member that
+        // expired, as a hash is.)
+        run_at(&e, NOW + 100, "SCARD s");
+        assert_eq!(subexpiry(&e, NOW + 100).as_deref(), Some("0"));
+    }
+
 }

@@ -16,7 +16,9 @@
 //! first method that meets the hash once its time has come, and by the
 //! sweep; a hash that loses its last field this way goes with it. So a
 //! command never sees an expired field, and never a hash made of nothing
-//! else.
+//! else. The members of a set can have an expiry too (see
+//! [`crate::value::Set`]), and all of this holds for them as it does for
+//! fields.
 //!
 //! # Databases
 //!
@@ -262,7 +264,9 @@ impl Expiries {
 /// Every hash of a shard that has a field with an expiry, by key and by the
 /// soonest of those expiries, so that the sweep finds the hashes with fields
 /// to take out without reading every key, and a shard none of whose hashes
-/// uses field expiry is known by one `is_empty`.
+/// uses field expiry is known by one `is_empty`. A set that has a member
+/// with an expiry is filed here in the same way, its members being to it
+/// what fields are to a hash; "hash" and "field" below stand for both.
 ///
 /// A hash is filed by [`Shard::refile`] whenever it is stored or removed,
 /// and by [`Shard::refile_fields`], which a command calls after changing
@@ -322,6 +326,19 @@ impl FieldExpiries {
     }
 }
 
+/// What a shard took out of one hash or set because it had expired.
+pub struct Reaped {
+    /// The database of the key.
+    pub db: u32,
+    pub key: Bytes,
+    /// Whether the key held a set, and `names` are members of it, rather
+    /// than a hash and its fields. (The key may be gone by now, with its
+    /// last field or member.)
+    pub set: bool,
+    /// The fields or members taken out.
+    pub names: Vec<Bytes>,
+}
+
 /// A block's entry in [`Expiries`], if it has an expiry.
 fn expiry_entry(block: &Block) -> Option<(u64, BlockAddr)> {
     block.expiry().map(|at| (at, block.addr()))
@@ -352,9 +369,10 @@ pub struct Shard {
     /// methods below: every block in `table` with an expiry is listed here,
     /// under its address and expiry, and nothing else is.
     expiries: Expiries,
-    /// Every hash that has a field with an expiry. Empty unless some hash
-    /// of this shard uses field expiry, so every lookup pays for one
-    /// `is_empty` here and nothing else.
+    /// Every hash that has a field with an expiry, and every set that has
+    /// a member with one. Empty unless some hash or set of this shard uses
+    /// such expiry, so every lookup pays for one `is_empty` here and
+    /// nothing else.
     fields: FieldExpiries,
     /// The store's hasher (a copy: same keys, same hashes).
     hasher: RandomState,
@@ -369,10 +387,10 @@ pub struct Shard {
     /// Keys removed because they had expired since the lock was taken (only
     /// when `journaled`), each with its database, for the [`Hooks`] to log.
     expired: Vec<(u32, Bytes)>,
-    /// Fields taken out of their hash because they had expired since the
-    /// lock was taken (only when `journaled`), each list with its database
-    /// and key, for the [`Hooks`] to log.
-    expired_fields: Vec<(u32, Bytes, Vec<Bytes>)>,
+    /// Fields taken out of their hash, and members out of their set,
+    /// because they had expired since the lock was taken (only when
+    /// `journaled`), for the [`Hooks`] to log.
+    expired_fields: Vec<Reaped>,
     /// The keys some connection is watching (see [`Shard::watch`]), each
     /// with a version that every change to the key moves on. Empty unless a
     /// `WATCH` is pending on this shard, so every change pays for one
@@ -661,29 +679,30 @@ impl Shard {
         Some(at)
     }
 
-    /// Take out of the hash in slot `at` (if it holds one) every field that
-    /// has expired by `now`. Returns false if the key went with its last
-    /// field; otherwise the slot is as it was.
+    /// Take out of the hash or set in slot `at` (if it holds one) every
+    /// field or member that has expired by `now`. Returns false if the key
+    /// went with its last one; otherwise the slot is as it was.
     #[inline(never)]
     fn settle_fields(&mut self, at: usize, now: u64) -> bool {
-        match self.table.block(at).value() {
-            ValueRef::Hash(hash) if hash.has_expired(now) => !self.reap_fields(at, now, usize::MAX).1,
-            _ => true,
+        if self.table.block(at).value().has_expired_part(now) {
+            !self.reap_fields(at, now, usize::MAX).1
+        } else {
+            true
         }
     }
 
-    /// Take out of the hash in slot `at` up to `limit` of the fields that
-    /// have expired by `now`, and the key if none is left. Returns how many
-    /// fields went, and whether the key did.
+    /// Take out of the hash or set in slot `at` up to `limit` of the fields
+    /// or members that have expired by `now`, and the key if none is left.
+    /// Returns how many went, and whether the key did.
     fn reap_fields(&mut self, at: usize, now: u64, limit: usize) -> (usize, bool) {
-        let Some(Value::Hash(hash)) = self.table.block_mut(at).value_mut() else {
-            return (0, false);
+        let (fields, emptied, set) = match self.table.block_mut(at).value_mut() {
+            Some(Value::Hash(hash)) => (hash.take_expired(now, limit), hash.is_empty(), false),
+            Some(Value::Set(set)) => (set.take_expired(now, limit), set.is_empty(), true),
+            _ => return (0, false),
         };
-        let fields = hash.take_expired(now, limit);
         if fields.is_empty() {
             return (0, false);
         }
-        let emptied = hash.is_empty();
         let key = Bytes::copy_from_slice(self.table.block(at).key());
         self.touch(&key);
         if emptied {
@@ -693,29 +712,26 @@ impl Shard {
         }
         let count = fields.len();
         if self.journaled {
-            self.expired_fields.push((self.open, key, fields));
+            self.expired_fields.push(Reaped { db: self.open, key, set, names: fields });
         }
         (count, emptied)
     }
 
     /// Keep `fields` in step with the block in slot `at`: file its key
-    /// under the soonest expiry of its hash's fields, or take it out if it
-    /// has none (or holds no hash).
+    /// under the soonest expiry of its hash's fields or its set's members,
+    /// or take it out if it has none (or holds neither).
     fn refile(&mut self, at: usize) {
         let block = self.table.block(at);
-        let soonest = match block.value() {
-            ValueRef::Hash(hash) => hash.soonest_expiry(),
-            _ => None,
-        };
+        let soonest = block.value().soonest_part_expiry();
         if soonest.is_some() || !self.fields.is_empty() {
             self.fields.file(block.key(), soonest);
         }
     }
 
-    /// Note that the expiries of the fields of the hash under `key` may
-    /// have changed. A command that gives a field of a borrowed hash an
-    /// expiry, or takes one away, must call this before it lets go of the
-    /// lock (see [`FieldExpiries`]).
+    /// Note that the expiries of the fields of the hash under `key`, or of
+    /// the members of the set under it, may have changed. A command that
+    /// gives a field of a borrowed hash an expiry, or takes one away, must
+    /// call this before it lets go of the lock (see [`FieldExpiries`]).
     pub fn refile_fields(&mut self, key: &[u8]) {
         if let (_, Some(at)) = self.locate(key) {
             self.refile(at);
@@ -723,15 +739,13 @@ impl Shard {
     }
 
     /// Check that `fields` lists exactly the hashes that have a field with
-    /// an expiry, each under the soonest of them.
+    /// an expiry and the sets that have a member with one, each under the
+    /// soonest of them.
     #[cfg(test)]
     pub(crate) fn check_field_expiries(&self) {
         let mut filed = self.fields.filed.clone();
         for (_, block) in self.table.iter() {
-            let soonest = match block.value() {
-                ValueRef::Hash(hash) => hash.soonest_expiry(),
-                _ => None,
-            };
+            let soonest = block.value().soonest_part_expiry();
             assert_eq!(filed.remove(block.key()), soonest, "{:?}", Bytes::copy_from_slice(block.key()));
         }
         assert!(filed.is_empty(), "filed without a hash: {filed:?}");
@@ -740,11 +754,11 @@ impl Shard {
         assert_eq!(order, self.fields.order);
     }
 
-    /// Whether the block holds a hash whose every field has expired by
-    /// `now`, and so a key that is gone but for being removed.
+    /// Whether the block holds a hash whose every field, or a set whose
+    /// every member, has expired by `now`, and so a key that is gone but
+    /// for being removed.
     fn all_fields_expired(&self, block: &Block, now: u64) -> bool {
-        !self.fields.is_empty()
-            && matches!(block.value(), ValueRef::Hash(hash) if hash.all_expired(now))
+        !self.fields.is_empty() && block.value().all_parts_expired(now)
     }
 
     /// The hashes whose every field has expired by `now` but which are
@@ -870,12 +884,12 @@ impl Shard {
         self.touch(key);
         self.signal(key);
         let expires_at = representable(expires_at);
-        // A hash that comes with field expiries (from `RENAME`, `COPY`,
-        // `RESTORE` or a snapshot) is filed; whatever the key held is not.
+        // A hash that comes with field expiries, or a set with member
+        // expiries (from `RENAME`, `COPY`, `RESTORE`, a snapshot, or for a
+        // set `SUNIONSTORE` and its kin), is filed; whatever the key held is
+        // not.
         let fielded = match &payload {
-            Payload::Boxed(value) => {
-                matches!(&**value, Value::Hash(hash) if hash.soonest_expiry().is_some())
-            }
+            Payload::Boxed(value) => value.view().soonest_part_expiry().is_some(),
             Payload::Inline(_) => false,
         };
         match self.locate(key) {
@@ -1183,10 +1197,10 @@ impl Shard {
         std::mem::take(&mut self.expired)
     }
 
-    /// The fields taken out of their hashes because they had expired since
-    /// this was last called, each list with its database and key (collected
+    /// The fields taken out of their hashes, and the members out of their
+    /// sets, because they had expired since this was last called (collected
     /// only while [`Hooks`] are installed).
-    pub fn take_expired_fields(&mut self) -> Vec<(u32, Bytes, Vec<Bytes>)> {
+    pub fn take_expired_fields(&mut self) -> Vec<Reaped> {
         std::mem::take(&mut self.expired_fields)
     }
 
@@ -1293,8 +1307,8 @@ impl Shard {
 
     /// Whether `key` was touched since [`Shard::watch`] returned `version`:
     /// set, changed in place, given another expiry, deleted, or expired
-    /// (whether or not it has been removed yet), or, for a hash, lost a
-    /// field to that field's expiry.
+    /// (whether or not it has been removed yet), or, for a hash or a set,
+    /// lost a field or a member to its expiry.
     pub fn watch_touched(&self, key: &[u8], version: u64, now: u64) -> bool {
         if self.watched.get(key).is_none_or(|watched| watched.version != version) {
             return true;
@@ -1302,9 +1316,7 @@ impl Shard {
         let (_, at) = self.locate(key);
         at.is_some_and(|at| {
             let block = self.table.block(at);
-            block.expired(now)
-                || (!self.fields.is_empty()
-                    && matches!(block.value(), ValueRef::Hash(hash) if hash.has_expired(now)))
+            block.expired(now) || (!self.fields.is_empty() && block.value().has_expired_part(now))
         })
     }
 
@@ -1428,8 +1440,9 @@ impl Shard {
         self.expiries.len() - self.expired_len(now) - self.spent_hashes(now).1
     }
 
-    /// Number of hashes that have a field with an expiry (but for those
-    /// whose every field has expired by `now`).
+    /// Number of hashes that have a field with an expiry and of sets that
+    /// have a member with one (but for those whose every field or member
+    /// has expired by `now`).
     pub fn field_expiring_len(&self, now: u64) -> usize {
         self.fields.filed.len() - self.spent_hashes(now).0
     }
@@ -2019,17 +2032,17 @@ impl Store {
         })
     }
 
-    /// Number of hashes that have a field with an expiry of its own: what
-    /// `INFO` calls `subexpiry`.
+    /// Number of hashes that have a field, and sets that have a member,
+    /// with an expiry of its own: what `INFO` calls `subexpiry`.
     pub fn field_expiring_keys(&self, now: u64) -> usize {
         let mut all = self.lock_all_to_read();
         all.shards_mut().map(|shard| shard.field_expiring_len(now)).sum()
     }
 
     /// For each database, by index: its live keys, how many of them have an
-    /// expiry, and how many are hashes that have a field with an expiry
-    /// (what `INFO` reports as `keys`, `expires` and `subexpiry`), all as
-    /// one point-in-time snapshot.
+    /// expiry, and how many are hashes that have a field with an expiry or
+    /// sets that have a member with one (what `INFO` reports as `keys`,
+    /// `expires` and `subexpiry`), all as one point-in-time snapshot.
     pub fn database_counts(&self, now: u64) -> [[usize; 3]; DATABASES] {
         let mut counts = [[0; 3]; DATABASES];
         let mut all = self.lock_all_to_read();
@@ -2905,7 +2918,69 @@ mod tests {
                 shard.check_field_expiries();
                 assert_eq!(shard.len(), shard.live_len(now));
                 for (_, value, _) in shard.iter_all() {
-                    assert!(!matches!(value, ValueRef::Hash(hash) if hash.has_expired(now)));
+                    assert!(!value.has_expired_part(now));
+                }
+            }
+        }
+    }
+
+    /// The same of sets with member expiries, among hashes with field
+    /// expiries under the same names.
+    #[test]
+    fn the_index_of_sets_with_member_expiries_stays_exact() {
+        use crate::commands::testutil::run_at;
+        use crate::engine::Engine;
+        use rand::{Rng, SeedableRng};
+        let templates = [
+            "SADD {h} {f}", "SADD {h} {f} {f}", "SREM {h} {f}", "SREM {h} {f} {f}", "SPOP {h}", "SPOP {h} 2",
+            "SMOVE {h} {h} {f}", "SPEXPIRE {h} {t} MEMBERS 2 {f} {f}", "SPEXPIRE {h} {t} NX MEMBERS 1 {f}",
+            "SPEXPIRE {h} {t} GT MEMBERS 2 {f} {f}", "SPEXPIRE {h} {t} LT MEMBERS 1 {f}",
+            "SPEXPIRE {h} 0 MEMBERS 1 {f}", "SPERSIST {h} MEMBERS 2 {f} {f}",
+            "SADDEX {h} PX {t} MEMBERS 2 {f} {f}", "SADDEX {h} KEEPTTL MEMBERS 1 {f}", "SADDEX {h} MEMBERS 1 {f}",
+            "SADDEX {h} PX 0 MEMBERS 2 {f} {f}", "SADDEX {h} MNX PX {t} MEMBERS 1 {f}",
+            "SADDEX {h} MXX PX {t} MEMBERS 1 {f}", "SUNIONSTORE {h} {h} {h}", "SINTERSTORE {h} {h} {h}",
+            "SDIFFSTORE {h} {h} {h}", "SCARD {h}", "SMEMBERS {h}", "SISMEMBER {h} {f}", "SRANDMEMBER {h}",
+            "SSCAN {h} 0", "SINTERCARD 2 {h} {h}", "EXISTS {h}", "DEL {h}", "UNLINK {h}", "RENAME {h} {h}",
+            "RENAMENX {h} {h}", "COPY {h} {h}", "COPY {h} {h} REPLACE", "SET {h} v PX {t}", "PEXPIRE {h} {t}",
+            "PERSIST {h}", "TYPE {h}", "OBJECT ENCODING {h}", "SORT {h} ALPHA", "KEYS *", "DBSIZE",
+            "HSET {h} {f} v", "HPEXPIRE {h} {t} FIELDS 2 {f} {f}", "HSETEX {h} PX {t} FIELDS 1 {f} v",
+        ];
+        for seed in 0..4 {
+            let engine = Engine::new(Store::new(2));
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let mut now = 1_000_000;
+            for step in 0..20_000 {
+                let mut line = String::new();
+                for part in templates[rng.gen_range(0..templates.len())].split_inclusive('}') {
+                    line.push_str(&match part.split_once('{') {
+                        Some((text, "h}")) => format!("{text}h{}", rng.gen_range(0..6)),
+                        Some((text, "f}")) => format!("{text}f{}", rng.gen_range(0..4)),
+                        Some((text, _)) => format!("{text}{}", rng.gen_range(1..300)),
+                        None => part.to_string(),
+                    });
+                }
+                run_at(&engine, now, &line);
+                now += rng.gen_range(0..15);
+                match step % 211 {
+                    0 => drop(engine.store().sweep(now, 3)),
+                    100 => drop(engine.store().lock_shard(step % 2).sweep(now, 1)),
+                    150 if step % 3 == 0 => drop(run_at(&engine, now, "FLUSHALL")),
+                    _ => {}
+                }
+                for index in 0..2 {
+                    let shard = engine.store().lock_shard(index);
+                    shard.check_field_expiries();
+                    assert!(shard.iter_all().all(|(_, value, _)| !value.is_empty_collection()), "{line}");
+                }
+            }
+            // Once everything due has been swept, nothing held is past its time.
+            while engine.store().sweep(now, 100) > 0 {}
+            for index in 0..2 {
+                let shard = engine.store().lock_shard(index);
+                shard.check_field_expiries();
+                assert_eq!(shard.len(), shard.live_len(now));
+                for (_, value, _) in shard.iter_all() {
+                    assert!(!value.has_expired_part(now));
                 }
             }
         }

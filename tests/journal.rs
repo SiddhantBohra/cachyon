@@ -119,9 +119,11 @@ fn contents_of(engine: &Engine, db: u32, all: &mut Contents) {
                     format!("hash {fields:?} {}", hash.tracks_expiry())
                 }
                 ValueRef::Set(set) => {
-                    let mut members: Vec<_> = set.iter().collect();
+                    // Each member with its own expiry, and whether the set
+                    // has ever had to do with one.
+                    let mut members: Vec<_> = set.iter().map(|member| (member, set.expiry_of(member))).collect();
                     members.sort();
-                    format!("set {members:?}")
+                    format!("set {members:?} {}", set.tracks_expiry())
                 }
                 ValueRef::ZSet(zset) => {
                     let items: Vec<_> = zset.iter().map(|(m, s)| (m, s.to_bits())).collect();
@@ -387,6 +389,229 @@ fn every_expired_field_removal_is_logged() {
     assert_eq!(run(&recovered, much_later, "HGETALL unmet"), Resp::bulk_array(["b", "2"]));
 }
 
+/// A member's expiry is kept through the log and through a snapshot, as the
+/// absolute time it was set to, with what `OBJECT ENCODING` shows of it.
+#[test]
+fn member_expiries_survive_a_reopen() {
+    for snapshot in [false, true] {
+        let dir = TempDir::new("members");
+        let (engine, journal) = open(dir.path(), 0);
+        run(&engine, T, "SADD s a b c d e f g");
+        run(&engine, T, "SEXPIRE s 10 MEMBERS 1 a");
+        run(&engine, T, "SPEXPIRE s 4000 MEMBERS 1 b");
+        run(&engine, T, &format!("SPEXPIREAT s {} MEMBERS 1 c", T + 5_000));
+        run(&engine, T, &format!("SEXPIREAT s {} MEMBERS 1 d", (T + 6_000) / 1000));
+        run(&engine, T, "SADDEX s PX 7000 MEMBERS 2 e new");
+        // Conditions are not replayed: what they let through is.
+        run(&engine, T, "SPEXPIRE s 8000 NX MEMBERS 2 a f");
+        run(&engine, T, "SPEXPIRE s 9000 GT MEMBERS 2 a g");
+        run(&engine, T, "SPEXPIRE s 1 LT MEMBERS 1 nope");
+        run(&engine, T, "SADDEX s MNX PX 1 MEMBERS 2 a never");
+        run(&engine, T, "SADDEX s MXX PX 1 MEMBERS 2 a never");
+        run(&engine, T, "SADDEX s MXX PX 9500 MEMBERS 1 new");
+        // Taken away again, three ways; and a time already past.
+        run(&engine, T, "SADD away a b c d keep");
+        run(&engine, T, "SEXPIRE away 10 MEMBERS 4 a b c d");
+        run(&engine, T, "SPERSIST away MEMBERS 1 a");
+        run(&engine, T, "SADDEX away MEMBERS 1 b");
+        run(&engine, T, "SREM away c");
+        run(&engine, T, "SADD away c");
+        run(&engine, T, "SADDEX away KEEPTTL MEMBERS 2 d kept");
+        run(&engine, T, "SEXPIREAT away 1 MEMBERS 1 keep");
+        run(&engine, T, "SADDEX away EXAT 1 MEMBERS 2 d never");
+        // A set too large for a listpack, in a snapshot of several records.
+        let members: Vec<String> = (0..3_000).map(|i| format!("m{i}")).collect();
+        run(&engine, T, &format!("SADD big {}", members.join(" ")));
+        for i in (0..3_000).step_by(3) {
+            run(&engine, T, &format!("SPEXPIRE big {} MEMBERS 1 m{i}", 1_000 + i));
+        }
+        // Emptied of expiry, or given one that has passed: still `listpackex`
+        // only where an expiry was really set.
+        run(&engine, T, "SADD stayed a");
+        run(&engine, T, "SEXPIRE stayed 10 MEMBERS 1 a");
+        run(&engine, T, "SPERSIST stayed MEMBERS 1 a");
+        run(&engine, T, "SADD asked a");
+        run(&engine, T, "SEXPIRE asked 10 XX MEMBERS 1 a");
+        run(&engine, T, "SADD past a b");
+        run(&engine, T, "SADDEX past EXAT 1 MEMBERS 1 a");
+        run(&engine, T, "SADDEX plain KEEPTTL MEMBERS 2 a b");
+        // Carried by RENAME and COPY, by SMOVE and by the STORE forms.
+        run(&engine, T, "SADD moved a b");
+        run(&engine, T, "SPEXPIRE moved 3000 MEMBERS 1 a");
+        run(&engine, T, "COPY moved copied");
+        run(&engine, T, "RENAME moved renamed");
+        run(&engine, T, "SADD from a b c");
+        run(&engine, T, "SPEXPIRE from 3000 MEMBERS 2 a b");
+        run(&engine, T, "SADD to b c");
+        run(&engine, T, "SPEXPIRE to 5000 MEMBERS 2 b c");
+        run(&engine, T, "SUNIONSTORE union from to");
+        run(&engine, T, "SINTERSTORE inter from to");
+        run(&engine, T, "SDIFFSTORE diff from to");
+        run(&engine, T, "SMOVE from to a");
+        run(&engine, T, "SMOVE from to b");
+        run(&engine, T, "SMOVE from to c");
+        if snapshot {
+            journal.snapshot(engine.store()).unwrap();
+        }
+        let recovered = reopen_matches(dir.path(), engine, journal);
+        let later = T + 3_000;
+        let ints = |values: &[i64]| Resp::Array(values.iter().map(|&value| Resp::Integer(value)).collect());
+        assert_eq!(run(&recovered, later - 1, "SCARD copied"), Resp::Integer(2));
+        assert_eq!(run(&recovered, later - 1, "SPTTL union MEMBERS 3 a b c"), ints(&[1, 2_001, 2_001]));
+        assert_eq!(run(&recovered, later - 1, "SPTTL inter MEMBERS 3 a b c"), ints(&[-2, 1, 2_001]));
+        assert_eq!(run(&recovered, later - 1, "SPTTL diff MEMBERS 3 a b c"), ints(&[1, -2, -2]));
+        assert_eq!(run(&recovered, later - 1, "SPTTL to MEMBERS 3 a b c"), ints(&[1, 1, -1]));
+        assert_eq!(
+            run(&recovered, later, "SPTTL s MEMBERS 10 a b c d e new f g nope never"),
+            ints(&[7_000, 1_000, 2_000, 3_000, 4_000, 6_500, 5_000, -1, -2, -2])
+        );
+        assert_eq!(run(&recovered, later, "SPTTL away MEMBERS 7 a b c d kept keep never"), ints(&[-1, -1, -1, -2, -1, -2, -2]));
+        assert_eq!(run(&recovered, later, "SCARD big"), Resp::Integer(3_000 - 667));
+        assert_eq!(run(&recovered, later, "SPTTL big MEMBERS 3 m2001 m2002 m1998"), ints(&[1, -1, -2]));
+        assert_eq!(run(&recovered, later, "OBJECT ENCODING big"), Resp::bulk("hashtable"));
+        for key in ["s", "away", "stayed", "copied", "renamed", "to", "union", "inter"] {
+            assert_eq!(run(&recovered, later, &format!("OBJECT ENCODING {key}")), Resp::bulk("listpackex"), "{key}");
+        }
+        for key in ["asked", "past", "plain"] {
+            assert_eq!(run(&recovered, later, &format!("OBJECT ENCODING {key}")), Resp::bulk("listpack"), "{key}");
+        }
+        assert_eq!(run(&recovered, later, "SMEMBERS renamed"), Resp::bulk_array(["b"]));
+        assert_eq!(run(&recovered, later, "SMEMBERS copied"), Resp::bulk_array(["b"]));
+        assert_eq!(run(&recovered, later, "SMEMBERS to"), Resp::bulk_array(["c"]));
+        assert_eq!(run(&recovered, later, "EXISTS diff from"), Resp::Integer(0));
+    }
+}
+
+/// A set restored from a `DUMP` payload comes back with its members'
+/// expiries, also the ones that had passed when it was restored or have
+/// passed since, and so does one that was moved to another database.
+#[test]
+fn restored_sets_keep_their_member_expiries() {
+    for snapshot in [false, true] {
+        let dir = TempDir::new("restored-members");
+        let (engine, journal) = open(dir.path(), 0);
+        let long = "x".repeat(70);
+        run(&engine, T, "SADD small a b c");
+        run(&engine, T, "SPEXPIRE small 50 MEMBERS 1 a");
+        run(&engine, T, "SPEXPIRE small 5000 MEMBERS 1 b");
+        run(&engine, T, &format!("SADD table a b {long}"));
+        run(&engine, T, &format!("SPEXPIRE table 50 MEMBERS 2 a {long}"));
+        run(&engine, T, "SPEXPIRE table 5000 MEMBERS 1 b");
+        run(&engine, T, "SADD brief a b");
+        run(&engine, T, "SPEXPIRE brief 50 MEMBERS 2 a b");
+        run(&engine, T, "SADD freed a");
+        run(&engine, T, "SPEXPIRE freed 50 MEMBERS 1 a");
+        run(&engine, T, "SPERSIST freed MEMBERS 1 a");
+        let later = T + 100;
+        for key in ["small", "table", "brief", "freed"] {
+            let Resp::Bulk(payload) = run(&engine, T, &format!("DUMP {key}")) else { panic!("DUMP {key}") };
+            // Restored while its soonest expiries are ahead, and once they
+            // are behind.
+            for (name, now) in [(format!("{key}-early"), T), (format!("{key}-late"), later)] {
+                let args = [Bytes::from("RESTORE"), Bytes::from(name), Bytes::from("0"), payload.clone()];
+                assert_eq!(engine.execute_at(&args, now), Resp::ok(), "{key}");
+            }
+        }
+        // Met after the first expiries, by a read and by a write.
+        assert_eq!(run(&engine, later, "SCARD small-early"), Resp::Integer(2));
+        assert_eq!(run(&engine, later, "SADD table-early new"), Resp::Integer(1));
+        assert_eq!(run(&engine, later, "EXISTS brief-early brief-late"), Resp::Integer(0));
+        assert_eq!(run(&engine, later, "MOVE small-late 1"), Resp::Integer(1));
+        if snapshot {
+            journal.snapshot(engine.store()).unwrap();
+        }
+        let recovered = reopen_matches(dir.path(), engine, journal);
+        let ints = |values: &[i64]| Resp::Array(values.iter().map(|&value| Resp::Integer(value)).collect());
+        for key in ["small-early", "table-late", "table-early"] {
+            assert_eq!(run(&recovered, later, &format!("SPTTL {key} MEMBERS 3 a b c")), ints(&[-2, 4_900, if key.starts_with("small") { -1 } else { -2 }]), "{key}");
+        }
+        assert_eq!(run_in(&recovered, 1, later, "SPTTL small-late MEMBERS 3 a b c"), ints(&[-2, 4_900, -1]));
+        assert_eq!(run(&recovered, later, "OBJECT ENCODING small-early"), Resp::bulk("listpackex"));
+        assert_eq!(run(&recovered, later, "OBJECT ENCODING freed-late"), Resp::bulk("listpackex"));
+        assert_eq!(run(&recovered, later, "SCARD table-late"), Resp::Integer(1));
+        assert_eq!(run(&recovered, later, "SCARD table-early"), Resp::Integer(2));
+        assert_eq!(run(&recovered, later, "EXISTS brief brief-early brief-late"), Resp::Integer(0));
+    }
+}
+
+/// Members are taken out of their set when a command or the sweeper meets
+/// them expired, never by the replay: each removal is logged ahead of the
+/// command that met it, and the key goes with its last member.
+#[test]
+fn every_expired_member_removal_is_logged() {
+    let dir = TempDir::new("member-removals");
+    let (engine, journal) = open(dir.path(), 0);
+    let keys = [
+        "add", "len", "last", "swept", "swept-last", "ren", "copy", "del", "watch", "txn", "unmet", "store",
+        "move",
+    ];
+    for key in keys {
+        // The two for the sweeper are due before the others.
+        let after = if key.starts_with("swept") { 10 } else { 50 };
+        run(&engine, T, &format!("SADD {key} a b"));
+        run(&engine, T, &format!("SPEXPIRE {key} {after} MEMBERS 1 a"));
+    }
+    for key in ["last", "swept-last", "del"] {
+        run(&engine, T, &format!("SREM {key} b"));
+    }
+    let records = || journal.dir().wal().stats().records;
+    // The sweeper, for one member of several and for the last.
+    assert_eq!(engine.store().sweep(T + 20, 1_000), 2);
+    assert_eq!(run(&engine, T + 20, "SADD swept a"), Resp::Integer(1));
+    assert_eq!(run(&engine, T + 20, "HSET swept-last f v"), Resp::Integer(1));
+    let later = T + 100;
+    // A write that would do nothing to a member that is still there.
+    assert_eq!(run(&engine, later, "SADD add a"), Resp::Integer(1));
+    // A read logs the removal and nothing else.
+    let before = records();
+    assert_eq!(run(&engine, later, "SCARD len"), Resp::Integer(1));
+    assert_eq!(records(), before + 1);
+    assert_eq!(run(&engine, later, "SCARD len"), Resp::Integer(1));
+    assert_eq!(records(), before + 1);
+    // The last member takes the key, which another type may then have.
+    assert_eq!(run(&engine, later, "RPUSH last x"), Resp::Integer(1));
+    // Whole-key commands meet the members too, and so do the commands that
+    // read one set to write another.
+    run(&engine, later, "RENAME ren ren2");
+    run(&engine, later, "COPY copy copy2");
+    assert_eq!(run(&engine, later, "DEL del"), Resp::Integer(0));
+    assert_eq!(run(&engine, later, "SETNX del new"), Resp::Integer(1));
+    assert_eq!(run(&engine, later, "SUNIONSTORE stored store"), Resp::Integer(1));
+    assert_eq!(run(&engine, later, "SMOVE move moved a"), Resp::Integer(0));
+    assert_eq!(run(&engine, later, "SMOVE move moved b"), Resp::Integer(1));
+    // In a transaction, with its other commands, as one record.
+    let before = records();
+    exec(&engine, later, &["SADD txn a", "SEXPIRE txn 10 MEMBERS 2 a b", "SADDEX txn EX 20 MEMBERS 1 b"]);
+    assert_eq!(records(), before + 1);
+    // A WATCH takes the member out, so that its going later is no change;
+    // the transaction then runs, and writes where the member was.
+    let before = records();
+    let mut watches = Vec::new();
+    engine.store().watch(&[Bytes::from("watch")], later, &mut watches);
+    assert_eq!(records(), before + 1);
+    let queue = vec![vec![Bytes::from("SADD"), Bytes::from("watch"), Bytes::from("a")]];
+    let (reply, _) = engine.exec_at(&queue, &mut watches, |_| None, later);
+    assert_eq!(reply, Resp::Array(vec![Resp::Integer(1)]));
+    // `unmet` is met by nothing: its member is in the log as it was.
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    let much_later = T + 15_000;
+    let ints = |values: &[i64]| Resp::Array(values.iter().map(|&value| Resp::Integer(value)).collect());
+    assert_eq!(run(&recovered, later + 1_000, "SPTTL txn MEMBERS 2 a b"), ints(&[9_000, 19_000]));
+    for key in ["add", "swept", "watch"] {
+        assert_eq!(run(&recovered, much_later, &format!("STTL {key} MEMBERS 2 a b")), ints(&[-1, -1]), "{key}");
+    }
+    assert_eq!(run(&recovered, much_later, "TYPE last"), Resp::simple("list"));
+    assert_eq!(run(&recovered, much_later, "TYPE swept-last"), Resp::simple("hash"));
+    assert_eq!(run(&recovered, much_later, "SMEMBERS ren2"), Resp::bulk_array(["b"]));
+    assert_eq!(run(&recovered, much_later, "SMEMBERS copy2"), Resp::bulk_array(["b"]));
+    assert_eq!(run(&recovered, much_later, "GET del"), Resp::bulk("new"));
+    assert_eq!(run(&recovered, much_later, "SMEMBERS txn"), Resp::bulk_array(["b"]));
+    assert_eq!(run(&recovered, much_later, "SMEMBERS unmet"), Resp::bulk_array(["b"]));
+    assert_eq!(run(&recovered, much_later, "SMEMBERS stored"), Resp::bulk_array(["b"]));
+    assert_eq!(run(&recovered, much_later, "SMEMBERS moved"), Resp::bulk_array(["b"]));
+    assert_eq!(run(&recovered, much_later, "EXISTS move"), Resp::Integer(0));
+}
+
 /// Every way a command can meet, and remove, an expired key: each must log
 /// the removal, or a later write would replay against a key the original
 /// did not have.
@@ -632,6 +857,8 @@ fn commands_that_change_nothing_are_not_logged() {
     run(&engine, T, "ZADD z +inf a");
     run(&engine, T, "HSET hx plain 1 timed 2");
     run(&engine, T, "HEXPIRE hx 1000 FIELDS 1 timed");
+    run(&engine, T, "SADD sx plain timed");
+    run(&engine, T, "SEXPIRE sx 1000 MEMBERS 1 timed");
     let records = || journal.dir().wal().stats().records;
     let before = records();
     for line in [
@@ -696,6 +923,34 @@ fn commands_that_change_nothing_are_not_logged() {
         "HSETEX hx EX abc FIELDS 1 plain v",
         "HSETEX k FIELDS 1 a v",
         "HGETDEL hx FIELDS 1 nofield",
+        // Member expiry: the same.
+        "SEXPIRE sx 100 XX MEMBERS 1 plain",
+        "SEXPIRE sx 100 NX MEMBERS 1 timed",
+        "SEXPIRE sx 100 GT MEMBERS 2 plain timed",
+        "SEXPIRE sx 100000 LT MEMBERS 1 timed",
+        "SEXPIRE sx 100 MEMBERS 1 nomember",
+        "SEXPIREAT sx 1 MEMBERS 1 nomember",
+        "SEXPIREAT sx 1 NX MEMBERS 1 timed",
+        "SEXPIRE nothing 100 MEMBERS 1 a",
+        "SEXPIRE sx abc MEMBERS 1 timed",
+        "SEXPIRE sx 100 MEMBERS 2 timed",
+        "SEXPIRE k 100 MEMBERS 1 a",
+        "STTL sx MEMBERS 2 plain timed",
+        "SPEXPIRETIME sx MEMBERS 1 timed",
+        "SPERSIST sx MEMBERS 2 plain nomember",
+        "SPERSIST nothing MEMBERS 1 a",
+        "SADDEX sx MEMBERS 1 plain",
+        "SADDEX sx KEEPTTL MEMBERS 2 plain timed",
+        "SADDEX sx EX 1000 MEMBERS 1 timed",
+        "SADDEX sx MNX EX 100 MEMBERS 2 new plain",
+        "SADDEX sx MXX MEMBERS 2 timed nomember",
+        "SADDEX nothing MXX MEMBERS 1 a",
+        "SADDEX nothing EXAT 1 MEMBERS 1 a",
+        "SADDEX sx EXAT 1 MEMBERS 1 nomember",
+        "SADDEX sx EX abc MEMBERS 1 plain",
+        "SADDEX k MEMBERS 1 a",
+        "SMOVE sx sx timed",
+        "SMOVE sx s nomember",
     ] {
         run(&engine, T, line);
     }
@@ -738,37 +993,54 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
     let (engine, journal) = open(dir.path(), 0);
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     // {s} {l} {h} {t} {z}: a key that usually holds a string, list, hash,
-    // set or sorted set; {k}: any key, for type errors.
+    // set or sorted set; {k}: any key, for type errors; {ms}: a time in
+    // milliseconds.
     let templates = [
-        "SET {s} {v}", "SET {s} {v} PX {t}", "SET {s} {v} NX EX 1", "SET {s} {v} XX KEEPTTL",
+        "SET {s} {v}", "SET {s} {v} PX {ms}", "SET {s} {v} NX EX 1", "SET {s} {v} XX KEEPTTL",
         "SETEX {s} 1 {v}", "SETNX {s} {v}", "GETSET {s} {v}", "APPEND {s} {v}", "INCR {s}",
-        "INCRBY {s} {n}", "DEL {k} {k}", "EXPIRE {k} {n}", "PEXPIRE {k} {t} GT", "PERSIST {k}",
+        "INCRBY {s} {n}", "DEL {k} {k}", "EXPIRE {k} {n}", "PEXPIRE {k} {ms} GT", "PERSIST {k}",
         "RENAME {s} {s}", "MSET {s} {v} {s} {v}", "GET {s}", "EXISTS {k} {k}", "APPEND {k} {v}",
         "LPUSH {l} {v} {v}", "RPUSH {l} {v}", "LPOP {l}", "RPOP {l} 2", "LSET {l} {n} {v}",
         "LTRIM {l} {n} {n}", "LPUSH {k} {v}", "HSET {h} {f} {v}", "HDEL {h} {f}",
         "HINCRBY {h} {f} {n}", "HSET {k} {f} {v}", "SADD {t} {v} {v}", "SREM {t} {v}",
         "SPOP {t}", "SPOP {t} 2", "SADD {k} {v}", "ZADD {z} {n} {f}", "ZADD {z} XX GT CH {n} {f}",
         "ZINCRBY {z} {n} {f}", "ZREM {z} {f}", "ZADD {k} {n} {v}", "MGET {k} {k}",
-        "EXPIRE {l} {n}", "EXPIRE {h} 1", "PEXPIRE {z} {t}", "DECR {s}", "DECRBY {s} {n}",
+        "EXPIRE {l} {n}", "EXPIRE {h} 1", "PEXPIRE {z} {ms}", "DECR {s}", "DECRBY {s} {n}",
         "HMSET {h} {f} {v} {f} {v}", "LPOP {l} 2", "RENAME {k} {k}", "SET {s} {v} EXAT 1",
-        "SET {s} {v} PXAT {t}", "SET {s} {v} GET", "SET {s} {v} IFEQ {v}", "PEXPIRE {s} -1",
+        "SET {s} {v} PXAT {ms}", "SET {s} {v} GET", "SET {s} {v} IFEQ {v}", "PEXPIRE {s} -1",
         "SETEX {k} {n} {v}", "INCR {k}", "GETSET {k} {v}", "MSET {k} {v}", "RPOP {k}",
         // Fields with an expiry of their own: set, conditionally, in the
         // past, taken away, and met again once they have expired.
-        "HPEXPIRE {h} {t} FIELDS 2 {f} {f}", "HEXPIRE {h} {n} FIELDS 1 {f}",
-        "HPEXPIRE {h} {t} NX FIELDS 2 {f} {f}", "HPEXPIRE {h} {t} XX FIELDS 1 {f}",
-        "HPEXPIRE {h} {t} GT FIELDS 3 {f} {f} {f}", "HPEXPIRE {h} {t} LT FIELDS 2 {f} {f}",
-        "HPEXPIREAT {h} {t} FIELDS 1 {f}", "HEXPIREAT {h} 1 FIELDS 1 {f}",
-        "HPERSIST {h} FIELDS 2 {f} {f}", "HGETEX {h} PX {t} FIELDS 2 {f} {f}",
+        "HPEXPIRE {h} {ms} FIELDS 2 {f} {f}", "HEXPIRE {h} {n} FIELDS 1 {f}",
+        "HPEXPIRE {h} {ms} NX FIELDS 2 {f} {f}", "HPEXPIRE {h} {ms} XX FIELDS 1 {f}",
+        "HPEXPIRE {h} {ms} GT FIELDS 3 {f} {f} {f}", "HPEXPIRE {h} {ms} LT FIELDS 2 {f} {f}",
+        "HPEXPIREAT {h} {ms} FIELDS 1 {f}", "HEXPIREAT {h} 1 FIELDS 1 {f}",
+        "HPERSIST {h} FIELDS 2 {f} {f}", "HGETEX {h} PX {ms} FIELDS 2 {f} {f}",
         "HGETEX {h} PERSIST FIELDS 1 {f}", "HGETEX {h} EX {n} FIELDS 1 {f}",
-        "HGETEX {h} FIELDS 2 {f} {f}", "HSETEX {h} PX {t} FIELDS 2 {f} {v} {f} {v}",
-        "HSETEX {h} FNX PX {t} FIELDS 1 {f} {v}", "HSETEX {h} FXX KEEPTTL FIELDS 1 {f} {v}",
+        "HGETEX {h} FIELDS 2 {f} {f}", "HSETEX {h} PX {ms} FIELDS 2 {f} {v} {f} {v}",
+        "HSETEX {h} FNX PX {ms} FIELDS 1 {f} {v}", "HSETEX {h} FXX KEEPTTL FIELDS 1 {f} {v}",
         "HSETEX {h} FIELDS 1 {f} {v}", "HSETEX {h} EX {n} FIELDS 1 {f} {v}",
         "HSETEX {h} PXAT 1 FIELDS 2 {f} {v} {f} {v}", "HGETDEL {h} FIELDS 2 {f} {f}",
         "HSETNX {h} {f} {v}", "HTTL {h} FIELDS 1 {f}", "HLEN {h}", "HGETALL {h}",
-        "HPEXPIRE {k} {t} FIELDS 1 {f}", "HSETEX {k} PX {t} FIELDS 1 {f} {v}",
-        "HGETEX {k} PX {t} FIELDS 1 {f}", "RENAME {h} {h}", "COPY {h} {h} REPLACE",
+        "HPEXPIRE {k} {ms} FIELDS 1 {f}", "HSETEX {k} PX {ms} FIELDS 1 {f} {v}",
+        "HGETEX {k} PX {ms} FIELDS 1 {f}", "RENAME {h} {h}", "COPY {h} {h} REPLACE",
         "COPY {h} {h}", "EXISTS {h}", "DEL {h}", "HINCRBY {h} {f} 1", "HSET {h} {f} {v} {f} {v}",
+        // Members with an expiry of their own, the same ways, and carried
+        // from set to set.
+        "SADD {t} {f} {f}", "SREM {t} {f}", "SPEXPIRE {t} {ms} MEMBERS 2 {f} {f}",
+        "SEXPIRE {t} {n} MEMBERS 1 {f}", "SPEXPIRE {t} {ms} NX MEMBERS 2 {f} {f}",
+        "SPEXPIRE {t} {ms} XX MEMBERS 1 {f}", "SPEXPIRE {t} {ms} GT MEMBERS 3 {f} {f} {f}",
+        "SPEXPIRE {t} {ms} LT MEMBERS 2 {f} {f}", "SPEXPIREAT {t} {ms} MEMBERS 1 {f}",
+        "SEXPIREAT {t} 1 MEMBERS 1 {f}", "SPERSIST {t} MEMBERS 2 {f} {f}",
+        "SADDEX {t} PX {ms} MEMBERS 2 {f} {f}", "SADDEX {t} MNX PX {ms} MEMBERS 1 {f}",
+        "SADDEX {t} MXX KEEPTTL MEMBERS 1 {f}", "SADDEX {t} MEMBERS 1 {f}", "SADDEX {t} EX {n} MEMBERS 1 {f}",
+        "SADDEX {t} PXAT 1 MEMBERS 2 {f} {f}", "SADDEX {t} KEEPTTL MEMBERS 2 {f} {f}",
+        "SADDEX {t} MXX PX {ms} MEMBERS 2 {f} {f}", "SMOVE {t} {t} {f}", "SMOVE {t} {t} {f}",
+        "SUNIONSTORE {t} {t} {t}", "SINTERSTORE {t} {t} {t}", "SDIFFSTORE {t} {t} {t}",
+        "STTL {t} MEMBERS 1 {f}", "SCARD {t}", "SMEMBERS {t}", "SISMEMBER {t} {f}",
+        "SPEXPIRE {k} {ms} MEMBERS 1 {f}", "SADDEX {k} PX {ms} MEMBERS 1 {f}", "RENAME {t} {t}",
+        "COPY {t} {t} REPLACE", "COPY {t} {t}", "EXISTS {t}", "DEL {t}", "MOVE {t} {d}",
+        "COPY {t} {t} DB {d} REPLACE",
         "LSET {k} 0 {v}", "LTRIM {k} 0 0", "HDEL {k} {f}", "HINCRBY {k} {f} 1", "SREM {k} {v}",
         "SPOP {k}", "ZINCRBY {k} 1 {f}", "ZREM {k} {f}", "ZADD {z} INCR {n} {f}",
         // Between databases ({d}: one of them): a key taken to another, to

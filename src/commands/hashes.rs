@@ -42,12 +42,12 @@ const FIELDS_COUNT: &str = "ERR Number of fields must be a positive integer";
 const FIELDS_COUNT_MISMATCH: &str =
     "ERR The `numfields` parameter must match the number of arguments";
 const NEGATIVE_EXPIRE: &str = "ERR invalid expire time, must be >= 0";
-const UNCOUNTED_ARGUMENTS: &str = "ERR wrong number of arguments";
+pub(crate) const UNCOUNTED_ARGUMENTS: &str = "ERR wrong number of arguments";
 const FIELDS_UNFOLLOWED: &str = "ERR FIELDS requires at least numfields and one field argument";
 const FIELDS_NOT_POSITIVE: &str = "ERR Parameter `numFields` should be greater than 0";
 const FIELDS_TWICE: &str = "ERR FIELDS keyword specified multiple times";
 const FIELDS_ABSENT: &str = "ERR missing FIELDS argument";
-const MISSING_EXPIRE: &str = "ERR missing expire time";
+pub(crate) const MISSING_EXPIRE: &str = "ERR missing expire time";
 const INVALID_FIELD_COUNT: &str = "ERR invalid number of fields";
 
 /// The latest time a field may expire at, in milliseconds: Redis keeps a
@@ -243,15 +243,54 @@ fn hgetdel(store: &Store, args: &[Bytes], now: u64) -> Reply {
 /// `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME` and `HPERSIST`: the
 /// keyword, and a count that is positive and is the number of `fields`.
 fn counted_fields(keyword: &[u8], count: &[u8], fields: &[Bytes]) -> Result<(), Resp> {
-    if !c_str(keyword).eq_ignore_ascii_case(b"FIELDS") {
-        return Err(Resp::error(FIELDS_MISSING));
+    counted(&FIELDS, keyword, count, fields)
+}
+
+/// The keyword that counts the fields of a hash or the members of a set in
+/// the commands about their expiry, and what Redis says when it is misused.
+pub(crate) struct Counted {
+    pub(crate) keyword: &'static [u8],
+    /// Where the keyword must be the next argument and is not.
+    pub(crate) missing: &'static str,
+    /// The count there is not a positive integer.
+    pub(crate) count: &'static str,
+    /// It is not the number of arguments that follow.
+    pub(crate) mismatch: &'static str,
+    /// Where the keyword may come anywhere: nothing, or only the count,
+    /// follows it.
+    pub(crate) unfollowed: &'static str,
+    /// The count there is not from 1 to `i32::MAX`.
+    pub(crate) not_positive: &'static str,
+    /// The keyword comes twice.
+    pub(crate) twice: &'static str,
+    /// It does not come at all.
+    pub(crate) absent: &'static str,
+}
+
+const FIELDS: Counted = Counted {
+    keyword: b"FIELDS",
+    missing: FIELDS_MISSING,
+    count: FIELDS_COUNT,
+    mismatch: FIELDS_COUNT_MISMATCH,
+    unfollowed: FIELDS_UNFOLLOWED,
+    not_positive: FIELDS_NOT_POSITIVE,
+    twice: FIELDS_TWICE,
+    absent: FIELDS_ABSENT,
+};
+
+/// Check `keyword count name [name ...]` where it ends a command (`HTTL`,
+/// `STTL` and the like): the keyword, and a count that is positive and is
+/// the number of `names`.
+pub(crate) fn counted(words: &Counted, keyword: &[u8], count: &[u8], names: &[Bytes]) -> Result<(), Resp> {
+    if !c_str(keyword).eq_ignore_ascii_case(words.keyword) {
+        return Err(Resp::error(words.missing));
     }
     let count = parse_i64(count)
         .and_then(|count| usize::try_from(count).ok())
         .filter(|&count| count > 0)
-        .ok_or_else(|| Resp::error(FIELDS_COUNT))?;
-    if count != fields.len() {
-        return Err(Resp::error(FIELDS_COUNT_MISMATCH));
+        .ok_or_else(|| Resp::error(words.count))?;
+    if count != names.len() {
+        return Err(Resp::error(words.mismatch));
     }
     Ok(())
 }
@@ -262,14 +301,14 @@ fn counted_fields(keyword: &[u8], count: &[u8], fields: &[Bytes]) -> Result<(), 
 
 /// What the number of an expiry counts.
 #[derive(Clone, Copy)]
-enum Unit {
+pub(crate) enum Unit {
     Seconds,
     Millis,
 }
 
 /// What the number of an expiry counts from.
 #[derive(Clone, Copy)]
-enum Base {
+pub(crate) enum Base {
     /// The time of the command.
     Now,
     /// 1970: the number is a Unix time.
@@ -281,7 +320,7 @@ enum Base {
 /// order: an integer, not negative, and no later than
 /// [`MAX_FIELD_EXPIRY`] once in milliseconds and once added to the base. A
 /// time already reached is not an error here: the caller removes the field.
-fn field_deadline(name: &str, amount: &[u8], unit: Unit, base: Base, now: u64) -> Result<u64, Resp> {
+pub(crate) fn field_deadline(name: &str, amount: &[u8], unit: Unit, base: Base, now: u64) -> Result<u64, Resp> {
     let amount = parse_i64(amount).ok_or_else(|| Resp::error(NOT_INTEGER))?;
     if amount < 0 {
         return Err(Resp::error(NEGATIVE_EXPIRE));
@@ -304,12 +343,12 @@ fn field_deadline(name: &str, amount: &[u8], unit: Unit, base: Base, now: u64) -
 
 /// A count of fields as `HEXPIRE`, `HGETEX` and `HSETEX` take it: an
 /// integer from 1 to `i32::MAX`.
-fn field_count(count: &[u8]) -> Option<usize> {
+pub(crate) fn field_count(count: &[u8]) -> Option<usize> {
     let count = parse_i64(count)?;
     usize::try_from(count).ok().filter(|&count| (1..=i32::MAX as usize).contains(&count))
 }
 
-fn unknown_argument(argument: &[u8]) -> Resp {
+pub(crate) fn unknown_argument(argument: &[u8]) -> Resp {
     let mut message = b"ERR unknown argument: ".to_vec();
     message.extend_from_slice(c_str(argument));
     Resp::Error(Bytes::from(message))
@@ -359,7 +398,7 @@ fn expiry_effect(key: &Bytes, at: u64, set: &[Bytes], deleted: &[Bytes], fresh: 
 
 /// `HEXPIRE`'s condition on the expiry a field has already.
 #[derive(Clone, Copy)]
-enum Condition {
+pub(crate) enum Condition {
     /// Only a field with no expiry.
     Nx,
     /// Only a field that has one.
@@ -371,11 +410,32 @@ enum Condition {
     Lt,
 }
 
+impl Condition {
+    /// Whether a field that expires at `old` may be made to expire at `at`.
+    pub(crate) fn allows(self, old: Option<u64>, at: u64) -> bool {
+        match self {
+            Condition::Nx => old.is_none(),
+            Condition::Xx => old.is_some(),
+            Condition::Gt => old.is_some_and(|old| at > old),
+            Condition::Lt => old.is_none_or(|old| at < old),
+        }
+    }
+}
+
 /// What follows the time in `HEXPIRE` and its kin: `[NX|XX|GT|LT]` and
 /// `FIELDS numfields field [field ...]`, in any order, as Redis reads them.
 /// One condition may be repeated; two different ones are refused, but only
 /// once everything else has been read.
 fn expire_options(options: &[Bytes]) -> Result<(Option<Condition>, &[Bytes]), Resp> {
+    conditioned(&FIELDS, options)
+}
+
+/// [`expire_options`] for the fields of a hash or the members of a set, as
+/// `words` has it.
+pub(crate) fn conditioned<'a>(
+    words: &Counted,
+    options: &'a [Bytes],
+) -> Result<(Option<Condition>, &'a [Bytes]), Resp> {
     let mut conditions: Vec<(u8, Condition)> = Vec::new();
     let mut fields = None;
     let mut rest = options;
@@ -385,17 +445,17 @@ fn expire_options(options: &[Bytes]) -> Result<(Option<Condition>, &[Bytes]), Re
             b"XX" => (1, Condition::Xx),
             b"GT" => (2, Condition::Gt),
             b"LT" => (3, Condition::Lt),
-            b"FIELDS" => {
+            keyword if keyword == words.keyword => {
                 if fields.is_some() {
-                    return Err(Resp::error(FIELDS_TWICE));
+                    return Err(Resp::error(words.twice));
                 }
                 let [count, named @ ..] = tail else {
-                    return Err(Resp::error(FIELDS_UNFOLLOWED));
+                    return Err(Resp::error(words.unfollowed));
                 };
                 if named.is_empty() {
-                    return Err(Resp::error(FIELDS_UNFOLLOWED));
+                    return Err(Resp::error(words.unfollowed));
                 }
-                let count = field_count(count).ok_or_else(|| Resp::error(FIELDS_NOT_POSITIVE))?;
+                let count = field_count(count).ok_or_else(|| Resp::error(words.not_positive))?;
                 if count > named.len() {
                     return Err(Resp::error(UNCOUNTED_ARGUMENTS));
                 }
@@ -410,7 +470,7 @@ fn expire_options(options: &[Bytes]) -> Result<(Option<Condition>, &[Bytes]), Re
         }
         rest = tail;
     }
-    let fields = fields.ok_or_else(|| Resp::error(FIELDS_ABSENT))?;
+    let fields = fields.ok_or_else(|| Resp::error(words.absent))?;
     match conditions.as_slice() {
         [] => Ok((None, fields)),
         [(_, condition)] => Ok((Some(*condition), fields)),
@@ -461,14 +521,7 @@ fn hexpire(
             -2
         } else {
             let old = hash.expiry_of(field);
-            let allowed = match condition {
-                None => true,
-                Some(Condition::Nx) => old.is_none(),
-                Some(Condition::Xx) => old.is_some(),
-                Some(Condition::Gt) => old.is_some_and(|old| at > old),
-                Some(Condition::Lt) => old.is_none_or(|old| at < old),
-            };
-            if !allowed {
+            if !condition.is_none_or(|condition| condition.allows(old, at)) {
                 0
             } else if at <= now {
                 hash.remove(field);

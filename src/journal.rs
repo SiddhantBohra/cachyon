@@ -75,6 +75,13 @@
 //! ([`set_effect`]), since which fields they changed is not in their
 //! arguments.
 //!
+//! The members of a set that have an expiry of their own go the same way:
+//! a member taken out because it expired is logged as `SREM key
+//! member...`, `SEXPIRE` and its kin as `SPEXPIREAT key t MEMBERS n
+//! member...` of the members they changed, `SADDEX` as `SADDEX key [PXAT
+//! t|KEEPTTL] MEMBERS n member...`, and what a time already passed removed
+//! as `SREM`.
+//!
 //! # Databases
 //!
 //! A record says which database it is about, because nothing else can: the
@@ -179,7 +186,7 @@ use crate::commands::owned;
 use crate::engine::Engine;
 use crate::persist::{DataDir, FsyncPolicy, Recovery, Snapshot, Source, Ticket};
 use crate::resp::Resp;
-use crate::store::{Hold, Hooks, Shard, Store, DATABASES};
+use crate::store::{Hold, Hooks, Reaped, Shard, Store, DATABASES};
 use crate::value::{Hash, Set, Value, ValueRef, ZSet};
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -792,18 +799,19 @@ impl Hooks for Journal {
 }
 
 /// The records that remove `expired`, the fields a shard took out of their
-/// hashes because they had expired (see [`Shard::take_expired_fields`]):
-/// `HDEL key field...`, at most [`CHUNK`] fields to a record, each in its
+/// hashes and the members it took out of their sets because they had
+/// expired (see [`Shard::take_expired_fields`]): `HDEL key field...` or
+/// `SREM key member...`, at most [`CHUNK`] names to a record, each in its
 /// database.
-fn field_deletes(expired: &[(u32, Bytes, Vec<Bytes>)]) -> Vec<Vec<Bytes>> {
+fn field_deletes(expired: &[Reaped]) -> Vec<Vec<Bytes>> {
     let mut records = Vec::new();
-    for (db, key, fields) in expired {
-        for fields in fields.chunks(CHUNK) {
-            let mut record = Vec::with_capacity(fields.len() + 2);
-            record.push(Bytes::from_static(b"HDEL"));
-            record.push(key.clone());
-            record.extend_from_slice(fields);
-            records.push(in_database(*db, record));
+    for reaped in expired {
+        for names in reaped.names.chunks(CHUNK) {
+            let mut record = Vec::with_capacity(names.len() + 2);
+            record.push(Bytes::from_static(if reaped.set { b"SREM" } else { b"HDEL" }));
+            record.push(reaped.key.clone());
+            record.extend_from_slice(names);
+            records.push(in_database(reaped.db, record));
         }
     }
     records
@@ -1253,6 +1261,9 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
 //                                        an expiry: the field's is empty for
 //                                        none or absolute milliseconds)
 //   SET    key expiry member...
+//   SETX   key expiry member member-expiry...
+//                                        (a set that has held a member with
+//                                        an expiry, as HASHX)
 //   ZSET   key expiry member score-bits...  (f64::to_bits, in decimal)
 //   STREAM key expiry kind ...           (see `commands::streams::dump`)
 //
@@ -1327,6 +1338,20 @@ fn dump_database(shard: &Shard, db: u32, records: &mut Vec<Vec<Bytes>>) {
                 b"HASH",
                 &mut hash.iter().flat_map(|(f, v)| [f.clone(), v.clone()]),
             ),
+            ValueRef::Set(set) if set.tracks_expiry() => {
+                // In pairs, so no record is cut inside one.
+                let mut record = head(b"SETX");
+                for member in set {
+                    let at = set.expiry_of(member);
+                    record.extend([member.clone(), at.map_or_else(Bytes::new, |at| bytes(&at.to_string()))]);
+                    if record.len() - data + 2 > CHUNK {
+                        records.push(std::mem::replace(&mut record, head(b"SETX")));
+                    }
+                }
+                if record.len() > data {
+                    records.push(record);
+                }
+            }
             ValueRef::Set(set) => chunked(b"SET", &mut set.iter().cloned()),
             ValueRef::ZSet(zset) => chunked(
                 b"ZSET",
@@ -1411,6 +1436,33 @@ fn load_record(engine: &Engine, record: &[Bytes]) -> io::Result<()> {
                 shard.refile_fields(key);
             } else {
                 shard.set(key, Value::Hash(fresh), expiry);
+            }
+        }
+        (b"SETX", existing) => {
+            if data.len() % 2 != 0 {
+                return Err(corrupt_record("set with member expiries"));
+            }
+            let mut fresh = Set::new();
+            let set = match existing {
+                None => &mut fresh,
+                Some(Value::Set(set)) => set,
+                Some(_) => return Err(corrupt_record("set after another type")),
+            };
+            set.track_expiry();
+            for pair in data.chunks(2) {
+                set.insert(owned(&pair[0]));
+                if !pair[1].is_empty() {
+                    let at = std::str::from_utf8(&pair[1])
+                        .ok()
+                        .and_then(|at| at.parse::<u64>().ok())
+                        .ok_or_else(|| corrupt_record("member expiry"))?;
+                    set.set_expiry(&pair[0], at);
+                }
+            }
+            if fresh.is_empty() {
+                shard.refile_fields(key);
+            } else {
+                shard.set(key, Value::Set(fresh), expiry);
             }
         }
         (b"SET", None) => shard.set(key, Value::Set(data.iter().map(|e| owned(e)).collect::<Set>()), expiry),
