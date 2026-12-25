@@ -297,10 +297,16 @@ mod binary {
 
     impl Server {
         fn start() -> Server {
+            Server::start_with(&[])
+        }
+
+        /// A server started with these environment variables as well.
+        fn start_with(environment: &[(&str, &str)]) -> Server {
             let mut child = Command::new(env!("CARGO_BIN_EXE_cachyon"))
                 .args(["--port", "0", "--shards", "2"])
                 .env("NO_COLOR", "1")
                 .env("RUST_LOG", "info")
+                .envs(environment.iter().copied())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -423,6 +429,60 @@ mod binary {
             server.wait_for_log(&format!("received SIG{signal}, shutting down"));
             server.wait_for_log("cachyon stopped");
         }
+    }
+
+    /// A script that never ends can be stopped from another connection even
+    /// when the runtime was asked for one worker thread: the server keeps a
+    /// second, or nothing would be left to read `SCRIPT KILL`.
+    #[test]
+    fn a_runaway_script_is_killed_with_one_worker_asked_for() {
+        fn run(port: u16) -> Result<(), String> {
+            let wait = Some(Duration::from_secs(10));
+            let mut script = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            script.set_read_timeout(wait).unwrap();
+            script.write_all(&command(&[b"EVAL", b"while true do end", b"0"])).unwrap();
+
+            let mut other = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            other.set_read_timeout(wait).unwrap();
+            let mut reply = [0u8; 128];
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                other.write_all(&command(&[b"SCRIPT", b"KILL"])).unwrap();
+                let read = other
+                    .read(&mut reply)
+                    .map_err(|error| format!("SCRIPT KILL was not answered: {error}"))?;
+                // The script may not have started yet.
+                if reply[..read].starts_with(b"-NOTBUSY") && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                if &reply[..read] != b"+OK\r\n" {
+                    return Err(format!("SCRIPT KILL answered {:?}", String::from_utf8_lossy(&reply[..read])));
+                }
+                break;
+            }
+            let read = script
+                .read(&mut reply)
+                .map_err(|error| format!("the killed script was not answered: {error}"))?;
+            if !reply[..read].starts_with(b"-ERR Script killed by user with SCRIPT KILL") {
+                return Err(format!("the script answered {:?}", String::from_utf8_lossy(&reply[..read])));
+            }
+            other.write_all(&command(&[b"PING"])).unwrap();
+            let read = other.read(&mut reply).map_err(|error| format!("PING was not answered: {error}"))?;
+            if &reply[..read] != b"+PONG\r\n" {
+                return Err(format!("PING answered {:?}", String::from_utf8_lossy(&reply[..read])));
+            }
+            Ok(())
+        }
+
+        let mut server = Server::start_with(&[("TOKIO_WORKER_THREADS", "1")]);
+        if let Err(problem) = run(server.port) {
+            // Not left behind running its script.
+            server.child.kill().unwrap();
+            panic!("{problem}");
+        }
+        server.signal("TERM");
+        assert_eq!(server.wait().code(), Some(0));
     }
 
     /// A client still pipelining when SIGTERM arrives receives whole replies
