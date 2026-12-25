@@ -42,7 +42,7 @@ HEXPIREAT hx:h 4000000000 FIELDS 1 a
 HPEXPIREAT hx:h 4000000000500 FIELDS 1 b
 HEXPIRE hx:h 1000 FIELDS 1 c
 HPEXPIRE hx:h 1000000 FIELDS 1 d
-HEXPIRETIME hx:h FIELDS 6 a b c d e nope
+@within=1 HEXPIRETIME hx:h FIELDS 6 a b c d e nope
 HPEXPIRETIME hx:h FIELDS 3 a b e
 HTTL hx:h FIELDS 4 c d e nope
 HPTTL hx:h FIELDS 2 e nope
@@ -290,7 +290,7 @@ HSET hx:r a 1 b 2
 HEXPIREAT hx:r 4000000000 FIELDS 1 a
 HTTL hx:r FIELD 1 a
 HTTL hx:r 1 FIELDS a
-HTTL hx:r fields 1 a
+@within=1 HTTL hx:r fields 1 a
 HTTL hx:r FIELDS 0 a
 HTTL hx:r FIELDS -1 a
 HTTL hx:r FIELDS abc a
@@ -929,7 +929,7 @@ WATCH hx:wb hx:wnone
 @conn=2 HEXPIREAT hx:wb 1 FIELDS 1 nope
 @conn=2 HEXPIRE hx:wb abc FIELDS 1 a
 @conn=2 HEXPIRE hx:wb 100 FIELDS 0 a
-@conn=2 HTTL hx:wb FIELDS 2 a b
+@conn=2 @within=1 HTTL hx:wb FIELDS 2 a b
 @conn=2 HEXPIRETIME hx:wb FIELDS 2 a b
 @conn=2 HPERSIST hx:wb FIELDS 2 b nope
 @conn=2 HGETEX hx:wb FIELDS 2 a b

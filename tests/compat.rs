@@ -79,7 +79,8 @@
 //! | `@pairs`     | a flat array is read as pairs and compared as a multiset of  |
 //! |              | pairs, and a map as a multiset of entries (HGETALL)          |
 //! | `@within=N`  | two non-negative integer replies may differ by up to N       |
-//! |              | (TTL, PTTL); negative ones (-1, -2) must still be identical  |
+//! |              | (TTL, PTTL); negative ones (-1, -2) must still be identical. |
+//! |              | In an array every element is compared so (HTTL)              |
 //! | `@type`      | only the reply type must agree: status, error, integer,      |
 //! |              | bulk, null, array or null array, and in RESP3 double,        |
 //! |              | verbatim string, boolean, big number, map, set or push       |
@@ -451,6 +452,20 @@ impl Reply {
         .filter(|value| *value >= 0)
     }
 
+    /// Are the two replies the same but for non-negative integers that
+    /// differ by at most `slack`, at the top or inside arrays (HTTL)?
+    fn within(&self, other: &Reply, slack: u64) -> bool {
+        match (self, other) {
+            (Reply::Array(a), Reply::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.within(b, slack))
+            }
+            _ => match (self.non_negative(), other.non_negative()) {
+                (Some(a), Some(b)) => a.abs_diff(b) <= slack,
+                _ => self == other,
+            },
+        }
+    }
+
     fn sorted_pairs(&self) -> Option<Vec<&[Reply]>> {
         match self {
             Reply::Array(items) | Reply::Map(items) if items.len() % 2 == 0 => {
@@ -644,10 +659,7 @@ fn matches(mode: Mode, expected: &Outcome, actual: &Outcome) -> bool {
             (Some(pairs_a), Some(pairs_b)) if a.kind() == b.kind() => pairs_a == pairs_b,
             _ => exact,
         },
-        Mode::Within(slack) => match (a.non_negative(), b.non_negative()) {
-            (Some(a), Some(b)) => a.abs_diff(b) <= slack as u64,
-            _ => exact,
-        },
+        Mode::Within(slack) => exact || a.within(b, slack as u64),
     }
 }
 
@@ -1597,6 +1609,11 @@ fn comparison_modes() {
     assert!(!same(Mode::Within(2), b":0\r\n", b":-1\r\n"));
     assert!(same(Mode::Within(2), b":-2\r\n", b":-2\r\n"));
     assert!(!same(Mode::Within(2), b":1\r\n", b"$1\r\n1\r\n"));
+    assert!(same(Mode::Within(1), b"*3\r\n:100\r\n:-1\r\n:7\r\n", b"*3\r\n:99\r\n:-1\r\n:8\r\n"));
+    assert!(!same(Mode::Within(1), b"*2\r\n:100\r\n:-1\r\n", b"*2\r\n:98\r\n:-1\r\n"));
+    assert!(!same(Mode::Within(1), b"*2\r\n:100\r\n:-1\r\n", b"*2\r\n:100\r\n:-2\r\n"));
+    assert!(!same(Mode::Within(1), b"*2\r\n:100\r\n:-1\r\n", b"*1\r\n:100\r\n"));
+    assert!(!same(Mode::Within(1), b"*1\r\n$1\r\na\r\n", b"*1\r\n$1\r\nb\r\n"));
 
     assert!(same(Mode::Type, b"$3\r\nabc\r\n", b"$1\r\nz\r\n"));
     assert!(same(Mode::Type, b"-ERR a\r\n", b"-WRONGTYPE b\r\n"));
