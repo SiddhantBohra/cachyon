@@ -45,6 +45,7 @@ use crate::engine::Engine;
 use crate::persist::Ticket;
 use crate::pubsub::{Event, Hub, Kind, Mailbox};
 use crate::resp::{CommandParser, ParseError, Resp};
+use crate::scripting;
 use crate::store::{now_ms, Watch};
 use crate::transaction::{exec_abort, Turn, EXEC_ABORT};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -385,7 +386,17 @@ async fn handle(
                         socket.write_all(&output).await?;
                         return Ok(Close::Linger);
                     }
-                    let (ticket, next) = answer(engine, &mut session.client, args, &mut output);
+                    // One load, unless a script is running: then the
+                    // command may have to wait for it, or be refused.
+                    let refusal = if engine.scripting().running() {
+                        while_script_runs(engine, &mut session.client, args).await
+                    } else {
+                        None
+                    };
+                    let (ticket, next) = match refusal {
+                        None => answer(engine, &mut session.client, args, &mut output),
+                        Some(refusal) => (None, session.client.answered(&refusal, &mut output)),
+                    };
                     unsynced = unsynced.max(ticket);
                     if next != Next::Go {
                         // It killed itself (CLIENT KILL), or was killed
@@ -603,6 +614,111 @@ impl Blocking<'_> {
     }
 }
 
+/// A command that arrives within this long of a script's start is run as
+/// usual, which for nearly every script means it waits a moment for the
+/// shard it needs. Past it the script is one that takes its time, and the
+/// connection waits for it without keeping a thread.
+const SCRIPT_GRACE: Duration = Duration::from_millis(1);
+
+/// What a connection does about `args` when a script is running on
+/// another: `None` once the command is to be run as usual, or what to
+/// answer instead of running it.
+///
+/// On the reference nothing is so much as read while a script runs, until
+/// the script has run for the time limit: from then on the server is busy,
+/// and answers every command at once, most of them with `-BUSY`. So a
+/// connection here waits until the script has ended, and then runs its
+/// command, or until the server is busy, and then answers as the reference
+/// does:
+///
+/// * a command that does not exist or has the wrong number of arguments is
+///   told so, as always;
+/// * `SCRIPT KILL` and `FUNCTION KILL` are run: they need no lock (see
+///   [`crate::scripting`]);
+/// * the other commands the reference still runs then (`MULTI`, `HELLO`,
+///   `AUTH`, `DISCARD`, `UNWATCH`, `RESET` and `WATCH`) are run if they
+///   need nothing the script holds. `WATCH`, and the others when the
+///   connection has watched keys to let go of, need the shards of those
+///   keys, and wait for the script to end: a difference from the
+///   reference, which answers them at once;
+/// * everything else is refused with `-BUSY`, which inside `MULTI` spoils
+///   the transaction, and for `EXEC` discards it.
+///
+/// A command that arrived just as the script started ([`SCRIPT_GRACE`]) is
+/// not held back here: it waits for its shard as it would for any other
+/// command, and if the script then turns out to be a long one it is
+/// answered when the script ends, not with `-BUSY`. Its thread tells the
+/// runtime that it is stuck (see `crate::store::patiently`), so the rest of
+/// the server, `SCRIPT KILL` included, is still served.
+#[cold]
+#[inline(never)]
+async fn while_script_runs(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Option<Resp> {
+    let scripting = engine.scripting();
+    let name = args.first()?;
+    // A kill is for a script that has made the server busy, so it waits to
+    // see whether this one does.
+    let kills = args.len() == 2
+        && args[1].eq_ignore_ascii_case(b"KILL")
+        && (name.eq_ignore_ascii_case(b"SCRIPT") || name.eq_ignore_ascii_case(b"FUNCTION"));
+    if !kills && scripting.running_for()? < SCRIPT_GRACE {
+        return None;
+    }
+    if !scripting.settled().await {
+        return None;
+    }
+    let busy = Resp::error(scripting.busy()?);
+    let transaction = TransactionCommand::of(name);
+    let queueing = client.multi.is_some() && transaction.is_none();
+    let row = match command::describe(args) {
+        Ok(row) => row,
+        // Told as it always is; inside MULTI that also spoils the
+        // transaction, and a wrong EXEC, DISCARD or RESET has more to do.
+        Err(_) if client.multi.is_some() || transaction.is_some() => return None,
+        Err(refusal) => return Some(refusal),
+    };
+    if command::allowed_when_busy(row) {
+        if queueing {
+            // Queued, not run: UNWATCH, a kill, HELLO.
+            return None;
+        }
+        return match row.name {
+            "SCRIPT|KILL" => Some(scripting.kill(false)),
+            "FUNCTION|KILL" => Some(scripting.kill(true)),
+            // WATCH needs the shards of its keys, and the others those of
+            // the keys they let go of.
+            "WATCH" if client.multi.is_none() => {
+                scripting.idle().await;
+                None
+            }
+            "UNWATCH" | "DISCARD" | "RESET" if !client.watches.is_empty() => {
+                scripting.idle().await;
+                None
+            }
+            _ => None,
+        };
+    }
+    if queueing {
+        if let Some(multi) = client.multi.as_mut() {
+            multi.failed = true;
+        }
+        return Some(busy);
+    }
+    if transaction == Some(TransactionCommand::Exec) {
+        // As on the reference, an EXEC that is refused is told so as a
+        // transaction that was discarded, whether there was one or not,
+        // and lets the watched keys go: once the script lets go of them.
+        if !client.watches.is_empty() {
+            scripting.idle().await;
+        }
+        client.multi = None;
+        engine.unwatch(&mut client.watches);
+        client.peer.queued.store(-1, Ordering::Relaxed);
+        client.peer.watching.store(0, Ordering::Relaxed);
+        return Some(exec_abort(&busy));
+    }
+    Some(busy)
+}
+
 /// Run one command of a connection and append what it is answered with to
 /// `output`. The answer may be sent once the ticket, if any, is durable;
 /// `true` means the connection is to be closed once it has been.
@@ -716,9 +832,47 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
             Some(name) if matches!(name.first(), Some(b'b' | b'B' | b'x' | b'X')) && may_block(name) => {
                 blocking_command(engine, client, args)
             }
+            // Likewise the commands of scripts: an E or an S, and not SET.
+            Some(name) if matches!(name.first(), Some(b'e' | b'E' | b's' | b'S')) && name.len() > 3 => {
+                match scripting::Kind::of(name) {
+                    Some(kind) => script_command(engine, client, kind, args),
+                    None => engine.execute_deferred_in(client.db, args),
+                }
+            }
             _ => engine.execute_deferred_in(client.db, args),
         },
     }
+}
+
+/// Run `EVAL` and its like, or `SCRIPT`, for a connection: see
+/// [`crate::scripting`].
+#[inline(never)]
+fn script_command(
+    engine: &Engine,
+    client: &mut Client,
+    kind: scripting::Kind,
+    args: &[Bytes],
+) -> (Resp, Option<Ticket>) {
+    let shared = &client.shared;
+    let mut outside = |args: &[Bytes]| called_by_script(shared, args);
+    engine.script_command(kind, client.db, args, client.mode & RESP3 != 0, &mut outside, None)
+}
+
+/// What the server answers of the commands a script calls: those about its
+/// subscribers, which the engine knows nothing of, and `CLIENT HELP`. (The
+/// script has been refused the other connection commands by then, and its
+/// `SELECT` is its own.) The command has the right number of arguments.
+fn called_by_script(shared: &Shared, args: &[Bytes]) -> Option<Resp> {
+    let (name, rest) = args.split_first()?;
+    let is = |command: &[u8]| name.eq_ignore_ascii_case(command);
+    let reply = match name.len() {
+        6 if is(b"CLIENT") => Ok(Resp::Array(CLIENT_HELP.iter().map(|line| Resp::simple(line)).collect())),
+        6 if is(b"PUBSUB") => pubsub(&shared.hub, args),
+        7 if is(b"PUBLISH") => publish(&shared.hub, Kind::Channel, rest),
+        8 if is(b"SPUBLISH") => publish(&shared.hub, Kind::Shard, rest),
+        _ => return None,
+    };
+    Some(reply.unwrap_or_else(|error| error))
 }
 
 /// Run a command that may wait (`BLPOP` and the like, `XREAD` and
@@ -933,6 +1087,7 @@ fn transaction_step(
             let mut written: Vec<u8> = Vec::new();
             let mut ran = 0;
             let db = client.db;
+            let shared = Arc::clone(&client.shared);
             let run = |args: &[Bytes]| {
                 // No command is refused here for the connection having
                 // subscriptions (it was accepted when it was queued), but
@@ -969,7 +1124,9 @@ fn transaction_step(
                 // above.
                 reply.map_or(Turn::Run(client.db), Turn::Answered)
             };
-            let (mut reply, ticket) = engine.exec_with(&multi.queue, &mut watches, db, run, now_ms());
+            let mut outside = |args: &[Bytes]| called_by_script(&shared, args);
+            let (mut reply, ticket) =
+                engine.exec_for(&multi.queue, &mut watches, db, run, &mut outside, now_ms());
             client.executing = None;
             // What a queued CLIENT UNBLOCK or CLIENT KILL could not do
             // while the transaction held its shards.
@@ -1521,9 +1678,9 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
         6 if is(b"CLIENT") => client_command(engine, client, args),
         6 if is(b"SELECT") => select(client, rest),
         6 if is(b"CONFIG") => config(rest),
-        6 if is(b"PUBSUB") => pubsub(client, args),
-        7 if is(b"PUBLISH") => publish(client, Kind::Channel, rest),
-        8 if is(b"SPUBLISH") => publish(client, Kind::Shard, rest),
+        6 if is(b"PUBSUB") => pubsub(&client.shared.hub, args),
+        7 if is(b"PUBLISH") => publish(&client.shared.hub, Kind::Channel, rest),
+        8 if is(b"SPUBLISH") => publish(&client.shared.hub, Kind::Shard, rest),
         9 if is(b"SUBSCRIBE") => subscribe(client, Kind::Channel, rest),
         10 if is(b"PSUBSCRIBE") => subscribe(client, Kind::Pattern, rest),
         10 if is(b"SSUBSCRIBE") => subscribe(client, Kind::Shard, rest),
@@ -1799,11 +1956,10 @@ fn unsubscribe(client: &mut Client, kind: Kind, names: &[Bytes]) -> Resp {
 /// `PUBLISH channel message` and `SPUBLISH shardchannel message`: the number
 /// of subscriptions the message was delivered to. Delivered means put in a
 /// mailbox: see [`crate::pubsub`].
-fn publish(client: &Client, kind: Kind, args: &[Bytes]) -> Reply {
+fn publish(hub: &Hub, kind: Kind, args: &[Bytes]) -> Reply {
     let [channel, message] = args else {
         return Err(wrong_arity(if kind == Kind::Shard { "spublish" } else { "publish" }));
     };
-    let hub = &client.shared.hub;
     let receivers = match kind {
         Kind::Shard => hub.publish_shard(channel, message),
         _ => hub.publish(channel, message),
@@ -1848,10 +2004,9 @@ const PUBSUB_HELP: &[&str] = &[
 /// `PUBSUB CHANNELS [pattern] | NUMSUB [channel ...] | NUMPAT | SHARDCHANNELS
 /// [pattern] | SHARDNUMSUB [shardchannel ...] | HELP`. `args` is the whole
 /// command.
-fn pubsub(client: &Client, args: &[Bytes]) -> Reply {
+fn pubsub(hub: &Hub, args: &[Bytes]) -> Reply {
     let row = command::describe(args)?;
     let rest = &args[2..];
-    let hub = &client.shared.hub;
     let kind = match row.name {
         "PUBSUB|SHARDCHANNELS" | "PUBSUB|SHARDNUMSUB" => Kind::Shard,
         _ => Kind::Channel,
@@ -3325,7 +3480,7 @@ mod tests {
         for (refused, error) in [
             ("GET", "ERR wrong number of arguments for 'get' command"),
             ("NOSUCH a b", "ERR unknown command 'NOSUCH', with args beginning with: 'a' 'b' "),
-            ("EVAL s 0 a b", "ERR unknown command 'EVAL', with args beginning with: 's' '0' 'a' 'b' "),
+            ("MIGRATE s 0 a b", "ERR unknown command 'MIGRATE', with args beginning with: 's' '0' 'a' 'b' "),
             ("CLIENT SETNAME", "ERR wrong number of arguments for 'client|setname' command"),
             ("CLIENT BOGUS", "ERR unknown subcommand 'BOGUS'. Try CLIENT HELP."),
             ("CONFIG", "ERR wrong number of arguments for 'config' command"),
@@ -3814,19 +3969,38 @@ mod tests {
         ("SUBSCRIBE", &[], "SUBSCRIBE A"),
         ("SUNSUBSCRIBE", &[], "SUNSUBSCRIBE A"),
         ("UNSUBSCRIBE", &[], "UNSUBSCRIBE A"),
+        ("EVAL", &["SET B 1"], "EVAL return(redis.call('RENAME',KEYS[1],ARGV[1])) 1 B C"),
+        (
+            "EVALSHA",
+            &["SET A 1", "SCRIPT LOAD return(redis.call('GET',KEYS[1]))"],
+            "EVALSHA bfef805d9dcd9d3857da9372933ef22c17736f58 1 A",
+        ),
+        (
+            "EVALSHA_RO",
+            &["SET A 1", "SCRIPT LOAD return(redis.call('GET',KEYS[1]))"],
+            "EVALSHA_RO bfef805d9dcd9d3857da9372933ef22c17736f58 1 A",
+        ),
+        ("EVAL_RO", &["SET A 1", "SET B 2"], "EVAL_RO return(redis.call('MGET',KEYS[1],ARGV[1])) 1 A B"),
+        ("SCRIPT|DEBUG", &[], "SCRIPT DEBUG NO"),
+        ("SCRIPT|EXISTS", &[], "SCRIPT EXISTS bfef805d9dcd9d3857da9372933ef22c17736f58"),
+        ("SCRIPT|FLUSH", &[], "SCRIPT FLUSH"),
+        ("SCRIPT|HELP", &[], "SCRIPT HELP"),
+        ("SCRIPT|KILL", &[], "SCRIPT KILL"),
+        ("SCRIPT|LOAD", &[], "SCRIPT LOAD return(1)"),
     ];
 
     /// Implemented commands with no sample: a container is run through its
     /// subcommands, and these a transaction never queues.
     const NEVER_QUEUED: &[&str] = &[
         "CLIENT", "CONFIG", "DISCARD", "EXEC", "MULTI", "OBJECT", "PUBSUB", "QUIT", "RESET",
-        "WATCH", "XGROUP", "XINFO",
+        "SCRIPT", "WATCH", "XGROUP", "XINFO",
     ];
 
     /// Samples allowed to reply with an error (CONFIG SET refuses every
-    /// setting, and OBJECT FREQ needs an LFU policy, as it does in Redis at
-    /// its defaults).
-    const SAMPLES_THAT_FAIL: &[&str] = &["CLIENT|CACHING", "CONFIG|SET", "OBJECT|FREQ", "RESTORE"];
+    /// setting, OBJECT FREQ needs an LFU policy, as it does in Redis at its
+    /// defaults, and SCRIPT KILL finds no script running).
+    const SAMPLES_THAT_FAIL: &[&str] =
+        &["CLIENT|CACHING", "CONFIG|SET", "OBJECT|FREQ", "RESTORE", "SCRIPT|DEBUG", "SCRIPT|KILL"];
 
     /// `EXEC` locks the shards the command table says a queued command
     /// needs. A command that then asks for another shard would have to be
@@ -3909,8 +4083,9 @@ mod tests {
             // The same command on its own gives the same reply (unless it
             // draws at random or reads the clock) and the same store.
             let alone = send(&plain, &mut other, &line);
+            // (`SCRIPT DEBUG` is refused to a transaction and to nobody else.)
             let varies = ["SPOP", "SRANDMEMBER", "HRANDFIELD", "TIME", "CLIENT|ID", "HELLO",
-                "CLIENT|INFO", "CLIENT|LIST",
+                "CLIENT|INFO", "CLIENT|LIST", "SCRIPT|DEBUG",
                 "INFO", "SCAN", "KEYS", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL"];
             // Sets and hashes list their members in an order of their own,
             // which differs from store to store.

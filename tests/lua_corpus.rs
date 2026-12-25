@@ -170,7 +170,9 @@ fn kill_switch_stops_a_script() {
     });
     let reply = run(&mut env, "while true do pcall(function() while true do end end) end");
     killer.join().unwrap();
-    assert!(reply.starts_with("-ERR Error running script, Script killed"), "{reply}");
+    // The error is one a script can catch, and it is raised again at the
+    // next line the script comes to: here the outer loop's.
+    assert!(reply.starts_with("-ERR Script killed by user with SCRIPT KILL... script: "), "{reply}");
     env.kill_switch().store(false, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(run(&mut env, "return 'alive'"), "$5\\r\\nalive\\r\\n");
 }

@@ -778,9 +778,28 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
         line.push_str(rest);
         line
     };
+    // A script of a few of the same commands, in databases of its choosing.
+    // A command that fails stops the script if it was made with `call`, and
+    // so does an `error` on the way: what came before stays done.
+    let script = |rng: &mut rand::rngs::StdRng| {
+        let mut text = String::new();
+        for _ in 0..rng.gen_range(1..8) {
+            match rng.gen_range(0..16) {
+                0..=2 => text.push_str(&format!("redis.call('SELECT', {})\n", rng.gen_range(0..databases))),
+                3 => text.push_str("error('half way')\n"),
+                4 => text.push_str(&format!("redis.pcall('{}')\n", fill(rng, &rare).replace(' ', "', '"))),
+                kind => {
+                    let call = if kind < 8 { "call" } else { "pcall" };
+                    text.push_str(&format!("redis.{call}('{}')\n", fill(rng, &templates).replace(' ', "', '")));
+                }
+            }
+        }
+        vec![Bytes::from("EVAL"), Bytes::from(text), Bytes::from("0")]
+    };
     let mut now = T;
     // The database the "connection" has selected.
     let mut db = 0;
+    let mut scripts = 0;
     for step in 0..20_000 {
         match rng.gen_range(0..400) {
             // SELECT.
@@ -794,9 +813,15 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
             23..=30 => {
                 let mut queue: Vec<Vec<Bytes>> = Vec::new();
                 for _ in 0..rng.gen_range(1..8) {
-                    let line = match rng.gen_range(0..12) {
+                    let line = match rng.gen_range(0..14) {
                         0..=2 => format!("SELECT {}", rng.gen_range(0..databases)),
                         3 => fill(&mut rng, &rare),
+                        // A script among the commands: its changes are part
+                        // of the transaction's record.
+                        4 | 5 => {
+                            queue.push(script(&mut rng));
+                            continue;
+                        }
                         _ => fill(&mut rng, &templates),
                     };
                     queue.push(line.split(' ').map(|part| Bytes::copy_from_slice(part.as_bytes())).collect());
@@ -821,6 +846,19 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
                     "a transaction is one record: {queue:?}"
                 );
             }
+            // A script: one record at most, whatever it did and however
+            // it ended, and the connection stays in its database.
+            31..=50 => {
+                let args = script(&mut rng);
+                let records = journal.dir().wal().stats().records;
+                engine.execute_in(db, &args, now);
+                assert!(
+                    journal.dir().wal().stats().records <= records + 1,
+                    "a script is one record: {:?}",
+                    args[1]
+                );
+                scripts += journal.dir().wal().stats().records - records;
+            }
             _ => {
                 let line = fill(&mut rng, &templates);
                 run_in(&engine, db, now, &line);
@@ -839,7 +877,146 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
             journal.snapshot(engine.store()).unwrap();
         }
     }
+    assert!(scripts > 300, "only {scripts} scripts changed anything");
     reopen_matches(dir.path(), engine, journal);
+}
+
+/// Run a script with no keys declared, in database `db` at time `now`.
+fn eval(engine: &Engine, db: u32, now: u64, script: &str) -> Resp {
+    engine.execute_in(db, &[Bytes::from("EVAL"), Bytes::copy_from_slice(script.as_bytes()), Bytes::from("0")], now)
+}
+
+/// A script is logged as one record, whatever it did: writes in several
+/// databases, relative expiries, random pops, expired keys and expired hash
+/// fields met on the way, commands that fail. The script itself is not
+/// logged: the reopened store is identical without running anything.
+#[test]
+fn a_script_is_one_record_and_replays_exactly() {
+    let dir = TempDir::new("script");
+    let (engine, journal) = open(dir.path(), 0);
+    let members: Vec<String> = (0..200).map(|i| format!("m{i}")).collect();
+    run(&engine, T, &format!("SADD s {}", members.join(" ")));
+    run(&engine, T, "SET gone old PX 10");
+    run(&engine, T, "SET stale old PX 10");
+    run(&engine, T, "HSET h keep 1 fade 2");
+    run(&engine, T, "HPEXPIRE h 10 FIELDS 1 fade");
+    run(&engine, T, "RPUSH l a b c");
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    let later = T + 100;
+    let reply = eval(
+        &engine,
+        0,
+        later,
+        "redis.call('SET', 'a', 'v', 'EX', 10)
+         redis.call('PEXPIRE', 'a', 4000)
+         local popped = redis.call('SPOP', 's', 17)
+         -- Meets an expired key and writes over it; one only read; and a
+         -- field that has expired.
+         local set = redis.call('SETNX', 'gone', 'new')
+         local stale = redis.call('GET', 'stale')
+         local fields = redis.call('HLEN', 'h')
+         -- Fails, and changes nothing.
+         local failed = redis.pcall('INCR', 'l')
+         redis.call('RPOPLPUSH', 'l', 'l2')
+         redis.call('INCRBYFLOAT', 'f', '1.5')
+         redis.call('SELECT', 3)
+         redis.call('SET', 'elsewhere', #popped)
+         redis.call('EXPIRE', 'elsewhere', 100)
+         redis.call('SELECT', 0)
+         redis.call('MOVE', 'f', 5)
+         return {#popped, set, stale, fields, failed.err ~= nil}",
+    );
+    assert_eq!(
+        reply,
+        Resp::Array(vec![Resp::Integer(17), Resp::Integer(1), Resp::Null, Resp::Integer(1), Resp::Integer(1)])
+    );
+    assert_eq!(records(), before + 1, "a script is one record");
+
+    // One that reads, one that fails before it writes and one whose only
+    // command changes nothing log nothing.
+    eval(&engine, 0, later, "return redis.call('GET', 'a')");
+    eval(&engine, 0, later, "error('first thing') redis.call('SET', 'never', 1)");
+    eval(&engine, 0, later, "return redis.call('DEL', 'nothing')");
+    eval(&engine, 0, later, "return redis.call('NOSUCH')");
+    assert!(matches!(eval(&engine, 0, later, "return +"), Resp::Error(_)));
+    assert_eq!(records(), before + 1);
+    // One that only met an expired key logs its removal.
+    run(&engine, later, "SET brief v PX 10");
+    assert_eq!(records(), before + 2);
+    assert_eq!(eval(&engine, 0, later + 50, "return redis.call('EXISTS', 'brief')"), Resp::Integer(0));
+    assert_eq!(records(), before + 3);
+
+    // One that fails half way has done what it did before, in one record.
+    let reply = eval(
+        &engine,
+        2,
+        later,
+        "redis.call('SET', 'first', 1)
+         redis.call('SELECT', 4)
+         redis.call('RPUSH', 'second', 'x', 'y')
+         redis.call('INCR', 'second')
+         redis.call('SET', 'third', 3)",
+    );
+    assert!(matches!(&reply, Resp::Error(text) if text.starts_with(b"WRONGTYPE")), "{reply:?}");
+    assert_eq!(records(), before + 4);
+    let reply = eval(&engine, 2, later, "redis.call('SET', 'fourth', 4) error('then this')");
+    assert!(matches!(&reply, Resp::Error(text) if text.starts_with(b"ERR user_script:1: then this")), "{reply:?}");
+    assert_eq!(records(), before + 5);
+
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    // Expiries count from the script's time, not from the replay.
+    let much_later = later + 3_000;
+    assert_eq!(run(&recovered, much_later, "PTTL a"), Resp::Integer(1_000));
+    assert_eq!(run(&recovered, much_later, "SCARD s"), Resp::Integer(183));
+    assert_eq!(run(&recovered, much_later, "GET gone"), Resp::bulk("new"));
+    assert_eq!(run(&recovered, much_later, "EXISTS stale brief never f"), Resp::Integer(0));
+    assert_eq!(run(&recovered, much_later, "HKEYS h"), Resp::bulk_array(["keep"]));
+    assert_eq!(run(&recovered, much_later, "LRANGE l2 0 -1"), Resp::bulk_array(["c"]));
+    assert_eq!(run_in(&recovered, 3, much_later, "GET elsewhere"), Resp::bulk("17"));
+    assert_eq!(run_in(&recovered, 3, much_later, "TTL elsewhere"), Resp::Integer(97));
+    assert_eq!(run_in(&recovered, 5, much_later, "GET f"), Resp::bulk("1.5"));
+    assert_eq!(run_in(&recovered, 2, much_later, "MGET first fourth third"), {
+        Resp::Array(vec![Resp::bulk("1"), Resp::bulk("4"), Resp::Null])
+    });
+    assert_eq!(run_in(&recovered, 4, much_later, "LRANGE second 0 -1"), Resp::bulk_array(["x", "y"]));
+    assert_eq!(run_in(&recovered, 4, much_later, "EXISTS third"), Resp::Integer(0));
+}
+
+/// A script inside a transaction adds to the transaction's record, and what
+/// it did before it failed stays done with the rest.
+#[test]
+fn a_script_in_a_transaction_is_in_the_transactions_record() {
+    let dir = TempDir::new("script-transaction");
+    let (engine, journal) = open(dir.path(), 0);
+    run(&engine, T, "SET stale old PX 10");
+    let records = || journal.dir().wal().stats().records;
+    let before = records();
+    let line = |line: &str| -> Vec<Bytes> {
+        line.split_whitespace().map(|part| Bytes::copy_from_slice(part.as_bytes())).collect()
+    };
+    let script = |text: &str| vec![Bytes::from("EVAL"), Bytes::copy_from_slice(text.as_bytes()), Bytes::from("0")];
+    let queue = vec![
+        line("SET a 1"),
+        script("redis.call('INCR', 'a') redis.call('SELECT', 2) redis.call('SET', 'b', 'two') return redis.call('GET', 'b')"),
+        // The transaction is still in its own database.
+        line("INCR a"),
+        script("redis.call('RPUSH', 'l', 'x') redis.call('GET', 'stale') error('half way') redis.call('SET', 'never', 1)"),
+        line("RPUSH l y"),
+    ];
+    let (reply, ticket) = engine.exec_at(&queue, &mut Vec::new(), |_| None, T + 100);
+    journal.wait_blocking(ticket.expect("the transaction wrote"));
+    let Resp::Array(replies) = reply else { panic!("{reply:?}") };
+    assert_eq!(replies[1], Resp::bulk("two"));
+    assert_eq!(replies[2], Resp::Integer(3));
+    assert!(matches!(replies[3], Resp::Error(_)));
+    assert_eq!(replies[4], Resp::Integer(2));
+    assert_eq!(records(), before + 1, "a transaction with scripts in it is one record");
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run(&recovered, T + 100, "GET a"), Resp::bulk("3"));
+    assert_eq!(run(&recovered, T + 100, "LRANGE l 0 -1"), Resp::bulk_array(["x", "y"]));
+    assert_eq!(run(&recovered, T + 100, "EXISTS stale never b"), Resp::Integer(0));
+    assert_eq!(run_in(&recovered, 2, T + 100, "GET b"), Resp::bulk("two"));
 }
 
 /// A command with more arguments than a reply array may hold (an `SADD` of

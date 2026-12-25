@@ -82,6 +82,10 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "DISCARD",
     "DUMP",
     "ECHO",
+    "EVAL",
+    "EVALSHA",
+    "EVALSHA_RO",
+    "EVAL_RO",
     "EXEC",
     "EXISTS",
     "EXPIRE",
@@ -202,6 +206,13 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "SADD",
     "SCAN",
     "SCARD",
+    "SCRIPT",
+    "SCRIPT|DEBUG",
+    "SCRIPT|EXISTS",
+    "SCRIPT|FLUSH",
+    "SCRIPT|HELP",
+    "SCRIPT|KILL",
+    "SCRIPT|LOAD",
     "SDIFF",
     "SDIFFCARD",
     "SDIFFSTORE",
@@ -417,6 +428,77 @@ pub(crate) fn check(args: &[Bytes]) -> Result<&'static Command, Resp> {
     Ok(command)
 }
 
+// ---------------------------------------------------------------- scripts
+
+/// Why a script may not call a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// There is no such command, or no such subcommand.
+    Unknown,
+    /// It has the wrong number of arguments.
+    Arity,
+    /// It is one of those no script may call (`noscript`).
+    NotFromScripts,
+    /// It writes, and the script may not.
+    Writes,
+}
+
+impl Refused {
+    /// What `redis.call` is told, word for word as on the reference.
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Refused::Unknown => "ERR Unknown Redis command called from script",
+            Refused::Arity => "ERR Wrong number of args calling Redis command from script",
+            Refused::NotFromScripts => "ERR This Redis command is not allowed from script",
+            Refused::Writes => "ERR Write commands are not allowed from read-only scripts.",
+        }
+    }
+}
+
+/// The commands the reference marks as ones that may replicate though they
+/// do not write, which a read-only script may not call either. The flag is
+/// not among those `COMMAND INFO` prints, so it is not in the table.
+const MAY_REPLICATE: &[&str] = &["PFCOUNT", "PFDEBUG", "PUBLISH", "SPUBLISH"];
+
+/// The row of the command `args` invokes, without any check but that it
+/// exists: for `redis.acl_check_cmd`, and for a server that is busy.
+pub(crate) fn lookup(args: &[Bytes]) -> Result<&'static Command, Refused> {
+    let (name, rest) = args.split_first().ok_or(Refused::Unknown)?;
+    let command = find(name, None).ok_or(Refused::Unknown)?;
+    let command = match rest.first() {
+        Some(subcommand) if !command.subcommands.is_empty() => {
+            find(name, Some(subcommand)).ok_or(Refused::Unknown)?
+        }
+        _ => command,
+    };
+    if !arity_fits(command, args.len()) {
+        return Err(Refused::Arity);
+    }
+    Ok(command)
+}
+
+/// Check `args` the way the reference checks a command a script calls,
+/// in its order: the command exists, has the right number of arguments, may
+/// be called from a script, and does not write if the script may not
+/// (`read_only`). The row comes back with whether the command is one that
+/// writes: from the first such command on, a script cannot be killed.
+pub(crate) fn from_script(args: &[Bytes], read_only: bool) -> Result<(&'static Command, bool), Refused> {
+    let command = lookup(args)?;
+    if has_flag(command, "noscript") {
+        return Err(Refused::NotFromScripts);
+    }
+    let writes = has_flag(command, "write");
+    if read_only && (writes || MAY_REPLICATE.contains(&command.name)) {
+        return Err(Refused::Writes);
+    }
+    Ok((command, writes))
+}
+
+/// Whether a server that is busy with a script still runs `command`.
+pub(crate) fn allowed_when_busy(command: &Command) -> bool {
+    has_flag(command, "allow_busy")
+}
+
 // ------------------------------------------------------------------- keys
 
 /// A command's keys could not be found: its arguments do not fit its key
@@ -528,9 +610,12 @@ pub(crate) enum Shards<'a> {
 /// those Redis itself files under `@connection` or `@transaction` (PING,
 /// ECHO, SELECT, HELLO, AUTH, RESET, QUIT, CLIENT, COMMAND; UNWATCH):
 /// TIME reads the clock, CONFIG reads or refuses constant settings, OBJECT
-/// HELP prints a fixed text and PFSELFTEST works on values of its own.
-const KEYLESS_AND_STORELESS: &[&str] =
-    &["CONFIG|GET", "CONFIG|SET", "OBJECT|HELP", "PFSELFTEST", "PUBSUB|HELP", "TIME", "XGROUP|HELP", "XINFO|HELP"];
+/// HELP prints a fixed text, PFSELFTEST works on values of its own and
+/// SCRIPT is about the scripts the server keeps, not about keys.
+const KEYLESS_AND_STORELESS: &[&str] = &[
+    "CONFIG|GET", "CONFIG|SET", "OBJECT|HELP", "PFSELFTEST", "PUBSUB|HELP", "SCRIPT|DEBUG", "SCRIPT|EXISTS",
+    "SCRIPT|FLUSH", "SCRIPT|HELP", "SCRIPT|KILL", "SCRIPT|LOAD", "TIME", "XGROUP|HELP", "XINFO|HELP",
+];
 
 /// Which shards `args` (a whole command, already accepted by [`check`])
 /// must find locked when it runs inside `EXEC`.
@@ -554,6 +639,11 @@ pub(crate) fn shards(args: &[Bytes]) -> Shards<'_> {
     let Some(command) = invoked(args) else {
         return Shards::All;
     };
+    // A script may name keys it did not declare, and call commands that
+    // walk the whole key space: see `crate::scripting`.
+    if has_flag(command, "script_runner") {
+        return Shards::All;
+    }
     // Pub/sub is about connections, not keys: a shard channel stands where
     // a key would in SPUBLISH and SSUBSCRIBE, and is not one.
     if command.acl_categories.contains(&"@pubsub") {
@@ -789,10 +879,12 @@ fn getkeys(args: &[Bytes], with_flags: bool) -> Reply {
             "ERR Invalid number of arguments specified for command",
         ));
     }
-    let positions = key_positions(command, args)
-        .ok()
-        .filter(|positions| !positions.is_empty())
-        .ok_or_else(|| Resp::error("ERR Invalid arguments specified for command"))?;
+    let positions = key_positions(command, args).unwrap_or_default();
+    // A script may have no keys: for a command that runs one, finding none
+    // (or a number of keys that cannot be) is an answer and not an error.
+    if positions.is_empty() && !command.flags.contains(&"no_mandatory_keys") {
+        return Err(Resp::error("ERR Invalid arguments specified for command"));
+    }
     Ok(Resp::Array(
         positions
             .into_iter()
@@ -946,7 +1038,7 @@ mod tests {
         let Resp::Array(names) = run(&e, "COMMAND LIST") else { panic!("not an array") };
         assert_eq!(names.len(), IMPLEMENTED.len());
         assert!(names.contains(&bulk("get")) && names.contains(&bulk("client|id")));
-        assert!(!names.contains(&bulk("cluster|info")) && !names.contains(&bulk("eval")));
+        assert!(!names.contains(&bulk("cluster|info")) && !names.contains(&bulk("migrate")));
         assert_eq!(
             run(&e, "COMMAND LIST FILTERBY ACLCAT transaction"),
             bulks(&["discard", "exec", "multi", "unwatch", "watch"])
@@ -985,7 +1077,7 @@ mod tests {
                    $4\r\nspec\r\n*2\r\n$5\r\nindex\r\n:1\r\n$9\r\nfind_keys\r\n*4\r\n$4\r\ntype\r\n\
                    $5\r\nrange\r\n$4\r\nspec\r\n*6\r\n$7\r\nlastkey\r\n:0\r\n$7\r\nkeystep\r\n:1\r\n\
                    $5\r\nlimit\r\n:0\r\n*0\r\n";
-        let reply = run(&e, "COMMAND INFO GET nosuch eval cluster|info");
+        let reply = run(&e, "COMMAND INFO GET nosuch migrate cluster|info");
         let expected = format!("*4\r\n{get}$-1\r\n$-1\r\n$-1\r\n");
         assert_eq!(reply.to_bytes(), expected.as_bytes());
         // A subcommand by its full name, and a container with all of the
@@ -1029,12 +1121,20 @@ mod tests {
             ("COMMAND GETKEYS sintercard 2 a b LIMIT 1", &["a", "b"]),
             ("COMMAND GETKEYS watch a b", &["a", "b"]),
             ("COMMAND GETKEYS sunionstore d a b", &["d", "a", "b"]),
+            ("COMMAND GETKEYS eval s 2 a b c", &["a", "b"]),
+            ("COMMAND GETKEYS evalsha_ro s 1 a b", &["a"]),
+            ("COMMAND GETKEYS eval s 0 a b", &[]),
+            ("COMMAND GETKEYS eval s 3 a b", &[]),
+            ("COMMAND GETKEYS eval s x a b", &[]),
+            ("COMMAND GETKEYS eval s -1 a b", &[]),
         ] {
             assert_eq!(run(&e, line), bulks(keys), "{line}");
         }
         for (line, error) in [
             ("COMMAND GETKEYS nosuch", "ERR Invalid command specified"),
-            ("COMMAND GETKEYS eval s 0 a b", "ERR Invalid command specified"),
+            ("COMMAND GETKEYS migrate s 0 a b", "ERR Invalid command specified"),
+            ("COMMAND GETKEYS eval s", "ERR Invalid number of arguments specified for command"),
+            ("COMMAND GETKEYS script load x", "ERR The command has no key arguments"),
             ("COMMAND GETKEYS client bogus", "ERR Invalid command specified"),
             ("COMMAND GETKEYS command|count", "ERR Invalid command specified"),
             ("COMMAND GETKEYS ping", "ERR The command has no key arguments"),
@@ -1135,8 +1235,8 @@ mod tests {
         );
         // In the reference's table, but not implemented here.
         assert_eq!(
-            error("EVAL s 0 a b"),
-            Resp::error("ERR unknown command 'EVAL', with args beginning with: 's' '0' 'a' 'b' ")
+            error("MIGRATE s 0 a b"),
+            Resp::error("ERR unknown command 'MIGRATE', with args beginning with: 's' '0' 'a' 'b' ")
         );
         assert_eq!(error("GET"), Resp::error("ERR wrong number of arguments for 'get' command"));
         assert_eq!(error("get a b"), Resp::error("ERR wrong number of arguments for 'get' command"));

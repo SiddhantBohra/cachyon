@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use cachyon::engine::Engine;
 use cachyon::journal::{Journal, DEFAULT_SNAPSHOT_THRESHOLD};
 use cachyon::persist::FsyncPolicy;
+use cachyon::scripting;
 use cachyon::server::{self, Options};
 use cachyon::store::Store;
 use std::path::PathBuf;
@@ -152,8 +153,23 @@ fn shutdown_signals() -> Result<impl std::future::Future<Output = ()>> {
     })
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// The server's runtime. Each of its threads has the stack a script needs
+/// and says so, so a script runs on the thread of the connection that sent
+/// it (see [`cachyon::scripting`]). There are at least two workers, so that
+/// one is left to read `SCRIPT KILL` while another runs the script.
+fn main() -> Result<()> {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime
+        .enable_all()
+        .thread_stack_size(scripting::THREAD_STACK)
+        .on_thread_start(scripting::this_thread_runs_scripts);
+    if std::thread::available_parallelism().is_ok_and(|cores| cores.get() < 2) {
+        runtime.worker_threads(2);
+    }
+    runtime.build().context("cannot start the runtime")?.block_on(run())
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),

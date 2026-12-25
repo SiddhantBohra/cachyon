@@ -374,6 +374,33 @@ impl Lua {
         self.hook_left = if count == 0 { i64::MAX } else { count as i64 };
     }
 
+    /// Where each function on the running coroutine's call stack is, the
+    /// base frame first: for a Lua function the index of its next
+    /// instruction and the line of the one it is at, `None` for a
+    /// built-in. For a [`Host::tick`] that has to tell when the script
+    /// comes to another line, as Lua's line hook does.
+    pub fn places(&self) -> Vec<Option<(u32, i32)>> {
+        self.cur
+            .ci
+            .iter()
+            .map(|ci| {
+                if !ci.is_lua {
+                    return None;
+                }
+                let Value::Func(f) = self.cur.stack[ci.func as usize] else {
+                    return None;
+                };
+                match &self.funcs[f.0 as usize].c {
+                    Closure::Lua { proto, .. } => {
+                        let at = (ci.savedpc as usize).saturating_sub(1);
+                        Some((ci.savedpc, proto.lineinfo.get(at).copied().unwrap_or(0)))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// Bytes the interpreter holds, as it accounts them (strings, tables,
     /// functions, coroutine stacks). Exact after a collection, an
     /// overestimate between two.
