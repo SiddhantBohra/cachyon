@@ -53,7 +53,6 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"EXPIRETIME" => expiretime("expiretime", store, args, 1000, now),
         b"PEXPIRETIME" => expiretime("pexpiretime", store, args, 1, now),
         b"SELECT" => select(args),
-        b"INFO" => info(store, args, now),
         b"CLIENT" => client(args),
         _ => return None,
     })
@@ -303,7 +302,12 @@ fn copy(store: &Store, args: &[Bytes], now: u64) -> Reply {
     // A key has the same shard in every database, so these are the locks
     // of both keys wherever the copy goes.
     let mut locked = store.lock_many(&[source, destination]);
-    let Some(expires_at) = locked.shard(source).expiry(source, now) else {
+    // (The one lookup of a COPY that is a read of the key: a hit or a miss.)
+    let found = {
+        let _counting = crate::store::count_lookups();
+        locked.shard(source).expiry(source, now)
+    };
+    let Some(expires_at) = found else {
         return Ok(Resp::Integer(0));
     };
     // Looking the destination up also reclaims it if it has expired, which
@@ -935,50 +939,6 @@ pub(crate) fn database_index(index: &[u8]) -> Result<u32, Resp> {
             .ok_or_else(|| Resp::error("ERR DB index is out of range")),
         None => Err(Resp::error("ERR value is not an integer or out of range")),
     }
-}
-
-/// `INFO [section ...]`: with no argument (or `default`, `all` or
-/// `everything`) every section; otherwise the named ones. Unknown section
-/// names are ignored, as in Redis.
-fn info(store: &Store, args: &[Bytes], now: u64) -> Reply {
-    let wanted: Vec<Vec<u8>> = args.iter().map(|arg| arg.to_ascii_lowercase()).collect();
-    let everything = wanted.is_empty()
-        || wanted
-            .iter()
-            .any(|name| matches!(name.as_slice(), b"default" | b"all" | b"everything"));
-    let wants = |section: &str| everything || wanted.iter().any(|name| name == section.as_bytes());
-
-    let mut sections: Vec<String> = Vec::new();
-    if wants("server") {
-        sections.push(format!(
-            "# Server\r\n\
-             redis_version:{REDIS_VERSION}\r\n\
-             redis_mode:standalone\r\n\
-             cachyon_version:{}\r\n\
-             os:{} {}\r\n\
-             arch_bits:{}\r\n\
-             process_id:{}\r\n",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            usize::BITS,
-            std::process::id(),
-        ));
-    }
-    if wants("keyspace") {
-        // A line for each database that holds a key.
-        let mut section = String::from("# Keyspace\r\n");
-        for (db, counts) in store.database_counts(now).iter().enumerate() {
-            let [keys, expires, subexpiry] = counts;
-            if *keys > 0 {
-                section.push_str(&format!(
-                    "db{db}:keys={keys},expires={expires},avg_ttl=0,subexpiry={subexpiry}\r\n"
-                ));
-            }
-        }
-        sections.push(section);
-    }
-    Ok(Resp::Verbatim(Bytes::from(sections.join("\r\n"))))
 }
 
 /// `CLIENT SETNAME|GETNAME|SETINFO|ID` answered without connection state.
@@ -3260,8 +3220,8 @@ mod tests {
                 keyspace(NOW, db),
                 "# Keyspace\r\n\
                  db0:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n\
-                 db3:keys=2,expires=1,avg_ttl=0,subexpiry=0\r\n\
-                 db15:keys=2,expires=1,avg_ttl=0,subexpiry=1\r\n"
+                 db3:keys=2,expires=1,avg_ttl=50,subexpiry=0\r\n\
+                 db15:keys=2,expires=1,avg_ttl=10,subexpiry=1\r\n"
             );
         }
         // What has expired counts in no database. (The hash is listed under
@@ -3278,7 +3238,7 @@ mod tests {
         assert_eq!(
             keyspace(NOW, 0),
             "# Keyspace\r\n\
-             db0:keys=2,expires=1,avg_ttl=0,subexpiry=1\r\n\
+             db0:keys=2,expires=1,avg_ttl=10,subexpiry=1\r\n\
              db15:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n"
         );
         run_in(&e, 15, "MOVE zero 4");
@@ -3380,12 +3340,12 @@ mod tests {
         run(&e, "SET e 5 PX 50");
         assert_eq!(
             info_text(&e, NOW, "INFO keyspace"),
-            "# Keyspace\r\ndb0:keys=5,expires=2,avg_ttl=0,subexpiry=0\r\n"
+            "# Keyspace\r\ndb0:keys=5,expires=2,avg_ttl=50025,subexpiry=0\r\n"
         );
         // An expired key counts for neither number, swept or not.
         assert_eq!(
             info_text(&e, NOW + 50, "INFO KEYSPACE"),
-            "# Keyspace\r\ndb0:keys=4,expires=1,avg_ttl=0,subexpiry=0\r\n"
+            "# Keyspace\r\ndb0:keys=4,expires=1,avg_ttl=99950,subexpiry=0\r\n"
         );
         run(&e, "PERSIST d");
         assert_eq!(
@@ -3414,13 +3374,22 @@ mod tests {
     fn info_section_arguments() {
         let e = engine();
         run(&e, "SET a 1");
+        // What INFO prints, but for the line that reads the clock.
+        let info_text = |e: &Engine, now: u64, line: &str| {
+            let text = info_text(e, now, line);
+            let steady: Vec<&str> =
+                text.split_inclusive("\r\n").filter(|line| !line.starts_with("server_time_usec:")).collect();
+            steady.concat()
+        };
         let everything = info_text(&e, NOW, "INFO");
         for all in ["INFO all", "INFO DEFAULT", "INFO everything", "INFO keyspace all"] {
             assert_eq!(info_text(&e, NOW, all), everything, "{all}");
         }
-        assert_eq!(info_text(&e, NOW, "INFO server keyspace"), everything);
-        assert_eq!(info_text(&e, NOW, "INFO keyspace server"), everything);
         let server = info_text(&e, NOW, "INFO server");
+        let keyspace = "# Keyspace\r\ndb0:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\n";
+        assert!(everything.starts_with(&server) && everything.ends_with(keyspace));
+        assert_eq!(info_text(&e, NOW, "INFO server keyspace"), format!("{server}\r\n{keyspace}"));
+        assert_eq!(info_text(&e, NOW, "INFO keyspace server"), format!("{server}\r\n{keyspace}"));
         assert!(server.starts_with("# Server\r\n") && !server.contains("# Keyspace"));
         assert!(server.ends_with("\r\n") && !server.ends_with("\r\n\r\n"));
         assert_eq!(info_text(&e, NOW, "INFO SERVER server"), server);

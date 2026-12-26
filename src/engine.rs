@@ -61,6 +61,9 @@ pub struct Engine {
     journal: Option<Arc<Journal>>,
     /// The script interpreter and what is known of the script it runs.
     scripting: Scripting,
+    /// What the server counts and can be told about itself: see
+    /// [`commands::stats`].
+    stats: Arc<commands::stats::ServerStats>,
 }
 
 impl Default for Engine {
@@ -75,7 +78,14 @@ impl Engine {
             databases: (0..DATABASES as u32).map(|db| store.database(db)).collect(),
             journal: None,
             scripting: Scripting::new(),
+            stats: Arc::default(),
         }
+    }
+
+    /// What `INFO` reports and `CONFIG` sets: see [`commands::stats`].
+    #[inline]
+    pub fn stats(&self) -> &Arc<commands::stats::ServerStats> {
+        &self.stats
     }
 
     /// What the server keeps for scripts: see [`crate::scripting`].
@@ -221,6 +231,8 @@ impl Engine {
             }
             None => b"",
         };
+        // Only the lookups of commands that read count as hits and misses.
+        let _counting = commands::stats::reads(upper).then(crate::store::count_lookups);
         let reply = match upper {
             b"PING" => self.ping(rest),
             b"ECHO" => self.echo(rest),
@@ -266,6 +278,9 @@ impl Engine {
             // `function_command`, a transaction, or a script, which may
             // only ask for the help.
             b"FUNCTION" => self.function(rest, Some(scripting::LOAD_TIMEOUT)),
+            b"INFO" | b"CONFIG" | b"MEMORY" | b"HOTKEYS" | b"ROLE" | b"LOLWUT" => {
+                commands::stats::dispatch(self, store, upper, rest, now)
+            }
             other => commands::dispatch(store, other, rest, now)
                 .or_else(|| crate::transaction::without_connection(other, rest))
                 .unwrap_or_else(|| Err(unknown_command(name, rest))),
@@ -393,11 +408,15 @@ impl Engine {
         // The current value is only read for GET or a condition; a plain SET
         // does not copy it.
         let reads_current = get || condition.is_some();
-        let current = match shard.get(key, now) {
-            Some(ValueRef::String(current)) if reads_current => Some(Bytes::copy_from_slice(current)),
-            Some(ValueRef::String(_)) => None,
-            Some(_) if reads_current => return Err(Resp::error(WRONG_TYPE)),
-            _ => None,
+        let current = {
+            // With GET this is a read of the key, and counts as a hit or a miss.
+            let _counting = get.then(crate::store::count_lookups);
+            match shard.get(key, now) {
+                Some(ValueRef::String(current)) if reads_current => Some(Bytes::copy_from_slice(current)),
+                Some(ValueRef::String(_)) => None,
+                Some(_) if reads_current => return Err(Resp::error(WRONG_TYPE)),
+                _ => None,
+            }
         };
         let old = current.clone().filter(|_| get).map(Resp::Bulk);
         let allowed = match (condition, &current) {

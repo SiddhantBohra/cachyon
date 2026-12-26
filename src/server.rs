@@ -37,7 +37,7 @@
 use crate::blocking::{may_block, Attempt, Waiter};
 use crate::commands::command;
 use crate::commands::keyspace::{
-    attribute_error, database_index, glob_match, is_library_attribute, is_plain_token, token_error, REDIS_VERSION,
+    attribute_error, database_index, is_library_attribute, is_plain_token, token_error, REDIS_VERSION,
 };
 use crate::commands::owned;
 use crate::engine::{c_str, error_from_bytes, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX};
@@ -131,6 +131,12 @@ pub async fn serve_until(
     let (stop_tx, stop_rx) = watch::channel(false);
     let clients = Arc::new(AtomicUsize::new(0));
     let shared = Arc::new(Shared::default());
+    // What INFO and CONFIG report of the server, and CONFIG SET changes.
+    let stats = Arc::clone(engine.stats());
+    stats.set_max_clients(options.max_clients);
+    if let Ok(address) = listener.local_addr() {
+        stats.listen(address);
+    }
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
@@ -147,8 +153,9 @@ pub async fn serve_until(
                         continue;
                     }
                 };
-                let Some(slot) = ClientSlot::claim(&clients, options.max_clients) else {
+                let Some(slot) = ClientSlot::claim(&clients, stats.max_clients()) else {
                     tracing::debug!(%peer, "refusing client: max number of clients reached");
+                    stats.refused();
                     connections.spawn(refuse(socket));
                     continue;
                 };
@@ -353,6 +360,8 @@ async fn handle(
         engine,
         client: Client::connect(shared, Some(socket)),
     };
+    // What INFO counts of this connection (see `commands::stats`).
+    let mut counted = engine.stats().connect();
     // Waits for shutdown while the connection waits for input. Created once
     // and reused: waiting registers the connection with the shutdown signal,
     // whose waiter list is shared by every connection behind one lock, so
@@ -393,10 +402,13 @@ async fn handle(
                     } else {
                         None
                     };
+                    let (queueing, answered) = (session.client.multi.is_some(), output.len());
+                    counted.begin();
                     let (ticket, next) = match refusal {
                         None => answer(engine, &mut session.client, args, &mut output),
                         Some(refusal) => (None, session.client.answered(&refusal, &mut output)),
                     };
+                    counted.end(args, output.get(answered..).unwrap_or_default(), queueing);
                     unsynced = unsynced.max(ticket);
                     if next != Next::Go {
                         // It killed itself (CLIENT KILL), or was killed
@@ -459,9 +471,11 @@ async fn handle(
         };
         match woken {
             Woken::Read(read) => {
-                if read? == 0 {
+                let read = read?;
+                if read == 0 {
                     return Ok(Close::Now);
                 }
+                counted.meter().read(read);
             }
             // Shutting down while waiting for a client: nothing is running
             // and every reply has been sent.
@@ -1663,7 +1677,7 @@ impl Drop for Client {
 }
 
 /// Answer `args` if the server owns it — the connection commands (HELLO, AUTH,
-/// RESET, SELECT, CLIENT), the pub/sub commands and CONFIG — and return the reply;
+/// RESET, SELECT, CLIENT) and the pub/sub commands — and return the reply;
 /// `None` means the engine runs the command. None of these touch the store,
 /// so answering them here keeps them out of the journal.
 ///
@@ -1678,7 +1692,6 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
         5 if is(b"RESET") => reset(client, rest),
         6 if is(b"CLIENT") => client_command(engine, client, args),
         6 if is(b"SELECT") => select(client, rest),
-        6 if is(b"CONFIG") => config(rest),
         6 if is(b"PUBSUB") => pubsub(&client.shared.hub, args),
         7 if is(b"PUBLISH") => publish(&client.shared.hub, Kind::Channel, rest),
         8 if is(b"SPUBLISH") => publish(&client.shared.hub, Kind::Shard, rest),
@@ -2529,122 +2542,6 @@ fn client_tracking(client: &Client, args: &[Bytes]) -> Reply {
     ))
 }
 
-/// The settings CONFIG GET reports, as (name, value). Only settings whose value
-/// is a constant of this server are here, so that every reply is true: the
-/// store holds sixteen databases, never evicts and has no memory limit, nothing is
-/// scheduled, and no password or keyspace notification is configured. Settings
-/// that describe how the server was started or what the store currently does
-/// (the port, the data directory, maxclients, appendfsync) are left out on
-/// purpose: a parameter that is not here simply does not match, where an
-/// invented value would be a lie.
-const CONFIGURATION: &[(&str, &str)] = &[
-    ("databases", "16"),
-    ("maxmemory", "0"),
-    ("maxmemory-policy", "noeviction"),
-    ("notify-keyspace-events", ""),
-    ("requirepass", ""),
-    ("save", ""),
-    ("timeout", "0"),
-];
-
-/// `CONFIG GET` reads [`CONFIGURATION`]; `CONFIG SET` is refused, because every
-/// setting Cachyon has is fixed.
-fn config(args: &[Bytes]) -> Reply {
-    let [subcommand, rest @ ..] = args else {
-        return Err(wrong_arity("config"));
-    };
-    match subcommand.to_ascii_uppercase().as_slice() {
-        b"GET" if !rest.is_empty() => Ok(config_get(rest)),
-        b"GET" => Err(wrong_arity("config|get")),
-        b"SET" => config_set(rest),
-        _ => {
-            let name = c_str(subcommand);
-            let name = &name[..name.len().min(128)];
-            let message = [b"ERR unknown subcommand '", name, b"'. Try CONFIG HELP."].concat();
-            Err(error_from_bytes(&message))
-        }
-    }
-}
-
-/// `CONFIG GET pattern [pattern ...]`: a map of names to values (a flat
-/// array of name/value pairs to a RESP2 connection), in
-/// pattern order and each parameter once. A pattern with no wildcard is looked
-/// up as it is and echoed as the client spelled it, so a client can see which
-/// name it asked for; a pattern with one is matched against the names, which
-/// are reported in lower case. An unknown name matches nothing, which is not an
-/// error.
-fn config_get(patterns: &[Bytes]) -> Resp {
-    let mut found = Vec::new();
-    let mut reported: Vec<&'static str> = Vec::new();
-    for pattern in patterns {
-        let pattern = c_str(pattern);
-        let wildcard = pattern.iter().any(|byte| matches!(byte, b'*' | b'?' | b'['));
-        if wildcard {
-            for (name, value) in CONFIGURATION {
-                if config_matches(pattern, name) && !reported.contains(name) {
-                    reported.push(name);
-                    found.push(Resp::bulk(*name));
-                    found.push(Resp::bulk(*value));
-                }
-            }
-        } else if let Some((name, value)) = parameter(pattern) {
-            if !reported.contains(&name) {
-                reported.push(name);
-                found.push(Resp::Bulk(Bytes::copy_from_slice(pattern)));
-                found.push(Resp::bulk(value));
-            }
-        }
-    }
-    Resp::Map(found)
-}
-
-/// Does the glob `pattern` match the config name `name`? Names are matched
-/// without regard to case, as Redis matches them.
-fn config_matches(pattern: &[u8], name: &str) -> bool {
-    glob_match(&pattern.to_ascii_lowercase(), name.as_bytes())
-}
-
-/// The parameter called `name`, compared without regard to case.
-fn parameter(name: &[u8]) -> Option<(&'static str, &'static str)> {
-    CONFIGURATION
-        .iter()
-        .copied()
-        .find(|(parameter, _)| parameter.as_bytes().eq_ignore_ascii_case(name))
-}
-
-/// `CONFIG SET name value [name value ...]`: always refused, because every
-/// setting Cachyon has is fixed — given on the command line, or describing the
-/// store itself. A client is told the change did not happen instead of being
-/// told +OK, which would be a lie.
-fn config_set(args: &[Bytes]) -> Reply {
-    // One name without a value is Redis's arity error; an odd number of
-    // arguments after that is a syntax error.
-    if args.len() < 2 {
-        return Err(wrong_arity("config|set"));
-    }
-    if !args.len().is_multiple_of(2) {
-        return Err(Resp::error(SYNTAX));
-    }
-    // As in Redis, the first name decides the reply.
-    let name = c_str(&args[0]);
-    if parameter(name).is_none() {
-        let message = [
-            b"ERR Unknown option or number of arguments for CONFIG SET - '",
-            name,
-            b"'",
-        ]
-        .concat();
-        return Err(error_from_bytes(&message));
-    }
-    let message = [
-        b"ERR CONFIG SET failed (possibly related to argument '",
-        name,
-        b"') - can't set immutable config",
-    ]
-    .concat();
-    Err(error_from_bytes(&message))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3094,101 +2991,6 @@ mod tests {
             connection_raw(&mut client, &[b"CLIENT", b"SETNAME\0x", b"foo"]),
             Some(Resp::error("ERR unknown subcommand 'SETNAME'. Try CLIENT HELP."))
         );
-    }
-
-    #[test]
-    fn config_get_reports_the_constant_settings() {
-        let mut client = Client::new();
-        for (line, name, value) in [
-            ("CONFIG GET maxmemory", "maxmemory", "0"),
-            ("CONFIG GET maxmemory-policy", "maxmemory-policy", "noeviction"),
-            ("CONFIG GET requirepass", "requirepass", ""),
-            ("CONFIG GET timeout", "timeout", "0"),
-            ("CONFIG GET notify-keyspace-events", "notify-keyspace-events", ""),
-            ("CONFIG GET save", "save", ""),
-            ("CONFIG GET databases", "databases", "16"),
-        ] {
-            assert_eq!(connection(&mut client, line), pairs(&[name, value]), "{line}");
-        }
-        // Names are matched without regard to case, and a plain name is echoed
-        // as the client spelled it.
-        assert_eq!(connection(&mut client, "CONFIG GET MAXMEMORY"), pairs(&["MAXMEMORY", "0"]));
-        assert_eq!(connection(&mut client, "CONFIG GET MaxMemory"), pairs(&["MaxMemory", "0"]));
-        // A wildcard reports the names in lower case, in table order.
-        assert_eq!(
-            connection(&mut client, "CONFIG GET maxmemory*"),
-            pairs(&["maxmemory", "0", "maxmemory-policy", "noeviction"])
-        );
-        assert_eq!(
-            connection(&mut client, "CONFIG GET *base*"),
-            pairs(&["databases", "16"])
-        );
-        // An unknown name matches nothing, which is not an error, and each
-        // parameter is reported once, in pattern order.
-        assert_eq!(connection(&mut client, "CONFIG GET nosuch"), Some(Resp::Array(vec![])));
-        assert_eq!(
-            connection(&mut client, "CONFIG GET nosuch1 nosuch2"),
-            Some(Resp::Array(vec![]))
-        );
-        assert_eq!(
-            connection(&mut client, "CONFIG GET timeout maxmemory timeout"),
-            pairs(&["timeout", "0", "maxmemory", "0"])
-        );
-        assert_eq!(
-            connection_raw(&mut client, &[b"CONFIG", b"GET", b""]),
-            Some(Resp::Array(vec![]))
-        );
-        assert_eq!(
-            connection(&mut client, "CONFIG GET"),
-            Some(Resp::error("ERR wrong number of arguments for 'config|get' command"))
-        );
-        assert_eq!(
-            connection(&mut client, "CONFIG"),
-            Some(Resp::error("ERR wrong number of arguments for 'config' command"))
-        );
-        assert_eq!(
-            connection(&mut client, "CONFIG BOGUS"),
-            Some(Resp::error("ERR unknown subcommand 'BOGUS'. Try CONFIG HELP."))
-        );
-    }
-
-    #[test]
-    fn config_set_is_refused() {
-        let mut client = Client::new();
-        let immutable = |name: &str| {
-            Some(Resp::error(format!(
-                "ERR CONFIG SET failed (possibly related to argument '{name}') - can't set \
-                 immutable config"
-            )))
-        };
-        assert_eq!(connection(&mut client, "CONFIG SET databases 1"), immutable("databases"));
-        assert_eq!(connection(&mut client, "CONFIG SET maxmemory 100"), immutable("maxmemory"));
-        assert_eq!(
-            connection(&mut client, "CONFIG SET timeout 0 save x"),
-            immutable("timeout")
-        );
-        assert_eq!(
-            connection(&mut client, "CONFIG SET nosuch 1"),
-            Some(Resp::error(
-                "ERR Unknown option or number of arguments for CONFIG SET - 'nosuch'"
-            ))
-        );
-        // An odd number of arguments is a syntax error, before any name is
-        // looked at.
-        assert_eq!(
-            connection(&mut client, "CONFIG SET nosuch 1 x"),
-            Some(Resp::error("ERR syntax error"))
-        );
-        for line in ["CONFIG SET", "CONFIG SET maxmemory"] {
-            assert_eq!(
-                connection(&mut client, line),
-                Some(Resp::error("ERR wrong number of arguments for 'config|set' command")),
-                "{line}"
-            );
-        }
-        // Nothing was changed by any of them.
-        let mut client = Client::new();
-        assert_eq!(connection(&mut client, "CONFIG GET maxmemory"), pairs(&["maxmemory", "0"]));
     }
 
     // --------------------------------------------------------- transactions
@@ -3722,7 +3524,23 @@ mod tests {
         ("COMMAND|INFO", &[], "COMMAND INFO get"),
         ("COMMAND|LIST", &[], "COMMAND LIST"),
         ("CONFIG|GET", &[], "CONFIG GET maxmemory"),
-        ("CONFIG|SET", &[], "CONFIG SET maxmemory 1"),
+        ("CONFIG|HELP", &[], "CONFIG HELP"),
+        ("CONFIG|RESETSTAT", &[], "CONFIG RESETSTAT"),
+        ("CONFIG|REWRITE", &[], "CONFIG REWRITE"),
+        ("CONFIG|SET", &[], "CONFIG SET maxclients 100"),
+        ("HOTKEYS|GET", &[], "HOTKEYS GET"),
+        ("HOTKEYS|HELP", &[], "HOTKEYS HELP"),
+        ("HOTKEYS|RESET", &[], "HOTKEYS RESET"),
+        ("HOTKEYS|START", &[], "HOTKEYS START METRICS 1 CPU"),
+        ("HOTKEYS|STOP", &[], "HOTKEYS STOP"),
+        ("LOLWUT", &[], "LOLWUT"),
+        ("MEMORY|DOCTOR", &["SET A 1"], "MEMORY DOCTOR"),
+        ("MEMORY|HELP", &[], "MEMORY HELP"),
+        ("MEMORY|MALLOC-STATS", &[], "MEMORY MALLOC-STATS"),
+        ("MEMORY|PURGE", &[], "MEMORY PURGE"),
+        ("MEMORY|STATS", &["SET A 1"], "MEMORY STATS"),
+        ("MEMORY|USAGE", &["SET A 1"], "MEMORY USAGE A"),
+        ("ROLE", &[], "ROLE"),
         ("DBSIZE", &["SET A 1", "SET B 1"], "DBSIZE"),
         ("DECR", &["SET A 5"], "DECR A"),
         ("DECRBY", &["SET A 5"], "DECRBY A 2"),
@@ -4025,16 +3843,16 @@ mod tests {
     /// Implemented commands with no sample: a container is run through its
     /// subcommands, and these a transaction never queues.
     const NEVER_QUEUED: &[&str] = &[
-        "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "MULTI", "OBJECT", "PUBSUB", "QUIT", "RESET",
-        "SCRIPT", "WATCH", "XGROUP", "XINFO",
+        "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HOTKEYS", "MEMORY", "MULTI", "OBJECT", "PUBSUB",
+        "QUIT", "RESET", "SCRIPT", "WATCH", "XGROUP", "XINFO",
     ];
 
-    /// Samples allowed to reply with an error (CONFIG SET refuses every
-    /// setting, OBJECT FREQ needs an LFU policy, as it does in Redis at its
+    /// Samples allowed to reply with an error (CONFIG REWRITE has no file
+    /// to rewrite, OBJECT FREQ needs an LFU policy, as it does in Redis at its
     /// defaults, SCRIPT KILL and FUNCTION KILL find nothing running, and
     /// the payload of a FUNCTION RESTORE is not text).
     const SAMPLES_THAT_FAIL: &[&str] = &[
-        "CLIENT|CACHING", "CONFIG|SET", "FUNCTION|KILL", "FUNCTION|RESTORE", "OBJECT|FREQ", "RESTORE",
+        "CLIENT|CACHING", "CONFIG|REWRITE", "FUNCTION|KILL", "FUNCTION|RESTORE", "OBJECT|FREQ", "RESTORE",
         "SCRIPT|DEBUG", "SCRIPT|KILL",
     ];
 
