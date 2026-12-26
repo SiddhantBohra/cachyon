@@ -710,8 +710,8 @@ impl Denied {
     pub(crate) fn logged(self, row: &Command, args: &[Bytes]) -> (Reason, Bytes) {
         match self {
             Denied::Command => (Reason::Command, Bytes::from_static(row.spelling.as_bytes())),
-            Denied::Key(at) => (Reason::Key, args[at].clone()),
-            Denied::Channel(at) => (Reason::Channel, args[at].clone()),
+            Denied::Key(at) => (Reason::Key, crate::commands::owned(&args[at])),
+            Denied::Channel(at) => (Reason::Channel, crate::commands::owned(&args[at])),
         }
     }
 }

@@ -19,7 +19,8 @@ Options:
       --json            print the result as JSON (needs --samples)
       --help            show this help
 
-Also accepted here: -h/--host, -p/--port, -u/--url, --connect-timeout.
+Also accepted here: -h/--host, -p/--port, -u/--url, -a/--pass, --user,
+--connect-timeout.
 
 Examples:
   cachyon-cli latency

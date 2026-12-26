@@ -48,7 +48,11 @@ upper case, 'cachyon-cli LATENCY DOCTOR').
 Options:
   -h, --host HOST       server host (default: 127.0.0.1)
   -p, --port PORT       server port (default: 6379)
-  -u, --url URL         cachyon://HOST[:PORT][/DB] (redis://... also works)
+  -a, --pass PASSWORD   password to use when connecting
+      --user USER       ACL username to authenticate with
+  -n DB                 database number
+  -u, --url URL         cachyon://[USER:PASSWORD@]HOST[:PORT][/DB]
+                        (redis://... also works)
       --raw             print values as they are, one per line
                         (the default when output is not a terminal)
       --no-raw          print typed, quoted values even when piped
@@ -76,13 +80,16 @@ Examples:
 pub struct Target {
     host: String,
     port: u16,
+    user: Option<String>,
+    password: Option<String>,
     db: Option<u32>,
     timeout: Duration,
 }
 
-/// Failure opening a connection or selecting the URL's database.
+/// Failure opening a connection, authenticating, or selecting a database.
 pub enum ConnectError {
     Io(io::Error),
+    Auth { message: String },
     Select { db: u32, message: String },
 }
 
@@ -90,7 +97,7 @@ impl ConnectError {
     pub fn exit_code(&self) -> i32 {
         match self {
             ConnectError::Io(_) => 2,
-            ConnectError::Select { .. } => 1,
+            ConnectError::Auth { .. } | ConnectError::Select { .. } => 1,
         }
     }
 }
@@ -100,9 +107,25 @@ impl Default for Target {
         Target {
             host: "127.0.0.1".to_string(),
             port: 6379,
+            user: None,
+            password: None,
             db: None,
             timeout: Duration::from_secs(5),
         }
+    }
+}
+
+fn auth_client(client: &mut Client, user: Option<&str>, password: &str) -> Result<(), ConnectError> {
+    let reply = match user.filter(|u| !u.is_empty()) {
+        Some(user) => client.call([b"AUTH".as_slice(), user.as_bytes(), password.as_bytes()]),
+        None => client.call([b"AUTH".as_slice(), password.as_bytes()]),
+    }
+    .map_err(ConnectError::Io)?;
+    match reply {
+        Reply::Error(message) => Err(ConnectError::Auth {
+            message: String::from_utf8_lossy(&message).into_owned(),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -124,6 +147,9 @@ impl Target {
     pub fn connect(&self) -> Result<Client, ConnectError> {
         let mut client =
             Client::connect(&self.host, self.port, self.timeout).map_err(ConnectError::Io)?;
+        if let Some(password) = &self.password {
+            auth_client(&mut client, self.user.as_deref(), password)?;
+        }
         if let Some(db) = self.db {
             select_db(&mut client, db)?;
         }
@@ -133,9 +159,14 @@ impl Target {
     pub fn connect_stream(&self) -> Result<std::net::TcpStream, ConnectError> {
         let stream =
             client::connect_stream(&self.host, self.port, self.timeout).map_err(ConnectError::Io)?;
-        if let Some(db) = self.db {
+        if self.password.is_some() || self.db.is_some() {
             let mut client = Client::from_stream(stream).map_err(ConnectError::Io)?;
-            select_db(&mut client, db)?;
+            if let Some(password) = &self.password {
+                auth_client(&mut client, self.user.as_deref(), password)?;
+            }
+            if let Some(db) = self.db {
+                select_db(&mut client, db)?;
+            }
             return Ok(client.into_stream());
         }
         Ok(stream)
@@ -153,6 +184,9 @@ impl Target {
         match error {
             ConnectError::Io(error) => {
                 format!("Could not connect to Cachyon at {}: {error}", self.label())
+            }
+            ConnectError::Auth { message } => {
+                format!("Could not authenticate at {}: {message}", self.label())
             }
             ConnectError::Select { db, message } => {
                 format!(
@@ -230,11 +264,22 @@ fn target_option(
     match name {
         "-h" | "--host" => target.host = value()?,
         "-p" | "--port" => target.port = parse_port(&value()?)?,
+        "-a" | "--pass" => target.password = Some(value()?),
+        "--user" => {
+            let user = value()?;
+            target.user = (!user.is_empty()).then_some(user);
+        }
         "-u" | "--url" => {
-            let (host, port, db) = parse_url(&value()?)?;
-            target.host = host;
-            target.port = port;
-            target.db = db;
+            let parsed = parse_url(&value()?)?;
+            target.host = parsed.host;
+            target.port = parsed.port;
+            if parsed.has_auth {
+                target.user = parsed.user;
+                target.password = parsed.password;
+            }
+            if parsed.db.is_some() {
+                target.db = parsed.db;
+            }
         }
         "--connect-timeout" => target.timeout = parse_seconds(name, &value()?)?,
         _ => return Ok(false),
@@ -301,6 +346,7 @@ fn parse_args(args: Vec<Vec<u8>>) -> Result<Parsed, String> {
             "--raw" => mode = Some(Mode::Raw),
             "--no-raw" => mode = Some(Mode::Human),
             "--json" => mode = Some(Mode::Json),
+            "-n" => target.db = Some(parse_db_option(&value()?)?),
             "-r" | "--repeat" => {
                 let v = value()?;
                 repeat = v
@@ -337,6 +383,14 @@ fn parse_seconds(option: &str, text: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("{option} needs a number of seconds, not {text:?}"))
 }
 
+fn parse_db_option(raw: &str) -> Result<u32, String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid database {raw:?}"));
+    }
+    raw.parse::<u32>()
+        .map_err(|_| format!("invalid database {raw:?}"))
+}
+
 fn parse_db(raw: &str, url: &str) -> Result<u32, String> {
     if raw.contains('/') || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid database {raw:?} in URL {url:?}"));
@@ -345,8 +399,19 @@ fn parse_db(raw: &str, url: &str) -> Result<u32, String> {
         .map_err(|_| format!("invalid database {raw:?} in URL {url:?}"))
 }
 
-/// `cachyon://host[:port][/db]` or `redis://host[:port][/db]`.
-fn parse_url(url: &str) -> Result<(String, u16, Option<u32>), String> {
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedUrl {
+    host: String,
+    port: u16,
+    user: Option<String>,
+    password: Option<String>,
+    has_auth: bool,
+    db: Option<u32>,
+}
+
+/// `cachyon://[[user]:password@]host[:port][/db]` or `redis://...`
+/// (also `cachyon://password@host[:port][/db]`).
+fn parse_url(url: &str) -> Result<ParsedUrl, String> {
     let rest = url
         .strip_prefix("cachyon://")
         .or_else(|| url.strip_prefix("redis://"))
@@ -355,22 +420,37 @@ fn parse_url(url: &str) -> Result<(String, u16, Option<u32>), String> {
         Some((authority, path)) => (authority, Some(path)),
         None => (rest, None),
     };
-    if authority.contains('@') {
-        return Err("the server has no authentication yet; remove user:password@ from the URL".into());
-    }
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((userinfo, hostport)) => (Some(userinfo), hostport),
+        None => (None, authority),
+    };
+    let (user, password, has_auth) = match userinfo {
+        None | Some("") => (None, None, false),
+        Some(info) => match info.split_once(':') {
+            Some(("", "")) => (None, None, false),
+            Some(("", pass)) => (None, Some(pass.to_string()), true),
+            Some((user, pass)) => (Some(user.to_string()), Some(pass.to_string()), true),
+            None => (None, Some(info.to_string()), true),
+        },
+    };
     let db = match path {
         None | Some("") => None,
         Some(raw) => Some(parse_db(raw, url)?),
     };
-    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+    let (host, port) = if let Some(inner) = hostport.strip_prefix('[') {
         let (host, after) = inner
             .split_once(']')
             .ok_or_else(|| format!("unclosed [ in {url:?}"))?;
-        (host, after.strip_prefix(':'))
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':').ok_or_else(|| format!("invalid port in {url:?}"))?)
+        };
+        (host, port)
     } else {
-        match authority.rsplit_once(':') {
+        match hostport.rsplit_once(':') {
             Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
+            None => (hostport, None),
         }
     };
     let host = if host.is_empty() { "127.0.0.1" } else { host };
@@ -378,7 +458,14 @@ fn parse_url(url: &str) -> Result<(String, u16, Option<u32>), String> {
         Some(port) => parse_port(port)?,
         None => 6379,
     };
-    Ok((host.to_string(), port, db))
+    Ok(ParsedUrl {
+        host: host.to_string(),
+        port,
+        user,
+        password,
+        has_auth,
+        db,
+    })
 }
 
 /// Print `reply`. An error reply goes to standard error in raw mode, so that
@@ -576,20 +663,136 @@ mod tests {
         assert!(parse_args(args(&["--bogus"])).is_err());
         assert!(parse_args(args(&["-p", "0"])).is_err());
         assert!(parse_args(args(&["-p"])).is_err());
+        assert!(parse_args(args(&["-a"])).is_err());
+        assert!(parse_args(args(&["--pass"])).is_err());
+        assert!(parse_args(args(&["--user"])).is_err());
+        assert!(parse_args(args(&["-n"])).is_err());
+        assert!(parse_args(args(&["-n", "-1"])).is_err());
+        assert!(parse_args(args(&["-n", "+1"])).is_err());
+        assert!(parse_args(args(&["-n", "foo"])).is_err());
+        assert!(parse_args(args(&["-n", "4294967296"])).is_err());
         assert!(parse_args(args(&["-r", "0", "PING"])).is_err());
     }
 
     #[test]
-    fn urls() {
-        assert_eq!(parse_url("cachyon://db.local:7000").unwrap(), ("db.local".into(), 7000, None));
-        assert_eq!(parse_url("redis://localhost").unwrap(), ("localhost".into(), 6379, None));
-        assert_eq!(parse_url("cachyon://[::1]:6380/0").unwrap(), ("::1".into(), 6380, Some(0)));
-        assert_eq!(parse_url("cachyon://127.0.0.1:6379/2").unwrap(), ("127.0.0.1".into(), 6379, Some(2)));
-        assert_eq!(parse_url("redis://db.local/15").unwrap(), ("db.local".into(), 6379, Some(15)));
-        assert_eq!(parse_url("cachyon://db.local:7000/").unwrap(), ("db.local".into(), 7000, None));
-        assert_eq!(run(&["-u", "cachyon://127.0.0.1:6380/3", "GET", "k"]).target.db, Some(3));
+    fn urls_and_auth_db_options() {
+        let url = |host: &str, port: u16, user: Option<&str>, password: Option<&str>, db: Option<u32>| {
+            ParsedUrl {
+                host: host.into(),
+                port,
+                has_auth: user.is_some() || password.is_some(),
+                user: user.map(Into::into),
+                password: password.map(Into::into),
+                db,
+            }
+        };
+        assert_eq!(parse_url("cachyon://db.local:7000").unwrap(), url("db.local", 7000, None, None, None));
+        assert_eq!(parse_url("redis://localhost").unwrap(), url("localhost", 6379, None, None, None));
+        assert_eq!(parse_url("cachyon://[::1]:6380/0").unwrap(), url("::1", 6380, None, None, Some(0)));
+        assert_eq!(parse_url("cachyon://127.0.0.1:6379/2").unwrap(), url("127.0.0.1", 6379, None, None, Some(2)));
+        assert_eq!(parse_url("redis://db.local/15").unwrap(), url("db.local", 6379, None, None, Some(15)));
+        assert_eq!(parse_url("cachyon://db.local:7000/").unwrap(), url("db.local", 7000, None, None, None));
+        assert_eq!(
+            parse_url("cachyon://alice:s3cret@127.0.0.1:6380/3").unwrap(),
+            url("127.0.0.1", 6380, Some("alice"), Some("s3cret"), Some(3))
+        );
+        assert_eq!(
+            parse_url("redis://:s3cret@localhost:6379/1").unwrap(),
+            url("localhost", 6379, None, Some("s3cret"), Some(1))
+        );
+        assert_eq!(
+            parse_url("cachyon://s3cret@localhost").unwrap(),
+            url("localhost", 6379, None, Some("s3cret"), None)
+        );
+        assert_eq!(
+            parse_url("cachyon://alice:p@ss:w@rd@[::1]:6380/4").unwrap(),
+            url("::1", 6380, Some("alice"), Some("p@ss:w@rd"), Some(4))
+        );
+        assert_eq!(
+            parse_url("cachyon://:p@ss@[::1]/2").unwrap(),
+            url("::1", 6379, None, Some("p@ss"), Some(2))
+        );
+        assert_eq!(
+            parse_url("cachyon://alice:@127.0.0.1:6379").unwrap(),
+            url("127.0.0.1", 6379, Some("alice"), Some(""), None)
+        );
+
+        let o = run(&["-u", "cachyon://127.0.0.1:6380/3", "GET", "k"]);
+        assert_eq!(o.target.db, Some(3));
+        assert_eq!(o.target.user, None);
+        assert_eq!(o.target.password, None);
+
+        // Explicit -a / --pass / --user / -n flags.
+        let o = run(&["-a", "pw1", "-n", "4", "PING"]);
+        assert_eq!(o.target.user, None);
+        assert_eq!(o.target.password.as_deref(), Some("pw1"));
+        assert_eq!(o.target.db, Some(4));
+
+        let o = run(&["--user", "alice", "--pass", "s3cret", "-n", "0", "PING"]);
+        assert_eq!(o.target.user.as_deref(), Some("alice"));
+        assert_eq!(o.target.password.as_deref(), Some("s3cret"));
+        assert_eq!(o.target.db, Some(0));
+
+        // Flags after -u override the URL's credentials and database.
+        let o = run(&[
+            "-u",
+            "cachyon://alice:old@db.local:7000/2",
+            "--user",
+            "bob",
+            "-a",
+            "new",
+            "-n",
+            "7",
+            "PING",
+        ]);
+        assert_eq!(o.target.host, "db.local");
+        assert_eq!(o.target.port, 7000);
+        assert_eq!(o.target.user.as_deref(), Some("bob"));
+        assert_eq!(o.target.password.as_deref(), Some("new"));
+        assert_eq!(o.target.db, Some(7));
+
+        // Empty --user resets back to default user (AUTH <password>).
+        let o = run(&["-u", "cachyon://alice:pw@db.local:7000", "--user", "", "PING"]);
+        assert_eq!(o.target.user, None);
+        assert_eq!(o.target.password.as_deref(), Some("pw"));
+
+        // -u after -a/-n overrides if present in URL, and preserves if omitted in URL.
+        let o = run(&["--user", "alice", "-a", "pw1", "-n", "2", "-u", "cachyon://:pw2@other:7001/9", "PING"]);
+        assert_eq!(o.target.host, "other");
+        assert_eq!(o.target.port, 7001);
+        assert_eq!(o.target.user, None);
+        assert_eq!(o.target.password.as_deref(), Some("pw2"));
+        assert_eq!(o.target.db, Some(9));
+
+        let o = run(&["--user", "alice", "-a", "pw1", "-n", "2", "-u", "cachyon://other:7001", "PING"]);
+        assert_eq!(o.target.host, "other");
+        assert_eq!(o.target.port, 7001);
+        assert_eq!(o.target.user.as_deref(), Some("alice"));
+        assert_eq!(o.target.password.as_deref(), Some("pw1"));
+        assert_eq!(o.target.db, Some(2));
+
+        // Top-level -n selects DB while bench/latency -n still controls requests/samples.
+        match parse_args(args(&["-n", "5", "--user", "alice", "-a", "pw", "bench", "-n", "20"])).unwrap() {
+            Parsed::Bench(target, config) => {
+                assert_eq!(target.db, Some(5));
+                assert_eq!(target.user.as_deref(), Some("alice"));
+                assert_eq!(target.password.as_deref(), Some("pw"));
+                assert_eq!(config.limit, bench::Limit::Requests(20));
+            }
+            _ => panic!("not bench"),
+        }
+        match parse_args(args(&["-n", "6", "latency", "--pass", "pw", "-n", "4"])).unwrap() {
+            Parsed::Latency(target, config) => {
+                assert_eq!(target.db, Some(6));
+                assert_eq!(target.password.as_deref(), Some("pw"));
+                assert_eq!(config.samples, Some(4));
+            }
+            _ => panic!("not latency"),
+        }
+
         assert!(parse_url("http://x").is_err());
-        assert!(parse_url("cachyon://u:p@x:1").is_err());
+        assert!(parse_url("cachyon://[::1:6379").is_err());
+        assert!(parse_url("cachyon://[::1]junk").is_err());
         assert!(parse_url("cachyon://x:1/foo").is_err());
         assert!(parse_url("cachyon://x:1/1/2").is_err());
         assert!(parse_url("cachyon://x:1/-1").is_err());

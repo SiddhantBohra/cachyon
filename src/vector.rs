@@ -1303,7 +1303,7 @@ impl VectorSet {
             if layers.is_empty() || layers.len() > MAX_LEVEL + 1 {
                 return Err("vector set links");
             }
-            let attr = (meta[20] != 0).then(|| attr.clone());
+            let attr = (meta[20] != 0).then(|| Bytes::copy_from_slice(attr));
             if attr.is_some() {
                 self.attribs += 1;
             }
@@ -1315,6 +1315,7 @@ impl VectorSet {
                 self.nodes[older as usize].newer = slot;
             }
             self.newest = slot;
+            let name = Bytes::copy_from_slice(name);
             self.nodes[slot as usize] = Node {
                 name: name.clone(),
                 attr,
@@ -1326,7 +1327,7 @@ impl VectorSet {
                 newer: NONE,
                 links: layers,
             };
-            self.names.insert(name.clone(), slot);
+            self.names.insert(name, slot);
         }
         Ok(())
     }
@@ -1552,6 +1553,44 @@ mod tests {
             loaded.add(b"next", random_vector(&mut state, 70), None, 60);
             assert_eq!(loaded, set);
         }
+    }
+
+    #[test]
+    fn loading_copies_names_and_attributes_out_of_record_buffer() {
+        use bytes::{BufMut, BytesMut};
+
+        let mut set = VectorSet::new(4, Quant::Q8, 4, 0);
+        set.add(b"alpha", vec![1.0, 2.0, 3.0, 4.0], Some(b"{\"k\":1}"), 20);
+        let mut records = Vec::new();
+        set.save(64, &mut |record| records.push(record));
+
+        // Pack the node record's slices into one 64 KiB BytesMut buffer.
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        buf.put_u8(b'!');
+        let sentinel = buf.split_to(1).freeze();
+        let sliced_records: Vec<Vec<Bytes>> = records
+            .iter()
+            .map(|rec| {
+                rec.iter()
+                    .map(|part| {
+                        buf.extend_from_slice(part);
+                        buf.split().freeze()
+                    })
+                    .collect()
+            })
+            .collect();
+        drop(buf);
+
+        let mut loaded = VectorSet::from_header(&sliced_records[0]).unwrap();
+        for rec in &sliced_records[1..] {
+            loaded.load(rec).unwrap();
+        }
+        drop(sliced_records);
+        assert_eq!(loaded, set);
+        assert!(
+            sentinel.try_into_mut().is_ok(),
+            "VectorSet::load retained slices of the 64 KiB snapshot record buffer"
+        );
     }
 
     #[test]

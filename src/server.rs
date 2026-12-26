@@ -5141,4 +5141,197 @@ mod tests {
             assert_eq!(connection(&mut client, line), None, "{line}");
         }
     }
+
+    #[test]
+    fn stored_state_does_not_pin_read_buffer() {
+        fn assert_outside(reply: &Resp, range: &std::ops::Range<usize>, label: &str) {
+            match reply {
+                Resp::Simple(b)
+                | Resp::Error(b)
+                | Resp::Bulk(b)
+                | Resp::Double(b)
+                | Resp::Verbatim(b)
+                | Resp::BigNumber(b)
+                | Resp::Wire(b) => {
+                    if !b.is_empty() {
+                        let ptr = b.as_ptr() as usize;
+                        assert!(
+                            !range.contains(&ptr),
+                            "{label} retained a slice inside the 64 KiB read buffer: {:?}",
+                            String::from_utf8_lossy(b)
+                        );
+                    }
+                }
+                Resp::Array(items)
+                | Resp::Map(items)
+                | Resp::Set(items)
+                | Resp::Pairs(items)
+                | Resp::Keyed(items)
+                | Resp::Push(items)
+                | Resp::Several(items) => {
+                    for item in items {
+                        assert_outside(item, range, label);
+                    }
+                }
+                Resp::Either(forms) => {
+                    assert_outside(&forms.0, range, label);
+                    assert_outside(&forms.1, range, label);
+                }
+                Resp::Integer(_) | Resp::Boolean(_) | Resp::Null | Resp::NullArray => {}
+            }
+        }
+
+        let engine = Engine::new(Store::new(4));
+        // Log every command into SLOWLOG so SLOWLOG argument/name retention is tested too.
+        engine.diagnostics().set(diagnostics::Setting::slower_than(0));
+
+        let mut admin = Client::new();
+        let mut restricted = peer_of(&admin);
+
+        // Build one 64 KiB BytesMut read buffer holding all commands, plus a 1-byte
+        // sentinel sharing the same backing allocation so `try_into_mut()` afterwards
+        // proves zero references to the 64 KiB buffer remain anywhere.
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        let base = buf.as_ptr() as usize;
+        let range = base..base + buf.capacity();
+        buf.put_u8(b'!');
+        let sentinel = buf.split_to(1).freeze();
+        assert!(range.contains(&(sentinel.as_ptr() as usize)));
+
+        let admin_commands: &[&[&str]] = &[
+            &["CLIENT", "SETNAME", "admin_conn"],
+            &["ARSET", "arr_key", "0", "short", "longer_array_element_value"],
+            &["VADD", "vec_key", "VALUES", "3", "1", "2", "3", "elem_one", "SETATTR", "{\"tag\":\"initial\"}"],
+            &["VSETATTR", "vec_key", "elem_one", "{\"tag\":\"updated\"}"],
+            &[
+                "ACL",
+                "SETUSER",
+                "limited",
+                "on",
+                ">pw",
+                "~allowed:*",
+                "&chan_ok:*",
+                "+get",
+                "+subscribe",
+                "+psubscribe",
+            ],
+            &["CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "tracked_prefix:"],
+        ];
+        for cmd in admin_commands {
+            buf.extend_from_slice(&command(cmd));
+        }
+
+        let mut restricted_offset = buf.len();
+        let restricted_commands: &[&[&str]] = &[
+            &["AUTH", "limited", "pw"],
+            // Denied on key -> recorded in ACL LOG with Reason::Key
+            &["GET", "forbidden_key"],
+            // Denied on channel -> recorded in ACL LOG with Reason::Channel
+            &["SUBSCRIBE", "forbidden_channel"],
+        ];
+        for cmd in restricted_commands {
+            buf.extend_from_slice(&command(cmd));
+        }
+
+        let mut admin_input = buf.split_to(restricted_offset);
+        restricted_offset = buf.len();
+        let mut restricted_input = buf.split_to(restricted_offset);
+        drop(buf);
+
+        let mut parser = CommandParser::new();
+        let mut output = BytesMut::new();
+        while let Some(args) = parser.next(&mut admin_input).unwrap() {
+            for arg in args {
+                assert!(range.contains(&(arg.as_ptr() as usize)));
+            }
+            answer(&engine, &mut admin, args, &mut output);
+            output.clear();
+        }
+        drop(parser);
+        drop(admin_input);
+
+        let mut parser = CommandParser::new();
+        while let Some(args) = parser.next(&mut restricted_input).unwrap() {
+            for arg in args {
+                assert!(range.contains(&(arg.as_ptr() as usize)));
+            }
+            answer(&engine, &mut restricted, args, &mut output);
+            output.clear();
+        }
+        drop(parser);
+        drop(restricted_input);
+        drop(output);
+
+        // Inspect stored state across ARSET, VADD/VSETATTR, ACL SETUSER, ACL LOG,
+        // SLOWLOG, and CLIENT TRACKING PREFIX while `sentinel` still holds the
+        // 64 KiB buffer's address range open (preventing address reuse).
+        let ar_reply = engine.execute(&[
+            Bytes::from_static(b"ARGETRANGE"),
+            Bytes::from_static(b"arr_key"),
+            Bytes::from_static(b"0"),
+            Bytes::from_static(b"1"),
+        ]);
+        assert_outside(&ar_reply, &range, "ARSET");
+
+        let vrange_reply = engine.execute(&[
+            Bytes::from_static(b"VRANGE"),
+            Bytes::from_static(b"vec_key"),
+            Bytes::from_static(b"-"),
+            Bytes::from_static(b"+"),
+        ]);
+        assert_outside(&vrange_reply, &range, "VADD element");
+        let vattr_reply = engine.execute(&[
+            Bytes::from_static(b"VGETATTR"),
+            Bytes::from_static(b"vec_key"),
+            Bytes::from_static(b"elem_one"),
+        ]);
+        assert_eq!(vattr_reply, Resp::Bulk(Bytes::from_static(b"{\"tag\":\"updated\"}")));
+        assert_outside(&vattr_reply, &range, "VSETATTR");
+
+        let acl_user = connection_command(
+            &engine,
+            &mut admin,
+            &[
+                Bytes::from_static(b"ACL"),
+                Bytes::from_static(b"GETUSER"),
+                Bytes::from_static(b"limited"),
+            ],
+        )
+        .unwrap();
+        assert_outside(&acl_user, &range, "ACL SETUSER");
+
+        let acl_log = connection_command(
+            &engine,
+            &mut admin,
+            &[Bytes::from_static(b"ACL"), Bytes::from_static(b"LOG")],
+        )
+        .unwrap();
+        assert!(matches!(&acl_log, Resp::Array(entries) if entries.len() >= 2));
+        assert_outside(&acl_log, &range, "ACL LOG");
+
+        let slowlog = connection_command(
+            &engine,
+            &mut admin,
+            &[Bytes::from_static(b"SLOWLOG"), Bytes::from_static(b"GET")],
+        )
+        .unwrap();
+        assert!(matches!(&slowlog, Resp::Array(entries) if !entries.is_empty()));
+        assert_outside(&slowlog, &range, "SLOWLOG");
+
+        let tracking_info = connection_command(
+            &engine,
+            &mut admin,
+            &[Bytes::from_static(b"CLIENT"), Bytes::from_static(b"TRACKINGINFO")],
+        )
+        .unwrap();
+        assert_outside(&tracking_info, &range, "CLIENT TRACKING PREFIX");
+
+        // Now verify sole ownership of the 64 KiB backing buffer: if any Bytes
+        // slice from `args` had been `.clone()`d into long-lived state without
+        // copying, `ref_cnt` would be > 1 and `try_into_mut()` would fail!
+        assert!(
+            sentinel.try_into_mut().is_ok(),
+            "64 KiB read buffer is still pinned by long-lived server or store state"
+        );
+    }
 }
