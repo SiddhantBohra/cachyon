@@ -2292,8 +2292,9 @@ impl Drop for ShardGuard<'_> {
         }
         // SAFETY: this guard locked `mutex` (`ShardGuard::owned` leaked the
         // lock's own guard) and nothing has released it since; the shard is
-        // not used after this.
-        unsafe { mutex.force_unlock() };
+        // not used after this. The guard is not `Send`, so this is the
+        // thread that locked it, which is what the marker stands for.
+        unsafe { mutex.force_unlock(parking_lot::lock_api::GuardNoSend::new()) };
     }
 }
 
@@ -2404,8 +2405,10 @@ impl Drop for Locked<'_> {
         for (index, _) in &self.shards {
             // SAFETY: this thread locked the mutex (`push_locked` leaked
             // the lock's own guard) and nothing has released it since; the
-            // shard is not used after this.
-            unsafe { self.store.shards[*index].force_unlock() };
+            // shard is not used after this. `Locked` is not `Send`, so
+            // this is the thread that locked it, which is what the marker
+            // stands for.
+            unsafe { self.store.shards[*index].force_unlock(parking_lot::lock_api::GuardNoSend::new()) };
         }
     }
 }
@@ -2869,7 +2872,7 @@ mod tests {
     fn the_index_of_hashes_with_field_expiries_stays_exact() {
         use crate::commands::testutil::run_at;
         use crate::engine::Engine;
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let templates = [
             "HSET {h} {f} v", "HSET {h} {f} v {f} v", "HDEL {h} {f}", "HINCRBY {h} {f} 1",
             "HSETNX {h} {f} v", "HGETDEL {h} FIELDS 2 {f} {f}", "HPEXPIRE {h} {t} FIELDS 2 {f} {f}",
@@ -2889,16 +2892,16 @@ mod tests {
             let mut now = 1_000_000;
             for step in 0..20_000 {
                 let mut line = String::new();
-                for part in templates[rng.gen_range(0..templates.len())].split_inclusive('}') {
+                for part in templates[rng.random_range(0..templates.len())].split_inclusive('}') {
                     line.push_str(&match part.split_once('{') {
-                        Some((text, "h}")) => format!("{text}h{}", rng.gen_range(0..6)),
-                        Some((text, "f}")) => format!("{text}f{}", rng.gen_range(0..4)),
-                        Some((text, _)) => format!("{text}{}", rng.gen_range(1..300)),
+                        Some((text, "h}")) => format!("{text}h{}", rng.random_range(0..6)),
+                        Some((text, "f}")) => format!("{text}f{}", rng.random_range(0..4)),
+                        Some((text, _)) => format!("{text}{}", rng.random_range(1..300)),
                         None => part.to_string(),
                     });
                 }
                 run_at(&engine, now, &line);
-                now += rng.gen_range(0..15);
+                now += rng.random_range(0..15);
                 match step % 211 {
                     0 => drop(engine.store().sweep(now, 3)),
                     100 => drop(engine.store().lock_shard(step % 2).sweep(now, 1)),
@@ -2930,7 +2933,7 @@ mod tests {
     fn the_index_of_sets_with_member_expiries_stays_exact() {
         use crate::commands::testutil::run_at;
         use crate::engine::Engine;
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let templates = [
             "SADD {h} {f}", "SADD {h} {f} {f}", "SREM {h} {f}", "SREM {h} {f} {f}", "SPOP {h}", "SPOP {h} 2",
             "SMOVE {h} {h} {f}", "SPEXPIRE {h} {t} MEMBERS 2 {f} {f}", "SPEXPIRE {h} {t} NX MEMBERS 1 {f}",
@@ -2951,16 +2954,16 @@ mod tests {
             let mut now = 1_000_000;
             for step in 0..20_000 {
                 let mut line = String::new();
-                for part in templates[rng.gen_range(0..templates.len())].split_inclusive('}') {
+                for part in templates[rng.random_range(0..templates.len())].split_inclusive('}') {
                     line.push_str(&match part.split_once('{') {
-                        Some((text, "h}")) => format!("{text}h{}", rng.gen_range(0..6)),
-                        Some((text, "f}")) => format!("{text}f{}", rng.gen_range(0..4)),
-                        Some((text, _)) => format!("{text}{}", rng.gen_range(1..300)),
+                        Some((text, "h}")) => format!("{text}h{}", rng.random_range(0..6)),
+                        Some((text, "f}")) => format!("{text}f{}", rng.random_range(0..4)),
+                        Some((text, _)) => format!("{text}{}", rng.random_range(1..300)),
                         None => part.to_string(),
                     });
                 }
                 run_at(&engine, now, &line);
-                now += rng.gen_range(0..15);
+                now += rng.random_range(0..15);
                 match step % 211 {
                     0 => drop(engine.store().sweep(now, 3)),
                     100 => drop(engine.store().lock_shard(step % 2).sweep(now, 1)),
@@ -3793,7 +3796,7 @@ mod tests {
     /// with the database that is open changing all the time.
     #[test]
     fn the_databases_of_a_shard_match_a_model() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         use std::collections::BTreeMap;
         const DBS: u32 = 5;
         type Model = BTreeMap<Vec<u8>, (Vec<u8>, Option<u64>)>;
@@ -3804,17 +3807,17 @@ mod tests {
             let mut model: Vec<Model> = vec![Model::new(); DBS as usize];
             let mut now = 1_000u64;
             for _ in 0..6_000 {
-                let db = rng.gen_range(0..DBS) as usize;
-                let other = rng.gen_range(0..DBS) as usize;
-                let key = format!("k{}", rng.gen_range(0..12)).into_bytes();
+                let db = rng.random_range(0..DBS) as usize;
+                let other = rng.random_range(0..DBS) as usize;
+                let key = format!("k{}", rng.random_range(0..12)).into_bytes();
                 // Lazily: what has expired is gone from the model too.
                 for model in &mut model {
                     model.retain(|_, (_, at)| at.is_none_or(|at| at > now));
                 }
-                match rng.gen_range(0..100) {
+                match rng.random_range(0..100) {
                     0..=39 => {
-                        let value = format!("v{}", rng.gen_range(0..1_000)).into_bytes();
-                        let at = rng.gen_bool(0.3).then(|| now + rng.gen_range(1..300));
+                        let value = format!("v{}", rng.random_range(0..1_000)).into_bytes();
+                        let at = rng.random_bool(0.3).then(|| now + rng.random_range(1..300));
                         views[db].lock(&key).set(&key, Value::String(Bytes::from(value.clone())), at);
                         model[db].insert(key, (value, at));
                     }
@@ -3864,7 +3867,7 @@ mod tests {
                         views[db].sweep(now, 3);
                     }
                 }
-                now += rng.gen_range(0..25);
+                now += rng.random_range(0..25);
             }
             for model in &mut model {
                 model.retain(|_, (_, at)| at.is_none_or(|at| at > now));

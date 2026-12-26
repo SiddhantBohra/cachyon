@@ -718,7 +718,7 @@ fn msetex_and_increx_are_logged_with_absolute_times() {
 /// wrong type, with the clock moving so that keys expire under them.
 #[test]
 fn random_string_and_bitmap_commands_replay_exactly() {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let templates = [
         "MSETEX 2 {s} {v} {s} {v}", "MSETEX 1 {s} {v} PX {t}", "MSETEX 2 {s} {v} {s} {v} EX 1 NX",
         "MSETEX 2 {s} {v} {k} {v} XX KEEPTTL", "MSETEX 1 {s} {v} PXAT 1",
@@ -748,28 +748,28 @@ fn random_string_and_bitmap_commands_replay_exactly() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         let mut now = T;
         for step in 0..15_000 {
-            let template = templates[rng.gen_range(0..templates.len())];
+            let template = templates[rng.random_range(0..templates.len())];
             let mut line = String::new();
             let mut rest = template;
             while let Some(at) = rest.find('{') {
                 line.push_str(&rest[..at]);
                 let end = rest[at..].find('}').unwrap() + at;
                 let part = match &rest[at + 1..end] {
-                    kind @ ("s" | "b" | "l") => format!("{kind}{}", rng.gen_range(0..4)),
+                    kind @ ("s" | "b" | "l") => format!("{kind}{}", rng.random_range(0..4)),
                     "k" => {
-                        let kind = ["s", "b", "l"][rng.gen_range(0..3)];
-                        format!("{kind}{}", rng.gen_range(0..4))
+                        let kind = ["s", "b", "l"][rng.random_range(0..3)];
+                        format!("{kind}{}", rng.random_range(0..4))
                     }
-                    "v" => format!("{}", rng.gen_range(0..1_000)),
-                    "n" => format!("{}", rng.gen_range(-3..6)),
-                    _ => format!("{}", rng.gen_range(1..400)),
+                    "v" => format!("{}", rng.random_range(0..1_000)),
+                    "n" => format!("{}", rng.random_range(-3..6)),
+                    _ => format!("{}", rng.random_range(1..400)),
                 };
                 line.push_str(&part);
                 rest = &rest[end + 1..];
             }
             line.push_str(rest);
             run(&engine, now, &line);
-            now += rng.gen_range(0..20);
+            now += rng.random_range(0..20);
             if step % 500 == 0 {
                 engine.store().sweep(now, 5);
             }
@@ -988,7 +988,7 @@ fn random_commands_in_database_0_replay_exactly() {
 
 /// `databases` is how many databases the commands are spread over.
 fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let dir = TempDir::new("random");
     let (engine, journal) = open(dir.path(), 0);
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
@@ -1053,23 +1053,23 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
     // Rarer, so that the databases fill up between them.
     let rare = ["SWAPDB {d} {d}", "SWAPDB {d} {d}", "SWAPDB {d} {d}", "FLUSHDB"];
     let fill = |rng: &mut rand::rngs::StdRng, templates: &[&str]| {
-        let template = templates[rng.gen_range(0..templates.len())];
+        let template = templates[rng.random_range(0..templates.len())];
         let mut line = String::new();
         let mut rest = template;
         while let Some(at) = rest.find('{') {
             line.push_str(&rest[..at]);
             let end = rest[at..].find('}').unwrap() + at;
             let part = match &rest[at + 1..end] {
-                kind @ ("s" | "l" | "h" | "t" | "z") => format!("{kind}{}", rng.gen_range(0..4)),
+                kind @ ("s" | "l" | "h" | "t" | "z") => format!("{kind}{}", rng.random_range(0..4)),
                 "k" => {
-                    let kind = ["s", "l", "h", "t", "z"][rng.gen_range(0..5)];
-                    format!("{kind}{}", rng.gen_range(0..4))
+                    let kind = ["s", "l", "h", "t", "z"][rng.random_range(0..5)];
+                    format!("{kind}{}", rng.random_range(0..4))
                 }
-                "f" => format!("f{}", rng.gen_range(0..4)),
-                "v" => format!("{}", rng.gen_range(0..1_000)),
-                "n" => format!("{}", rng.gen_range(-3..6)),
-                "d" => format!("{}", rng.gen_range(0..databases)),
-                _ => format!("{}", rng.gen_range(1..400)),
+                "f" => format!("f{}", rng.random_range(0..4)),
+                "v" => format!("{}", rng.random_range(0..1_000)),
+                "n" => format!("{}", rng.random_range(-3..6)),
+                "d" => format!("{}", rng.random_range(0..databases)),
+                _ => format!("{}", rng.random_range(1..400)),
             };
             line.push_str(&part);
             rest = &rest[end + 1..];
@@ -1082,9 +1082,9 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
     // so does an `error` on the way: what came before stays done.
     let script = |rng: &mut rand::rngs::StdRng| {
         let mut text = String::new();
-        for _ in 0..rng.gen_range(1..8) {
-            match rng.gen_range(0..16) {
-                0..=2 => text.push_str(&format!("redis.call('SELECT', {})\n", rng.gen_range(0..databases))),
+        for _ in 0..rng.random_range(1..8) {
+            match rng.random_range(0..16) {
+                0..=2 => text.push_str(&format!("redis.call('SELECT', {})\n", rng.random_range(0..databases))),
                 3 => text.push_str("error('half way')\n"),
                 4 => text.push_str(&format!("redis.pcall('{}')\n", fill(rng, &rare).replace(' ', "', '"))),
                 kind => {
@@ -1098,7 +1098,7 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
     // A library whose one function is such a script, to be called with
     // `FCALL fn<n> 0`: loaded over the library of its name if there is one.
     let library = |rng: &mut rand::rngs::StdRng| {
-        let n = rng.gen_range(0..4);
+        let n = rng.random_range(0..4);
         let Ok([_, body, _]) = <[Bytes; 3]>::try_from(script(rng)) else { unreachable!() };
         let code = format!(
             "#!lua name=lib{n}\nredis.register_function('fn{n}', function(keys, args)\n{}end)",
@@ -1107,7 +1107,7 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
         vec![Bytes::from("FUNCTION"), Bytes::from("LOAD"), Bytes::from("REPLACE"), Bytes::from(code)]
     };
     let call = |rng: &mut rand::rngs::StdRng| {
-        vec![Bytes::from("FCALL"), Bytes::from(format!("fn{}", rng.gen_range(0..4))), Bytes::from("0")]
+        vec![Bytes::from("FCALL"), Bytes::from(format!("fn{}", rng.random_range(0..4))), Bytes::from("0")]
     };
     let mut now = T;
     // The database the "connection" has selected.
@@ -1117,9 +1117,9 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
     // A dump of the libraries there were at some point, to restore later.
     let mut dump: Option<Bytes> = None;
     for step in 0..20_000 {
-        match rng.gen_range(0..400) {
+        match rng.random_range(0..400) {
             // SELECT.
-            0..=19 => db = rng.gen_range(0..databases),
+            0..=19 => db = rng.random_range(0..databases),
             20..=22 => {
                 let line = fill(&mut rng, &rare);
                 run_in(&engine, db, now, &line);
@@ -1128,9 +1128,9 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
             // leaves the connection where it took it.
             23..=30 => {
                 let mut queue: Vec<Vec<Bytes>> = Vec::new();
-                for _ in 0..rng.gen_range(1..8) {
-                    let line = match rng.gen_range(0..14) {
-                        0..=2 => format!("SELECT {}", rng.gen_range(0..databases)),
+                for _ in 0..rng.random_range(1..8) {
+                    let line = match rng.random_range(0..14) {
+                        0..=2 => format!("SELECT {}", rng.random_range(0..databases)),
                         3 => fill(&mut rng, &rare),
                         // A script among the commands: its changes are part
                         // of the transaction's record.
@@ -1145,7 +1145,7 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
                             queue.push(call(&mut rng));
                             continue;
                         }
-                        7 if rng.gen_range(0..3) == 0 => {
+                        7 if rng.random_range(0..3) == 0 => {
                             queue.push(library(&mut rng));
                             continue;
                         }
@@ -1197,10 +1197,10 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
             // The libraries: loaded, loaded over, deleted, dumped, restored
             // each way, and now and then all forgotten.
             66..=73 => {
-                let args = match rng.gen_range(0..16) {
+                let args = match rng.random_range(0..16) {
                     0..=8 => library(&mut rng),
                     9 | 10 => {
-                        let name = format!("lib{}", rng.gen_range(0..4));
+                        let name = format!("lib{}", rng.random_range(0..4));
                         vec![Bytes::from("FUNCTION"), Bytes::from("DELETE"), Bytes::from(name)]
                     }
                     11 | 12 => {
@@ -1213,7 +1213,7 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
                     }
                     13 | 14 => match &dump {
                         Some(payload) => {
-                            let policy = ["APPEND", "REPLACE", "FLUSH"][rng.gen_range(0..3)];
+                            let policy = ["APPEND", "REPLACE", "FLUSH"][rng.random_range(0..3)];
                             vec![Bytes::from("FUNCTION"), Bytes::from("RESTORE"), payload.clone(), Bytes::from(policy)]
                         }
                         None => continue,
@@ -1236,7 +1236,7 @@ fn random_commands_replay_exactly_from(seed: u64, databases: u32) {
                 run_in(&engine, db, now, &line);
             }
         }
-        now += rng.gen_range(0..20);
+        now += rng.random_range(0..20);
         if step % 500 == 0 {
             engine.store().sweep(now, 5);
         }
