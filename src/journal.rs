@@ -167,6 +167,12 @@
 //! The snapshot holds the physical contents, expired-but-unswept keys
 //! included, each with its absolute expiry, and is loaded as-is.
 //!
+//! A client can ask for one whatever the size of the log: `SAVE` takes it
+//! on the spot ([`Journal::snapshot`]), `BGSAVE` and `BGREWRITEAOF` ask the
+//! background thread ([`Journal::request_snapshot`]), and `LASTSAVE` tells
+//! when the last one was written ([`Journal::last_save`]). See
+//! [`crate::commands::persistence`].
+//!
 //! # Libraries of functions
 //!
 //! The libraries `FUNCTION LOAD` keeps are not in the store, and outlive a
@@ -193,10 +199,10 @@ use parking_lot::{Condvar, Mutex};
 use std::cell::RefCell;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Most elements put in one snapshot record or one logged `DEL`/`SREM`;
 /// far below what a record may hold.
@@ -211,6 +217,11 @@ pub const DEFAULT_SNAPSHOT_THRESHOLD: u64 = 64 * 1024 * 1024;
 /// The clock replay runs at: before every expiry, so replay never expires a
 /// key itself (the log says when keys were removed).
 const REPLAY_NOW: u64 = 0;
+
+/// The wall clock, in seconds since the Unix epoch.
+fn unix_seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
 
 /// Log and exit. Called on any persistence error: carrying on could tell a
 /// client that a write it cannot keep has succeeded.
@@ -307,6 +318,12 @@ pub struct Journal {
     closed: AtomicBool,
     /// One snapshot at a time.
     snapshotting: Mutex<()>,
+    /// A snapshot has been asked of the snapshot thread (`BGSAVE`) and is
+    /// not finished: see [`Journal::request_snapshot`].
+    requested: AtomicBool,
+    /// When the last snapshot was written, in seconds since the Unix epoch;
+    /// until there is one, when the journal was opened (`LASTSAVE`).
+    last_save: AtomicU64,
     /// A snapshot is waiting for some shards to be copied.
     dumping: AtomicBool,
     /// Per shard: still to be copied into the snapshot in progress.
@@ -372,6 +389,8 @@ impl Journal {
             threshold: snapshot_threshold,
             closed: AtomicBool::new(false),
             snapshotting: Mutex::new(()),
+            requested: AtomicBool::new(false),
+            last_save: AtomicU64::new(unix_seconds()),
             dumping: AtomicBool::new(false),
             pending: (0..store.shard_count()).map(|_| AtomicBool::new(false)).collect(),
             dumps: Mutex::new(None),
@@ -594,25 +613,60 @@ impl Journal {
         Ok(())
     }
 
+    /// Ask the snapshot thread for a snapshot now, whatever the size of the
+    /// log (`BGSAVE`, `BGREWRITEAOF`), and return at once. `false` means
+    /// there is no such thread ([`Journal::start`] was not called, or the
+    /// journal is closing) and nothing was asked.
+    ///
+    /// Like a snapshot the thread takes by itself, one that fails stops the
+    /// server.
+    pub fn request_snapshot(&self) -> bool {
+        // Under the lock the thread sleeps with, so that it sees the
+        // request either before it sleeps or as it is woken.
+        let stop = self.stop.lock();
+        if *stop || self.thread.lock().is_none() {
+            return false;
+        }
+        self.requested.store(true, Ordering::Release);
+        self.wake.notify_all();
+        true
+    }
+
+    /// Whether a snapshot is being written, or has been asked for
+    /// ([`Journal::request_snapshot`]) and is not finished.
+    pub fn saving(&self) -> bool {
+        self.requested.load(Ordering::Acquire) || self.snapshotting.is_locked()
+    }
+
+    /// When the last snapshot was written, in seconds since the Unix epoch;
+    /// until there is one, when the journal was opened.
+    pub fn last_save(&self) -> u64 {
+        self.last_save.load(Ordering::Relaxed)
+    }
+
     fn run_snapshots(&self, engine: &Engine) {
         loop {
             {
                 let mut stop = self.stop.lock();
-                if !*stop {
+                if !*stop && !self.requested.load(Ordering::Acquire) {
                     self.wake.wait_for(&mut stop, CHECK_EVERY);
                 }
                 if *stop {
+                    self.requested.store(false, Ordering::Release);
                     return;
                 }
             }
-            if self.threshold == 0 {
-                continue;
-            }
             let size = std::fs::metadata(self.dir.wal().path()).map_or(0, |m| m.len());
-            if size < self.threshold {
+            let asked = self.requested.load(Ordering::Acquire);
+            if !asked && (self.threshold == 0 || size < self.threshold) {
                 continue;
             }
-            match self.snapshot(engine.store()) {
+            let taken = self.snapshot(engine.store());
+            // Only now: until the snapshot is written it is in progress.
+            if asked {
+                self.requested.store(false, Ordering::Release);
+            }
+            match taken {
                 Ok(stats) => tracing::info!(
                     log_bytes = size,
                     records = stats.records,
@@ -680,6 +734,7 @@ impl Journal {
             write(&mut snapshot, batch)?;
         }
         snapshot.commit()?;
+        self.last_save.store(unix_seconds(), Ordering::Relaxed);
         Ok(SnapshotStats {
             pause,
             longest_copy,
@@ -1364,6 +1419,16 @@ fn dump_database(shard: &Shard, db: u32, records: &mut Vec<Vec<Bytes>>) {
                 record.extend(data);
                 records.push(record);
             }),
+            ValueRef::Array(array) => crate::commands::arrays::dump(array, CHUNK, &mut |data| {
+                let mut record = head(b"ARRAY");
+                record.extend(data);
+                records.push(record);
+            }),
+            ValueRef::VectorSet(set) => crate::commands::vectors::dump(set, CHUNK, &mut |data| {
+                let mut record = head(b"VECTORSET");
+                record.extend(data);
+                records.push(record);
+            }),
         }
     }
 }
@@ -1501,6 +1566,33 @@ fn load_record(engine: &Engine, record: &[Bytes]) -> io::Result<()> {
                 return Err(corrupt_record("stream without its header, or after another type"));
             };
             crate::commands::streams::load(stream, data).map_err(corrupt_record)?;
+        }
+        (b"ARRAY", existing) => {
+            // The header record makes the array; the others add to it.
+            let array = match (existing, data.first().map(|kind| kind.as_ref())) {
+                (None, Some(b"H")) => {
+                    shard.set(key, Value::Array(Box::default()), expiry);
+                    shard.get_mut(key, REPLAY_NOW)
+                }
+                (existing, _) => existing,
+            };
+            let Some(Value::Array(array)) = array else {
+                return Err(corrupt_record("array without its header, or after another type"));
+            };
+            crate::commands::arrays::load(array, data).map_err(corrupt_record)?;
+        }
+        (b"VECTORSET", existing) => {
+            // The header record makes the set; the others add its nodes.
+            match (existing, data.first().map(|kind| kind.as_ref())) {
+                (None, Some(b"H")) => {
+                    let set = crate::commands::vectors::load_header(data).map_err(corrupt_record)?;
+                    shard.set(key, Value::VectorSet(Box::new(set)), expiry);
+                }
+                (Some(Value::VectorSet(set)), _) => {
+                    crate::commands::vectors::load(set, data).map_err(corrupt_record)?;
+                }
+                _ => return Err(corrupt_record("vector set without its header, or after another type")),
+            }
         }
         _ => return Err(corrupt_record("unknown type, or a key repeated")),
     }

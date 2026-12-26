@@ -1,6 +1,8 @@
 //! The data types a key can hold.
 
+use crate::array::Array;
 use crate::stream::Stream;
+use crate::vector::VectorSet;
 use bytes::Bytes;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -14,6 +16,8 @@ pub enum Value {
     Set(Set),
     ZSet(ZSet),
     Stream(Box<Stream>),
+    Array(Box<Array>),
+    VectorSet(Box<VectorSet>),
 }
 
 impl Value {
@@ -38,6 +42,8 @@ impl Value {
             Value::Set(s) => ValueRef::Set(s),
             Value::ZSet(z) => ValueRef::ZSet(z),
             Value::Stream(s) => ValueRef::Stream(s),
+            Value::Array(a) => ValueRef::Array(a),
+            Value::VectorSet(v) => ValueRef::VectorSet(v),
         }
     }
 }
@@ -53,6 +59,8 @@ pub enum ValueRef<'a> {
     Set(&'a Set),
     ZSet(&'a ZSet),
     Stream(&'a Stream),
+    Array(&'a Array),
+    VectorSet(&'a VectorSet),
 }
 
 impl ValueRef<'_> {
@@ -65,6 +73,8 @@ impl ValueRef<'_> {
             ValueRef::Set(_) => "set",
             ValueRef::ZSet(_) => "zset",
             ValueRef::Stream(_) => "stream",
+            ValueRef::Array(_) => "array",
+            ValueRef::VectorSet(_) => "vectorset",
         }
     }
 
@@ -79,6 +89,8 @@ impl ValueRef<'_> {
             // A stream with no entries still exists: it keeps its last ID
             // and its groups.
             ValueRef::Stream(_) => false,
+            ValueRef::Array(a) => a.is_empty(),
+            ValueRef::VectorSet(v) => v.is_empty(),
         }
     }
 
@@ -117,6 +129,8 @@ impl ValueRef<'_> {
             ValueRef::Set(s) => Value::Set(s.clone()),
             ValueRef::ZSet(z) => Value::ZSet(z.clone()),
             ValueRef::Stream(s) => Value::Stream(Box::new(s.clone())),
+            ValueRef::Array(a) => Value::Array(Box::new(a.clone())),
+            ValueRef::VectorSet(v) => Value::VectorSet(Box::new(v.clone())),
         }
     }
 }

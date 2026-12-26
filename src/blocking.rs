@@ -197,12 +197,21 @@ pub(crate) struct Waiter {
     /// able to lock yet: it is no longer served.
     revoked: AtomicBool,
     wake: Wake,
+    /// What the connection is answered when the wait ends with nothing, if
+    /// that is not the null array of the commands that wait for a key: see
+    /// [`Engine::wait_for_nothing`].
+    nothing: Option<Resp>,
 }
 
 impl Waiter {
     /// The name of the command, as the client sent it.
     pub(crate) fn command(&self) -> &[u8] {
         &self.args[0]
+    }
+
+    /// The whole command, name first.
+    pub(crate) fn args(&self) -> &[Bytes] {
+        &self.args
     }
 
     /// The keys it is queued under.
@@ -221,6 +230,12 @@ impl Waiter {
     /// UNBLOCK` inside `EXEC`, whose thread holds shards).
     pub(crate) fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
+    }
+
+    /// What the connection is answered when the wait ends with nothing: its
+    /// time ran out, or `CLIENT UNBLOCK` ended it.
+    pub(crate) fn timeout_reply(&self) -> Resp {
+        self.nothing.clone().unwrap_or(Resp::NullArray)
     }
 }
 
@@ -408,6 +423,7 @@ impl Engine {
                     done: AtomicBool::new(false),
                     revoked: AtomicBool::new(false),
                     wake: make_wake(),
+                    nothing: None,
                 });
                 listed(&waiter);
                 // Before the shards know: see `Store::count_blocked`.
@@ -427,6 +443,33 @@ impl Engine {
         // The command may have given another key something (`BLMOVE`).
         self.serve_blocked();
         attempt
+    }
+
+    /// List a connection as blocked in `args` (sent in database `db`) for
+    /// something no key will ever give it: `WAIT` and `WAITAOF`, which wait
+    /// for replicas this server does not have. Nothing serves the waiter;
+    /// its wait ends when its time runs out or `CLIENT UNBLOCK` ends it,
+    /// with `nothing` for a reply ([`Waiter::timeout_reply`]), or when the
+    /// connection goes. The caller owes it an [`Engine::unblock`], as it
+    /// does any waiter.
+    pub(crate) fn wait_for_nothing(&self, db: u32, args: &[Bytes], nothing: Resp) -> Arc<Waiter> {
+        let waiter = Arc::new(Waiter {
+            db,
+            args: args.iter().map(|arg| owned(arg)).collect(),
+            keys: Vec::new(),
+            waited: 0,
+            kind: Kind::List,
+            on_missing: false,
+            resp3: false,
+            request: Mutex::new(None),
+            done: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
+            wake: Box::new(|_, _| {}),
+            nothing: Some(nothing),
+        });
+        // Counted as every waiter is, since `unblock` counts it out.
+        self.store().count_blocked(true);
+        waiter
     }
 
     /// Take `waiter` out of the queues, if it has not been served or taken

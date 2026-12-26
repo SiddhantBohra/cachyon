@@ -1,6 +1,7 @@
 //! Command dispatch and execution.
 
 use crate::commands;
+use crate::diagnostics::Diagnostics;
 use crate::journal::{self, Journal};
 use crate::persist::Ticket;
 use crate::resp::Resp;
@@ -61,6 +62,14 @@ pub struct Engine {
     journal: Option<Arc<Journal>>,
     /// The script interpreter and what is known of the script it runs.
     scripting: Scripting,
+    /// When the engine started, and whether `SHUTDOWN` has asked it to stop.
+    lifecycle: commands::persistence::Lifecycle,
+    /// What the server counts and can be told about itself: see
+    /// [`commands::stats`].
+    stats: Arc<commands::stats::ServerStats>,
+    /// The slow log, the monitors and the latencies: see
+    /// [`crate::diagnostics`].
+    diagnostics: Diagnostics,
 }
 
 impl Default for Engine {
@@ -75,7 +84,28 @@ impl Engine {
             databases: (0..DATABASES as u32).map(|db| store.database(db)).collect(),
             journal: None,
             scripting: Scripting::new(),
+            lifecycle: commands::persistence::Lifecycle::new(),
+            stats: Arc::default(),
+            diagnostics: Diagnostics::default(),
         }
+    }
+
+    /// When the engine started, and whether `SHUTDOWN` has asked whoever
+    /// serves it to stop: see [`commands::persistence`].
+    pub fn lifecycle(&self) -> &commands::persistence::Lifecycle {
+        &self.lifecycle
+    }
+
+    /// What `INFO` reports and `CONFIG` sets: see [`commands::stats`].
+    #[inline]
+    pub fn stats(&self) -> &Arc<commands::stats::ServerStats> {
+        &self.stats
+    }
+
+    /// What the server can tell about itself: see [`crate::diagnostics`].
+    #[inline]
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
     }
 
     /// What the server keeps for scripts: see [`crate::scripting`].
@@ -190,7 +220,7 @@ impl Engine {
     /// Reclaim up to `limit` expired keys per shard, as of `now` (see
     /// [`Store::sweep`]), and tell those blocked on a key that went.
     pub fn sweep(&self, now: u64, limit: usize) -> usize {
-        let removed = self.store().sweep(now, limit);
+        let removed = self.store().sweep_and_tell(now, limit);
         self.serve_blocked();
         removed
     }
@@ -221,6 +251,8 @@ impl Engine {
             }
             None => b"",
         };
+        // Only the lookups of commands that read count as hits and misses.
+        let _counting = commands::stats::reads(upper).then(crate::store::count_lookups);
         let reply = match upper {
             b"PING" => self.ping(rest),
             b"ECHO" => self.echo(rest),
@@ -266,7 +298,11 @@ impl Engine {
             // `function_command`, a transaction, or a script, which may
             // only ask for the help.
             b"FUNCTION" => self.function(rest, Some(scripting::LOAD_TIMEOUT)),
+            b"INFO" | b"CONFIG" | b"MEMORY" | b"HOTKEYS" | b"ROLE" | b"LOLWUT" => {
+                commands::stats::dispatch(self, store, upper, rest, now)
+            }
             other => commands::dispatch(store, other, rest, now)
+                .or_else(|| commands::persistence::dispatch(self, other, rest, now))
                 .or_else(|| crate::transaction::without_connection(other, rest))
                 .unwrap_or_else(|| Err(unknown_command(name, rest))),
         };
@@ -393,11 +429,15 @@ impl Engine {
         // The current value is only read for GET or a condition; a plain SET
         // does not copy it.
         let reads_current = get || condition.is_some();
-        let current = match shard.get(key, now) {
-            Some(ValueRef::String(current)) if reads_current => Some(Bytes::copy_from_slice(current)),
-            Some(ValueRef::String(_)) => None,
-            Some(_) if reads_current => return Err(Resp::error(WRONG_TYPE)),
-            _ => None,
+        let current = {
+            // With GET this is a read of the key, and counts as a hit or a miss.
+            let _counting = get.then(crate::store::count_lookups);
+            match shard.get(key, now) {
+                Some(ValueRef::String(current)) if reads_current => Some(Bytes::copy_from_slice(current)),
+                Some(ValueRef::String(_)) => None,
+                Some(_) if reads_current => return Err(Resp::error(WRONG_TYPE)),
+                _ => None,
+            }
         };
         let old = current.clone().filter(|_| get).map(Resp::Bulk);
         let allowed = match (condition, &current) {
@@ -1571,7 +1611,7 @@ const LONG_DOUBLE_MIN_EXPONENT: i32 = -4966;
 /// What Redis's `string2ld` accepts: a number, or an infinity (which
 /// INCRBYFLOAT then refuses). A NaN, a malformed number and a value out of
 /// range are [`None`].
-enum LongDouble {
+pub(crate) enum LongDouble {
     Finite(Decimal),
     Infinite,
 }
@@ -1587,14 +1627,14 @@ impl LongDouble {
 /// `digits` holds the significant digits, most significant first, with no
 /// leading or trailing zero; no digits at all means zero.
 #[derive(Clone)]
-struct Decimal {
-    negative: bool,
-    digits: Vec<u8>,
-    exp: i32,
+pub(crate) struct Decimal {
+    pub(crate) negative: bool,
+    pub(crate) digits: Vec<u8>,
+    pub(crate) exp: i32,
 }
 
 impl Decimal {
-    fn zero() -> Decimal {
+    pub(crate) fn zero() -> Decimal {
         Decimal {
             negative: false,
             digits: Vec::new(),
@@ -1604,7 +1644,7 @@ impl Decimal {
 
     /// The exact sum. Adding two decimals cannot lose a digit, so the result
     /// only has to be written in the canonical form (no surrounding zeros).
-    fn add(&self, other: &Decimal) -> Decimal {
+    pub(crate) fn add(&self, other: &Decimal) -> Decimal {
         if self.digits.is_empty() {
             return other.clone();
         }
@@ -1644,7 +1684,7 @@ impl Decimal {
 
     /// Drop the leading zeros and move the trailing ones into the exponent, so
     /// that equal values have equal fields.
-    fn normalized(mut self) -> Decimal {
+    pub(crate) fn normalized(mut self) -> Decimal {
         let start = self
             .digits
             .iter()
@@ -1681,7 +1721,7 @@ impl Decimal {
 
     /// Order two numbers. Both must be in the canonical form (see
     /// [`Decimal::normalized`]), as parsed numbers and sums are.
-    fn compare(&self, other: &Decimal) -> std::cmp::Ordering {
+    pub(crate) fn compare(&self, other: &Decimal) -> std::cmp::Ordering {
         match (self.negative, other.negative) {
             (false, true) => std::cmp::Ordering::Greater,
             (true, false) => std::cmp::Ordering::Less,
@@ -1963,7 +2003,7 @@ impl HexFloat {
     /// its magnitude: 2^16384 and above, where `strtold` gives an infinity,
     /// and below the smallest subnormal, where it gives zero. Redis refuses
     /// both.
-    fn to_decimal(&self) -> Option<Decimal> {
+    pub(crate) fn to_decimal(&self) -> Option<Decimal> {
         /// The powers of two of the largest long double's leading bit and of
         /// the smallest subnormal (of the 128-bit format, the deeper one).
         const MAX_LEADING: i64 = 16383;
@@ -2033,7 +2073,7 @@ fn limbs_to_digits(limbs: &[u64]) -> Vec<u8> {
 }
 
 /// Read a number the way Redis's `string2ld` does, keeping the digits exact.
-fn parse_long_double(text: &[u8]) -> Option<LongDouble> {
+pub(crate) fn parse_long_double(text: &[u8]) -> Option<LongDouble> {
     /// Redis copies the text into a fixed buffer; anything longer is no number.
     const MAX_CHARS: usize = 5 * 1024;
     if text.is_empty() || text.len() >= MAX_CHARS || text[0].is_ascii_whitespace() {

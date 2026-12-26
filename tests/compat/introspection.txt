@@ -1,0 +1,346 @@
+# Introspection and configuration: CONFIG HELP/RESETSTAT/REWRITE/SET/GET,
+# INFO sections, MEMORY, ROLE, LOLWUT, HOTKEYS.
+#
+# The harness empties the data between scripts and nothing else, so this
+# script puts back every setting it changes and ends any HOTKEYS session it
+# starts, at the top (after a run that was cut short) and at the bottom.
+# maxclients is never set low enough to turn the harness's connections away.
+
+CONFIG SET maxclients 10000
+CONFIG SET lua-time-limit 5000
+@skip HOTKEYS STOP
+HOTKEYS RESET
+
+# ----------------------------------------------------------------- CONFIG
+CONFIG HELP
+config help
+CONFIG HELP x
+CONFIG RESETSTAT
+config resetstat
+CONFIG RESETSTAT x
+CONFIG REWRITE
+CONFIG REWRITE x
+CONFIG NOPE
+CONFIG
+
+# --- CONFIG GET of what CONFIG SET can change
+CONFIG GET maxclients
+CONFIG GET lua-time-limit
+CONFIG GET busy-reply-threshold
+CONFIG GET MaxClients
+CONFIG GET maxclients maxclients MAXCLIENTS
+@unordered CONFIG GET lua-time-limit busy-reply-threshold
+@unordered CONFIG GET maxclient*
+@unordered CONFIG GET MAXCLIENT*
+@unordered CONFIG GET *-time-limit
+@unordered CONFIG GET busy-reply-*
+
+# --- CONFIG SET: a setting that is backed
+CONFIG SET maxclients 5000
+CONFIG GET maxclients
+CONFIG SET MAXCLIENTS 6000
+CONFIG GET maxclients
+CONFIG SET lua-time-limit 100
+CONFIG GET lua-time-limit
+CONFIG GET busy-reply-threshold
+CONFIG SET busy-reply-threshold 200
+CONFIG GET lua-time-limit
+CONFIG SET lua-time-limit 0
+CONFIG GET lua-time-limit
+CONFIG SET maxclients 7000 lua-time-limit 300
+@unordered CONFIG GET maxclients lua-time-limit
+
+# --- CONFIG SET: refusals, and nothing changes when one is refused
+CONFIG SET maxclients 0
+CONFIG SET maxclients -1
+CONFIG SET maxclients 4294967296
+CONFIG SET maxclients abc
+CONFIG SET maxclients ""
+CONFIG SET maxclients +5
+CONFIG SET maxclients 012
+CONFIG SET maxclients 1k
+CONFIG SET maxclients " 12"
+CONFIG SET maxclients 1.5
+CONFIG SET lua-time-limit -1
+CONFIG SET lua-time-limit abc
+CONFIG SET lua-time-limit 9223372036854775808
+CONFIG SET maxclients 8000 lua-time-limit abc
+CONFIG SET lua-time-limit 400 maxclients 0
+CONFIG SET maxclients 8000 maxclients 9000
+CONFIG SET maxclients 8000 MAXCLIENTS 9000
+CONFIG SET lua-time-limit 1 busy-reply-threshold 2
+CONFIG SET maxclients 8000 nosuch 1
+CONFIG SET nosuch 1 maxclients 8000
+CONFIG SET maxclients 8000 databases 1
+CONFIG SET databases 1 nosuch 1
+CONFIG SET nosuch 1 databases 1
+CONFIG SET DataBases 1
+CONFIG SET maxclients 5 maxclients 6 databases 1
+CONFIG SET maxclients 5 maxclients 6 nosuch 1
+CONFIG SET maxclients abc nosuch 1
+CONFIG SET maxclients
+CONFIG SET maxclients 8000 lua-time-limit
+CONFIG SET
+@unordered CONFIG GET maxclients lua-time-limit
+
+# --- inside a transaction and from a script
+MULTI
+CONFIG SET maxclients 9000
+CONFIG GET maxclients
+CONFIG RESETSTAT
+CONFIG HELP
+CONFIG REWRITE
+MEMORY USAGE in:missing
+EXEC
+CONFIG GET maxclients
+EVAL "return redis.pcall('CONFIG', 'RESETSTAT')" 0
+EVAL "return redis.pcall('CONFIG', 'SET', 'maxclients', '1')" 0
+EVAL "return redis.pcall('CONFIG', 'HELP')" 0
+EVAL "return redis.pcall('ROLE')" 0
+@type EVAL "return redis.pcall('LOLWUT', 'VERSION', '99')" 0
+EVAL "return redis.pcall('MEMORY', 'USAGE', 'in:missing')" 0
+EVAL "return redis.pcall('MEMORY', 'DOCTOR')" 0
+EVAL "return redis.pcall('HOTKEYS', 'GET')" 0
+EVAL "return type(redis.call('INFO', 'stats'))" 0
+CONFIG GET maxclients
+
+CONFIG SET maxclients 10000
+CONFIG SET lua-time-limit 5000
+
+# ------------------------------------------------------------------- INFO
+# The text differs by design; the type, and the sections there are, do not.
+@type INFO persistence
+@type INFO cpu
+@type INFO hotkeys
+@type INFO errorstats
+@type INFO cluster
+@type INFO commandstats
+@type INFO latencystats
+@type INFO keysizes
+@type INFO modules
+@type INFO threads
+@type INFO server clients memory persistence stats replication cpu keyspace
+@type INFO KEYSPACE Keyspace all
+@type INFO everything default all
+INFO nosuchsection
+INFO nosuchsection another
+INFO ""
+EVAL "return redis.call('INFO', 'nosuchsection')" 0
+EVAL "local t = redis.call('INFO', 'keyspace') return string.sub(t, 1, 10)" 0
+EVAL "local t = redis.call('INFO', 'server') return string.sub(t, 1, 8)" 0
+EVAL "local t = redis.call('INFO', 'stats', 'clients') return string.sub(t, 1, 9)" 0
+EVAL "local t = redis.call('INFO') return {string.find(t, '# Clients', 1, true) ~= nil, string.find(t, '# Stats', 1, true) ~= nil, string.find(t, '# Keyspace', 1, true) ~= nil}" 0
+
+# The counters of `# Stats`, read by a script so that only the numbers are
+# compared. Each read is made after CONFIG RESETSTAT, so nothing the harness
+# or another script did before is counted. (expired_keys is not compared
+# before it is reset: whether the key that expired was counted before the
+# reset or after is up to the reference's expiry cycle.)
+SET in:a 1
+SET in:gone 1 PX 1
+HSET in:h f v
+@sleep 20
+CONFIG RESETSTAT
+GET in:a
+GET in:missing
+GET in:gone
+EXISTS in:a in:a in:missing
+MGET in:a in:missing in:h
+HGET in:h f
+HGET in:h missing
+TTL in:a
+TYPE in:missing
+STRLEN in:a
+SETNX in:a 2
+INCR in:n
+APPEND in:a x
+DEL in:missing
+EXPIRE in:missing 10
+@type MEMORY USAGE in:a
+MEMORY USAGE in:missing
+SET in:a 3 GET
+SET in:new 3 GET
+COPY in:a in:copy
+COPY in:missing in:copy2
+EVAL "local t = redis.call('INFO', 'stats') return {string.match(t, 'keyspace_hits:(%d+)'), string.match(t, 'keyspace_misses:(%d+)')}" 0
+CONFIG RESETSTAT
+EVAL "local t = redis.call('INFO', 'stats') return {string.match(t, 'keyspace_hits:(%d+)'), string.match(t, 'keyspace_misses:(%d+)'), string.match(t, 'expired_keys:(%d+)'), string.match(t, 'total_error_replies:(%d+)')}" 0
+
+# The keys and expiries of `# Keyspace` (avg_ttl is an estimate on the
+# reference, and is left out).
+SET in:ttl v EX 1000
+EVAL "local t = redis.call('INFO', 'keyspace') return {string.match(t, 'db0:(keys=%d+,expires=%d+)'), string.match(t, 'subexpiry=(%d+)')}" 0
+DEL in:a in:h in:n in:new in:copy in:ttl in:gone
+
+# ------------------------------------------------------------------- ROLE
+# WAIT in persistence.txt advances the reference's replication offset
+# (from 0 to 22) for the lifetime of the server, so only the reply shape
+# is compared here.
+@type ROLE
+@type role
+ROLE x
+
+# ----------------------------------------------------------------- LOLWUT
+# Versions 5 and 6 draw at random; any other prints the version line alone,
+# which names the version of Redis each server says it is.
+@type LOLWUT
+@type LOLWUT VERSION 5
+@type LOLWUT VERSION 6
+@type LOLWUT VERSION 99
+@type LOLWUT VERSION 99 extra arguments
+LOLWUT VERSION x
+LOLWUT VERSION 1.5
+LOLWUT VERSION ""
+@type LOLWUT VERSION
+@type LOLWUT version 99
+@type LOLWUT 1 2 3
+
+# ----------------------------------------------------------------- MEMORY
+MEMORY HELP
+memory help
+MEMORY HELP x
+MEMORY
+MEMORY NOPE
+MEMORY nope x y
+MEMORY PURGE
+MEMORY PURGE x
+@type MEMORY MALLOC-STATS
+MEMORY MALLOC-STATS x
+MEMORY DOCTOR
+MEMORY DOCTOR x
+@type MEMORY STATS
+MEMORY STATS x
+MEMORY USAGE
+MEMORY USAGE in:missing
+MEMORY USAGE in:missing SAMPLES 5
+MEMORY USAGE in:missing SAMPLES 0
+MEMORY USAGE in:missing SAMPLES
+MEMORY USAGE in:missing SAMPLES x
+MEMORY USAGE in:missing SAMPLES -1
+MEMORY USAGE in:missing SAMPLES 5 x
+MEMORY USAGE in:missing FOO 5
+MEMORY USAGE in:missing in:other
+MEMORY USAGE in:missing samples 5
+SET in:s value
+RPUSH in:l a b c
+HSET in:h f v
+SADD in:set a b
+ZADD in:z 1 a
+XADD in:x 1-1 f v
+@type MEMORY USAGE in:s
+@type MEMORY USAGE in:l
+@type MEMORY USAGE in:h
+@type MEMORY USAGE in:set
+@type MEMORY USAGE in:z
+@type MEMORY USAGE in:x
+@type MEMORY USAGE in:l SAMPLES 0
+@type MEMORY USAGE in:l SAMPLES 1
+@type memory usage in:s
+MEMORY USAGE in:s SAMPLES x
+MEMORY USAGE in:s SAMPLES -1
+MEMORY USAGE in:s SAMPLES
+MEMORY USAGE in:s FOO 5
+MEMORY USAGE in:s SAMPLES 5 x
+DEL in:s in:l in:h in:set in:z in:x
+
+# ---------------------------------------------------------------- HOTKEYS
+HOTKEYS HELP
+hotkeys help
+HOTKEYS
+HOTKEYS NOPE
+HOTKEYS HELP x
+HOTKEYS GET
+HOTKEYS GET x
+HOTKEYS STOP
+HOTKEYS STOP x
+HOTKEYS RESET
+HOTKEYS RESET x
+
+# --- START reads its arguments in this order
+HOTKEYS START
+HOTKEYS START METRICS
+HOTKEYS START METRICS 0
+HOTKEYS START METRICS -1
+HOTKEYS START METRICS 3 CPU NET CPU
+HOTKEYS START METRICS x
+HOTKEYS START METRICS 2 CPU
+HOTKEYS START METRICS 1 CPU NET
+HOTKEYS START METRICS 2 CPU CPU
+HOTKEYS START METRICS 2 NET NET
+HOTKEYS START METRICS 1 FOO
+HOTKEYS START COUNT 5
+HOTKEYS START FOO
+HOTKEYS START METRICS 1 CPU COUNT 0
+HOTKEYS START METRICS 1 CPU COUNT 65
+HOTKEYS START METRICS 1 CPU COUNT x
+HOTKEYS START METRICS 1 CPU COUNT
+HOTKEYS START METRICS 1 CPU COUNT 3 x
+HOTKEYS START METRICS 1 CPU DURATION -1
+HOTKEYS START METRICS 1 CPU DURATION 1000001
+HOTKEYS START METRICS 1 CPU DURATION x
+HOTKEYS START METRICS 1 CPU DURATION
+HOTKEYS START METRICS 1 CPU SAMPLE 0
+HOTKEYS START METRICS 1 CPU SAMPLE -1
+HOTKEYS START METRICS 1 CPU SAMPLE x
+HOTKEYS START METRICS 1 CPU SAMPLE
+HOTKEYS START METRICS 1 CPU SAMPLE 4294967296
+HOTKEYS START METRICS 1 CPU SAMPLE 2147483648
+HOTKEYS START METRICS 1 CPU SAMPLE 99999999999999999999
+HOTKEYS START METRICS 1 CPU COUNT 99999999999999999999
+HOTKEYS START METRICS 99999999999999999999 CPU
+HOTKEYS START METRICS 1 CPU SLOTS
+HOTKEYS START METRICS 1 CPU SLOTS x
+HOTKEYS START METRICS 1 CPU SLOTS 1 0
+HOTKEYS START METRICS 1 CPU FOO
+HOTKEYS START COUNT 5 METRICS 1 CPU
+HOTKEYS GET
+
+# --- a session: what there is to compare of one
+HOTKEYS START METRICS 2 CPU NET COUNT 3 SAMPLE 1
+HOTKEYS START METRICS 1 CPU
+HOTKEYS START
+HOTKEYS START FOO
+HOTKEYS RESET
+@type HOTKEYS GET
+@type INFO hotkeys
+SET in:hot 1
+GET in:hot
+GET in:hot
+GET in:cold
+PING
+EVAL "local r = redis.pcall('HOTKEYS', 'GET') return type(r)" 0
+HOTKEYS STOP
+HOTKEYS STOP
+@type HOTKEYS GET
+HOTKEYS RESET
+HOTKEYS START METRICS 1 NET
+HOTKEYS STOP
+HOTKEYS START METRICS 1 CPU COUNT 64 DURATION 0 SAMPLE 1
+HOTKEYS STOP
+HOTKEYS RESET
+HOTKEYS RESET
+HOTKEYS GET
+HOTKEYS STOP
+DEL in:hot
+
+# --- inside a transaction
+MULTI
+HOTKEYS GET
+HOTKEYS START METRICS 1 CPU
+HOTKEYS START METRICS 1 CPU
+HOTKEYS RESET
+HOTKEYS STOP
+HOTKEYS RESET
+HOTKEYS GET
+HOTKEYS HELP
+MEMORY DOCTOR
+MEMORY PURGE
+MEMORY HELP
+EXEC
+
+# ----------------------------------------------------------- put back
+CONFIG SET maxclients 10000
+CONFIG SET lua-time-limit 5000
+@skip HOTKEYS STOP
+HOTKEYS RESET
+CONFIG RESETSTAT

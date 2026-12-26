@@ -68,6 +68,9 @@ pub enum Resp {
     /// A floating point number, already formatted: a bulk string in RESP2,
     /// a double (`,1.5`) in RESP3. Both protocols send the same digits.
     Double(Bytes),
+    /// An integer too large for [`Resp::Integer`], as its decimal digits: a
+    /// bulk string in RESP2, a big number (`(18446744073709551615`) in RESP3.
+    BigNumber(Bytes),
     /// Text meant for people: a bulk string in RESP2, a verbatim string
     /// (`=7\r\ntxt:abc`) in RESP3.
     Verbatim(Bytes),
@@ -82,6 +85,13 @@ pub enum Resp {
     /// A reply already in its wire form, written as it is in either
     /// protocol.
     Wire(Bytes),
+    /// A truth value: an integer (`:1` or `:0`) in RESP2, a boolean (`#t`
+    /// or `#f`) in RESP3. What the vector set commands reply with.
+    Boolean(bool),
+    /// A reply whose two protocols share no shape that the other variants
+    /// know: the RESP2 one, then the RESP3 one (`VSIM ... WITHSCORES
+    /// WITHATTRIBS` is flat in RESP2 and a map of arrays in RESP3).
+    Either(Box<(Resp, Resp)>),
 }
 
 /// Why [`parse`] did not return a value.
@@ -783,7 +793,7 @@ impl Resp {
             Resp::Simple(s) => put_line(out, b'+', s),
             Resp::Error(s) => put_line(out, b'-', s),
             Resp::Integer(n) => put_number(out, b':', *n < 0, n.unsigned_abs()),
-            Resp::Bulk(b) | Resp::Double(b) | Resp::Verbatim(b) => {
+            Resp::Bulk(b) | Resp::Double(b) | Resp::Verbatim(b) | Resp::BigNumber(b) => {
                 put_number(out, b'$', false, b.len() as u64);
                 out.put_slice(b);
                 out.put_slice(b"\r\n");
@@ -815,6 +825,8 @@ impl Resp {
                 }
             }
             Resp::Wire(bytes) => out.put_slice(bytes),
+            Resp::Boolean(yes) => out.put_slice(if *yes { b":1\r\n" } else { b":0\r\n" }),
+            Resp::Either(forms) => forms.0.encode(out),
         }
     }
 
@@ -855,6 +867,7 @@ impl Resp {
                 }
             }
             Resp::Double(text) => put_line(out, b',', text),
+            Resp::BigNumber(text) => put_line(out, b'(', text),
             Resp::Verbatim(text) => {
                 put_number(out, b'=', false, text.len() as u64 + 4);
                 out.put_slice(b"txt:");
@@ -867,6 +880,8 @@ impl Resp {
             }
             Resp::Several(items) => all(out, items),
             Resp::Wire(bytes) => out.put_slice(bytes),
+            Resp::Boolean(yes) => out.put_slice(if *yes { b"#t\r\n" } else { b"#f\r\n" }),
+            Resp::Either(forms) => forms.1.encode3(out),
         }
     }
 
@@ -893,8 +908,14 @@ impl Resp {
                 }
                 *self = Resp::Array(entries);
             }
-            Resp::Double(text) | Resp::Verbatim(text) => {
+            Resp::Double(text) | Resp::Verbatim(text) | Resp::BigNumber(text) => {
                 *self = Resp::Bulk(std::mem::take(text));
+            }
+            Resp::Boolean(yes) => *self = Resp::Integer(i64::from(*yes)),
+            Resp::Either(forms) => {
+                let mut resp2 = std::mem::replace(&mut forms.0, Resp::Null);
+                resp2.make_resp2();
+                *self = resp2;
             }
             _ => {}
         }

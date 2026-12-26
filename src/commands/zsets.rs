@@ -1933,7 +1933,7 @@ pub(crate) fn format_score(score: f64) -> String {
 }
 
 /// Lay out the decimal `digits * 10^k` the way `fpconv_dtoa` does.
-fn emit_digits(digits: &[u8], k: i32, negative: bool, out: &mut String) {
+pub(crate) fn emit_digits(digits: &[u8], k: i32, negative: bool, out: &mut String) {
     let push = |out: &mut String, digits: &[u8]| out.extend(digits.iter().map(|&d| d as char));
     let count = digits.len() as i32;
     let exponent = k + count - 1;
@@ -1981,7 +1981,7 @@ const HIDDEN_BIT: u64 = 1 << 52;
 /// Grisu2 as implemented by Redis's `fpconv`: decimal digits (ASCII) and a
 /// power of ten such that `digits * 10^k` reads back as `value`. `value`
 /// must be finite and positive.
-fn grisu2(value: f64) -> (Vec<u8>, i32) {
+pub(crate) fn grisu2(value: f64) -> (Vec<u8>, i32) {
     let bits = value.to_bits();
     let mut w = Fp {
         frac: bits & (HIDDEN_BIT - 1),
