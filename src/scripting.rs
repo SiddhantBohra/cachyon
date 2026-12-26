@@ -655,6 +655,7 @@ pub(crate) fn on_script_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
         return work();
     }
     let resp3 = crate::resp::for_resp3();
+    let caller = crate::acl::caller();
     // The runtime of the calling thread, for `wake_the_runtime`.
     let runtime = tokio::runtime::Handle::try_current().ok();
     let done = std::thread::scope(|scope| {
@@ -666,6 +667,8 @@ pub(crate) fn on_script_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
                 let _runtime = runtime.as_ref().map(|runtime| runtime.enter());
                 // The protocol of the connection is this thread's to know.
                 let _protocol = ProtocolScope::set(resp3);
+                // And the user the script runs for.
+                let _user = crate::acl::Scope::enter(caller);
                 let done = work();
                 (done, crate::store::hold_stats())
             })
@@ -707,6 +710,10 @@ impl ScriptHost for Held<'_, '_> {
             Ok(found) => found,
             Err(refused) => return Resp::error(refused.message()),
         };
+        // What the script's caller may not run, the script may not either.
+        if let Some(refusal) = crate::acl::refused_in_script(row, args) {
+            return refusal;
+        }
         if writes && !self.wrote {
             if !self.engine.scripting().writes() {
                 // Killed between two looks: the script hears of it here.
@@ -732,7 +739,7 @@ impl ScriptHost for Held<'_, '_> {
                 return Resp::Array(vec![part(self.now / 1000), part(self.now % 1000 * 1000)]);
             }
             // What only a server with connections can answer.
-            name if name.starts_with("PUB") || name == "SPUBLISH" || name == "CLIENT|HELP" => {
+            name if name.starts_with("PUB") || name == "SPUBLISH" || name == "CLIENT|HELP" || name == "ACL|HELP" => {
                 if let Some(reply) = (self.outside)(args) {
                     return reply;
                 }
@@ -755,9 +762,8 @@ impl ScriptHost for Held<'_, '_> {
     }
 
     fn permitted(&mut self, args: &[Bytes]) -> Result<bool, &'static str> {
-        // There are no users: whatever exists may be run.
         match command::lookup(args) {
-            Ok(_) => Ok(true),
+            Ok(row) => Ok(crate::acl::permitted_in_script(row, args)),
             Err(Refused::Arity) => Err("ERR Wrong number of args for redis.acl_check_cmd()"),
             Err(_) => Err("ERR Invalid command passed to redis.acl_check_cmd()"),
         }

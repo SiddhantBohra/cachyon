@@ -263,6 +263,30 @@ impl Hub {
         channels.get(channel).map_or(0, Vec::len)
     }
 
+    /// What the connection `id` is subscribed to: for the rare look at
+    /// whether it still may be (its user's permissions have changed).
+    pub(crate) fn subscribed_by(&self, id: u64) -> Vec<(Kind, Bytes)> {
+        let subscriptions = self.subscriptions.read();
+        let has = |subscribers: &Subscribers| subscribers.iter().any(|mailbox| mailbox.id == id);
+        let mut found = Vec::new();
+        for (name, subscribers) in &subscriptions.channels {
+            if has(subscribers) {
+                found.push((Kind::Channel, name.clone()));
+            }
+        }
+        for (name, subscribers) in &subscriptions.patterns {
+            if has(subscribers) {
+                found.push((Kind::Pattern, name.clone()));
+            }
+        }
+        for (name, subscribers) in &subscriptions.shard_channels {
+            if has(subscribers) {
+                found.push((Kind::Shard, name.clone()));
+            }
+        }
+        found
+    }
+
     /// `PUBSUB NUMPAT`: how many different patterns are subscribed to.
     pub(crate) fn patterns(&self) -> usize {
         self.subscriptions.read().patterns.len()
