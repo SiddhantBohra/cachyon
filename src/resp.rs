@@ -85,6 +85,13 @@ pub enum Resp {
     /// A reply already in its wire form, written as it is in either
     /// protocol.
     Wire(Bytes),
+    /// A truth value: an integer (`:1` or `:0`) in RESP2, a boolean (`#t`
+    /// or `#f`) in RESP3. What the vector set commands reply with.
+    Boolean(bool),
+    /// A reply whose two protocols share no shape that the other variants
+    /// know: the RESP2 one, then the RESP3 one (`VSIM ... WITHSCORES
+    /// WITHATTRIBS` is flat in RESP2 and a map of arrays in RESP3).
+    Either(Box<(Resp, Resp)>),
 }
 
 /// Why [`parse`] did not return a value.
@@ -818,6 +825,8 @@ impl Resp {
                 }
             }
             Resp::Wire(bytes) => out.put_slice(bytes),
+            Resp::Boolean(yes) => out.put_slice(if *yes { b":1\r\n" } else { b":0\r\n" }),
+            Resp::Either(forms) => forms.0.encode(out),
         }
     }
 
@@ -871,6 +880,8 @@ impl Resp {
             }
             Resp::Several(items) => all(out, items),
             Resp::Wire(bytes) => out.put_slice(bytes),
+            Resp::Boolean(yes) => out.put_slice(if *yes { b"#t\r\n" } else { b"#f\r\n" }),
+            Resp::Either(forms) => forms.1.encode3(out),
         }
     }
 
@@ -899,6 +910,12 @@ impl Resp {
             }
             Resp::Double(text) | Resp::Verbatim(text) | Resp::BigNumber(text) => {
                 *self = Resp::Bulk(std::mem::take(text));
+            }
+            Resp::Boolean(yes) => *self = Resp::Integer(i64::from(*yes)),
+            Resp::Either(forms) => {
+                let mut resp2 = std::mem::replace(&mut forms.0, Resp::Null);
+                resp2.make_resp2();
+                *self = resp2;
             }
             _ => {}
         }

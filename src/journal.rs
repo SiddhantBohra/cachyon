@@ -1424,6 +1424,11 @@ fn dump_database(shard: &Shard, db: u32, records: &mut Vec<Vec<Bytes>>) {
                 record.extend(data);
                 records.push(record);
             }),
+            ValueRef::VectorSet(set) => crate::commands::vectors::dump(set, CHUNK, &mut |data| {
+                let mut record = head(b"VECTORSET");
+                record.extend(data);
+                records.push(record);
+            }),
         }
     }
 }
@@ -1575,6 +1580,19 @@ fn load_record(engine: &Engine, record: &[Bytes]) -> io::Result<()> {
                 return Err(corrupt_record("array without its header, or after another type"));
             };
             crate::commands::arrays::load(array, data).map_err(corrupt_record)?;
+        }
+        (b"VECTORSET", existing) => {
+            // The header record makes the set; the others add its nodes.
+            match (existing, data.first().map(|kind| kind.as_ref())) {
+                (None, Some(b"H")) => {
+                    let set = crate::commands::vectors::load_header(data).map_err(corrupt_record)?;
+                    shard.set(key, Value::VectorSet(Box::new(set)), expiry);
+                }
+                (Some(Value::VectorSet(set)), _) => {
+                    crate::commands::vectors::load(set, data).map_err(corrupt_record)?;
+                }
+                _ => return Err(corrupt_record("vector set without its header, or after another type")),
+            }
         }
         _ => return Err(corrupt_record("unknown type, or a key repeated")),
     }

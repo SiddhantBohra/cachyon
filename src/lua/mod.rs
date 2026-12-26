@@ -103,7 +103,7 @@ mod lib_string;
 mod lib_struct;
 mod lib_table;
 mod lpattern;
-mod number;
+pub(crate) mod number;
 mod opcode;
 mod parse;
 pub mod script;

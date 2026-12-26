@@ -321,6 +321,10 @@ fn dump(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let mut shard = store.lock(key);
     Ok(match shard.get(key, now) {
         None => Resp::Null,
+        // Redis writes a vector set as its module does, graph and all; that
+        // format is not written here, and saying so beats a payload that
+        // nothing can read.
+        Some(ValueRef::VectorSet(_)) => return Err(Resp::error(VECTORSET_UNSUPPORTED)),
         Some(value) => Resp::Bulk(Bytes::from(encode(value, now))),
     })
 }
@@ -754,6 +758,9 @@ fn lzf_compress_with(input: &[u8], max_len: usize, slots: &mut [u64], tag: u64) 
 // Writing
 // ---------------------------------------------------------------------------
 
+/// What `DUMP` answers for a vector set.
+const VECTORSET_UNSUPPORTED: &str = "ERR DUMP is not supported for vector sets";
+
 /// The payload for `value`. `now` matters to a stream alone, which does
 /// not write the idempotent messages it is about to forget.
 fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
@@ -902,6 +909,8 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
         }
         ValueRef::Stream(stream) => write_stream(&mut out, stream, now),
         ValueRef::Array(array) => crate::commands::arrays::write_dump(&mut out, array),
+        // `DUMP` refuses a vector set before it gets here.
+        ValueRef::VectorSet(_) => {}
     }
     seal(out)
 }

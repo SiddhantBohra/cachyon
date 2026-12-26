@@ -1123,6 +1123,7 @@ fn debug_object(engine: &Engine, db: u32, key: &Bytes) -> Reply {
             ValueRef::ZSet(zset) => format!("{zset:p}"),
             ValueRef::Stream(stream) => format!("{stream:p}"),
             ValueRef::Array(array) => format!("{array:p}"),
+            ValueRef::VectorSet(set) => format!("{set:p}"),
         }
     };
     let ask = |command: &[&'static str]| {

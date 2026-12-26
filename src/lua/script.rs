@@ -542,6 +542,14 @@ fn resp_to_lua(lua: &mut Lua, r: &Resp, resp3: bool) -> Value {
             }
         }
         Resp::Wire(bytes) => lua.new_string_bytes(bytes.clone()),
+        Resp::Boolean(yes) => {
+            if resp3 {
+                Value::Bool(*yes)
+            } else {
+                Value::Num(f64::from(u8::from(*yes)))
+            }
+        }
+        Resp::Either(forms) => resp_to_lua(lua, if resp3 { &forms.1 } else { &forms.0 }, resp3),
     }
 }
 

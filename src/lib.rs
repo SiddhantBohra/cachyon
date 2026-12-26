@@ -20,4 +20,6 @@ pub mod stream;
 pub(crate) mod tracking;
 pub mod transaction;
 pub mod value;
+pub mod vector;
+pub mod vector_filter;
 pub mod xxh3;

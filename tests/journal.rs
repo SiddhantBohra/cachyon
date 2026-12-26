@@ -131,6 +131,7 @@ fn contents_of(engine: &Engine, db: u32, all: &mut Contents) {
                 }
                 ValueRef::Stream(stream) => format!("stream {stream:?}"),
                 ValueRef::Array(array) => format!("array {array:?}"),
+                ValueRef::VectorSet(set) => format!("vectorset {set:?}"),
             };
             all.insert((db, key.to_vec()), (text, expiry));
         }

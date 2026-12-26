@@ -223,6 +223,16 @@ pub(crate) fn usage(key: &[u8], value: ValueRef<'_>, expiring: bool, samples: us
                 }),
             )
         }
+        ValueRef::VectorSet(set) => {
+            let dim = u64::from(set.dim());
+            let vec_bytes = match set.quant() {
+                crate::vector::Quant::F32 => dim * 4,
+                crate::vector::Quant::Q8 => dim + 8,
+                crate::vector::Quant::Bin => dim.div_ceil(8),
+            };
+            let per_node = 96 + u64::from(set.m()) * 8 + vec_bytes;
+            128 + set.len() as u64 * per_node
+        }
     };
     KEY_OVERHEAD + key.len() as u64 + if expiring { EXPIRY_OVERHEAD } else { 0 } + body
 }

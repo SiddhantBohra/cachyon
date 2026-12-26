@@ -315,9 +315,15 @@ fn copy(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if !replace && locked.shard_in(db, destination).contains(destination, now) {
         return Ok(Resp::Integer(0));
     }
-    let Some(value) = locked.shard(source).get(source, now).map(|value| value.to_value()) else {
+    let Some(value) = locked.shard(source).get(source, now) else {
         return Ok(Resp::Integer(0));
     };
+    // In Redis a vector set is a module's value, and that module has no
+    // way to copy one.
+    if matches!(value, ValueRef::VectorSet(_)) {
+        return Err(Resp::error("ERR not supported for this module key"));
+    }
+    let value = value.to_value();
     locked.shard_in(db, destination).set(destination, value, expires_at);
     Ok(Resp::Integer(1))
 }
@@ -636,6 +642,7 @@ fn encoding(key: &[u8], value: ValueRef<'_>) -> &'static str {
         }
         ValueRef::Stream(_) => "stream",
         ValueRef::Array(_) => "sliced-array",
+        ValueRef::VectorSet(_) => "raw",
     }
 }
 
