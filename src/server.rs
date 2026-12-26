@@ -1048,6 +1048,11 @@ fn run_unobserved(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp
                     None => engine.execute_deferred_in(client.db, args),
                 }
             }
+            Some(name) if name.len() == 7 && name.eq_ignore_ascii_case(b"HIMPORT") => {
+                let _fieldsets =
+                    crate::commands::hashes::FieldsetScope::enter(Some(client.ensure_fieldsets()));
+                engine.execute_deferred_in(client.db, args)
+            }
             _ => engine.execute_deferred_in(client.db, args),
         },
     }
@@ -1308,6 +1313,15 @@ fn transaction_step(
             let db = client.db;
             let shared = Arc::clone(&client.shared);
             let _user = access::script_scope(client);
+            let uses_fieldsets = client.fieldsets.is_some()
+                || multi.queue.iter().any(|queued| {
+                    queued
+                        .first()
+                        .is_some_and(|name| name.len() == 7 && name.eq_ignore_ascii_case(b"HIMPORT"))
+                });
+            let _fieldsets = uses_fieldsets.then(|| {
+                crate::commands::hashes::FieldsetScope::enter(Some(client.ensure_fieldsets()))
+            });
             // When the command now running was started on. It is observed
             // (see `crate::diagnostics`) once it has run: when the next
             // one is asked about, or when the transaction is over.
@@ -1809,6 +1823,8 @@ struct Client {
     monitoring: Option<Arc<Monitors>>,
     /// The command it sent last, for [`crate::diagnostics`].
     seen: DiagSeen,
+    /// Prepared `HIMPORT` fieldsets, kept per connection until `RESET` or close.
+    fieldsets: Option<crate::commands::hashes::Fieldsets>,
 }
 
 /// A connection's place in the queues of the keys it waits for, and when it
@@ -1890,7 +1906,12 @@ impl Client {
             access: access::Session::new(&shared.acl),
             monitoring: None,
             seen: DiagSeen::default(),
+            fieldsets: None,
         }
+    }
+
+    fn ensure_fieldsets(&mut self) -> crate::commands::hashes::Fieldsets {
+        self.fieldsets.get_or_insert_with(Default::default).clone()
     }
 
     /// Who this connection is, for the slow log and the monitors.
@@ -2399,6 +2420,7 @@ fn reset(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     client.no_evict = false;
     client.no_touch = false;
     client.db = 0;
+    client.fieldsets = None;
     // (A RESET that comes after CLIENT REPLY SKIP is itself the command
     // that is skipped.)
     if client.replies == Replies::Off {
@@ -4280,6 +4302,10 @@ mod tests {
         ("HGETALL", &["HSET A f v"], "HGETALL A"),
         ("HGETDEL", &["HSET A f v"], "HGETDEL A FIELDS 1 f"),
         ("HGETEX", &["HSET A f v"], "HGETEX A EX 100 FIELDS 1 f"),
+        ("HIMPORT|DISCARD", &["HIMPORT PREPARE fs f"], "HIMPORT DISCARD fs"),
+        ("HIMPORT|DISCARDALL", &["HIMPORT PREPARE fs f"], "HIMPORT DISCARDALL"),
+        ("HIMPORT|PREPARE", &[], "HIMPORT PREPARE fs f g"),
+        ("HIMPORT|SET", &["HIMPORT PREPARE fs f g"], "HIMPORT SET A fs 1 2"),
         ("HINCRBY", &["HSET A f 1"], "HINCRBY A f 2"),
         ("HINCRBYFLOAT", &["HSET A f 1"], "HINCRBYFLOAT A f 1.5"),
         ("HKEYS", &["HSET A f v"], "HKEYS A"),
@@ -4585,8 +4611,9 @@ mod tests {
     /// Implemented commands with no sample: a container is run through its
     /// subcommands, and these a transaction never queues.
     const NEVER_QUEUED: &[&str] = &[
-        "ACL", "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HOTKEYS", "LATENCY", "MEMORY", "MULTI",
-        "OBJECT", "PUBSUB", "QUIT", "RESET", "SCRIPT", "SLOWLOG", "WATCH", "XGROUP", "XINFO",
+        "ACL", "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HIMPORT", "HOTKEYS", "LATENCY",
+        "MEMORY", "MULTI", "OBJECT", "PUBSUB", "QUIT", "RESET", "SCRIPT", "SLOWLOG", "WATCH",
+        "XGROUP", "XINFO",
         // Refused inside a transaction, as on the reference.
         "SAVE", "SHUTDOWN",
     ];
@@ -5332,6 +5359,102 @@ mod tests {
         assert!(
             sentinel.try_into_mut().is_ok(),
             "64 KiB read buffer is still pinned by long-lived server or store state"
+        );
+    }
+
+    #[test]
+    fn himport_fieldsets_are_isolated_per_connection_reset_transacted_and_scripted() {
+        let engine = Engine::new(Store::new(4));
+        let mut c1 = Client::new();
+        let mut c2 = peer_of(&c1);
+
+        // Connection 1 prepares a fieldset; connection 2 cannot see or discard it.
+        assert_eq!(send(&engine, &mut c1, "HIMPORT PREPARE fs b a c"), Resp::ok());
+        assert_eq!(
+            send(&engine, &mut c2, "HIMPORT SET h fs 1 2 3"),
+            Resp::error("ERR no such fieldset")
+        );
+        assert_eq!(send(&engine, &mut c2, "HIMPORT DISCARD fs"), Resp::Integer(0));
+        assert_eq!(send(&engine, &mut c2, "HIMPORT DISCARDALL"), Resp::Integer(0));
+
+        // Connection 2 prepares its own fieldset of the same name with different fields.
+        assert_eq!(send(&engine, &mut c2, "HIMPORT PREPARE fs x y"), Resp::ok());
+        assert_eq!(send(&engine, &mut c1, "HIMPORT SET h1 fs 10 20 30"), Resp::ok());
+        assert_eq!(send(&engine, &mut c2, "HIMPORT SET h2 fs 7 8"), Resp::ok());
+        assert_eq!(
+            send(&engine, &mut c1, "HMGET h1 b a c"),
+            Resp::Array(vec![Resp::bulk("10"), Resp::bulk("20"), Resp::bulk("30")])
+        );
+        assert_eq!(
+            send(&engine, &mut c2, "HMGET h2 x y"),
+            Resp::Array(vec![Resp::bulk("7"), Resp::bulk("8")])
+        );
+
+        // RESET clears the connection's fieldsets without touching peers.
+        assert_eq!(send(&engine, &mut c2, "RESET"), Resp::simple("RESET"));
+        assert_eq!(
+            send(&engine, &mut c2, "HIMPORT SET h2 fs 1 2"),
+            Resp::error("ERR no such fieldset")
+        );
+        assert_eq!(send(&engine, &mut c2, "HIMPORT DISCARDALL"), Resp::Integer(0));
+        assert_eq!(send(&engine, &mut c1, "HIMPORT SET h1_ok fs 1 2 3"), Resp::ok());
+
+        // MULTI / EXEC queues and executes all four HIMPORT subcommands.
+        assert_eq!(send(&engine, &mut c2, "MULTI"), Resp::ok());
+        assert_eq!(send(&engine, &mut c2, "HIMPORT PREPARE txfs f1 f2"), queued());
+        assert_eq!(send(&engine, &mut c2, "HIMPORT SET txh txfs a b"), queued());
+        assert_eq!(send(&engine, &mut c2, "HIMPORT DISCARD txfs"), queued());
+        assert_eq!(
+            send(&engine, &mut c2, "EXEC"),
+            Resp::Array(vec![Resp::ok(), Resp::ok(), Resp::Integer(1)])
+        );
+        assert_eq!(
+            send(&engine, &mut c2, "HMGET txh f1 f2"),
+            Resp::Array(vec![Resp::bulk("a"), Resp::bulk("b")])
+        );
+
+        // WATCH and CLIENT TRACKING both hear of HIMPORT SET writes.
+        let mut tracker = peer_of(&c1);
+        wire(&engine, &mut tracker, "HELLO 3");
+        wire(&engine, &mut tracker, "CLIENT TRACKING on");
+        assert_eq!(wire(&engine, &mut tracker, "HGET txh f1"), "$1 a ");
+        assert_eq!(send(&engine, &mut c2, "WATCH txh"), Resp::ok());
+        assert_eq!(send(&engine, &mut c1, "HIMPORT SET txh fs 9 8 7"), Resp::ok());
+        assert_eq!(
+            wire(&engine, &mut tracker, "PING"),
+            ">2 $10 invalidate *1 $3 txh +PONG "
+        );
+        assert_eq!(send(&engine, &mut c2, "MULTI"), Resp::ok());
+        assert_eq!(send(&engine, &mut c2, "PING"), queued());
+        assert_eq!(send(&engine, &mut c2, "EXEC"), Resp::NullArray);
+
+        // Lua EVAL supports HIMPORT and EVAL_RO rejects HIMPORT SET.
+        let eval_args = [
+            Bytes::from_static(b"EVAL"),
+            Bytes::from_static(
+                b"redis.call('HIMPORT','PREPARE','lfs','k2','k1'); \
+                  redis.call('HIMPORT','SET',KEYS[1],'lfs',ARGV[1],ARGV[2]); \
+                  return redis.call('HIMPORT','DISCARD','lfs')",
+            ),
+            Bytes::from_static(b"1"),
+            Bytes::from_static(b"luah"),
+            Bytes::from_static(b"v2"),
+            Bytes::from_static(b"v1"),
+        ];
+        assert_eq!(run_command(&engine, &mut c1, &eval_args).0, Resp::Integer(1));
+        assert_eq!(
+            send(&engine, &mut c1, "HMGET luah k2 k1"),
+            Resp::Array(vec![Resp::bulk("v2"), Resp::bulk("v1")])
+        );
+        let eval_ro_args = [
+            Bytes::from_static(b"EVAL_RO"),
+            Bytes::from_static(b"return redis.pcall('HIMPORT','SET',KEYS[1],'lfs','1')"),
+            Bytes::from_static(b"1"),
+            Bytes::from_static(b"luah"),
+        ];
+        assert_eq!(
+            run_command(&engine, &mut c1, &eval_ro_args).0,
+            Resp::error("ERR Write commands are not allowed from read-only scripts.")
         );
     }
 }

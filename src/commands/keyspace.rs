@@ -12,7 +12,7 @@ use crate::engine::{
 };
 use crate::resp::Resp;
 use crate::store::{Store, DATABASES};
-use crate::value::{Value, ValueRef};
+use crate::value::{TemplateEncoding, Value, ValueRef};
 use bytes::{Bytes, BytesMut};
 use rand::RngExt;
 
@@ -610,10 +610,15 @@ fn encoding(key: &[u8], value: ValueRef<'_>) -> &'static str {
                 && hash.iter().all(|(field, value)| short(field) && short(value));
             // A small hash that has held a field with an expiry stays
             // `listpackex` when the last expiry is gone.
-            match (packed, hash.tracks_expiry()) {
-                (true, true) => "listpackex",
-                (true, false) => "listpack",
-                (false, _) => "hashtable",
+            if hash.tracks_expiry() {
+                if packed { "listpackex" } else { "hashtable" }
+            } else {
+                match (hash.template_encoding(), packed) {
+                    (TemplateEncoding::Listpack, true) => "template-listpack",
+                    (TemplateEncoding::Array, _) => "template-array",
+                    (_, true) => "listpack",
+                    (_, false) => "hashtable",
+                }
             }
         }
         ValueRef::Set(set) => {
