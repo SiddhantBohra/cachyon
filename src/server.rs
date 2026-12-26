@@ -774,7 +774,7 @@ fn answer_special(
     }
     if client.mode & RESTRICTED != 0 {
         // As on the reference, what the user may not do is told first.
-        if client.access.epoch != client.shared.acl.epoch() || !client.access.open {
+        if !client.access.free() {
             if let Some(reply) = access::gate(engine, client, args) {
                 return (None, client.answered(&reply, output));
             }
@@ -841,7 +841,7 @@ fn subscribed_pong(args: &[Bytes]) -> Resp {
 fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, Option<Ticket>) {
     // One load and two comparisons for a connection whose user may do
     // everything; any other is held to what its user may do.
-    if client.access.epoch != client.shared.acl.epoch() || !client.access.open {
+    if !client.access.free() {
         if let Some(refusal) = access::gate(engine, client, args) {
             return (refusal, None);
         }
@@ -1120,7 +1120,7 @@ fn transaction_step(
             let run = |args: &[Bytes]| {
                 // What the user may no longer do since it was queued is
                 // refused in its place.
-                if client.access.epoch != client.shared.acl.epoch() || !client.access.open {
+                if !client.access.free() {
                     if let Some(refusal) = access::recheck(client, args) {
                         ran += 1;
                         if !written.is_empty() {
@@ -1725,7 +1725,7 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
     let reply = match name.len() {
         3 if is(b"ACL") => access::acl_command(engine, client, args),
         4 if is(b"AUTH") => access::auth(client, name, rest),
-        5 if is(b"HELLO") => hello(client, rest),
+        5 if is(b"HELLO") => hello(client, name, rest),
         5 if is(b"RESET") => reset(client, rest),
         6 if is(b"CLIENT") => client_command(engine, client, args),
         6 if is(b"SELECT") => select(client, rest),
@@ -1764,7 +1764,7 @@ fn select(client: &mut Client, args: &[Bytes]) -> Reply {
 /// The reply describes the connection and the server, its version the one INFO
 /// reports. `HELLO 3` makes the connection speak RESP3 from this reply on, and
 /// `HELLO 2` RESP2 again; with no version it keeps the protocol it speaks.
-fn hello(client: &mut Client, args: &[Bytes]) -> Reply {
+fn hello(client: &mut Client, command: &[u8], args: &[Bytes]) -> Reply {
     let mut options = args;
     let mut resp3 = client.mode & RESP3 != 0;
     if let Some((version, rest)) = args.split_first() {
@@ -1810,7 +1810,7 @@ fn hello(client: &mut Client, args: &[Bytes]) -> Reply {
         }
     }
     if let Some((user, secret)) = credentials {
-        access::login(client, b"HELLO", user, secret)?;
+        access::login(client, command, user, secret)?;
     }
     if client.access.needs_auth() {
         return Err(Resp::error(access::HELLO_NOAUTH));

@@ -20,15 +20,18 @@ use std::sync::Arc;
 /// Who a connection is, and what was known of the users when that was last
 /// looked at.
 pub(super) struct Session {
+    /// The users of the connection's server, kept here so that a command
+    /// reaches their epoch in one step.
+    acl: Arc<Acl>,
     pub(super) user: Arc<User>,
     /// It has said a password, or connected when none was needed.
     authenticated: bool,
     /// [`Acl::epoch`] when the rest of this was read.
-    pub(super) epoch: u64,
+    epoch: u64,
     /// Nothing to check: it needs no password and its user may do
     /// everything. A connection for which this holds at the current epoch
     /// runs its commands without looking further.
-    pub(super) open: bool,
+    open: bool,
     /// It must authenticate before anything else.
     needs_auth: bool,
 }
@@ -36,16 +39,25 @@ pub(super) struct Session {
 impl Session {
     /// A new connection, or one that `RESET`: the `default` user,
     /// authenticated if that user asks for no password.
-    pub(super) fn new(acl: &Acl) -> Session {
+    pub(super) fn new(acl: &Arc<Acl>) -> Session {
         let (user, default_open, epoch) = acl.look(b"default");
         let user = user.expect("the default user cannot be removed");
         Session {
+            acl: Arc::clone(acl),
             open: default_open && user.unrestricted(),
             user,
             authenticated: default_open,
             epoch,
             needs_auth: !default_open,
         }
+    }
+
+    /// Whether the connection's commands run without a look at what its
+    /// user may do: it may do everything, and nothing has changed since
+    /// that was found. This is all a command of such a connection costs.
+    #[inline(always)]
+    pub(super) fn free(&self) -> bool {
+        self.open && self.epoch == self.acl.epoch()
     }
 
     fn settle(&mut self, default_open: bool) {
@@ -524,17 +536,15 @@ mod tests {
     fn an_unrestricted_connection_passes_on_the_epoch_alone() {
         let engine = Engine::new(Store::new(4));
         let mut client = Client::new();
-        assert!(client.access.open);
-        assert_eq!(client.access.epoch, client.shared.acl.epoch());
+        assert!(client.access.free());
         assert_eq!(send(&engine, &mut client, &["ACL", "SETUSER", "other", "on"]), Resp::ok());
-        assert_ne!(client.access.epoch, client.shared.acl.epoch());
+        assert!(!client.access.free());
         assert_eq!(send(&engine, &mut client, &["PING"]), Resp::simple("PONG"));
-        assert!(client.access.open);
-        assert_eq!(client.access.epoch, client.shared.acl.epoch());
+        assert!(client.access.free());
         // The default user restricted: the connection hears of it at once.
         assert_eq!(send(&engine, &mut client, &["ACL", "SETUSER", "default", "-get"]), Resp::ok());
         let reply = send(&engine, &mut client, &["GET", "k"]);
         assert_eq!(error_text(&reply), "NOPERM User default has no permissions to run the 'get' command");
-        assert!(!client.access.open);
+        assert!(!client.access.free());
     }
 }
