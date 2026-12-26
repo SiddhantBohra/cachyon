@@ -43,14 +43,16 @@ use crate::commands::keyspace::{
     attribute_error, database_index, is_library_attribute, is_plain_token, token_error, REDIS_VERSION,
 };
 use crate::commands::owned;
-use crate::diagnostics::{self, Caller, DebugCommand, Monitors, Seen};
+use crate::diagnostics::{self, Caller, DebugCommand, Monitors, Seen as DiagSeen};
 use crate::engine::{c_str, error_from_bytes, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX};
 use crate::engine::Engine;
+use crate::pause::{self, Pause};
 use crate::persist::Ticket;
 use crate::pubsub::{Event, Hub, Kind, Mailbox};
 use crate::resp::{CommandParser, ParseError, Resp};
 use crate::scripting;
 use crate::store::{now_ms, Watch};
+use crate::tracking::{self, Tracker};
 use crate::transaction::{exec_abort, Turn, EXEC_ABORT};
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
@@ -411,6 +413,19 @@ async fn handle(
             match parser.next(&mut input) {
                 Ok(Some(args)) => {
                     let Some(name) = args.first() else { continue };
+                    // One load, unless the server is paused: then the
+                    // command may have to wait for the end of that, once
+                    // the replies before it are sent.
+                    if shared.pause.active() && session.client.paused(args) {
+                        engine.durable(unsynced.take()).await;
+                        socket.write_all(&output).await?;
+                        session.client.wrote(&mut output);
+                        session.client.publish();
+                        if while_paused(&mut session.client, args, &mut output, &mut stopping).await {
+                            socket.write_all(&output).await?;
+                            return Ok(Close::Now);
+                        }
+                    }
                     if name.eq_ignore_ascii_case(b"QUIT") {
                         session.client.ran(engine, args, Instant::now());
                         if session.client.mode & SILENT == 0 {
@@ -450,7 +465,8 @@ async fn handle(
                         if next == Next::Close {
                             return Ok(Close::Linger);
                         }
-                        clear_output(&mut output);
+                        session.client.wrote(&mut output);
+                        session.client.publish();
                         let blocked = Blocking {
                             socket: &mut *socket,
                             engine,
@@ -466,7 +482,7 @@ async fn handle(
                     if output.len() >= FLUSH_AT {
                         engine.durable(unsynced.take()).await;
                         socket.write_all(&output).await?;
-                        clear_output(&mut output);
+                        session.client.wrote(&mut output);
                     }
                 }
                 Ok(None) => break,
@@ -484,8 +500,11 @@ async fn handle(
         if !output.is_empty() {
             engine.durable(unsynced.take()).await;
             socket.write_all(&output).await?;
-            clear_output(&mut output);
+            session.client.wrote(&mut output);
         }
+        // What CLIENT LIST says of this connection to the others: once for
+        // all the commands that came together.
+        session.client.publish();
         shrink_input(&mut input, &mut input_grown);
         make_room(&mut input, &mut input_grown);
         // In this order, so that the arms are polled without drawing a
@@ -504,6 +523,7 @@ async fn handle(
                     return Ok(Close::Now);
                 }
                 counted.meter().read(read);
+                session.client.traffic.net_in += read as u64;
             }
             // Shutting down while waiting for a client: nothing is running
             // and every reply has been sent.
@@ -526,7 +546,7 @@ async fn handle(
                     written = socket.write_all(&output) => written?,
                     () = mailbox.killed() => return Ok(Close::Now),
                 }
-                clear_output(&mut output);
+                session.client.wrote(&mut output);
             }
         }
     }
@@ -624,7 +644,7 @@ impl Blocking<'_> {
                             return Ok(Some(Close::Now));
                         }
                     }
-                    clear_output(output);
+                    client.wrote(output);
                 }
                 Woken::Timeout => {
                     // If it has just been served instead, the reply is on
@@ -636,10 +656,12 @@ impl Blocking<'_> {
                 }
                 Woken::Read(read) => {
                     // An error leaves the waiter to `Session`'s drop.
-                    if read? == 0 {
+                    let read = read?;
+                    if read == 0 {
                         client.end_block(engine);
                         return Ok(Some(Close::Now));
                     }
+                    client.traffic.net_in += read as u64;
                 }
                 Woken::Mail(None) | Woken::Stopping => {
                     client.end_block(engine);
@@ -653,6 +675,46 @@ impl Blocking<'_> {
             return Ok(Some(Close::Linger));
         }
         Ok(None)
+    }
+}
+
+/// Wait for the end of the pause that holds `args` (`CLIENT PAUSE`: see
+/// [`crate::pause`]), or of as much of it as does. Returns whether the
+/// connection is to be closed instead of running the command: it was
+/// killed, or the server stops.
+///
+/// Meanwhile the connection gets its mail as ever, and reads nothing: a
+/// client that goes away is noticed when the pause is over.
+#[cold]
+#[inline(never)]
+async fn while_paused(
+    client: &mut Client,
+    args: &[Bytes],
+    output: &mut BytesMut,
+    mut stopping: impl Future + Unpin,
+) -> bool {
+    let shared = Arc::clone(&client.shared);
+    let mut changes = shared.pause.changes();
+    loop {
+        let Some((mode, until)) = shared.pause.current() else {
+            return false;
+        };
+        if !client.held(mode, args) {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            event = client.events.recv() => {
+                let Some(event) = event else { return true };
+                client.take_event(event, output);
+                if client.mode & CLOSING != 0 {
+                    return true;
+                }
+            }
+            _ = changes.changed() => {}
+            () = tokio::time::sleep_until(until.into()) => {}
+            _ = &mut stopping => return true,
+        }
     }
 }
 
@@ -775,8 +837,14 @@ fn answer(
     args: &[Bytes],
     output: &mut BytesMut,
 ) -> (Option<Ticket>, Next) {
-    if client.mode == PLAIN {
+    // (And nobody tracks keys, which is one load to learn: a write would
+    // have to say whose it is, see `crate::tracking`.)
+    client.traffic.command(args);
+    if client.mode == PLAIN && !engine.store().tracking().active() {
         let (reply, ticket) = run_command(engine, client, args);
+        if let Resp::Error(refusal) = &reply {
+            client.traffic.refused(refusal);
+        }
         if client.mode == PLAIN {
             reply.encode(output);
             return (ticket, Next::Go);
@@ -794,7 +862,7 @@ fn answer_special(
     args: &[Bytes],
     output: &mut BytesMut,
 ) -> (Option<Ticket>, Next) {
-    if client.mode & (SUBSCRIBED | MONITOR) != 0 {
+    if client.mode & (SUBSCRIBED | MONITOR | TRACKING) != 0 {
         // What was published before this command was read goes out before
         // its reply, and so does what a monitor was to be shown.
         client.deliver(output);
@@ -839,7 +907,50 @@ fn answer_special(
     // The few commands whose work depends on the protocol are told it here;
     // a plain connection never comes this way.
     let _protocol = (client.mode & RESP3 != 0).then(crate::resp::Resp3Scope::enter);
+    let table = engine.store().tracking();
+    if !table.active() {
+        let (reply, ticket) = run_command(engine, client, args);
+        if let Resp::Error(refusal) = &reply {
+            client.traffic.refused(refusal);
+        }
+        return (ticket, client.answered(&reply, output));
+    }
+    // Some connection tracks keys: the writes of this command are this
+    // connection's, and its reads are remembered if it is one that tracks
+    // them (before the command and after it, see `crate::tracking`; what a
+    // transaction or a script reads is remembered as it runs).
+    let reader = client.remembering().cloned();
+    let alone = client.multi.is_none();
+    let scope = tracking::Scope::enter(table, client.id, reader.clone());
+    let reader = reader.filter(|_| alone);
+    if let Some(reader) = &reader {
+        tracking::remember(engine.store(), reader, args);
+    }
     let (reply, ticket) = run_command(engine, client, args);
+    if let Resp::Error(refusal) = &reply {
+        client.traffic.refused(refusal);
+    }
+    if let Some(reader) = &reader {
+        tracking::remember(engine.store(), reader, args);
+    }
+    // CLIENT CACHING is about the next command, which this was unless it
+    // was another CLIENT, or the connection is queueing a transaction.
+    if client.caching
+        && client.multi.is_none()
+        && !args.first().is_some_and(|name| name.eq_ignore_ascii_case(b"CLIENT"))
+    {
+        client.caching = false;
+    }
+    // Before the reply is written, so that what this command makes the
+    // connection hear follows the reply at once.
+    drop(scope);
+    // But for a FLUSHALL or FLUSHDB of its own, which the reference tells a
+    // connection of before it answers it (not one run by EXEC or a script).
+    if args.first().is_some_and(|name| {
+        name.eq_ignore_ascii_case(b"FLUSHALL") || name.eq_ignore_ascii_case(b"FLUSHDB")
+    }) {
+        client.deliver(output);
+    }
     (ticket, client.answered(&reply, output))
 }
 
@@ -1036,6 +1147,8 @@ impl Drop for Session<'_> {
     fn drop(&mut self) {
         self.engine.unwatch(&mut self.client.watches);
         self.client.end_block(self.engine);
+        self.client.stop_tracking(self.engine);
+        self.client.peer.tracker.gone();
     }
 }
 
@@ -1252,9 +1365,18 @@ fn transaction_step(
                     written.push(now);
                 }
                 ran += 1;
+                // Counted now that it runs, and after it was answered if it
+                // is the one that asks how many (CLIENT INFO).
+                client.traffic.commands += 1;
                 // What is not the connection's own runs in the database it
                 // has selected by now: a SELECT queued earlier was answered
-                // above.
+                // above. What it reads is remembered for a connection that
+                // tracks keys, under the locks the transaction holds.
+                if reply.is_none() {
+                    if let Some(reader) = client.remembering() {
+                        tracking::remember(engine.store(), reader, args);
+                    }
+                }
                 reply.map_or(Turn::Run(client.db), Turn::Answered)
             };
             let mut outside = |args: &[Bytes]| called_by_script(&shared, args);
@@ -1265,6 +1387,10 @@ fn transaction_step(
                 client.take_lines(last, &mut shown);
             }
             client.executing = None;
+            // What a queued CLIENT TRACKING could not tell the shards.
+            if std::mem::take(&mut client.sync_pending) {
+                engine.store().sync_broadcast();
+            }
             // What a queued CLIENT UNBLOCK or CLIENT KILL could not do
             // while the transaction held its shards.
             for (peer, waiter, reply) in std::mem::take(&mut client.unblocking) {
@@ -1316,6 +1442,8 @@ fn transaction_step(
         Some(TransactionCommand::Unwatch) | None => {
             // The arguments are slices of the read buffer: see `owned`.
             multi.queue.push(args.iter().map(|arg| owned(arg)).collect());
+            // Not run yet: EXEC counts it when it is.
+            client.traffic.commands = client.traffic.commands.saturating_sub(1);
             reply(Resp::simple("QUEUED"))
         }
     }
@@ -1331,6 +1459,8 @@ pub(crate) struct Shared {
     hub: Hub,
     /// The users, and what each may do.
     acl: Arc<Acl>,
+    /// `CLIENT PAUSE`.
+    pause: Pause,
     /// Every connection by id, for CLIENT LIST and CLIENT KILL.
     clients: Mutex<BTreeMap<u64, Arc<Peer>>>,
 }
@@ -1357,6 +1487,101 @@ struct Peer {
     /// UNBLOCK and CLIENT KILL. Taken by whoever ends the wait. Never held
     /// while anything else is locked.
     blocked: Mutex<Option<Arc<Waiter>>>,
+    /// `CLIENT TRACKING`, as the shards that remember keys for the
+    /// connection see it: see [`crate::tracking`].
+    tracker: Arc<Tracker>,
+    /// What the connection has read, written and run, as it last said
+    /// ([`Client::publish`]: once for all the commands it reads together).
+    traffic: Mutex<Traffic>,
+}
+
+/// What a connection has read, written and run so far: counted by the
+/// connection in its own [`Client`], and copied to its [`Peer`] for the
+/// `CLIENT LIST` of the others.
+#[derive(Clone, Copy)]
+struct Traffic {
+    /// When the connection last read or wrote.
+    at: Instant,
+    /// Bytes read and written.
+    net_in: u64,
+    net_out: u64,
+    /// Commands run: those that were refused for not existing or for their
+    /// number of arguments are not counted.
+    commands: u64,
+    /// The first two words of the last command, as much of them as a
+    /// command's name could be. (Copied, since an argument kept would keep
+    /// the whole of the connection's input buffer.)
+    words: [u8; 2 * Traffic::WORD],
+    lengths: [u8; 2],
+}
+
+impl Traffic {
+    /// No command and no subcommand has a name this long (see
+    /// `traffic_keeps_every_name` in the tests).
+    const WORD: usize = 24;
+
+    fn new() -> Traffic {
+        Traffic {
+            at: Instant::now(),
+            net_in: 0,
+            net_out: 0,
+            commands: 0,
+            words: [0; 2 * Traffic::WORD],
+            lengths: [0; 2],
+        }
+    }
+
+    /// The connection runs `args`.
+    #[inline]
+    fn command(&mut self, args: &[Bytes]) {
+        self.commands += 1;
+        // A word that is too long is kept as one of `WORD` bytes, which
+        // names nothing.
+        for (index, word) in args.iter().take(2).enumerate() {
+            let length = word.len().min(Traffic::WORD);
+            self.words[index * Traffic::WORD..][..length].copy_from_slice(&word[..length]);
+            self.lengths[index] = length as u8;
+        }
+        if args.len() < 2 {
+            self.lengths[1] = 0;
+        }
+    }
+
+    /// The command just counted was answered with the error `refusal`: if
+    /// it was refused before it ran, it does not count.
+    #[cold]
+    fn refused(&mut self, refusal: &[u8]) {
+        const BEFORE: [&[u8]; 3] =
+            [b"ERR unknown command", b"ERR unknown subcommand", b"ERR wrong number of arguments"];
+        if BEFORE.iter().any(|start| refusal.starts_with(start)) {
+            self.commands = self.commands.saturating_sub(1);
+        }
+    }
+
+    /// The last command, as `CLIENT LIST` names it: the reference's
+    /// spelling of the command or subcommand the words name, whatever
+    /// followed them, and `NULL` if they name none (or nothing was run yet).
+    fn cmd(&self) -> &'static str {
+        let [name, second] = [0, 1].map(|index: usize| {
+            &self.words[index * Traffic::WORD..][..usize::from(self.lengths[index])]
+        });
+        let second = (!second.is_empty()).then_some(second);
+        command::of_words(name, second).map_or("NULL", |command| command.spelling)
+    }
+}
+
+/// What [`Peer::line`] is told of a connection besides its [`Status`].
+struct Seen<'a> {
+    /// Commands queued by MULTI, -1 outside a transaction.
+    queued: i64,
+    watching: usize,
+    blocked: bool,
+    cmd: &'a str,
+    /// Seconds since the connection last read or wrote.
+    idle: u64,
+    net_in: u64,
+    net_out: u64,
+    commands: u64,
 }
 
 /// The part of a connection's state `CLIENT LIST` reports that changes
@@ -1383,22 +1608,21 @@ impl Peer {
     /// One line of `CLIENT LIST`, in the reference's format.
     ///
     /// The fields Cachyon keeps are true: `id`, `addr`, `laddr`, `fd`,
-    /// `name`, `age`, `flags` (of `P`, `x`, `b`, `e`, `T` and `N`), `db`, `sub`,
-    /// `psub`, `ssub`, `multi`, `watch`, `user`, `redir`, `resp`, `lib-name`
-    /// and `lib-ver`. The rest would have to be counted on every command of
-    /// every connection, and are not: `idle` and the buffer, memory and
-    /// traffic counters are 0, and `cmd` is the command being run for the
-    /// connection that asks, the command a blocked connection waits in, and
-    /// `NULL` for the others.
-    fn line(
-        &self,
-        status: &Status,
-        queued: i64,
-        watching: usize,
-        blocked: bool,
-        cmd: &str,
-        out: &mut Vec<u8>,
-    ) {
+    /// `name`, `age`, `idle`, `flags` (of `P`, `x`, `b`, `t`, `R`, `B`, `e`,
+    /// `T` and `N`), `db`, `sub`, `psub`, `ssub`, `multi`, `watch`, `cmd`,
+    /// `user`, `redir`, `resp`, `lib-name`, `lib-ver`, `tot-net-in`,
+    /// `tot-net-out` and `tot-cmds`. Of another connection, `idle`, `cmd`
+    /// and the three totals are as of the last time it had run everything
+    /// it had read (or began to wait in a command). The buffer and memory
+    /// figures are not kept and are 0, and so is `read-events`.
+    ///
+    /// Not as on the reference: a connection whose watched key was changed
+    /// is not flagged `d` (and still counts its keys in `watch`), and the
+    /// connection that asks does not count in `tot-net-out` the replies of
+    /// the commands that came together with its `CLIENT LIST`.
+    fn line(&self, status: &Status, seen: &Seen, out: &mut Vec<u8>) {
+        let Seen { queued, watching, blocked, cmd, idle, net_in, net_out, commands } = *seen;
+        let tracking = self.tracker.flags();
         let mut flags = String::new();
         if status.monitor {
             flags.push('O');
@@ -1411,6 +1635,15 @@ impl Peer {
         }
         if blocked {
             flags.push('b');
+        }
+        if tracking & tracking::ON != 0 {
+            flags.push('t');
+            if tracking & tracking::BROKEN != 0 {
+                flags.push('R');
+            }
+            if tracking & tracking::BCAST != 0 {
+                flags.push('B');
+            }
         }
         if status.no_evict {
             flags.push('e');
@@ -1433,7 +1666,7 @@ impl Peer {
         out.extend_from_slice(&text(&status.name));
         out.extend_from_slice(
             format!(
-                " age={} idle=0 flags={flags} db={} sub={sub} psub={psub} ssub={ssub} \
+                " age={} idle={idle} flags={flags} db={} sub={sub} psub={psub} ssub={ssub} \
                  multi={queued} watch={watching} qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 \
                  rbs=0 rbp=0 obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=0 \
                  events=r cmd={cmd} user=",
@@ -1444,14 +1677,22 @@ impl Peer {
         );
         out.extend_from_slice(&status.user);
         out.extend_from_slice(
-            format!(" redir=-1 resp={} lib-name=", if status.resp3 { 3 } else { 2 }).as_bytes(),
+            format!(
+                " redir={} resp={} lib-name=",
+                redirection(&self.tracker),
+                if status.resp3 { 3 } else { 2 },
+            )
+            .as_bytes(),
         );
         out.extend_from_slice(&text(&status.lib_name));
         out.extend_from_slice(b" lib-ver=");
         out.extend_from_slice(&text(&status.lib_ver));
         out.extend_from_slice(
-            b" io-thread=0 tot-net-in=0 tot-net-out=0 tot-cmds=0 read-events=0 \
-              avg-pipeline-len-sum=0 avg-pipeline-len-cnt=0\n",
+            format!(
+                " io-thread=0 tot-net-in={net_in} tot-net-out={net_out} tot-cmds={commands} \
+                 read-events=0 avg-pipeline-len-sum=0 avg-pipeline-len-cnt=0\n"
+            )
+            .as_bytes(),
         );
     }
 
@@ -1483,6 +1724,8 @@ const BLOCKED: u8 = 32;
 /// mailbox, and it may not send the commands [`diagnostics::monitor_may_not`]
 /// refuses.
 const MONITOR: u8 = 64;
+/// `CLIENT TRACKING` is on: invalidations may be waiting in its mailbox.
+const TRACKING: u8 = 128;
 
 /// `CLIENT REPLY`: whether the connection is sent the replies to its
 /// commands. (It is sent messages and the confirmations of subscriptions
@@ -1547,6 +1790,14 @@ struct Client {
     /// `EXEC` means to take out of their queues, with the reply each is to
     /// get: done once the transaction has let go of its shards.
     unblocking: Vec<(Arc<Peer>, Arc<Waiter>, Option<Resp>)>,
+    /// `CLIENT CACHING` was sent, and the command it is about has not ended.
+    caching: bool,
+    /// What the connection has read, written and run: see [`Traffic`].
+    traffic: Traffic,
+    /// A `CLIENT TRACKING` run by `EXEC` changed whether any connection is
+    /// in `BCAST` mode, which the shards are told once the transaction has
+    /// let go of them.
+    sync_pending: bool,
     /// What other connections sent this one: see [`Mailbox`].
     events: UnboundedReceiver<Event>,
     /// This connection as the others see it.
@@ -1557,7 +1808,7 @@ struct Client {
     /// The monitors it is one of, from `MONITOR` until `RESET` or its end.
     monitoring: Option<Arc<Monitors>>,
     /// The command it sent last, for [`crate::diagnostics`].
-    seen: Seen,
+    seen: DiagSeen,
 }
 
 /// A connection's place in the queues of the keys it waits for, and when it
@@ -1599,6 +1850,8 @@ impl Client {
         let fd = -1;
         let peer = Arc::new(Peer {
             id,
+            tracker: Tracker::new(&mailbox),
+            traffic: Mutex::new(Traffic::new()),
             mailbox,
             addr: socket.map(|socket| address(socket.peer_addr())).unwrap_or_default(),
             laddr: socket.map(|socket| address(socket.local_addr())).unwrap_or_default(),
@@ -1628,12 +1881,15 @@ impl Client {
             subscriptions: Default::default(),
             blocked: None,
             unblocking: Vec::new(),
+            caching: false,
+            sync_pending: false,
+            traffic: Traffic::new(),
             events,
             peer,
             shared: Arc::clone(shared),
             access: access::Session::new(&shared.acl),
             monitoring: None,
-            seen: Seen::default(),
+            seen: DiagSeen::default(),
         }
     }
 
@@ -1737,6 +1993,9 @@ impl Client {
         if self.replies != Replies::On || self.skip_next {
             mode |= SILENT;
         }
+        if self.peer.tracker.flags() & tracking::ON != 0 {
+            mode |= TRACKING;
+        }
         self.mode = mode;
         *self.peer.status.lock() = self.status();
     }
@@ -1757,10 +2016,45 @@ impl Client {
             }
             self.changed();
         }
-        if self.mode & (SUBSCRIBED | MONITOR) != 0 {
+        if self.mode & (SUBSCRIBED | MONITOR | TRACKING) != 0 {
             self.deliver(output);
         }
         self.mode & CLOSING != 0
+    }
+
+    /// Whether the pause the server may be in holds `args`.
+    #[cold]
+    fn paused(&self, args: &[Bytes]) -> bool {
+        self.shared.pause.current().is_some_and(|(mode, _)| self.held(mode, args))
+    }
+
+    /// Whether a pause of `mode` holds `args`: the command is one it holds,
+    /// or the `EXEC` of a transaction with one in it.
+    fn held(&self, mode: u8, args: &[Bytes]) -> bool {
+        if pause::holds(mode, args) {
+            return true;
+        }
+        let exec = args.first().is_some_and(|name| name.eq_ignore_ascii_case(b"EXEC"));
+        exec && self.multi.as_ref().is_some_and(|multi| multi.queue.iter().any(|queued| pause::holds(mode, queued)))
+    }
+
+    /// The connection's tracker, if the keys the command about to run reads
+    /// are to be remembered for it.
+    fn remembering(&self) -> Option<&Arc<Tracker>> {
+        let tracker = &self.peer.tracker;
+        tracker.remembers(self.caching).then_some(tracker)
+    }
+
+    /// `CLIENT TRACKING OFF`, and what `RESET` and the end of the
+    /// connection do about tracking.
+    fn stop_tracking(&mut self, engine: &Engine) {
+        let store = engine.store();
+        let broadcast = self.peer.tracker.flags() & tracking::BCAST != 0;
+        store.tracking().disable(&self.peer.tracker);
+        self.caching = false;
+        if broadcast && !store.sync_broadcast() {
+            self.sync_pending = true;
+        }
     }
 
     /// [`Client::reply`] to a command of the connection's own, and what the
@@ -1823,6 +2117,25 @@ impl Client {
                     output.put_slice(&line);
                 }
             }
+            // Written as the connection's protocol has it. A RESP2
+            // connection cannot be pushed to: it hears of the keys another
+            // connection redirects to it, as messages on a channel, once it
+            // is subscribed to anything; and of nothing else.
+            Event::Invalidate(keys, redirected) => {
+                self.peer.mailbox.taken(keys.as_ref().map_or(0, Bytes::len));
+                if self.mode & RESP3 != 0 {
+                    output.put_slice(b">2\r\n$10\r\ninvalidate\r\n");
+                    output.put_slice(keys.as_deref().unwrap_or(b"_\r\n"));
+                } else if redirected && self.mode & SUBSCRIBED != 0 {
+                    output.put_slice(b"*3\r\n$7\r\nmessage\r\n$20\r\n__redis__:invalidate\r\n");
+                    output.put_slice(keys.as_deref().unwrap_or(b"$-1\r\n"));
+                }
+            }
+            Event::RedirectBroken(id) => {
+                if self.mode & RESP3 != 0 {
+                    output.put_slice(format!(">2\r\n$21\r\ntracking-redir-broken\r\n:{id}\r\n").as_bytes());
+                }
+            }
             Event::Kill => self.mode |= CLOSING,
             // The reply to a command the connection is blocked in is taken
             // by `Blocking::wait`; one for a wait that is over is nobody's.
@@ -1856,7 +2169,31 @@ impl Client {
             (None, Some(multi)) => (multi.queue.len() as i64, cmd),
             (None, None) => (-1, cmd),
         };
-        self.peer.line(&self.status(), queued, self.watches.len(), false, cmd, out);
+        let seen = Seen {
+            queued,
+            watching: self.watches.len(),
+            blocked: false,
+            cmd,
+            idle: 0,
+            net_in: self.traffic.net_in,
+            net_out: self.traffic.net_out,
+            // But for the command that asks.
+            commands: self.traffic.commands.saturating_sub(1),
+        };
+        self.peer.line(&self.status(), &seen, out);
+    }
+
+    /// `output` was written to the socket: count it, and empty it.
+    fn wrote(&mut self, output: &mut BytesMut) {
+        self.traffic.net_out += output.len() as u64;
+        clear_output(output);
+    }
+
+    /// Tell the connection's [`Peer`] what it has read, written and run,
+    /// for the `CLIENT LIST` of the others.
+    fn publish(&mut self) {
+        self.traffic.at = Instant::now();
+        *self.peer.traffic.lock() = self.traffic;
     }
 }
 
@@ -1891,6 +2228,8 @@ impl Drop for Client {
         self.leave_all();
         self.stop_monitoring();
         self.shared.clients.lock().remove(&self.id);
+        // Whoever redirects its invalidations here finds it gone.
+        self.peer.mailbox.disconnected();
     }
 }
 
@@ -1908,7 +2247,7 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
         3 if is(b"ACL") => access::acl_command(engine, client, args),
         4 if is(b"AUTH") => access::auth(client, name, rest),
         5 if is(b"HELLO") => hello(client, name, rest),
-        5 if is(b"RESET") => reset(client, rest),
+        5 if is(b"RESET") => reset(engine, client, rest),
         5 if is(b"DEBUG") => {
             diagnostics::debug(engine, client.db, args, client.peer.local, client.executing.is_some())
         }
@@ -2046,10 +2385,11 @@ fn hello_option_error(option: &[u8]) -> Resp {
 /// UNSUBSCRIBE sends), and it speaks RESP2 with replies on again. Its
 /// transaction and watched keys go too, which [`transaction_command`] sees
 /// to before this runs. It is back in database 0.
-fn reset(client: &mut Client, args: &[Bytes]) -> Reply {
+fn reset(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     if !args.is_empty() {
         return Err(wrong_arity("reset"));
     }
+    client.stop_tracking(engine);
     client.leave_all();
     // What was published before the subscriptions ended is still owed, in
     // the protocol they were made in.
@@ -2359,17 +2699,12 @@ fn on_or_off(argument: &[u8]) -> Result<bool, Resp> {
 /// What each does here, where it is not all the reference does:
 ///
 /// * `LIST` and `INFO` report the fields Cachyon keeps (see [`Peer::line`]).
-/// * `PAUSE` and `UNPAUSE` check their arguments and answer `OK`, and pause
-///   nothing.
+/// * `PAUSE` and `UNPAUSE` are [`crate::pause`]'s.
 /// * `UNBLOCK` ends the wait of a connection blocked in a command (see
 ///   [`crate::blocking`]), which is answered as if it had timed out, or
 ///   with an error if `ERROR` says so.
-/// * `TRACKING ON` is refused, because Cachyon does not track the keys a
-///   connection reads and could never send it an invalidation; saying `OK`
-///   would leave a client serving stale values from its cache for ever.
-///   `TRACKING OFF`, `TRACKINGINFO`, `GETREDIR` and `CACHING` answer as the
-///   reference does for a connection that is not tracking, which is every
-///   connection.
+/// * `TRACKING`, `TRACKINGINFO`, `GETREDIR` and `CACHING` are
+///   [`crate::tracking`]'s.
 /// * `NO-EVICT` and `NO-TOUCH` are remembered and reported.
 fn client_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     let row = command::describe(args)?;
@@ -2441,20 +2776,62 @@ fn client_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply
             client.changed();
             Ok(reply)
         }
-        ("CLIENT|TRACKING", _) => client_tracking(client, rest),
-        ("CLIENT|TRACKINGINFO", _) => Ok(Resp::Map(vec![
-            Resp::bulk("flags"),
-            Resp::Set(vec![Resp::bulk("off")]),
-            Resp::bulk("redirect"),
-            Resp::Integer(-1),
-            Resp::bulk("prefixes"),
-            Resp::Array(Vec::new()),
-        ])),
-        ("CLIENT|GETREDIR", _) => Ok(Resp::Integer(-1)),
-        ("CLIENT|CACHING", _) => Err(Resp::error(
-            "ERR CLIENT CACHING can be called only when the client is in tracking mode with \
-             OPTIN or OPTOUT mode enabled",
-        )),
+        ("CLIENT|TRACKING", _) => client_tracking(engine, client, rest),
+        ("CLIENT|TRACKINGINFO", _) => {
+            let tracker = &client.peer.tracker;
+            let flags = tracker.flags();
+            let mut names = Vec::new();
+            if flags & tracking::ON == 0 {
+                names.push("off");
+            } else {
+                names.push("on");
+                let caching = client.caching;
+                for (flag, name, cached) in [
+                    (tracking::BCAST, "bcast", ""),
+                    (tracking::OPTIN, "optin", "caching-yes"),
+                    (tracking::OPTOUT, "optout", "caching-no"),
+                    (tracking::NOLOOP, "noloop", ""),
+                    (tracking::BROKEN, "broken_redirect", ""),
+                ] {
+                    if flags & flag != 0 {
+                        names.push(name);
+                        if caching && !cached.is_empty() {
+                            names.push(cached);
+                        }
+                    }
+                }
+            }
+            Ok(Resp::Map(vec![
+                Resp::bulk("flags"),
+                Resp::Set(names.into_iter().map(Resp::bulk).collect()),
+                Resp::bulk("redirect"),
+                Resp::Integer(redirection(tracker)),
+                Resp::bulk("prefixes"),
+                Resp::bulk_array(engine.store().tracking().prefixes_of(tracker)),
+            ]))
+        }
+        ("CLIENT|GETREDIR", _) => Ok(Resp::Integer(redirection(&client.peer.tracker))),
+        ("CLIENT|CACHING", [switch]) => {
+            let flags = client.peer.tracker.flags();
+            if flags & tracking::ON == 0 {
+                return Err(Resp::error(
+                    "ERR CLIENT CACHING can be called only when the client is in tracking mode \
+                     with OPTIN or OPTOUT mode enabled",
+                ));
+            }
+            let (mode, error) = if is_word(switch, "yes") {
+                (tracking::OPTIN, "ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.")
+            } else if is_word(switch, "no") {
+                (tracking::OPTOUT, "ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.")
+            } else {
+                return Err(Resp::error(SYNTAX));
+            };
+            if flags & mode == 0 {
+                return Err(Resp::error(error));
+            }
+            client.caching = true;
+            Ok(Resp::ok())
+        }
         ("CLIENT|PAUSE", [timeout, mode @ ..]) => {
             if mode.len() > 1 {
                 return Err(subcommand_syntax_error(&args[1], "CLIENT"));
@@ -2467,9 +2844,14 @@ fn client_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply
             if mode.first().is_some_and(|mode| !is_word(mode, "write") && !is_word(mode, "all")) {
                 return Err(Resp::error("ERR CLIENT PAUSE mode must be WRITE or ALL"));
             }
+            let write = mode.first().is_some_and(|mode| is_word(mode, "write"));
+            client.shared.pause.pause(timeout.unsigned_abs(), if write { pause::WRITE } else { pause::ALL });
             Ok(Resp::ok())
         }
-        ("CLIENT|UNPAUSE", _) => Ok(Resp::ok()),
+        ("CLIENT|UNPAUSE", _) => {
+            client.shared.pause.resume();
+            Ok(Resp::ok())
+        }
         ("CLIENT|UNBLOCK", [id, reason @ ..]) => {
             if reason.len() > 1 {
                 return Err(subcommand_syntax_error(&args[1], "CLIENT"));
@@ -2593,8 +2975,19 @@ fn client_list(client: &Client, args: &[Bytes]) -> Reply {
             let blocked = peer.blocked.lock().as_ref().map(|waiter| {
                 String::from_utf8_lossy(waiter.command()).to_ascii_lowercase()
             });
-            let cmd = blocked.as_deref().unwrap_or("NULL");
-            peer.line(&status, queued, watching, blocked.is_some(), cmd, &mut lines);
+            let traffic = *peer.traffic.lock();
+            let seen = Seen {
+                queued,
+                watching,
+                blocked: blocked.is_some(),
+                cmd: blocked.as_deref().unwrap_or_else(|| traffic.cmd()),
+                idle: traffic.at.elapsed().as_secs(),
+                net_in: traffic.net_in,
+                net_out: traffic.net_out,
+                // The command it waits in has not run yet.
+                commands: traffic.commands.saturating_sub(u64::from(blocked.is_some())),
+            };
+            peer.line(&status, &seen, &mut lines);
         }
     }
     Ok(Resp::Verbatim(Bytes::from(lines)))
@@ -2694,17 +3087,27 @@ fn client_kill(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     }
 }
 
+/// What `CLIENT GETREDIR` answers: the id of the connection invalidations
+/// are redirected to, 0 if they are not, and -1 if tracking is off.
+fn redirection(tracker: &Tracker) -> i64 {
+    if tracker.flags() & tracking::ON == 0 {
+        return -1;
+    }
+    tracker.redirect().map_or(0, |id| i64::try_from(id).unwrap_or(i64::MAX))
+}
+
 /// `CLIENT TRACKING ON|OFF [REDIRECT id] [PREFIX prefix ...] [BCAST] [OPTIN]
-/// [OPTOUT] [NOLOOP]`: the options are checked as the reference checks them,
-/// `OFF` is `OK` (nothing is tracked), and `ON` is refused: see
-/// [`client_command`].
-fn client_tracking(client: &Client, args: &[Bytes]) -> Reply {
+/// [OPTOUT] [NOLOOP]`: see [`crate::tracking`]. The options are checked as
+/// the reference checks them, in its order; `ON` for a connection that is
+/// tracking already sets the options anew, and may not change `BCAST`, nor
+/// `OPTIN` to `OPTOUT` or back.
+fn client_tracking(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     let [switch, options @ ..] = args else {
         return Err(wrong_arity("client|tracking"));
     };
-    let (mut bcast, mut optin, mut optout) = (false, false, false);
+    let (mut bcast, mut optin, mut optout, mut noloop) = (false, false, false, false);
     let mut redirect = None;
-    let mut prefixes: Vec<&[u8]> = Vec::new();
+    let mut prefixes: Vec<&Bytes> = Vec::new();
     let mut options = options.iter();
     while let Some(option) = options.next() {
         if is_word(option, "redirect") {
@@ -2722,26 +3125,41 @@ fn client_tracking(client: &Client, args: &[Bytes]) -> Reply {
         } else if is_word(option, "optout") {
             optout = true;
         } else if is_word(option, "noloop") {
+            noloop = true;
         } else if is_word(option, "prefix") {
             prefixes.push(options.next().ok_or_else(|| Resp::error(SYNTAX))?);
         } else {
             return Err(Resp::error(SYNTAX));
         }
     }
+    let mut target = None;
     if let Some(id) = redirect {
-        let exists = u64::try_from(id)
-            .is_ok_and(|id| client.shared.clients.lock().contains_key(&id));
-        if !exists {
+        let peer = u64::try_from(id)
+            .ok()
+            .and_then(|id| client.shared.clients.lock().get(&id).cloned());
+        let Some(peer) = peer else {
             return Err(Resp::error(
                 "ERR The client ID you want redirect to does not exist",
             ));
-        }
+        };
+        target = Some((peer.id, Arc::downgrade(&peer.mailbox)));
     }
     if !on_or_off(switch)? {
+        client.stop_tracking(engine);
+        client.changed();
         return Ok(Resp::ok());
     }
+    let table = engine.store().tracking();
+    let tracker = &client.peer.tracker;
+    let flags = tracker.flags();
     if !bcast && !prefixes.is_empty() {
         return Err(Resp::error("ERR PREFIX option requires BCAST mode to be enabled"));
+    }
+    if flags & tracking::ON != 0 && (flags & tracking::BCAST != 0) != bcast {
+        return Err(Resp::error(
+            "ERR You can't switch BCAST mode on/off before disabling tracking for this client, \
+             and then re-enabling it with a different mode.",
+        ));
     }
     if bcast && (optin || optout) {
         return Err(Resp::error("ERR OPTIN and OPTOUT are not compatible with BCAST"));
@@ -2751,26 +3169,54 @@ fn client_tracking(client: &Client, args: &[Bytes]) -> Reply {
             "ERR You can't specify both OPTIN mode and OPTOUT mode",
         ));
     }
+    if (optin && flags & tracking::OPTOUT != 0) || (optout && flags & tracking::OPTIN != 0) {
+        return Err(Resp::error(
+            "ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, \
+             and then re-enabling it with a different mode.",
+        ));
+    }
+    let overlap = |prefix: &[u8], kind: &str, other: &[u8]| {
+        let message = [
+            b"ERR Prefix '",
+            c_str(prefix),
+            b"' overlaps with ",
+            kind.as_bytes(),
+            b" prefix '",
+            c_str(other),
+            b"'. Prefixes for a single client must not overlap.",
+        ]
+        .concat();
+        error_from_bytes(&message)
+    };
     for (at, prefix) in prefixes.iter().enumerate() {
+        if let Some(other) = table.overlapping(tracker, prefix) {
+            return Err(overlap(prefix, "an existing", &other));
+        }
         if let Some(other) = prefixes[at + 1..]
             .iter()
             .find(|other| other.starts_with(prefix) || prefix.starts_with(other))
         {
-            let message = [
-                b"ERR Prefix '",
-                c_str(prefix),
-                b"' overlaps with another provided prefix '",
-                c_str(other),
-                b"'. Prefixes for a single client must not overlap.",
-            ]
-            .concat();
-            return Err(error_from_bytes(&message));
+            return Err(overlap(prefix, "another provided", other));
         }
     }
-    Err(Resp::error(
-        "ERR CLIENT TRACKING ON is not supported: this server does not track the keys a \
-         connection reads, so it could never invalidate them",
-    ))
+    let mut options = 0;
+    for (given, flag) in [
+        (bcast, tracking::BCAST),
+        (optin, tracking::OPTIN),
+        (optout, tracking::OPTOUT),
+        (noloop, tracking::NOLOOP),
+    ] {
+        if given {
+            options |= flag;
+        }
+    }
+    let prefixes: Vec<Bytes> = prefixes.into_iter().map(|prefix| owned(prefix)).collect();
+    table.enable(tracker, options, target, &prefixes);
+    if bcast && !engine.store().sync_broadcast() {
+        client.sync_pending = true;
+    }
+    client.changed();
+    Ok(Resp::ok())
 }
 
 #[cfg(test)]
@@ -4623,9 +5069,10 @@ mod tests {
         ] {
             assert_eq!(wire(&engine, &mut bob, line), format!("-{error} "), "{line}");
         }
-        // Tracking is refused, not pretended.
-        assert!(wire(&engine, &mut bob, "CLIENT TRACKING on").starts_with("-ERR CLIENT TRACKING ON is not supported"));
         for (line, reply) in [
+            ("CLIENT TRACKING on", "+OK "),
+            ("CLIENT GETREDIR", ":0 "),
+            ("CLIENT TRACKINGINFO", "*6 $5 flags *1 $2 on $8 redirect :0 $8 prefixes *0 "),
             ("CLIENT TRACKING off", "+OK "),
             ("CLIENT TRACKING off BCAST PREFIX a", "+OK "),
             ("CLIENT GETREDIR", ":-1 "),

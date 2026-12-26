@@ -684,7 +684,7 @@ pub fn run(target: &Target, config: &Config) -> i32 {
             }),
             Err(error) => {
                 eprintln!("{}", target.connect_error(&error));
-                return 2;
+                return error.exit_code();
             }
         }
     }

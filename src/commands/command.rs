@@ -427,8 +427,14 @@ fn find(name: &[u8], subcommand: Option<&[u8]>) -> Option<&'static Command> {
 /// the container itself. `None` if it is not implemented.
 fn invoked(args: &[Bytes]) -> Option<&'static Command> {
     let (name, rest) = args.split_first()?;
+    of_words(name, rest.first().map(|subcommand| &subcommand[..]))
+}
+
+/// [`invoked`], of a command's first word and its second, if it has one:
+/// what `CLIENT LIST` says a connection's last command was.
+pub(crate) fn of_words(name: &[u8], second: Option<&[u8]>) -> Option<&'static Command> {
     let command = find(name, None)?;
-    match rest.first() {
+    match second {
         Some(subcommand) if !command.subcommands.is_empty() => find(name, Some(subcommand)),
         _ => Some(command),
     }
@@ -535,6 +541,15 @@ impl Refused {
 /// do not write, which a read-only script may not call either. The flag is
 /// not among those `COMMAND INFO` prints, so it is not in the table.
 const MAY_REPLICATE: &[&str] = &["PFCOUNT", "PFDEBUG", "PUBLISH", "SPUBLISH"];
+
+/// Whether `command` writes or may be replicated: what `CLIENT PAUSE ...
+/// WRITE` holds. The reference marks the commands that run a script that
+/// may write as ones that may replicate too.
+pub(crate) fn may_replicate(command: &Command) -> bool {
+    has_flag(command, "write")
+        || MAY_REPLICATE.contains(&command.name)
+        || (has_flag(command, "script_runner") && !has_flag(command, "readonly"))
+}
 
 /// The row of the command `args` invokes, without any check but that it
 /// exists: for `redis.acl_check_cmd`, and for a server that is busy.

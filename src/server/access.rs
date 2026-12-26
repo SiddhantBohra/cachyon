@@ -396,7 +396,20 @@ fn enforce(engine: &Engine, client: &mut Client, change: &Change) {
                     let (reason, object) = denied.logged(row, args);
                     let mut line = Vec::new();
                     let status = peer.status.lock().clone();
-                    peer.line(&status, -1, 0, true, row.spelling, &mut line);
+                    peer.line(
+                        &status,
+                        &super::Seen {
+                            queued: -1,
+                            watching: 0,
+                            blocked: true,
+                            cmd: row.spelling,
+                            idle: 0,
+                            net_in: 0,
+                            net_out: 0,
+                            commands: 0,
+                        },
+                        &mut line,
+                    );
                     line.pop();
                     client.shared.acl.log(reason, Context::Toplevel, object, name.clone(), Bytes::from(line));
                     let reply = error_from_bytes(&[b"NOPERM ".as_slice(), &denied.text(user, row)].concat());

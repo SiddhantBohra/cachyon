@@ -145,7 +145,7 @@ pub fn run(target: &Target, config: &Config) -> i32 {
         Ok(client) => client,
         Err(error) => {
             eprintln!("{}", target.connect_error(&error));
-            return 2;
+            return error.exit_code();
         }
     };
     let tty = io::stdout().is_terminal() && !config.json;
