@@ -68,6 +68,9 @@ pub enum Resp {
     /// A floating point number, already formatted: a bulk string in RESP2,
     /// a double (`,1.5`) in RESP3. Both protocols send the same digits.
     Double(Bytes),
+    /// An integer too large for [`Resp::Integer`], as its decimal digits: a
+    /// bulk string in RESP2, a big number (`(18446744073709551615`) in RESP3.
+    BigNumber(Bytes),
     /// Text meant for people: a bulk string in RESP2, a verbatim string
     /// (`=7\r\ntxt:abc`) in RESP3.
     Verbatim(Bytes),
@@ -783,7 +786,7 @@ impl Resp {
             Resp::Simple(s) => put_line(out, b'+', s),
             Resp::Error(s) => put_line(out, b'-', s),
             Resp::Integer(n) => put_number(out, b':', *n < 0, n.unsigned_abs()),
-            Resp::Bulk(b) | Resp::Double(b) | Resp::Verbatim(b) => {
+            Resp::Bulk(b) | Resp::Double(b) | Resp::Verbatim(b) | Resp::BigNumber(b) => {
                 put_number(out, b'$', false, b.len() as u64);
                 out.put_slice(b);
                 out.put_slice(b"\r\n");
@@ -855,6 +858,7 @@ impl Resp {
                 }
             }
             Resp::Double(text) => put_line(out, b',', text),
+            Resp::BigNumber(text) => put_line(out, b'(', text),
             Resp::Verbatim(text) => {
                 put_number(out, b'=', false, text.len() as u64 + 4);
                 out.put_slice(b"txt:");
@@ -893,7 +897,7 @@ impl Resp {
                 }
                 *self = Resp::Array(entries);
             }
-            Resp::Double(text) | Resp::Verbatim(text) => {
+            Resp::Double(text) | Resp::Verbatim(text) | Resp::BigNumber(text) => {
                 *self = Resp::Bulk(std::mem::take(text));
             }
             _ => {}

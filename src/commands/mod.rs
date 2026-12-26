@@ -6,6 +6,7 @@ use crate::engine::Reply;
 use crate::store::Store;
 use bytes::Bytes;
 
+pub mod arrays;
 pub mod bitmaps;
 pub mod command;
 pub mod config;
@@ -54,6 +55,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         .or_else(|| sort::dispatch(store, name, args, now))
         .or_else(|| dump::dispatch(store, name, args, now))
         .or_else(|| streams::dispatch(store, name, args, now))
+        .or_else(|| arrays::dispatch(store, name, args, now))
 }
 
 /// Helpers shared by the command modules' tests.

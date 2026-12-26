@@ -1,6 +1,7 @@
 //! Cachyon — an AI-native, in-memory data store speaking RESP2.
 
 pub(crate) mod acl;
+pub mod array;
 pub mod blocking;
 pub mod commands;
 pub mod diagnostics;
@@ -10,6 +11,7 @@ pub mod lua;
 pub(crate) mod pause;
 pub mod persist;
 pub mod pubsub;
+pub mod regex;
 pub mod resp;
 pub mod scripting;
 pub mod server;

@@ -213,6 +213,16 @@ pub(crate) fn usage(key: &[u8], value: ValueRef<'_>, expiring: bool, samples: us
                 .sum();
             192 + entries + groups
         }
+        ValueRef::Array(array) => {
+            let count = usize::try_from(array.count()).unwrap_or(usize::MAX);
+            64 + scaled(
+                count,
+                &mut array.iter().map(|(_, item)| match item {
+                    crate::array::Item::Text(text) => 16 + of(text),
+                    _ => 16,
+                }),
+            )
+        }
     };
     KEY_OVERHEAD + key.len() as u64 + if expiring { EXPIRY_OVERHEAD } else { 0 } + body
 }

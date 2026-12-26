@@ -130,6 +130,7 @@ fn contents_of(engine: &Engine, db: u32, all: &mut Contents) {
                     format!("zset {items:?}")
                 }
                 ValueRef::Stream(stream) => format!("stream {stream:?}"),
+                ValueRef::Array(array) => format!("array {array:?}"),
             };
             all.insert((db, key.to_vec()), (text, expiry));
         }
