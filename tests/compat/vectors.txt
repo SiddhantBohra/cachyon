@@ -295,8 +295,61 @@ EXISTS pair
 TYPE pair
 VCARD pair
 
-# --- DUMP, COPY, WRONGTYPE
-DUMP q8
+# --- DUMP, RESTORE, COPY, WRONGTYPE
+@type DUMP q8
+@type DUMP f32
+@type DUMP bin
+@type DUMP proj
+EVAL "local d = redis.call('DUMP', 'q8'); return redis.call('RESTORE', 'q8_restored', 0, d)" 0
+EVAL "local d = redis.call('DUMP', 'q8'); return redis.pcall('RESTORE', 'q8_restored', 0, d)" 0
+EVAL "local d = redis.call('DUMP', 'q8'); return redis.call('RESTORE', 'q8_restored', 0, d, 'REPLACE')" 0
+VCARD q8_restored
+VDIM q8_restored
+@type VINFO q8_restored
+EVAL "local t = redis.call('VINFO', 'q8_restored'); return {t[2], t[4], t[6], t[8], t[10], t[14], t[18]}" 0
+VRANGE q8_restored - +
+VEMB q8_restored a
+VEMB q8_restored a RAW
+VEMB q8_restored zero RAW
+VGETATTR q8_restored a
+VGETATTR q8_restored b
+VGETATTR q8_restored d
+VGETATTR q8_restored emptyattr
+VSIM q8_restored ELE a WITHSCORES WITHATTRIBS TRUTH
+EVAL "local d = redis.call('DUMP', 'f32'); return redis.call('RESTORE', 'f32_restored', 0, d)" 0
+VCARD f32_restored
+VDIM f32_restored
+@type VINFO f32_restored
+EVAL "local t = redis.call('VINFO', 'f32_restored'); return {t[2], t[4], t[6], t[8], t[10], t[14], t[18]}" 0
+VRANGE f32_restored - +
+VEMB f32_restored a
+VEMB f32_restored a RAW
+VEMB f32_restored b RAW
+VGETATTR f32_restored a
+VGETATTR f32_restored c
+VSIM f32_restored ELE a WITHSCORES WITHATTRIBS TRUTH
+EVAL "local d = redis.call('DUMP', 'bin'); return redis.call('RESTORE', 'bin_restored', 0, d)" 0
+VCARD bin_restored
+VDIM bin_restored
+@type VINFO bin_restored
+EVAL "local t = redis.call('VINFO', 'bin_restored'); return {t[2], t[4], t[6], t[8], t[10], t[14], t[18]}" 0
+VRANGE bin_restored - +
+VEMB bin_restored a
+VEMB bin_restored a RAW
+VEMB bin_restored z RAW
+VGETATTR bin_restored a
+VSIM bin_restored VALUES 5 0 0 0 0 0 WITHSCORES TRUTH
+VSIM bin_restored ELE a WITHSCORES TRUTH
+EVAL "local d = redis.call('DUMP', 'proj'); return redis.call('RESTORE', 'proj_restored', 0, d)" 0
+VCARD proj_restored
+VDIM proj_restored
+@type VINFO proj_restored
+EVAL "local t = redis.call('VINFO', 'proj_restored'); return {t[2], t[4], t[6], t[8], t[10], t[14], t[18]}" 0
+VRANGE proj_restored - +
+VEMB proj_restored a
+VEMB proj_restored b
+VSIM proj_restored VALUES 4 1 2 3 4 WITHSCORES TRUTH
+VSIM proj_restored VALUES 2 5 -1 WITHSCORES TRUTH
 COPY q8 q8copy
 SET s hello
 VADD s VALUES 3 1 2 3 a

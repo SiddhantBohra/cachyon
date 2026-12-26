@@ -199,17 +199,15 @@ fn vadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
         }
         Some(_) => return Err(Resp::error(WRONG_TYPE)),
     }
-    let (vector, proj_input) = match reduce {
-        Some(reduce) => (vector::project(&vector, reduce as usize), vector.len() as u32),
-        None => (vector, 0),
-    };
-    let dim = vector.len() as u32;
+    let proj_input = if reduce.is_some() { vector.len() as u32 } else { 0 };
+    let dim = reduce.unwrap_or(vector.len() as u32);
     let value = shard.get_or_insert_with(key, now, || {
         Value::VectorSet(Box::new(VectorSet::new(dim, quant, m.unwrap_or(DEFAULT_M), proj_input)))
     });
     let Value::VectorSet(set) = value else {
         return Err(Resp::error(WRONG_TYPE));
     };
+    let vector = if set.proj_input() > 0 { set.project(&vector) } else { vector };
     let added = set.add(element, vector, attr.map(|attr| attr.as_ref()), ef);
     shard.mark_changed();
     Ok(Resp::Boolean(added))
@@ -256,7 +254,7 @@ fn vsim(store: &Store, args: &[Bytes], now: u64) -> Reply {
         } else if vector.len() != set.proj_input() as usize {
             return Err(input_mismatch(vector.len(), set.proj_input()));
         } else {
-            (vector::project(&vector, set.dim() as usize), used)
+            (set.project(&vector), used)
         }
     };
     let (mut with_scores, mut with_attribs, mut truth) = (false, false, false);
