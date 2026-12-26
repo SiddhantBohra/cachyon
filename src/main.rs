@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use cachyon::diagnostics::DebugCommand;
 use cachyon::engine::Engine;
 use cachyon::journal::{Journal, DEFAULT_SNAPSHOT_THRESHOLD};
 use cachyon::persist::FsyncPolicy;
@@ -15,12 +16,16 @@ const MAX_SHARDS: usize = 1024;
 
 const USAGE: &str = "\
 Usage: cachyon [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
+               [--enable-debug-command no|local|yes]
                [--dir PATH [--appendfsync always|everysec] [--snapshot-threshold SIZE]]
 
   --bind ADDR       address to listen on (default 127.0.0.1)
   --port PORT       port to listen on (default 6379)
   --shards N        number of shards, 1 to 1024 (default: 8 per CPU core)
   --maxclients N    most clients connected at once (default 10000)
+  --enable-debug-command no|local|yes
+                    who may send DEBUG: nobody (default), connections from
+                    this machine, or everybody
 
 Persistence (off unless --dir is given):
   --dir PATH        keep data in PATH (created if missing): a write-ahead log
@@ -46,6 +51,7 @@ struct Config {
     port: u16,
     shards: Option<usize>,
     max_clients: usize,
+    debug_command: DebugCommand,
     dir: Option<PathBuf>,
     fsync: FsyncPolicy,
     snapshot_threshold: u64,
@@ -74,6 +80,7 @@ fn parse_args() -> Result<Config> {
         port: 6379,
         shards: None,
         max_clients: server::DEFAULT_MAX_CLIENTS,
+        debug_command: DebugCommand::No,
         dir: None,
         fsync: FsyncPolicy::EverySec,
         snapshot_threshold: DEFAULT_SNAPSHOT_THRESHOLD,
@@ -98,6 +105,14 @@ fn parse_args() -> Result<Config> {
                     bail!("--maxclients must be at least 1");
                 }
                 config.max_clients = max;
+            }
+            "--enable-debug-command" => {
+                config.debug_command = match value()?.to_ascii_lowercase().as_str() {
+                    "no" => DebugCommand::No,
+                    "local" => DebugCommand::Local,
+                    "yes" => DebugCommand::Yes,
+                    other => bail!("--enable-debug-command must be no, local or yes, not '{other}'"),
+                }
             }
             "--dir" => config.dir = Some(PathBuf::from(value()?)),
             "--appendfsync" => {
@@ -230,6 +245,7 @@ async fn run() -> Result<()> {
     let sweeper = tokio::spawn(server::sweep_expired(Arc::clone(&engine)));
     let options = Options {
         max_clients: config.max_clients,
+        enable_debug_command: config.debug_command,
         ..Options::default()
     };
     // Returns once a shutdown signal has arrived and every connection has

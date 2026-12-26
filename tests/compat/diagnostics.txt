@@ -1,0 +1,378 @@
+# What the server tells about itself: SLOWLOG, LATENCY, MONITOR and DEBUG,
+# and the four settings of the slow log that CONFIG SET changes.
+#
+# What keeps this script the same on every run, and on both servers:
+#  * how long a command took is never compared. With the threshold at 0
+#    every command that runs is logged, so SLOWLOG LEN counts the commands
+#    that ran since the last SLOWLOG RESET, and says so exactly: a command
+#    that was refused before it ran is not among them. SLOWLOG GET, whose
+#    entries hold times and addresses, is compared by type only; what an
+#    entry holds is checked in tests/diagnostics.rs.
+#  * a line of a monitor's feed starts with the time and names the address
+#    of who sent the command, so it is compared by type only too. That every
+#    line the reference sends is sent, and no other, is still checked: a line
+#    too many or too few is left unread, or never comes.
+#  * LATENCY HISTOGRAM counts what ran since the server started, which the
+#    reference did long before this script: by type only.
+#  * the script leaves the settings as it found them, and the slow log empty.
+#  * DEBUG is refused by a server that was not started with
+#    enable-debug-command, as the reference and the server of this suite are.
+#    What it does when it is allowed is checked in tests/diagnostics.rs.
+
+# ------------------------------------------------------------ the settings
+@pairs CONFIG GET slowlog*
+CONFIG GET slowlog-max-len
+CONFIG GET SLOWLOG-LOG-SLOWER-THAN
+@pairs CONFIG GET slowlog-entry-max-argc slowlog-entry-max-string-len
+CONFIG SET slowlog-max-len 5
+CONFIG GET slowlog-max-len
+CONFIG SET SlowLog-Max-Len 6 slowlog-log-slower-than -1
+@pairs CONFIG GET slowlog-*
+CONFIG SET slowlog-max-len -1
+CONFIG SET slowlog-max-len abc
+CONFIG SET slowlog-max-len 1.5
+CONFIG SET slowlog-max-len ""
+CONFIG SET slowlog-max-len " 5"
+CONFIG SET slowlog-max-len +5
+CONFIG SET slowlog-max-len 0x10
+CONFIG SET slowlog-max-len 1k
+CONFIG SET slowlog-max-len 9223372036854775807
+CONFIG SET slowlog-max-len 9223372036854775808
+CONFIG SET slowlog-log-slower-than -2
+CONFIG SET slowlog-log-slower-than abc
+CONFIG SET slowlog-log-slower-than 9223372036854775807
+CONFIG SET slowlog-log-slower-than 9223372036854775808
+CONFIG SET slowlog-entry-max-argc 1
+CONFIG SET slowlog-entry-max-argc 2147483648
+CONFIG SET slowlog-entry-max-argc abc
+CONFIG SET slowlog-entry-max-string-len 0
+CONFIG SET slowlog-entry-max-string-len abc
+@pairs CONFIG GET slowlog-*
+# Nothing is set unless everything can be.
+CONFIG SET slowlog-max-len 7 slowlog-log-slower-than abc
+CONFIG SET slowlog-max-len 7 slowlog-max-len 8
+CONFIG SET slowlog-max-len 7 SLOWLOG-MAX-LEN 8
+CONFIG SET slowlog-max-len 7 nosuch-setting 1
+CONFIG SET nosuch-setting 1 slowlog-max-len 7
+CONFIG SET slowlog-max-len 7 slowlog-log-slower-than
+CONFIG SET slowlog-max-len
+@pairs CONFIG GET slowlog-*
+CONFIG SET slowlog-max-len 128 slowlog-log-slower-than 10000
+
+# ------------------------------------------------------------ SLOWLOG
+SLOWLOG
+SLOWLOG BOGUS
+SLOWLOG BOGUS a b
+SLOWLOG RESET x
+SLOWLOG LEN x
+SLOWLOG HELP x
+SLOWLOG GET 1 2
+SLOWLOG GET x
+SLOWLOG GET -2
+SLOWLOG GET 99999999999999999999
+SLOWLOG HELP
+slowlog help
+SLOWLOG RESET
+SLOWLOG LEN
+SLOWLOG GET
+SLOWLOG GET 0
+SLOWLOG GET -1
+
+# Everything that runs is logged, itself included, and nothing that is
+# refused before it runs.
+CONFIG SET slowlog-log-slower-than 0
+SLOWLOG RESET
+SLOWLOG LEN
+SLOWLOG LEN
+SET dg:k v
+GET dg:k
+SLOWLOG LEN
+# Refused: no such command, the wrong number of arguments, no such subcommand.
+NOSUCHCOMMAND a b
+GET
+MSET dg:a
+SLOWLOG BOGUS
+SLOWLOG RESET x
+OBJECT NOSUCH dg:k
+SLOWLOG LEN
+# Ran, and failed.
+LPUSH dg:k x
+SELECT 99
+HELLO 9
+SLOWLOG GET 1 2
+INCR dg:k
+SLOWLOG LEN
+@type SLOWLOG GET
+@type SLOWLOG GET 2
+@type SLOWLOG GET -1
+SLOWLOG GET 0
+SLOWLOG LEN
+
+# A transaction: MULTI is logged, what is queued is logged when it runs,
+# and EXEC never.
+SLOWLOG RESET
+MULTI
+SET dg:k 1
+GET dg:k
+NOSUCHCOMMAND
+SLOWLOG LEN
+EXEC
+SLOWLOG LEN
+MULTI
+SET dg:k 2
+INCR dg:k
+LPUSH dg:k x
+SLOWLOG LEN
+EXEC
+SLOWLOG LEN
+MULTI
+DISCARD
+EXEC
+DISCARD
+SLOWLOG LEN
+
+# A script: the commands it calls are logged, then the script.
+SLOWLOG RESET
+EVAL "redis.call('set', KEYS[1], 'b') redis.call('get', KEYS[1]) return 1" 1 dg:k
+SLOWLOG LEN
+EVAL "return redis.pcall('nosuchcommand')" 0
+EVAL "return redis.pcall('get')" 0
+EVAL "return redis.pcall('lpush', KEYS[1], 'x')" 1 dg:k
+SLOWLOG LEN
+EVAL "return redis.call('slowlog', 'len')" 0
+EVAL "return #redis.call('slowlog', 'get', 2)" 0
+EVAL "return redis.call('slowlog', 'help')[1]" 0
+EVAL "return redis.call('slowlog', 'reset')" 0
+SLOWLOG LEN
+
+# The log holds slowlog-max-len entries, the newest; the settings take hold
+# with the command that changes them.
+CONFIG SET slowlog-max-len 3
+SLOWLOG RESET
+PING
+PING
+PING
+PING
+SLOWLOG LEN
+CONFIG SET slowlog-max-len 1
+SLOWLOG LEN
+# A log of no entries is left alone: what it held stays.
+CONFIG SET slowlog-max-len 0
+PING
+SLOWLOG LEN
+CONFIG SET slowlog-max-len 128
+SLOWLOG LEN
+# With a negative threshold nothing is logged.
+CONFIG SET slowlog-log-slower-than -1
+SLOWLOG RESET
+PING
+SET dg:k v
+SLOWLOG LEN
+CONFIG SET slowlog-log-slower-than 10000
+SLOWLOG RESET
+SLOWLOG LEN
+
+# ------------------------------------------------------------ LATENCY
+LATENCY
+LATENCY BOGUS
+LATENCY BOGUS a b
+LATENCY LATEST
+LATENCY LATEST x
+LATENCY HISTORY
+LATENCY HISTORY command
+LATENCY HISTORY nosuch-event
+LATENCY HISTORY command fork
+LATENCY RESET
+LATENCY RESET command
+LATENCY RESET command fork nosuch-event
+LATENCY GRAPH
+LATENCY GRAPH command
+LATENCY GRAPH nosuch-event
+LATENCY GRAPH command fork
+LATENCY DOCTOR
+LATENCY DOCTOR x
+LATENCY HELP
+LATENCY HELP x
+latency latest
+# Histograms: only of commands that there are, and that were called.
+LATENCY HISTOGRAM nosuchcommand
+LATENCY HISTOGRAM nosuchcommand "" | client| client|id|x "client|nosuch"
+SET dg:k v
+@type LATENCY HISTOGRAM set
+@type LATENCY HISTOGRAM SET
+@type LATENCY HISTOGRAM set nosuchcommand set
+@type LATENCY HISTOGRAM
+@type LATENCY HISTOGRAM latency
+@type LATENCY HISTOGRAM latency|histogram
+EVAL "return redis.pcall('latency', 'latest')" 0
+EVAL "return redis.call('latency', 'help')[1]" 0
+
+# ------------------------------------------------------------ DEBUG
+DEBUG
+DEBUG SLEEP 0
+DEBUG OBJECT dg:k
+DEBUG NOSUCH
+DEBUG HELP
+debug sleep 0
+# Refused before it is queued, which spoils the transaction.
+MULTI
+DEBUG SLEEP 0
+EXEC
+EVAL "return redis.pcall('debug', 'sleep', '0')" 0
+
+# ------------------------------------------------------------ MONITOR
+MONITOR x
+@conn=2 MONITOR
+# A second MONITOR is not answered at all.
+@conn=2 @replies=0 MONITOR
+# It is shown what it sends itself, after the reply.
+@conn=2 @replies=2 @type PING
+SET dg:k v
+@conn=2 @type @read 1
+GET dg:k
+@conn=2 @type @read 1
+SET "dg k" "v\x00\x01\"\\\n\r\t\x07\x08\x7f\xff z"
+@conn=2 @type @read 1
+# Not shown: what was refused before it ran.
+NOSUCHCOMMAND a
+GET
+SLOWLOG BOGUS
+# Not shown: the administrator's commands.
+CONFIG GET slowlog-max-len
+SLOWLOG LEN
+LATENCY LATEST
+DEBUG SLEEP 0
+@type CLIENT LIST
+# Shown: what ran and failed, and the rest of CLIENT.
+LPUSH dg:k x
+@conn=2 @type @read 1
+SELECT 99
+@conn=2 @type @read 1
+@type CLIENT ID
+@conn=2 @type @read 1
+CLIENT SETNAME dg
+@conn=2 @type @read 1
+CLIENT SETNAME ""
+@conn=2 @type @read 1
+# A transaction: MULTI when it is sent, the rest when EXEC runs it, then EXEC.
+MULTI
+@conn=2 @type @read 1
+SET dg:k 1
+INCR dg:k
+EXEC
+@conn=2 @type @read 3
+EXEC
+@conn=2 @type @read 1
+MULTI
+@conn=2 @type @read 1
+NOSUCHCOMMAND
+EXEC
+@conn=2 @type @read 1
+MULTI
+@conn=2 @type @read 1
+DISCARD
+@conn=2 @type @read 1
+DISCARD
+@conn=2 @type @read 1
+# A script: itself, then what it calls.
+EVAL "redis.call('set', KEYS[1], 'b') return redis.call('get', KEYS[1])" 1 dg:k
+@conn=2 @type @read 3
+EVAL "this is no script" 0
+@conn=2 @type @read 1
+EVALSHA ffffffffffffffffffffffffffffffffffffffff 0
+@conn=2 @type @read 1
+EVAL "return redis.pcall('nosuchcommand')" 0
+@conn=2 @type @read 1
+EVAL
+MULTI
+@conn=2 @type @read 1
+EVAL "return redis.call('incr', KEYS[1])" 1 dg:n
+EXEC
+@conn=2 @type @read 3
+# A blocking command is shown once.
+BLPOP dg:nolist 0.01
+@conn=2 @type @read 1
+SUBSCRIBE dg:c
+@conn=2 @type @read 1
+UNSUBSCRIBE dg:c
+@conn=2 @type @read 1
+
+# What a monitor may send itself: nothing that reads or writes keys, runs a
+# script or publishes. It is shown what it sends, after the reply.
+@conn=2 @replies=2 @type PING
+@conn=2 @replies=2 @type ECHO hello
+@conn=2 GET dg:k
+@conn=2 SET dg:k v
+@conn=2 DEL dg:k
+@conn=2 EXISTS dg:k
+@conn=2 DBSIZE
+@conn=2 KEYS *
+@conn=2 FLUSHALL
+@conn=2 EVAL "return 1" 0
+@conn=2 PUBLISH dg:c m
+@conn=2 SPUBLISH dg:c m
+@conn=2 GET
+@conn=2 NOSUCHCOMMAND
+@conn=2 @replies=2 @type SELECT 1
+@conn=2 @replies=2 @type SELECT 0
+@conn=2 @replies=2 @type CLIENT ID
+@conn=2 @replies=2 @type TIME
+@conn=2 @replies=2 @type COMMAND COUNT
+@conn=2 SLOWLOG LEN
+@conn=2 LATENCY LATEST
+@conn=2 CONFIG GET slowlog-max-len
+@conn=2 @replies=2 @type PUBSUB CHANNELS
+@conn=2 @replies=2 @type WATCH dg:k
+@conn=2 @replies=2 @type UNWATCH
+@conn=2 @replies=2 @type MULTI
+@conn=2 PING
+@conn=2 GET dg:k
+@conn=2 @replies=2 @type EXEC
+@conn=2 @replies=2 @type MULTI
+@conn=2 PING
+@conn=2 MONITOR
+# Its lines are written as the commands run: in the middle of the reply.
+@conn=2 @replies=3 @type EXEC
+@conn=2 @type CLIENT LIST
+# Its feed is replies like any other, which CLIENT REPLY turns off.
+@conn=2 @replies=0 CLIENT REPLY OFF
+SET dg:k 1
+SET dg:k 2
+@conn=2 @replies=2 @type CLIENT REPLY ON
+SET dg:k 3
+@conn=2 @type @read 1
+# RESET ends it.
+@conn=2 RESET
+SET dg:k 4
+@conn=2 PING
+@conn=2 GET dg:k
+
+# In a transaction MONITOR is queued, and refused when it runs.
+@conn=3 MULTI
+@conn=3 MONITOR
+@conn=3 EXEC
+@conn=3 PING
+SET dg:k 5
+@conn=3 PING
+
+# Two monitors are each sent every line, in both protocols.
+@conn=5 @type HELLO 3
+@conn=4 @type HELLO 2
+@conn=4 MONITOR
+@conn=5 MONITOR
+SET dg:k 6
+@conn=4 @type @read 1
+@conn=5 @type @read 1
+@conn=5 @replies=2 @type SUBSCRIBE dg:c
+@conn=4 @type @read 1
+PUBLISH dg:c hello
+@conn=4 @type @read 1
+@conn=5 @type @read 2
+@conn=4 QUIT
+@conn=5 @type @read 1
+SET dg:k 7
+@conn=5 @type @read 1
+@conn=5 RESET
+SET dg:k 8
+@conn=5 PING
+DEL dg:k "dg k" dg:n

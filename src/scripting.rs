@@ -707,6 +707,31 @@ impl ScriptHost for Held<'_, '_> {
             Ok(found) => found,
             Err(refused) => return Resp::error(refused.message()),
         };
+        // It runs from here on, and is timed, logged and shown to the
+        // monitors as a command of its own: see `crate::diagnostics`.
+        let started = std::time::Instant::now();
+        let reply = self.run(row, writes, args, resp3);
+        self.engine.diagnostics().called_by_script(row, self.db, args, started);
+        reply
+    }
+
+    fn killed(&mut self) -> bool {
+        self.engine.scripting().poll()
+    }
+
+    fn permitted(&mut self, args: &[Bytes]) -> Result<bool, &'static str> {
+        // There are no users: whatever exists may be run.
+        match command::lookup(args) {
+            Ok(_) => Ok(true),
+            Err(Refused::Arity) => Err("ERR Wrong number of args for redis.acl_check_cmd()"),
+            Err(_) => Err("ERR Invalid command passed to redis.acl_check_cmd()"),
+        }
+    }
+}
+
+impl Held<'_, '_> {
+    /// Run `args`, which is the command `row` and may be called.
+    fn run(&mut self, row: &crate::commands::table::Command, writes: bool, args: &[Bytes], resp3: bool) -> Resp {
         if writes && !self.wrote {
             if !self.engine.scripting().writes() {
                 // Killed between two looks: the script hears of it here.
@@ -731,6 +756,11 @@ impl ScriptHost for Held<'_, '_> {
                 let part = |number: u64| Resp::Bulk(Bytes::from(number.to_string()));
                 return Resp::Array(vec![part(self.now / 1000), part(self.now % 1000 * 1000)]);
             }
+            // What the engine keeps of its own, and no command module has.
+            name if name.starts_with("SLOWLOG|") => {
+                return self.engine.diagnostics().slowlog(args).unwrap_or_else(|error| error);
+            }
+            "LATENCY|HELP" => return self.engine.diagnostics().latency(args).unwrap_or_else(|error| error),
             // What only a server with connections can answer.
             name if name.starts_with("PUB") || name == "SPUBLISH" || name == "CLIENT|HELP" => {
                 if let Some(reply) = (self.outside)(args) {
@@ -747,19 +777,6 @@ impl ScriptHost for Held<'_, '_> {
         match self.running.log.as_mut() {
             Some((journal, log)) => journal.step(log, &mut self.running.hold, db, args, now, run),
             None => run(),
-        }
-    }
-
-    fn killed(&mut self) -> bool {
-        self.engine.scripting().poll()
-    }
-
-    fn permitted(&mut self, args: &[Bytes]) -> Result<bool, &'static str> {
-        // There are no users: whatever exists may be run.
-        match command::lookup(args) {
-            Ok(_) => Ok(true),
-            Err(Refused::Arity) => Err("ERR Wrong number of args for redis.acl_check_cmd()"),
-            Err(_) => Err("ERR Invalid command passed to redis.acl_check_cmd()"),
         }
     }
 }

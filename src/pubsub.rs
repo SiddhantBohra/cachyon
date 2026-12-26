@@ -39,6 +39,9 @@ pub(crate) enum Event {
     /// one encoding serves every subscriber and the receiver picks the
     /// first byte for the protocol it speaks when the message leaves.
     Push(Bytes),
+    /// One line of a monitor's feed (`MONITOR`), written as it is in either
+    /// protocol: see [`crate::diagnostics`].
+    Line(Bytes),
     /// Close the connection (`CLIENT KILL`, or a mailbox that overflowed).
     Kill,
     /// The command the connection is blocked in has its reply: it was
@@ -91,6 +94,21 @@ impl Mailbox {
         }
         // An error means the connection is gone; so is the need to tell it.
         let _ = self.sender.send(Event::Push(frame.clone()));
+    }
+
+    /// Queue a line of a monitor's feed. Never blocks, and is bounded as
+    /// [`Mailbox::push`] is: a monitor that does not read loses its
+    /// connection.
+    pub(crate) fn line(&self, line: &Bytes) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let waiting = self.waiting.fetch_add(line.len(), Ordering::Relaxed) + line.len();
+        if waiting > MAILBOX_LIMIT {
+            self.kill();
+            return;
+        }
+        let _ = self.sender.send(Event::Line(line.clone()));
     }
 
     /// Hand a blocked connection the reply to its command. Never blocks.
@@ -291,7 +309,7 @@ mod tests {
         let mut out = Vec::new();
         while let Ok(event) = receiver.try_recv() {
             out.push(match event {
-                Event::Push(frame) => String::from_utf8_lossy(&frame).replace("\r\n", " "),
+                Event::Push(frame) | Event::Line(frame) => String::from_utf8_lossy(&frame).replace("\r\n", " "),
                 Event::Kill => "KILL".to_string(),
                 Event::Unblocked(..) => "UNBLOCKED".to_string(),
             });

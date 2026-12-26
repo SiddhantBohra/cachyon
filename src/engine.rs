@@ -1,6 +1,7 @@
 //! Command dispatch and execution.
 
 use crate::commands;
+use crate::diagnostics::Diagnostics;
 use crate::journal::{self, Journal};
 use crate::persist::Ticket;
 use crate::resp::Resp;
@@ -61,6 +62,9 @@ pub struct Engine {
     journal: Option<Arc<Journal>>,
     /// The script interpreter and what is known of the script it runs.
     scripting: Scripting,
+    /// The slow log, the monitors and the latencies: see
+    /// [`crate::diagnostics`].
+    diagnostics: Diagnostics,
 }
 
 impl Default for Engine {
@@ -75,7 +79,14 @@ impl Engine {
             databases: (0..DATABASES as u32).map(|db| store.database(db)).collect(),
             journal: None,
             scripting: Scripting::new(),
+            diagnostics: Diagnostics::default(),
         }
+    }
+
+    /// What the server can tell about itself: see [`crate::diagnostics`].
+    #[inline]
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
     }
 
     /// What the server keeps for scripts: see [`crate::scripting`].
