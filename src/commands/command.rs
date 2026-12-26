@@ -24,6 +24,20 @@ use bytes::Bytes;
 /// added to the engine goes here, and into the samples of
 /// `transaction::tests::every_command_runs_inside_exec`.
 pub(crate) static IMPLEMENTED: &[&str] = &[
+    "ACL",
+    "ACL|CAT",
+    "ACL|DELUSER",
+    "ACL|DRYRUN",
+    "ACL|GENPASS",
+    "ACL|GETUSER",
+    "ACL|HELP",
+    "ACL|LIST",
+    "ACL|LOAD",
+    "ACL|LOG",
+    "ACL|SAVE",
+    "ACL|SETUSER",
+    "ACL|USERS",
+    "ACL|WHOAMI",
     "APPEND",
     "AUTH",
     "BGREWRITEAOF",
@@ -557,7 +571,7 @@ pub(crate) struct NoKeys;
 /// Where `command`'s keys are in `args` (the whole command, name first), as
 /// (argument index, the key specification's flags), in specification order.
 /// This is Redis's `getKeysUsingKeySpecs`.
-fn key_positions(
+pub(crate) fn key_positions(
     command: &Command,
     args: &[Bytes],
 ) -> Result<Vec<(usize, &'static [&'static str])>, NoKeys> {
@@ -662,6 +676,8 @@ pub(crate) enum Shards<'a> {
 /// what FUNCTION reads; what it changes is changed under a shard's lock
 /// (see `crate::scripting`), and those subcommands are not here.
 const KEYLESS_AND_STORELESS: &[&str] = &[
+    "ACL|CAT", "ACL|DELUSER", "ACL|DRYRUN", "ACL|GENPASS", "ACL|GETUSER", "ACL|HELP", "ACL|LIST", "ACL|LOAD",
+    "ACL|LOG", "ACL|SAVE", "ACL|SETUSER", "ACL|USERS", "ACL|WHOAMI",
     "CONFIG|GET", "CONFIG|HELP", "CONFIG|REWRITE", "CONFIG|SET", "HOTKEYS|GET", "HOTKEYS|HELP",
     "HOTKEYS|RESET", "HOTKEYS|START", "HOTKEYS|STOP", "LOLWUT", "MEMORY|HELP", "MEMORY|MALLOC-STATS",
     "MEMORY|PURGE", "ROLE", "FUNCTION|DUMP", "FUNCTION|HELP", "FUNCTION|KILL", "FUNCTION|LIST",
@@ -961,7 +977,7 @@ fn getkeys(args: &[Bytes], with_flags: bool) -> Reply {
 /// the flags the reference reports for `args`, or `None` for every other
 /// command. Each rule reads the arguments as the reference does, which is
 /// more loosely than the command itself would.
-fn variable_flags(command: &Command, args: &[Bytes]) -> Option<&'static [&'static str]> {
+pub(crate) fn variable_flags(command: &Command, args: &[Bytes]) -> Option<&'static [&'static str]> {
     let is = |arg: &Bytes, word: &str| arg.eq_ignore_ascii_case(word.as_bytes());
     match command.name {
         // SET reads the old value only with GET, wherever it comes after

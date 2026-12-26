@@ -15,12 +15,18 @@ const MAX_SHARDS: usize = 1024;
 
 const USAGE: &str = "\
 Usage: cachyon [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
+               [--requirepass PASSWORD] [--aclfile PATH]
                [--dir PATH [--appendfsync always|everysec] [--snapshot-threshold SIZE]]
 
   --bind ADDR       address to listen on (default 127.0.0.1)
   --port PORT       port to listen on (default 6379)
   --shards N        number of shards, 1 to 1024 (default: 8 per CPU core)
   --maxclients N    most clients connected at once (default 10000)
+  --requirepass PASSWORD
+                    the password of the default user: a client must AUTH
+                    with it before anything else (default: none)
+  --aclfile PATH    the file ACL SAVE writes the users to and ACL LOAD reads
+                    them from; read at startup if it exists
 
 Persistence (off unless --dir is given):
   --dir PATH        keep data in PATH (created if missing): a write-ahead log
@@ -48,6 +54,8 @@ struct Config {
     port: u16,
     shards: Option<usize>,
     max_clients: usize,
+    requirepass: Option<String>,
+    aclfile: Option<PathBuf>,
     dir: Option<PathBuf>,
     fsync: FsyncPolicy,
     snapshot_threshold: u64,
@@ -76,6 +84,8 @@ fn parse_args() -> Result<Config> {
         port: 6379,
         shards: None,
         max_clients: server::DEFAULT_MAX_CLIENTS,
+        requirepass: None,
+        aclfile: None,
         dir: None,
         fsync: FsyncPolicy::EverySec,
         snapshot_threshold: DEFAULT_SNAPSHOT_THRESHOLD,
@@ -101,6 +111,8 @@ fn parse_args() -> Result<Config> {
                 }
                 config.max_clients = max;
             }
+            "--requirepass" => config.requirepass = Some(value()?),
+            "--aclfile" => config.aclfile = Some(PathBuf::from(value()?)),
             "--dir" => config.dir = Some(PathBuf::from(value()?)),
             "--appendfsync" => {
                 needs_dir = Some("--appendfsync");
@@ -232,6 +244,8 @@ async fn run() -> Result<()> {
     let sweeper = tokio::spawn(server::sweep_expired(Arc::clone(&engine)));
     let options = Options {
         max_clients: config.max_clients,
+        requirepass: config.requirepass.clone(),
+        aclfile: config.aclfile.clone(),
         ..Options::default()
     };
     // Returns once a shutdown signal or a client's SHUTDOWN has arrived and

@@ -209,6 +209,11 @@ impl Waiter {
         &self.args[0]
     }
 
+    /// The whole command, name first.
+    pub(crate) fn args(&self) -> &[Bytes] {
+        &self.args
+    }
+
     /// The keys it is queued under.
     fn waited_keys(&self) -> &[Bytes] {
         &self.keys[..self.waited]

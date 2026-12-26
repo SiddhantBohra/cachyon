@@ -34,6 +34,9 @@
 //! around each of its own commands, so that what it published to itself
 //! follows the reply, as it does on Redis.
 
+mod access;
+
+use crate::acl::Acl;
 use crate::blocking::{may_block, Attempt, Waiter};
 use crate::commands::command;
 use crate::commands::keyspace::{
@@ -104,6 +107,12 @@ pub struct Options {
     /// At shutdown, how long connections may take to finish the command they
     /// are running and send their pending replies before they are dropped.
     pub shutdown_grace: Duration,
+    /// The password of the `default` user (`--requirepass`): a connection
+    /// must `AUTH` with it before anything else. `None` asks for none.
+    pub requirepass: Option<String>,
+    /// Where `ACL SAVE` writes the users and `ACL LOAD` reads them
+    /// (`--aclfile`); read at startup if it exists.
+    pub aclfile: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -111,6 +120,8 @@ impl Default for Options {
         Options {
             max_clients: DEFAULT_MAX_CLIENTS,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            requirepass: None,
+            aclfile: None,
         }
     }
 }
@@ -133,7 +144,8 @@ pub async fn serve_until(
 ) -> io::Result<()> {
     let (stop_tx, stop_rx) = watch::channel(false);
     let clients = Arc::new(AtomicUsize::new(0));
-    let shared = Arc::new(Shared::default());
+    let acl = Acl::new(options.requirepass.as_deref(), options.aclfile.clone()).map_err(io::Error::other)?;
+    let shared = Arc::new(Shared { acl: Arc::new(acl), ..Shared::default() });
     // What INFO and CONFIG report of the server, and CONFIG SET changes.
     let stats = Arc::clone(engine.stats());
     stats.set_max_clients(options.max_clients);
@@ -780,6 +792,12 @@ fn answer_special(
         }
     }
     if client.mode & RESTRICTED != 0 {
+        // As on the reference, what the user may not do is told first.
+        if !client.access.free() {
+            if let Some(reply) = access::gate(engine, client, args) {
+                return (None, client.answered(&reply, output));
+            }
+        }
         if let Some(mut reply) = subscribed_command(args) {
             if args.first().is_some_and(|name| name.eq_ignore_ascii_case(b"EXEC")) {
                 // As on the reference, an EXEC that is refused is told so
@@ -840,6 +858,13 @@ fn subscribed_pong(args: &[Bytes]) -> Resp {
 /// any, is durable. ([`answer`] is what a connection calls: it writes the
 /// reply, in the connection's protocol.)
 fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, Option<Ticket>) {
+    // One load and two comparisons for a connection whose user may do
+    // everything; any other is held to what its user may do.
+    if !client.access.free() {
+        if let Some(refusal) = access::gate(engine, client, args) {
+            return (refusal, None);
+        }
+    }
     if let Some(done) = transaction_command(engine, client, args) {
         return done;
     }
@@ -876,6 +901,7 @@ fn script_command(
     kind: scripting::Kind,
     args: &[Bytes],
 ) -> (Resp, Option<Ticket>) {
+    let _user = access::script_scope(client);
     let shared = &client.shared;
     let mut outside = |args: &[Bytes]| called_by_script(shared, args);
     engine.script_command(kind, client.db, args, client.mode & RESP3 != 0, &mut outside, None)
@@ -889,6 +915,7 @@ fn called_by_script(shared: &Shared, args: &[Bytes]) -> Option<Resp> {
     let (name, rest) = args.split_first()?;
     let is = |command: &[u8]| name.eq_ignore_ascii_case(command);
     let reply = match name.len() {
+        3 if is(b"ACL") => Ok(access::help()),
         6 if is(b"CLIENT") => Ok(Resp::Array(CLIENT_HELP.iter().map(|line| Resp::simple(line)).collect())),
         6 if is(b"PUBSUB") => pubsub(&shared.hub, args),
         7 if is(b"PUBLISH") => publish(&shared.hub, Kind::Channel, rest),
@@ -1111,7 +1138,19 @@ fn transaction_step(
             let mut ran = 0;
             let db = client.db;
             let shared = Arc::clone(&client.shared);
+            let _user = access::script_scope(client);
             let run = |args: &[Bytes]| {
+                // What the user may no longer do since it was queued is
+                // refused in its place.
+                if !client.access.free() {
+                    if let Some(refusal) = access::recheck(client, args) {
+                        ran += 1;
+                        if !written.is_empty() {
+                            written.push(client.mode & RESP3 | if client.replies == Replies::Off { SILENT } else { 0 });
+                        }
+                        return Turn::Answered(refusal);
+                    }
+                }
                 // No command is refused here for the connection having
                 // subscriptions (it was accepted when it was queued), but
                 // PING answers as it does to such a connection.
@@ -1209,6 +1248,8 @@ fn transaction_step(
 #[derive(Default)]
 pub(crate) struct Shared {
     hub: Hub,
+    /// The users, and what each may do.
+    acl: Arc<Acl>,
     /// Every connection by id, for CLIENT LIST and CLIENT KILL.
     clients: Mutex<BTreeMap<u64, Arc<Peer>>>,
 }
@@ -1249,6 +1290,8 @@ struct Status {
     db: u32,
     /// Channels, patterns and shard channels subscribed to.
     subscriptions: [usize; 3],
+    /// The name of the user the connection is.
+    user: Bytes,
 }
 
 impl Peer {
@@ -1305,12 +1348,15 @@ impl Peer {
                 " age={} idle=0 flags={flags} db={} sub={sub} psub={psub} ssub={ssub} \
                  multi={queued} watch={watching} qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 \
                  rbs=0 rbp=0 obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=0 \
-                 events=r cmd={cmd} user=default redir=-1 resp={} lib-name=",
+                 events=r cmd={cmd} user=",
                 self.connected.elapsed().as_secs(),
                 status.db,
-                if status.resp3 { 3 } else { 2 },
             )
             .as_bytes(),
+        );
+        out.extend_from_slice(&status.user);
+        out.extend_from_slice(
+            format!(" redir=-1 resp={} lib-name=", if status.resp3 { 3 } else { 2 }).as_bytes(),
         );
         out.extend_from_slice(&text(&status.lib_name));
         out.extend_from_slice(b" lib-ver=");
@@ -1414,6 +1460,8 @@ struct Client {
     /// This connection as the others see it.
     peer: Arc<Peer>,
     shared: Arc<Shared>,
+    /// Who the connection is: see [`access`].
+    access: access::Session,
 }
 
 /// A connection's place in the queues of the keys it waits for, and when it
@@ -1462,7 +1510,7 @@ impl Client {
             connected: Instant::now(),
             queued: AtomicI64::new(-1),
             watching: AtomicUsize::new(0),
-            status: Mutex::new(Status::default()),
+            status: Mutex::new(Status { user: Bytes::from_static(b"default"), ..Status::default() }),
             blocked: Mutex::new(None),
         });
         shared.clients.lock().insert(id, Arc::clone(&peer));
@@ -1486,6 +1534,7 @@ impl Client {
             events,
             peer,
             shared: Arc::clone(shared),
+            access: access::Session::new(&shared.acl),
         }
     }
 
@@ -1518,6 +1567,7 @@ impl Client {
             no_touch: self.no_touch,
             db: self.db,
             subscriptions: [0, 1, 2].map(|slot| self.subscriptions[slot].len()),
+            user: self.access.user.name.clone(),
         }
     }
 
@@ -1695,11 +1745,15 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
     let (name, rest) = args.split_first()?;
     let is = |command: &[u8]| name.eq_ignore_ascii_case(command);
     let reply = match name.len() {
-        4 if is(b"AUTH") => auth(rest),
-        5 if is(b"HELLO") => hello(client, rest),
+        3 if is(b"ACL") => access::acl_command(engine, client, args),
+        4 if is(b"AUTH") => access::auth(client, name, rest),
+        5 if is(b"HELLO") => hello(client, name, rest),
         5 if is(b"RESET") => reset(client, rest),
         6 if is(b"CLIENT") => client_command(engine, client, args),
         6 if is(b"SELECT") => select(client, rest),
+        6 if is(b"CONFIG") => {
+            crate::commands::config::config_with_acl(engine, Some(&client.shared.acl), rest)
+        }
         6 if is(b"PUBSUB") => pubsub(&client.shared.hub, args),
         7 if is(b"PUBLISH") => publish(&client.shared.hub, Kind::Channel, rest),
         8 if is(b"SPUBLISH") => publish(&client.shared.hub, Kind::Shard, rest),
@@ -1734,7 +1788,7 @@ fn select(client: &mut Client, args: &[Bytes]) -> Reply {
 /// The reply describes the connection and the server, its version the one INFO
 /// reports. `HELLO 3` makes the connection speak RESP3 from this reply on, and
 /// `HELLO 2` RESP2 again; with no version it keeps the protocol it speaks.
-fn hello(client: &mut Client, args: &[Bytes]) -> Reply {
+fn hello(client: &mut Client, command: &[u8], args: &[Bytes]) -> Reply {
     let mut options = args;
     let mut resp3 = client.mode & RESP3 != 0;
     if let Some((version, rest)) = args.split_first() {
@@ -1780,7 +1834,10 @@ fn hello(client: &mut Client, args: &[Bytes]) -> Reply {
         }
     }
     if let Some((user, secret)) = credentials {
-        check_password(user, secret)?;
+        access::login(client, command, user, secret)?;
+    }
+    if client.access.needs_auth() {
+        return Err(Resp::error(access::HELLO_NOAUTH));
     }
     if let Some(name) = setname {
         client.set_name(name);
@@ -1818,36 +1875,6 @@ fn hello_option_error(option: &[u8]) -> Resp {
     error_from_bytes(&message)
 }
 
-/// `AUTH [username] password`. No password is configured and the default user
-/// is `nopass`, so Redis's rules are what a client sees: the bare form asks for
-/// a password that does not exist, a lone password can never match, `default`
-/// accepts any password, and any other user does not exist. The arguments are
-/// never stored, logged or echoed back.
-fn auth(args: &[Bytes]) -> Reply {
-    match args {
-        [] => Err(wrong_arity("auth")),
-        [_password] => Err(Resp::error(
-            "ERR AUTH <password> called without any password configured for the default user. \
-             Are you sure your configuration is correct?",
-        )),
-        [user, secret] => check_password(user, secret),
-        _ => Err(Resp::error(SYNTAX)),
-    }
-}
-
-/// What `AUTH user password` answers, given that the default user is `nopass`
-/// and no other user exists. The name is compared as the bytes that were sent
-/// (not cut at a NUL, not folded in case), as Redis compares an ACL user name.
-fn check_password(user: &[u8], _password: &[u8]) -> Reply {
-    if user == b"default" {
-        Ok(Resp::ok())
-    } else {
-        Err(Resp::error(
-            "WRONGPASS invalid username-password pair or user is disabled.",
-        ))
-    }
-}
-
 /// `RESET`: the connection as it was when it connected, but for its library
 /// info. The name goes, and the subscriptions (without the confirmations
 /// UNSUBSCRIBE sends), and it speaks RESP2 with replies on again. Its
@@ -1873,6 +1900,8 @@ fn reset(client: &mut Client, args: &[Bytes]) -> Reply {
     }
     client.skip_next = false;
     client.mode &= !RESP3;
+    // The `default` user again, which may ask for its password.
+    client.access = access::Session::new(&client.shared.acl);
     client.changed();
     if replies.is_empty() {
         return Ok(Resp::simple("RESET"));
@@ -2396,6 +2425,7 @@ fn client_kill(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     let mut addr: Option<&[u8]> = None;
     let mut laddr: Option<&[u8]> = None;
     let mut max_age = None;
+    let mut user: Option<&[u8]> = None;
     let mut skip_me = true;
     let old_form = args.len() == 1;
     if old_form {
@@ -2416,11 +2446,11 @@ fn client_kill(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
         } else if is_word(filter, "laddr") {
             laddr = Some(value);
         } else if is_word(filter, "user") {
-            // `default` is the only user there is.
-            if c_str(value) != b"default" {
+            if client.shared.acl.user(value).is_none() {
                 let message = [b"ERR No such user '", c_str(value), b"'"].concat();
                 return Err(error_from_bytes(&message));
             }
+            user = Some(value);
         } else if is_word(filter, "skipme") {
             skip_me = if is_word(value, "yes") {
                 true
@@ -2450,6 +2480,7 @@ fn client_kill(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
             && addr.is_none_or(|addr| c_str(addr) == peer.addr.as_bytes())
             && laddr.is_none_or(|laddr| c_str(laddr) == peer.laddr.as_bytes())
             && max_age.is_none_or(|age| peer.connected.elapsed().as_secs() >= age)
+            && user.is_none_or(|user| status.user == user)
             && !(own && skip_me);
         if !fits {
             continue;
@@ -3519,6 +3550,19 @@ mod tests {
 
     #[rustfmt::skip]
     const SAMPLES: &[Sample] = &[
+        ("ACL|CAT", &[], "ACL CAT"),
+        ("ACL|DELUSER", &[], "ACL DELUSER nobody"),
+        ("ACL|DRYRUN", &[], "ACL DRYRUN default get A"),
+        ("ACL|GENPASS", &[], "ACL GENPASS"),
+        ("ACL|GETUSER", &[], "ACL GETUSER default"),
+        ("ACL|HELP", &[], "ACL HELP"),
+        ("ACL|LIST", &[], "ACL LIST"),
+        ("ACL|LOAD", &[], "ACL LOAD"),
+        ("ACL|LOG", &[], "ACL LOG"),
+        ("ACL|SAVE", &[], "ACL SAVE"),
+        ("ACL|SETUSER", &[], "ACL SETUSER someone on"),
+        ("ACL|USERS", &[], "ACL USERS"),
+        ("ACL|WHOAMI", &[], "ACL WHOAMI"),
         ("APPEND", &[], "APPEND A x"),
         ("AUTH", &[], "AUTH default pw"),
         ("CLIENT|GETNAME", &[], "CLIENT GETNAME"),
@@ -3858,8 +3902,8 @@ mod tests {
     /// Implemented commands with no sample: a container is run through its
     /// subcommands, and these a transaction never queues.
     const NEVER_QUEUED: &[&str] = &[
-        "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HOTKEYS", "MEMORY", "MULTI", "OBJECT", "PUBSUB",
-        "QUIT", "RESET", "SCRIPT", "WATCH", "XGROUP", "XINFO",
+        "ACL", "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HOTKEYS", "MEMORY", "MULTI", "OBJECT",
+        "PUBSUB", "QUIT", "RESET", "SCRIPT", "WATCH", "XGROUP", "XINFO",
         // Refused inside a transaction, as on the reference.
         "SAVE", "SHUTDOWN",
     ];
@@ -3869,7 +3913,8 @@ mod tests {
     /// defaults, SCRIPT KILL and FUNCTION KILL find nothing running, and
     /// the payload of a FUNCTION RESTORE is not text).
     const SAMPLES_THAT_FAIL: &[&str] = &[
-        "CLIENT|CACHING", "CONFIG|REWRITE", "FUNCTION|KILL", "FUNCTION|RESTORE", "OBJECT|FREQ", "RESTORE",
+        "ACL|LOAD", "ACL|SAVE", "CLIENT|CACHING", "CONFIG|REWRITE", "FUNCTION|KILL", "FUNCTION|RESTORE",
+        "OBJECT|FREQ", "RESTORE",
         "SCRIPT|DEBUG", "SCRIPT|KILL",
         // These engines keep nothing on disk, and so have nothing to save.
         "BGREWRITEAOF", "BGSAVE",
@@ -3969,7 +4014,7 @@ mod tests {
             let alone = send(&plain, &mut other, &line);
             // (`SCRIPT DEBUG` is refused to a transaction and to nobody else.)
             let varies = ["SPOP", "SRANDMEMBER", "HRANDFIELD", "TIME", "CLIENT|ID", "HELLO",
-                "CLIENT|INFO", "CLIENT|LIST", "SCRIPT|DEBUG",
+                "CLIENT|INFO", "CLIENT|LIST", "SCRIPT|DEBUG", "ACL|GENPASS",
                 "INFO", "SCAN", "KEYS", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL",
                 // Two engines may have started a second apart; and the
                 // sample that asks for a replica waits for it when sent

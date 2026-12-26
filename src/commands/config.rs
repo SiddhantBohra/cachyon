@@ -21,6 +21,7 @@
 //! change that did not happen.
 
 use super::keyspace::glob_match;
+use crate::acl::Acl;
 use crate::engine::{c_str, error_from_bytes, parse_i64, wrong_arity, Engine, Reply, SYNTAX};
 use crate::persist::FsyncPolicy;
 use crate::resp::Resp;
@@ -60,6 +61,8 @@ enum Setting {
     /// The port and the address the server listens on (`--port`, `--bind`).
     Port,
     Bind,
+    /// Password of the `default` user (`--requirepass`).
+    RequirePass,
 }
 
 /// Every parameter `CONFIG` knows, by name. Two names may be one setting.
@@ -77,7 +80,7 @@ const PARAMETERS: &[(&str, Setting)] = &[
     ("notify-keyspace-events", Setting::Fixed("")),
     ("port", Setting::Port),
     ("proto-max-bulk-len", Setting::Fixed("536870912")),
-    ("requirepass", Setting::Fixed("")),
+    ("requirepass", Setting::RequirePass),
     ("save", Setting::Fixed("")),
     ("timeout", Setting::Fixed("0")),
 ];
@@ -92,32 +95,39 @@ fn parameter(name: &[u8]) -> Option<(&'static str, Setting)> {
 
 /// The value of `setting` now, or `None` if this server has none: it does
 /// not log (`dir`, `appendfsync`), or does not listen (`port`, `bind`).
-fn value(engine: &Engine, setting: Setting) -> Option<String> {
+fn value(engine: &Engine, acl: Option<&Acl>, setting: Setting) -> Option<Resp> {
     Some(match setting {
-        Setting::Fixed(value) => value.to_string(),
-        Setting::MaxClients => engine.stats().max_clients().to_string(),
-        Setting::ScriptTimeLimit => engine.script_time_limit().as_millis().to_string(),
-        Setting::AppendOnly => if engine.journal().is_some() { "yes" } else { "no" }.to_string(),
-        Setting::AppendFsync => match engine.journal()?.policy() {
+        Setting::Fixed(value) => Resp::bulk(value),
+        Setting::MaxClients => Resp::bulk(engine.stats().max_clients().to_string()),
+        Setting::ScriptTimeLimit => Resp::bulk(engine.script_time_limit().as_millis().to_string()),
+        Setting::AppendOnly => Resp::bulk(if engine.journal().is_some() { "yes" } else { "no" }),
+        Setting::AppendFsync => Resp::bulk(match engine.journal()?.policy() {
             FsyncPolicy::Always => "always",
             FsyncPolicy::EverySec => "everysec",
-        }
-        .to_string(),
-        Setting::Dir => engine.journal()?.dir().path().display().to_string(),
-        Setting::Port => engine.stats().listening()?.port().to_string(),
-        Setting::Bind => engine.stats().listening()?.ip().to_string(),
+        }),
+        Setting::Dir => Resp::bulk(engine.journal()?.dir().path().display().to_string()),
+        Setting::Port => Resp::bulk(engine.stats().listening()?.port().to_string()),
+        Setting::Bind => Resp::bulk(engine.stats().listening()?.ip().to_string()),
+        Setting::RequirePass => match acl {
+            Some(acl) => Resp::Bulk(acl.requirepass()),
+            None => Resp::bulk(""),
+        },
     })
 }
 
 pub(crate) fn config(engine: &Engine, args: &[Bytes]) -> Reply {
+    config_with_acl(engine, None, args)
+}
+
+pub(crate) fn config_with_acl(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
     let [subcommand, rest @ ..] = args else {
         return Err(wrong_arity("config"));
     };
     let no_arguments = |name: &str| if rest.is_empty() { Ok(()) } else { Err(wrong_arity(name)) };
     match subcommand.to_ascii_uppercase().as_slice() {
-        b"GET" if !rest.is_empty() => Ok(get(engine, rest)),
+        b"GET" if !rest.is_empty() => Ok(get(engine, acl, rest)),
         b"GET" => Err(wrong_arity("config|get")),
-        b"SET" => set(engine, rest),
+        b"SET" => set(engine, acl, rest),
         b"RESETSTAT" => {
             no_arguments("config|resetstat")?;
             engine.stats().reset(engine.store());
@@ -147,15 +157,15 @@ pub(crate) fn config(engine: &Engine, args: &[Bytes]) -> Reply {
 /// asked for; a pattern with one is matched against the names, which are
 /// reported in lower case. An unknown name matches nothing, which is not an
 /// error.
-fn get(engine: &Engine, patterns: &[Bytes]) -> Resp {
+fn get(engine: &Engine, acl: Option<&Acl>, patterns: &[Bytes]) -> Resp {
     let mut found = Vec::new();
     let mut reported: Vec<&'static str> = Vec::new();
     let mut report = |name: &'static str, spelled: Resp, setting: Setting| {
         if !reported.contains(&name) {
-            if let Some(value) = value(engine, setting) {
+            if let Some(value) = value(engine, acl, setting) {
                 reported.push(name);
                 found.push(spelled);
-                found.push(Resp::bulk(value));
+                found.push(value);
             }
         }
     };
@@ -183,7 +193,7 @@ fn get(engine: &Engine, patterns: &[Bytes]) -> Resp {
 /// unknown, cannot be changed, or is given twice (under either of its
 /// names) ends the command. Then the values are, in order. Only when every
 /// value is good is anything changed.
-fn set(engine: &Engine, args: &[Bytes]) -> Reply {
+fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
     // One name without a value is Redis's arity error; an odd number of
     // arguments after that is a syntax error.
     if args.len() < 2 {
@@ -207,6 +217,7 @@ fn set(engine: &Engine, args: &[Bytes]) -> Reply {
         };
         match setting {
             Setting::MaxClients | Setting::ScriptTimeLimit => {}
+            Setting::RequirePass if acl.is_some() => {}
             // Redis fsyncs as it is told from one write to the next;
             // Cachyon's log is opened with its policy and keeps it.
             Setting::AppendFsync if engine.journal().is_some() => {
@@ -222,9 +233,18 @@ fn set(engine: &Engine, args: &[Bytes]) -> Reply {
         }
         settings.push(setting);
     }
-    let mut changes: Vec<(Setting, u64)> = Vec::new();
+    enum Change<'a> {
+        MaxClients(u64),
+        ScriptTimeLimit(u64),
+        RequirePass(&'a Bytes),
+    }
+    let mut changes: Vec<Change<'_>> = Vec::new();
     for (pair, &setting) in args.chunks_exact(2).zip(&settings) {
         let name = c_str(&pair[0]);
+        if setting == Setting::RequirePass {
+            changes.push(Change::RequirePass(&pair[1]));
+            continue;
+        }
         let (least, most) = match setting {
             Setting::MaxClients => (1, i64::from(u32::MAX)),
             _ => (0, i64::MAX),
@@ -235,12 +255,20 @@ fn set(engine: &Engine, args: &[Bytes]) -> Reply {
         if !(least..=most).contains(&value) {
             return Err(failed(name, &format!("argument must be between {least} and {most} inclusive")));
         }
-        changes.push((setting, value as u64));
+        changes.push(match setting {
+            Setting::MaxClients => Change::MaxClients(value as u64),
+            _ => Change::ScriptTimeLimit(value as u64),
+        });
     }
-    for (setting, value) in changes {
-        match setting {
-            Setting::MaxClients => engine.stats().set_max_clients(usize::try_from(value).unwrap_or(usize::MAX)),
-            _ => engine.set_script_time_limit(Duration::from_millis(value)),
+    for change in changes {
+        match change {
+            Change::MaxClients(value) => engine.stats().set_max_clients(usize::try_from(value).unwrap_or(usize::MAX)),
+            Change::ScriptTimeLimit(value) => engine.set_script_time_limit(Duration::from_millis(value)),
+            Change::RequirePass(password) => {
+                if let Some(acl) = acl {
+                    acl.set_requirepass(password);
+                }
+            }
         }
     }
     Ok(Resp::ok())
