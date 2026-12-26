@@ -404,3 +404,128 @@ fn transactions_with_vector_sets_replay_exactly() {
     assert_eq!(run(&recovered, T, "VGETATTR v b"), Resp::bulk("{\"t\":1}"));
     assert_eq!(run(&recovered, T, "VISMEMBER v c"), Resp::Integer(0));
 }
+
+#[test]
+fn dump_and_restore_vector_sets_replay_and_snapshot() {
+    let dir = TempDir::new("dump-restore");
+    let (engine, journal) = open(dir.path());
+    for line in [
+        "VADD src_q8 VALUES 3 1 2 3 a",
+        "VADD src_q8 VALUES 3 3 2 1 b SETATTR {\"x\":5}",
+        "VADD src_q8 VALUES 3 -1 0 1 c",
+        "VADD src_f32 VALUES 3 1 2 3 a NOQUANT M 8",
+        "VADD src_f32 VALUES 3 3 2 1 b NOQUANT M 8 SETATTR {\"tag\":\"f\"}",
+        "VADD src_bin VALUES 5 1 -2 3 0 -0.5 a BIN",
+        "VADD src_bin VALUES 5 -1 -2 3 4 0.5 b BIN",
+        "VADD src_proj REDUCE 2 VALUES 4 1 2 3 4 a NOQUANT",
+        "VADD src_proj REDUCE 2 VALUES 4 4 3 2 1 b NOQUANT",
+        "SET overwritten old",
+    ] {
+        assert!(!matches!(run(&engine, T, line), Resp::Error(_)), "{line}");
+    }
+
+    let records = || journal.dir().wal().stats().records;
+    let before_dumps = records();
+    let dump = |key: &str| match run(&engine, T, &format!("DUMP {key}")) {
+        Resp::Bulk(bytes) => bytes,
+        other => panic!("expected DUMP bulk for {key}, got {other:?}"),
+    };
+    let d_q8 = dump("src_q8");
+    let d_f32 = dump("src_f32");
+    let d_bin = dump("src_bin");
+    let d_proj = dump("src_proj");
+    // DUMP is a read and writes no WAL record.
+    assert_eq!(records(), before_dumps);
+
+    // Failed RESTORE (BUSYKEY / bad data) writes no WAL record.
+    assert!(matches!(
+        run_args(&engine, T, &[Bytes::from("RESTORE"), Bytes::from("overwritten"), Bytes::from("0"), d_q8.clone()]),
+        Resp::Error(_)
+    ));
+    assert_eq!(records(), before_dumps);
+
+    // RESTORE with TTL, REPLACE, and subsequent vector set mutations.
+    assert_eq!(
+        run_args(&engine, T, &[Bytes::from("RESTORE"), Bytes::from("rest_q8"), Bytes::from("60000"), d_q8]),
+        Resp::ok()
+    );
+    assert_eq!(
+        run_args(
+            &engine,
+            T,
+            &[Bytes::from("RESTORE"), Bytes::from("overwritten"), Bytes::from("0"), d_f32, Bytes::from("REPLACE")],
+        ),
+        Resp::ok()
+    );
+    assert_eq!(
+        run_args(&engine, T, &[Bytes::from("RESTORE"), Bytes::from("rest_bin"), Bytes::from("0"), d_bin]),
+        Resp::ok()
+    );
+    assert_eq!(
+        run_args(&engine, T, &[Bytes::from("RESTORE"), Bytes::from("rest_proj"), Bytes::from("0"), d_proj.clone()]),
+        Resp::ok()
+    );
+    // Flip the sign bit of the first float (0.5 -> -0.5) in src_proj's raw
+    // 32-byte Hadamard matrix and re-seal its CRC64 so `custom_proj` carries a
+    // non-default `proj_matrix` through WAL replay and snapshot compaction.
+    let custom_proj_payload = {
+        let mut raw = d_proj[..d_proj.len() - 10].to_vec();
+        let needle = b"\x00\x00\x00?\x00\x00\x00?\x00\x00\x00?\x00\x00\x00?";
+        if let Some(pos) = raw.windows(needle.len()).position(|w| w == needle) {
+            raw[pos + 3] = 0xbf; // -0.5f32
+        } else {
+            // Matrix was LZF-compressed: build a minimal custom-projected set via VSET header edit.
+            // Replace the compressed matrix string with an uncompressed 32-byte custom matrix.
+            let mut matrix = [0.5f32; 8];
+            matrix[0] = 1.0;
+            matrix[1] = 0.0;
+            let mbytes: Vec<u8> = matrix.iter().flat_map(|v| v.to_le_bytes()).collect();
+            // Header before matrix string:
+            // 0x07 (1B) + mod_id (9B) + U(dim=2) (2B) + U(count=2) (2B) + U(4096) (3B) + U(extra=1) (2B) + U(proj_input=4) (2B) = 21 bytes
+            assert_eq!(raw[21], 5); // MODULE_OPCODE_STRING
+            assert_eq!(raw[22], 0xc3); // LZF string: 0xc3, clen (1B), ulen=32 (1B), clen bytes
+            let clen = raw[23] as usize;
+            let mut rebuilt = raw[..22].to_vec();
+            rebuilt.push(32);
+            rebuilt.extend_from_slice(&mbytes);
+            rebuilt.extend_from_slice(&raw[25 + clen..]);
+            raw = rebuilt;
+        }
+        raw.extend_from_slice(&17u16.to_le_bytes());
+        let crc = raw.iter().fold(0u64, |mut crc, &byte| {
+            crc ^= u64::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0x95ac_9329_ac4b_c9b5 } else { crc >> 1 };
+            }
+            crc
+        });
+        raw.extend_from_slice(&crc.to_le_bytes());
+        Bytes::from(raw)
+    };
+    assert_eq!(
+        run_args(&engine, T, &[Bytes::from("RESTORE"), Bytes::from("custom_proj"), Bytes::from("0"), custom_proj_payload]),
+        Resp::ok()
+    );
+    assert_eq!(run(&engine, T, "VADD custom_proj REDUCE 2 VALUES 4 2 9 0 0 c NOQUANT"), Resp::Integer(1));
+    assert_eq!(run(&engine, T, "VADD rest_q8 VALUES 3 0 1 1 d SETATTR {\"new\":true}"), Resp::Integer(1));
+    assert_eq!(run(&engine, T, "VREM rest_q8 a"), Resp::Integer(1));
+    assert_eq!(run(&engine, T, "VSETATTR overwritten a {\"updated\":1}"), Resp::Integer(1));
+    assert_eq!(run(&engine, T, "VADD rest_proj REDUCE 2 VALUES 4 1 0 1 0 c NOQUANT"), Resp::Integer(1));
+
+    // Recover from WAL replay alone and check exact state + expiry.
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run(&recovered, T + 10_000, "PTTL rest_q8"), Resp::Integer(50_000));
+    assert_eq!(run(&recovered, T, "VCARD rest_q8"), Resp::Integer(3));
+    assert_eq!(run(&recovered, T, "VGETATTR overwritten a"), Resp::bulk("{\"updated\":1}"));
+    assert_eq!(run(&recovered, T, "VCARD rest_proj"), Resp::Integer(3));
+
+    // Compact into a snapshot and verify snapshot recovery preserves everything too.
+    drop(recovered);
+    let (engine, journal) = open(dir.path());
+    journal.snapshot(engine.store()).unwrap();
+    let recovered = reopen_matches(dir.path(), engine, journal);
+    assert_eq!(run(&recovered, T + 10_000, "PTTL rest_q8"), Resp::Integer(50_000));
+    assert_eq!(run(&recovered, T, "VCARD rest_q8"), Resp::Integer(3));
+    assert_eq!(run(&recovered, T, "VCARD rest_bin"), Resp::Integer(2));
+    assert_eq!(run(&recovered, T, "VCARD rest_proj"), Resp::Integer(3));
+}

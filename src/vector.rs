@@ -42,7 +42,7 @@ use std::ops::Bound;
 const NONE: u32 = u32::MAX;
 
 /// The highest level a node can be given.
-const MAX_LEVEL: usize = 16;
+pub(crate) const MAX_LEVEL: usize = 16;
 
 /// The links a node keeps per layer unless `VADD ... M` says otherwise.
 pub const DEFAULT_M: u32 = 16;
@@ -156,6 +156,22 @@ pub fn project(input: &[f32], output: usize) -> Vec<f32> {
             sum
         })
         .collect()
+}
+
+/// The default `output` by `input` projection matrix [`project`] uses,
+/// row by row.
+pub fn default_projection_matrix(input: u32, output: u32) -> Vec<f32> {
+    let n = input as usize;
+    let rows = output as usize;
+    let scale = (1.0f64 / (n as f64).sqrt()) as f32;
+    let mut matrix = Vec::with_capacity(rows * n);
+    for row in 0..rows {
+        for column in 0..n {
+            let weight = if (column & row).count_ones() % 2 == 0 { scale } else { -scale };
+            matrix.push(weight);
+        }
+    }
+    matrix
 }
 
 /// The largest magnitude in `x` and its components as signed bytes of it.
@@ -273,6 +289,9 @@ pub struct VectorSet {
     m: u32,
     /// The dimension of the vectors `REDUCE` projects from; 0 without it.
     proj_input: u32,
+    /// A projection matrix (`dim` rows of `proj_input` floats) brought in by
+    /// `RESTORE`, when it is not the default Hadamard one.
+    proj_matrix: Option<Vec<f32>>,
     nodes: Vec<Node>,
     free: Vec<u32>,
     names: BTreeMap<Bytes, u32>,
@@ -355,6 +374,29 @@ pub struct Hit<'a> {
     pub distance: f32,
 }
 
+/// One live node of a set as `DUMP` writes it.
+pub struct DumpNode<'a> {
+    pub name: &'a Bytes,
+    pub attr: Option<&'a Bytes>,
+    pub raw_vec: Vec<u8>,
+    pub uid: u64,
+    pub l2: f32,
+    pub range: f32,
+    /// For each layer `0..=level`: `(neighbor_uids, worst_dist, worst_idx)`.
+    pub layers: Vec<(Vec<u64>, f32, u32)>,
+}
+
+/// One node read back by `RESTORE`, before neighbor UIDs are resolved to slots.
+pub struct RestoredNode {
+    pub name: Bytes,
+    pub attr: Option<Bytes>,
+    pub raw_vec: Bytes,
+    pub uid: u64,
+    pub l2: f32,
+    pub range: f32,
+    pub layers: Vec<Vec<u64>>,
+}
+
 impl VectorSet {
     /// An empty set of `dim`-dimensional vectors.
     pub fn new(dim: u32, quant: Quant, m: u32, proj_input: u32) -> VectorSet {
@@ -363,6 +405,7 @@ impl VectorSet {
             quant,
             m,
             proj_input,
+            proj_matrix: None,
             nodes: Vec::new(),
             free: Vec::new(),
             names: BTreeMap::new(),
@@ -404,6 +447,242 @@ impl VectorSet {
     /// The dimension `REDUCE` projects from, or 0.
     pub fn proj_input(&self) -> u32 {
         self.proj_input
+    }
+
+    /// Project `input` (of length `proj_input`) to `dim` components, using
+    /// the matrix `RESTORE` loaded if it differs from [`project`]'s.
+    pub fn project(&self, input: &[f32]) -> Vec<f32> {
+        debug_assert_eq!(input.len(), self.proj_input as usize);
+        let Some(matrix) = &self.proj_matrix else {
+            return project(input, self.dim as usize);
+        };
+        let n = input.len();
+        let plain = n - n % 4;
+        (0..self.dim as usize)
+            .map(|row| {
+                let weights = &matrix[row * n..(row + 1) * n];
+                let mut sum = 0.0f32;
+                for (column, (&weight, &v)) in weights.iter().zip(input).enumerate() {
+                    if column < plain {
+                        sum += weight * v;
+                    } else {
+                        sum = weight.mul_add(v, sum);
+                    }
+                }
+                sum
+            })
+            .collect()
+    }
+
+    /// The `proj_input * dim` little-endian floats of the projection matrix,
+    /// if this set uses projection.
+    pub fn projection_matrix_bytes(&self) -> Option<Vec<u8>> {
+        if self.proj_input == 0 {
+            return None;
+        }
+        let default;
+        let floats = match &self.proj_matrix {
+            Some(matrix) => matrix.as_slice(),
+            None => {
+                default = default_projection_matrix(self.proj_input, self.dim);
+                default.as_slice()
+            }
+        };
+        Some(floats.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+
+    /// Whether at least one live node has a non-empty attribute.
+    pub fn has_nonempty_attrs(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.live && node.attr.as_ref().is_some_and(|attr| !attr.is_empty()))
+    }
+
+    /// Every live node from newest to oldest (matching Redis's linked-list
+    /// traversal order), ready for `DUMP`.
+    pub fn dump_nodes(&self) -> Vec<DumpNode<'_>> {
+        let mut out = Vec::with_capacity(self.len());
+        let mut cur = self.newest;
+        while cur != NONE {
+            let slot = cur;
+            let node = &self.nodes[slot as usize];
+            cur = node.older;
+            let layers = node
+                .links
+                .iter()
+                .map(|links| {
+                    let neighbors: Vec<u64> =
+                        links.iter().map(|&other| self.nodes[other as usize].uid).collect();
+                    let (mut worst_dist, mut worst_idx) = (0.0f32, 0u32);
+                    for (idx, &other) in links.iter().enumerate() {
+                        let dist = self.distance_between(slot, other);
+                        if idx == 0 || dist > worst_dist {
+                            worst_dist = dist;
+                            worst_idx = idx as u32;
+                        }
+                    }
+                    (neighbors, worst_dist, worst_idx)
+                })
+                .collect();
+            out.push(DumpNode {
+                name: &node.name,
+                attr: node.attr.as_ref().filter(|attr| !attr.is_empty()),
+                raw_vec: self.stored_bytes(slot as usize),
+                uid: node.uid,
+                l2: node.l2,
+                range: node.range,
+                layers,
+            });
+        }
+        out
+    }
+
+    /// Build a set from what `RESTORE` decoded, validating all graph invariants
+    /// and preserving Redis's head-insertion node order across `DUMP`/`RESTORE`.
+    pub fn from_dump(
+        dim: u32,
+        quant: Quant,
+        m: u32,
+        proj_input: u32,
+        proj_matrix: Option<Vec<f32>>,
+        nodes: Vec<RestoredNode>,
+    ) -> Result<VectorSet, &'static str> {
+        if dim == 0 || !(4..=4096).contains(&m) || nodes.is_empty() || nodes.len() >= NONE as usize {
+            return Err("vector set header");
+        }
+        let proj_matrix = match (proj_input, proj_matrix) {
+            (0, None) => None,
+            (0, Some(_)) | (_, None) => return Err("vector set projection"),
+            (input, Some(matrix)) => {
+                let expected = (input as usize).checked_mul(dim as usize).ok_or("vector set projection")?;
+                if matrix.len() != expected {
+                    return Err("vector set projection");
+                }
+                let default = default_projection_matrix(input, dim);
+                let is_default = matrix.iter().zip(&default).all(|(a, b)| a.to_bits() == b.to_bits());
+                (!is_default).then_some(matrix)
+            }
+        };
+
+        let mut uid_to_slot: Vec<(u64, u32)> = nodes
+            .iter()
+            .enumerate()
+            .map(|(idx, node)| (node.uid, idx as u32))
+            .collect();
+        uid_to_slot.sort_unstable_by_key(|&(uid, _)| uid);
+        if uid_to_slot[0].0 == 0 || uid_to_slot.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err("vector set uid");
+        }
+        let max_uid = uid_to_slot.last().expect("non-empty").0;
+
+        let mut set = VectorSet::new(dim, quant, m, proj_input);
+        set.proj_matrix = proj_matrix;
+        let count = nodes.len();
+        let stride = set.stride();
+        let cells = count.checked_mul(stride).ok_or("vector set size")?;
+        set.nodes = Vec::with_capacity(count);
+        match &mut set.data {
+            Data::F32(data) => data.resize(cells, 0.0),
+            Data::Q8(data) => data.resize(cells, 0),
+            Data::Bin(data) => data.resize(cells, 0),
+        }
+
+        let tail_bits = (dim % 64) as usize;
+        for (idx, item) in nodes.iter().enumerate() {
+            let slot = idx as u32;
+            if item.layers.is_empty() || item.layers.len() > MAX_LEVEL + 1 {
+                return Err("vector set layers");
+            }
+            let at = idx * stride;
+            match &mut set.data {
+                Data::F32(data) => {
+                    if item.raw_vec.len() != stride.checked_mul(4).ok_or("vector set vector")? {
+                        return Err("vector set vector");
+                    }
+                    for (cell, bytes) in data[at..at + stride].iter_mut().zip(item.raw_vec.chunks_exact(4)) {
+                        *cell = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    }
+                }
+                Data::Q8(data) => {
+                    if item.raw_vec.len() != stride {
+                        return Err("vector set vector");
+                    }
+                    for (cell, &byte) in data[at..at + stride].iter_mut().zip(item.raw_vec.iter()) {
+                        *cell = byte as i8;
+                    }
+                }
+                Data::Bin(data) => {
+                    if item.raw_vec.len() != stride.checked_mul(8).ok_or("vector set vector")? {
+                        return Err("vector set vector");
+                    }
+                    for (cell, bytes) in data[at..at + stride].iter_mut().zip(item.raw_vec.chunks_exact(8)) {
+                        let mut word = [0u8; 8];
+                        word.copy_from_slice(bytes);
+                        *cell = u64::from_le_bytes(word);
+                    }
+                    if tail_bits != 0 && (data[at + stride - 1] >> tail_bits) != 0 {
+                        return Err("vector set bin padding");
+                    }
+                }
+            }
+            if set.names.insert(item.name.clone(), slot).is_some() {
+                return Err("vector set duplicate name");
+            }
+            let mut links = Vec::with_capacity(item.layers.len());
+            for (layer, neighbor_uids) in item.layers.iter().enumerate() {
+                if neighbor_uids.len() > set.max_links(layer) {
+                    return Err("vector set max links");
+                }
+                let mut resolved = Vec::with_capacity(neighbor_uids.len());
+                for &neighbor_uid in neighbor_uids {
+                    let other = uid_to_slot
+                        .binary_search_by_key(&neighbor_uid, |&(uid, _)| uid)
+                        .map(|pos| uid_to_slot[pos].1)
+                        .map_err(|_| "vector set neighbor uid")?;
+                    if other == slot
+                        || nodes[other as usize].layers.len() <= layer
+                        || resolved.contains(&other)
+                    {
+                        return Err("vector set link");
+                    }
+                    resolved.push(other);
+                }
+                links.push(resolved);
+            }
+            let attr = item.attr.clone().filter(|attr| !attr.is_empty());
+            if attr.is_some() {
+                set.attribs += 1;
+            }
+            let older = if idx == 0 { NONE } else { (idx - 1) as u32 };
+            let newer = if idx + 1 == count { NONE } else { (idx + 1) as u32 };
+            set.nodes.push(Node {
+                name: item.name.clone(),
+                attr,
+                uid: item.uid,
+                l2: item.l2,
+                range: if quant == Quant::Q8 { item.range } else { 0.0 },
+                live: true,
+                older,
+                newer,
+                links,
+            });
+        }
+
+        set.newest = (count - 1) as u32;
+        set.last_uid = max_uid;
+        let mut best_slot = 0u32;
+        let mut best_level = 0usize;
+        for (idx, node) in set.nodes.iter().enumerate() {
+            let level = node.links.len() - 1;
+            if level > best_level {
+                best_level = level;
+                best_slot = idx as u32;
+            }
+        }
+        set.entry = best_slot;
+        set.max_level = best_level;
+        set.check().map_err(|_| "vector set graph")?;
+        Ok(set)
     }
 
     pub fn max_level(&self) -> usize {
@@ -1134,6 +1413,9 @@ impl VectorSet {
             header.push(Bytes::from(number.to_string()));
         }
         header.push(Bytes::from(self.free.iter().flat_map(|slot| slot.to_le_bytes()).collect::<Vec<u8>>()));
+        if let Some(matrix) = &self.proj_matrix {
+            header.push(Bytes::from(matrix.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
+        }
         emit(header);
         // Oldest first, so that loading them in order numbers them again.
         let mut order = Vec::with_capacity(self.len());
@@ -1177,10 +1459,12 @@ impl VectorSet {
 
     /// The empty set a header record of [`VectorSet::save`] describes.
     pub fn from_header(record: &[Bytes]) -> Result<VectorSet, &'static str> {
-        let [kind, numbers @ .., free] = record else {
-            return Err("vector set header");
+        let (kind, numbers, free, matrix_bytes) = match record.len() {
+            11 => (&record[0], &record[1..10], &record[10], None),
+            12 => (&record[0], &record[1..10], &record[10], Some(&record[11])),
+            _ => return Err("vector set header"),
         };
-        if kind.as_ref() != b"H" || numbers.len() != 9 || free.len() % 4 != 0 {
+        if kind.as_ref() != b"H" || free.len() % 4 != 0 {
             return Err("vector set header");
         }
         let mut parsed = [0u64; 9];
@@ -1201,6 +1485,21 @@ impl VectorSet {
         let mut set = VectorSet::new(narrow(dim)?, quant, narrow(m)?, narrow(proj_input)?);
         if set.dim == 0 || max_level > MAX_LEVEL as u64 {
             return Err("vector set header");
+        }
+        if let Some(bytes) = matrix_bytes {
+            let expected = (set.proj_input as usize)
+                .checked_mul(set.dim as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or("vector set header")?;
+            if set.proj_input == 0 || bytes.len() != expected {
+                return Err("vector set header");
+            }
+            set.proj_matrix = Some(
+                bytes
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect(),
+            );
         }
         let slots = usize::try_from(slots).map_err(|_| "vector set header")?;
         let stride = set.stride();
@@ -1303,20 +1602,23 @@ impl VectorSet {
             if layers.is_empty() || layers.len() > MAX_LEVEL + 1 {
                 return Err("vector set links");
             }
-            let attr = (meta[20] != 0).then(|| attr.clone());
+            if uid == 0
+                || uid > self.last_uid
+                || self.nodes.iter().any(|existing| existing.live && existing.uid == uid)
+            {
+                return Err("vector set node order");
+            }
+            let attr = (meta[20] != 0).then(|| Bytes::copy_from_slice(attr));
             if attr.is_some() {
                 self.attribs += 1;
             }
             let older = self.newest;
             if older != NONE {
-                if self.nodes[older as usize].uid >= uid {
-                    return Err("vector set node order");
-                }
                 self.nodes[older as usize].newer = slot;
             }
             self.newest = slot;
             self.nodes[slot as usize] = Node {
-                name: name.clone(),
+                name: Bytes::copy_from_slice(name),
                 attr,
                 uid,
                 l2: f32::from_bits(u32_at(12)),
@@ -1376,13 +1678,13 @@ impl VectorSet {
         }
         let mut listed = 0;
         let mut slot = self.newest;
-        let mut newer_uid = u64::MAX;
+        let mut prev = NONE;
         while slot != NONE {
             let node = &self.nodes[slot as usize];
-            if !node.live || node.uid >= newer_uid {
-                return Err("the list by age is out of order".into());
+            if !node.live || node.newer != prev || listed >= live {
+                return Err("the list by age is corrupt".into());
             }
-            newer_uid = node.uid;
+            prev = slot;
             listed += 1;
             slot = node.older;
         }
