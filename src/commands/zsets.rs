@@ -12,7 +12,7 @@ use crate::resp::Resp;
 use crate::store::{Shard, Store};
 use crate::value::{Set, Value, ValueRef, ZSet};
 use bytes::Bytes;
-use rand::Rng;
+use rand::RngExt;
 use std::collections::HashMap;
 
 const NOT_FLOAT: &str = "ERR value is not a valid float";
@@ -1233,12 +1233,12 @@ fn zrandmember(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let [key, rest @ ..] = args else {
         return Err(wrong_arity("zrandmember"));
     };
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let Some((count, options)) = rest.split_first() else {
         let mut shard = store.lock(key);
         let picked = read_zset(&mut shard, key, now)?
             .filter(|zset| !zset.is_empty())
-            .and_then(|zset| zset.slot(rng.gen_range(0..zset.len())));
+            .and_then(|zset| zset.slot(rng.random_range(0..zset.len())));
         return Ok(picked.map_or(Resp::Null, |(member, _)| Resp::Bulk(member.clone())));
     };
     // The count and the options are checked before the key is looked at.
@@ -1285,7 +1285,7 @@ fn zrandmember(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let wanted = count.unsigned_abs() as usize;
     let mut reply = Vec::with_capacity(wanted * if with_scores { 2 } else { 1 });
     for _ in 0..wanted {
-        if let Some((member, score)) = zset.slot(rng.gen_range(0..zset.len())) {
+        if let Some((member, score)) = zset.slot(rng.random_range(0..zset.len())) {
             reply.push(Resp::Bulk(member.clone()));
             if with_scores {
                 reply.push(score_bulk(score));

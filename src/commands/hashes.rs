@@ -29,7 +29,7 @@ use crate::resp::Resp;
 use crate::store::{Shard, Store};
 use crate::value::{Hash, Value, ValueRef};
 use bytes::Bytes;
-use rand::Rng;
+use rand::RngExt;
 
 const NOT_FLOAT: &str = "ERR value is not a valid float";
 const NAN_OR_INFINITY: &str = "ERR value is NaN or Infinity";
@@ -1194,9 +1194,9 @@ fn hrandfield(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if entries.is_empty() {
         return Ok(empty());
     }
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let Some(count) = count else {
-        let (field, _) = entries[rng.gen_range(0..entries.len())];
+        let (field, _) = entries[rng.random_range(0..entries.len())];
         return Ok(Resp::Bulk(field.clone()));
     };
     let picked: Vec<(&Bytes, &Bytes)> = if count >= 0 {
@@ -1218,7 +1218,7 @@ fn hrandfield(store: &Store, args: &[Bytes], now: u64) -> Reply {
             return Err(Resp::error(REPEAT_COUNT_TOO_LARGE));
         }
         (0..count.unsigned_abs())
-            .map(|_| entries[rng.gen_range(0..entries.len())])
+            .map(|_| entries[rng.random_range(0..entries.len())])
             .collect()
     };
     let mut items = Vec::with_capacity(picked.len() * if with_values { 2 } else { 1 });

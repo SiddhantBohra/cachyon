@@ -14,7 +14,7 @@ use crate::resp::Resp;
 use crate::store::{Store, DATABASES};
 use crate::value::{Value, ValueRef};
 use bytes::{Bytes, BytesMut};
-use rand::Rng;
+use rand::RngExt;
 
 /// Redis refuses to build a string longer than this (`proto-max-bulk-len`).
 const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
@@ -396,7 +396,7 @@ fn randomkey(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Err(wrong_arity("randomkey"));
     }
     let shards = store.shard_count();
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     for _ in 0..RANDOMKEY_ATTEMPTS {
         let total: usize = (0..shards)
             .map(|index| store.lock_shard(index).live_len(now))
@@ -404,7 +404,7 @@ fn randomkey(store: &Store, args: &[Bytes], now: u64) -> Reply {
         if total == 0 {
             return Ok(Resp::Null);
         }
-        let mut pick = rng.gen_range(0..total);
+        let mut pick = rng.random_range(0..total);
         for index in 0..shards {
             let shard = store.lock_shard(index);
             let live = shard.live_len(now);
