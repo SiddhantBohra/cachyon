@@ -58,7 +58,8 @@ Output:
       --json            one line of JSON instead of a table
       --help            show this help
 
-Also accepted here: -h/--host, -p/--port, -u/--url, --connect-timeout.
+Also accepted here: -h/--host, -p/--port, -u/--url, -a/--pass, --user,
+--connect-timeout.
 
 Keys are key:N for SET and GET, counter:N for INCR, list:N for LPUSH and
 hash:N for HSET, with N zero-padded so every request of a kind has the same

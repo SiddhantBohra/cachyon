@@ -1,0 +1,280 @@
+# HIMPORT: PREPARE, SET, DISCARD, DISCARDALL.
+# Syntax and annotations are described at the top of tests/compat.rs.
+
+# --- arity and unknown subcommand errors
+HIMPORT
+himport
+HIMPORT HELP
+himport help
+HIMPORT HELP extra
+HIMPORT BOGUS
+himport bogus a b c
+HIMPORT "BOGUS\x00ignored"
+HIMPORT AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAXXXX
+HIMPORT PREPARE
+HIMPORT PREPARE fs
+himport prepare fs
+HIMPORT SET
+HIMPORT SET h
+HIMPORT SET h fs
+himport set h fs
+HIMPORT DISCARD
+HIMPORT DISCARD fs extra
+himport discard
+HIMPORT DISCARDALL extra
+himport discardall a b
+
+# --- PREPARE and SET: argument order, single and multiple fields, binary safety
+HIMPORT PREPARE fs1 only
+HIMPORT SET h_single fs1 val_only
+HGETALL h_single
+HLEN h_single
+TYPE h_single
+TTL h_single
+OBJECT ENCODING h_single
+
+HIMPORT PREPARE fs b a c
+himport set h1 fs 10 20 30
+HMGET h1 b a c nope
+HGET h1 b
+HGET h1 a
+HGET h1 c
+HGET h1 nope
+@pairs HGETALL h1
+@unordered HKEYS h1
+@unordered HVALS h1
+HLEN h1
+HEXISTS h1 b
+HEXISTS h1 z
+OBJECT ENCODING h1
+
+# Large (> 64 bytes) value uses template-array encoding.
+HIMPORT SET h_big fs 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789 20 30
+OBJECT ENCODING h_big
+HSTRLEN h_big b
+HMGET h_big a c
+
+# Normal hash commands work on hashes created by HIMPORT SET.
+HSET h1 w 40
+OBJECT ENCODING h1
+HMGET h1 b a c w
+HINCRBY h1 a 5
+HGET h1 a
+HDEL h1 c
+HMGET h1 b a c w
+
+# Case sensitivity and binary-safe fieldset/field/value names.
+HIMPORT PREPARE FS A B
+HIMPORT SET h_case FS 1 2
+HMGET h_case A B a b
+HIMPORT PREPARE "" "" "field with spaces" "\x00\xff\r\n"
+HIMPORT SET "" "" "empty_f" "space val" "\x00bin\xff"
+HMGET "" "" "field with spaces" "\x00\xff\r\n"
+DEL ""
+
+# --- PREPARE duplicate field detection and overwrite behavior
+HIMPORT PREPARE fsdup a b a
+HIMPORT SET h_dup fsdup 1 2 3
+EXISTS h_dup
+HIMPORT PREPARE fsdup same same
+HIMPORT DISCARD fsdup
+
+# Failed duplicate re-prepare leaves existing fieldset intact.
+HIMPORT PREPARE fs x y x
+HMGET h1 b a
+HIMPORT SET h_still fs 1 2 3
+HMGET h_still b a c
+
+# Valid re-prepare replaces the existing fieldset definition.
+HIMPORT PREPARE fs x y
+HIMPORT SET h_replaced_fs fs 100 200
+HMGET h_replaced_fs x y b
+
+# --- SET overwrites existing hash completely (old fields, key TTL, field TTLs)
+HSET hexist z 9 x 1
+EXPIRE hexist 100
+HEXPIRE hexist 100 FIELDS 1 x
+@within=5 TTL hexist
+@within=5 HTTL hexist FIELDS 2 x z
+HIMPORT SET hexist fs 10 20
+TTL hexist
+HMGET hexist x y z
+HTTL hexist FIELDS 3 x y z
+@pairs HGETALL hexist
+
+# SET overwrites an already-expired non-hash key cleanly.
+SET exp_str old_string PX 40
+@sleep 120
+HIMPORT SET exp_str fs v1 v2
+TYPE exp_str
+TTL exp_str
+HMGET exp_str x y
+
+# --- SET error checks and precedence: missing fieldset -> count mismatch -> WRONGTYPE
+SET str_key plain_string EX 100
+LPUSH list_key elem
+SADD set_key mem
+ZADD zset_key 1 mem
+
+# 1. Missing fieldset checked first, even against a string key.
+HIMPORT SET missing_k nosuch_fs 1
+HIMPORT SET str_key nosuch_fs 1
+
+# 2. Value count mismatch checked before key type.
+HIMPORT SET missing_k fs 1
+HIMPORT SET missing_k fs 1 2 3
+HIMPORT SET str_key fs 1
+HIMPORT SET str_key fs 1 2 3
+
+# 3. WRONGTYPE when fieldset exists and value count matches.
+HIMPORT SET str_key fs 1 2
+HIMPORT SET list_key fs 1 2
+HIMPORT SET set_key fs 1 2
+HIMPORT SET zset_key fs 1 2
+
+# None of the failed HIMPORT SET calls altered the keys or created missing_k.
+GET str_key
+@within=5 TTL str_key
+LRANGE list_key 0 -1
+SMEMBERS set_key
+ZRANGE zset_key 0 -1
+EXISTS missing_k
+
+# --- DISCARD and DISCARDALL
+HIMPORT DISCARD nosuch_fs
+HIMPORT DISCARD fs1
+HIMPORT DISCARD fs1
+HIMPORT SET after_discard fs1 v
+HIMPORT DISCARDALL
+HIMPORT DISCARDALL
+HIMPORT SET after_discardall fs 1 2
+HIMPORT PREPARE d1 a
+HIMPORT PREPARE d2 a b
+HIMPORT PREPARE d3 a b c
+HIMPORT DISCARDALL
+HIMPORT DISCARDALL
+
+# --- Connection isolation and database switching
+HIMPORT PREPARE conn_fs c1 c2
+@conn=2 HIMPORT SET h_iso conn_fs 1 2
+@conn=2 HIMPORT DISCARD conn_fs
+@conn=2 HIMPORT DISCARDALL
+@conn=2 HIMPORT PREPARE conn_fs other1 other2 other3
+@conn=2 HIMPORT SET h_conn2 conn_fs 7 8 9
+HIMPORT SET h_conn1 conn_fs 4 5
+HMGET h_conn1 c1 c2 other1
+HMGET h_conn2 other1 other2 other3 c1
+@conn=2 HIMPORT DISCARDALL
+# Conn 1's fieldset is untouched by conn 2's DISCARDALL.
+HIMPORT SET h_conn1_again conn_fs 40 50
+HMGET h_conn1_again c1 c2
+
+# Fieldsets are per-connection across SELECT databases.
+SELECT 2
+HIMPORT SET h_in_db2 conn_fs d1 d2
+HMGET h_in_db2 c1 c2
+SELECT 0
+EXISTS h_in_db2
+SELECT 2
+DEL h_in_db2
+SELECT 0
+HIMPORT DISCARDALL
+
+# --- RESET clears the connection's fieldsets
+@conn=3 HIMPORT PREPARE rfs1 a b
+@conn=3 HIMPORT PREPARE rfs2 c
+@conn=3 RESET
+@conn=3 HIMPORT SET h_after_reset rfs1 1 2
+@conn=3 HIMPORT DISCARD rfs2
+@conn=3 HIMPORT DISCARDALL
+
+# --- MULTI / EXEC, DISCARD, and WATCH
+MULTI
+HIMPORT PREPARE txfs f1 f2
+HIMPORT SET txh txfs alpha beta
+HGET txh f1
+HIMPORT DISCARD txfs
+HIMPORT DISCARD txfs
+EXEC
+HMGET txh f1 f2
+
+# DISCARDing a transaction does not prepare queued fieldsets.
+MULTI
+HIMPORT PREPARE aborted_fs a b
+HIMPORT SET aborted_h aborted_fs 1 2
+DISCARD
+HIMPORT DISCARD aborted_fs
+EXISTS aborted_h
+
+# Runtime errors inside EXEC do not stop sibling commands.
+HIMPORT PREPARE okfs k1 k2
+MULTI
+HIMPORT PREPARE baddup a a
+HIMPORT SET txh nosuch 1
+HIMPORT SET txh okfs only_one
+HIMPORT SET str_key okfs 1 2
+HIMPORT SET tx_ok okfs good1 good2
+EXEC
+HMGET tx_ok k1 k2
+HIMPORT DISCARD okfs
+
+# Queue-time arity and unknown-subcommand errors spoil the transaction.
+MULTI
+SET tx_spoiled 1
+HIMPORT
+EXEC
+EXISTS tx_spoiled
+
+MULTI
+SET tx_spoiled 1
+HIMPORT BOGUS
+EXEC
+EXISTS tx_spoiled
+
+MULTI
+SET tx_spoiled 1
+HIMPORT PREPARE only_name
+EXEC
+EXISTS tx_spoiled
+
+MULTI
+SET tx_spoiled 1
+HIMPORT SET k fs
+EXEC
+EXISTS tx_spoiled
+
+MULTI
+SET tx_spoiled 1
+HIMPORT DISCARD a b
+EXEC
+EXISTS tx_spoiled
+
+MULTI
+SET tx_spoiled 1
+HIMPORT DISCARDALL extra
+EXEC
+EXISTS tx_spoiled
+
+# HIMPORT SET notifies WATCH on another connection.
+HSET watched_h a 1
+@conn=2 HIMPORT PREPARE wfs w1 w2
+WATCH watched_h
+@conn=2 HIMPORT SET watched_h wfs 9 8
+MULTI
+SET watch_ran yes
+EXEC
+EXISTS watch_ran
+HMGET watched_h w1 w2 a
+@conn=2 HIMPORT DISCARDALL
+
+# --- Lua scripts (EVAL / EVAL_RO) and COMMAND introspection
+HIMPORT DISCARDALL
+EVAL "return {redis.call('HIMPORT', 'PREPARE', 'lfs', 'b', 'a'), redis.call('HIMPORT', 'SET', KEYS[1], 'lfs', ARGV[1], ARGV[2]), redis.call('HIMPORT', 'DISCARD', 'lfs')}" 1 lua_h 11 22
+HMGET lua_h b a
+EVAL "redis.call('HIMPORT', 'PREPARE', 'l1', 'a'); redis.call('HIMPORT', 'PREPARE', 'l2', 'b'); return redis.call('HIMPORT', 'DISCARDALL')" 0
+EVAL "return redis.pcall('HIMPORT', 'SET', KEYS[1], 'missing_lfs', '1')" 1 lua_h
+EVAL "redis.call('HIMPORT', 'PREPARE', 'lfs', 'a', 'b'); local err = redis.pcall('HIMPORT', 'SET', KEYS[1], 'lfs', '1'); redis.call('HIMPORT', 'DISCARD', 'lfs'); return err" 1 lua_h
+EVAL_RO "return redis.pcall('HIMPORT', 'SET', KEYS[1], 'lfs', '1')" 1 lua_h
+
+COMMAND GETKEYS himport set target_hash fs v1 v2
+@unordered COMMAND INFO himport

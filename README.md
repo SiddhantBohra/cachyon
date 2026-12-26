@@ -10,11 +10,12 @@ work with it unchanged.
 
 - Strings, counters, bitmaps and expiry: `GET`, `SET` (with its options),
   `INCR`, `EXPIRE`, `TTL`, `MGET`, `MSET`, `APPEND`, `LCS`, `BITFIELD` and more.
-- Hashes (with per-field expiry: `HEXPIRE`, `HTTL`, `HGETEX`, `HSETEX`),
-  lists, sets (with per-member expiry), sorted sets, streams, HyperLogLog,
-  Geo, sliced arrays (`AR*`) and vector sets (`V*`, HNSW search with `FILTER`).
+- Hashes (with per-field expiry and `HIMPORT` fieldsets: `HEXPIRE`, `HTTL`,
+  `HGETEX`, `HSETEX`, `HIMPORT`), lists, sets (with per-member expiry), sorted
+  sets, streams, HyperLogLog, Geo, sliced arrays (`AR*`) and vector sets (`V*`,
+  HNSW search with `FILTER` and `DUMP`/`RESTORE`).
 - Key-space commands: `DEL`, `EXISTS`, `TYPE`, `RENAME`, `COPY`, `KEYS`,
-  `SCAN`, `SORT`, `DUMP`, `RESTORE`, `DBSIZE`, `SELECT`, `FLUSHALL`.
+  `SCAN`, `SORT`, `DUMP`, `RESTORE`, `BLESS`, `DBSIZE`, `SELECT`, `FLUSHALL`.
 - Transactions (`MULTI`/`EXEC`/`WATCH`), blocking commands (`BLPOP`, `BZPOPMIN`,
   `XREAD BLOCK`, `CLIENT UNBLOCK`), pub/sub (including sharded channels), Lua
   scripting (`EVAL`, `EVALSHA`, `SCRIPT`) and `FUNCTION`/`FCALL`.
@@ -64,8 +65,9 @@ directory is locked: a second server cannot use it at the same time.
 printf 'SET a 1\nINCR a\n' | ./target/release/cachyon-cli   # commands from a pipe
 ```
 
-`cachyon://HOST:PORT/DB` (or `redis://HOST:PORT/DB`) selects database `DB`
-after connecting. The prompt completes command names with Tab, shows each
+`cachyon://[USER]:PASSWORD@HOST:PORT/DB` (or `redis://...`), `-a PASSWORD`,
+`--user USER` and `-n DB` authenticate and select database `DB` after
+connecting. The prompt completes all 301 command names with Tab, shows each
 command's arguments as you type, and has `help`, `help <command>` and
 `help @<group>`. Output is readable on a terminal and plain when piped;
 `--raw`, `--no-raw` and `--json` choose explicitly. The exit status is 0 on

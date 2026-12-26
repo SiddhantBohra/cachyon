@@ -31,10 +31,11 @@
 //! | sorted set | 17 (listpack), 5 (binary scores)          | 3 (scores as text)       |
 //! | stream     | 27 (listpacks, groups, released entries,  | 15, 19, 21, 26 (what     |
 //! |            | idempotent producers)                     | Redis 5 to 8.6 wrote)    |
+//! | vector set | 7 (`vectorset` module, encver 0)          |                          |
 //!
-//! Every other type is refused with `ERR Bad data format`: modules (6, 7),
-//! which do not exist here; and the ziplist and zipmap encodings Redis
-//! wrote before version 7 (9, 10, 12, 13, 14).
+//! Every other type is refused with `ERR Bad data format`: other modules (6,
+//! and 7 other than `vectorset` version 0); and the ziplist and zipmap
+//! encodings Redis wrote before version 7 (9, 10, 12, 13, 14).
 //!
 //! # Streams
 //!
@@ -218,6 +219,7 @@ use crate::resp::Resp;
 use crate::store::Store;
 use crate::stream::{Consumer, Group, NodeView, Stream, StreamId};
 use crate::value::{Hash, Set, Value, ValueRef, ZSet};
+use crate::vector::{Quant, RestoredNode, VectorSet};
 use bytes::Bytes;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -237,6 +239,7 @@ const TYPE_SET: u8 = 2;
 const TYPE_ZSET: u8 = 3;
 const TYPE_HASH: u8 = 4;
 const TYPE_ZSET_2: u8 = 5;
+const TYPE_MODULE_2: u8 = 7;
 const TYPE_SET_INTSET: u8 = 11;
 const TYPE_HASH_LISTPACK: u8 = 16;
 const TYPE_ZSET_LISTPACK: u8 = 17;
@@ -275,6 +278,16 @@ const IDMP_MAX_MAXSIZE: u64 = 10_000;
 const NODE_PLAIN: u64 = 1;
 /// A quicklist node holding a listpack of elements.
 const NODE_PACKED: u64 = 2;
+
+/// `RDB_TYPE_MODULE_2` module ID for `"vectorset"` (nine 6-bit chars in bits
+/// `63..10`) at encoding version `0` (bits `9..0`).
+const VECTORSET_MODULE_ID: u64 = 0xbde7_2da2_bb1e_b400;
+/// RDB module opcodes (`RDB_MODULE_OPCODE_*`; `1` is SINT, `3` FLOAT, `4` DOUBLE).
+const MODULE_OPCODE_EOF: u64 = 0;
+const MODULE_OPCODE_UINT: u64 = 2;
+const MODULE_OPCODE_STRING: u64 = 5;
+/// Largest vector dimension read from a dump (512 MiB of `f32`s).
+const MAX_VECTOR_DIM: u64 = (512 * 1024 * 1024) / 4;
 
 /// Redis's limits on its compact encodings, at their default settings (the
 /// same ones `OBJECT ENCODING` reports by).
@@ -321,10 +334,6 @@ fn dump(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let mut shard = store.lock(key);
     Ok(match shard.get(key, now) {
         None => Resp::Null,
-        // Redis writes a vector set as its module does, graph and all; that
-        // format is not written here, and saying so beats a payload that
-        // nothing can read.
-        Some(ValueRef::VectorSet(_)) => return Err(Resp::error(VECTORSET_UNSUPPORTED)),
         Some(value) => Resp::Bulk(Bytes::from(encode(value, now))),
     })
 }
@@ -405,6 +414,9 @@ fn restore(store: &Store, args: &[Bytes], now: u64) -> Reply {
         }
         _ => payload.clone(),
     };
+    if replace {
+        shard.settle_expired(key, now);
+    }
     shard.set(key, value, expires_at);
     if crate::journal::recording() {
         let deadline = expires_at.unwrap_or(0).to_string();
@@ -758,9 +770,6 @@ fn lzf_compress_with(input: &[u8], max_len: usize, slots: &mut [u64], tag: u64) 
 // Writing
 // ---------------------------------------------------------------------------
 
-/// What `DUMP` answers for a vector set.
-const VECTORSET_UNSUPPORTED: &str = "ERR DUMP is not supported for vector sets";
-
 /// The payload for `value`. `now` matters to a stream alone, which does
 /// not write the idempotent messages it is about to forget.
 fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
@@ -909,8 +918,7 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
         }
         ValueRef::Stream(stream) => write_stream(&mut out, stream, now),
         ValueRef::Array(array) => crate::commands::arrays::write_dump(&mut out, array),
-        // `DUMP` refuses a vector set before it gets here.
-        ValueRef::VectorSet(_) => {}
+        ValueRef::VectorSet(set) => write_vector_dump(&mut out, set),
     }
     seal(out)
 }
@@ -987,6 +995,72 @@ fn write_stream(out: &mut Vec<u8>, stream: &Stream, now: u64) {
     }
     write_len(out, idmp.added);
     write_len(out, idmp.duplicates);
+}
+
+fn write_module_uint(out: &mut Vec<u8>, value: u64) {
+    write_len(out, MODULE_OPCODE_UINT);
+    write_len(out, value);
+}
+
+fn write_module_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    write_len(out, MODULE_OPCODE_STRING);
+    write_string(out, bytes);
+}
+
+/// Write `set` as Redis 8.12's `vectorset` module (type 7, encver 0) does.
+fn write_vector_dump(out: &mut Vec<u8>, set: &VectorSet) {
+    out.push(TYPE_MODULE_2);
+    write_len(out, VECTORSET_MODULE_ID);
+
+    let quant_code: u64 = match set.quant() {
+        Quant::F32 => 0,
+        Quant::Q8 => 1,
+        Quant::Bin => 2,
+    };
+    let has_projection = set.proj_input() > 0;
+    let has_attributes = set.has_nonempty_attrs();
+    let extra_flags = u64::from(has_projection) | (u64::from(has_attributes) << 1);
+
+    write_module_uint(out, u64::from(set.dim()));
+    write_module_uint(out, set.len() as u64);
+    write_module_uint(out, (u64::from(set.m()) << 8) | quant_code);
+    write_module_uint(out, extra_flags);
+
+    if let Some(matrix_bytes) = set.projection_matrix_bytes() {
+        write_module_uint(out, u64::from(set.proj_input()));
+        write_module_string(out, &matrix_bytes);
+    }
+
+    for node in set.dump_nodes() {
+        write_module_string(out, node.name);
+        if has_attributes {
+            write_module_string(out, node.attr.map_or(&[][..], |attr| attr.as_ref()));
+        }
+        write_module_string(out, &node.raw_vec);
+
+        let level = node.layers.len() - 1;
+        let word_count = 2 + node.layers.iter().map(|(links, _, _)| 3 + links.len()).sum::<usize>() + 1;
+        write_module_uint(out, word_count as u64);
+        write_module_uint(out, node.uid);
+        write_module_uint(out, (1u64 << 24) | (level as u64));
+        for (layer, (neighbors, worst_dist, worst_idx)) in node.layers.iter().enumerate() {
+            let max_links = if layer == 0 { 2 * set.m() } else { set.m() };
+            write_module_uint(out, neighbors.len() as u64);
+            write_module_uint(out, u64::from(max_links));
+            for &neighbor_uid in neighbors {
+                write_module_uint(out, neighbor_uid);
+            }
+            let worst = (u64::from(worst_dist.to_bits()) << 32) | u64::from(*worst_idx);
+            write_module_uint(out, worst);
+        }
+        let scale_word = match set.quant() {
+            Quant::F32 | Quant::Bin => u64::from(node.l2.to_bits()),
+            Quant::Q8 => (u64::from(node.range.to_bits()) << 32) | u64::from(node.l2.to_bits()),
+        };
+        write_module_uint(out, scale_word);
+    }
+
+    write_len(out, MODULE_OPCODE_EOF);
 }
 
 /// Redis's listpack for one node of a stream: how many entries are live
@@ -1572,6 +1646,7 @@ fn decode(payload: &[u8], now: u64) -> Decoded<Value> {
         kind @ (TYPE_STREAM | TYPE_STREAM_2 | TYPE_STREAM_3 | TYPE_STREAM_IDMP | TYPE_STREAM_NACK) => {
             Value::Stream(Box::new(read_stream(kind, &mut reader, now)?))
         }
+        TYPE_MODULE_2 => Value::VectorSet(Box::new(read_vector_dump(&mut reader)?)),
         crate::commands::arrays::TYPE_ARRAY => Value::Array(Box::new(crate::commands::arrays::read_dump(&mut reader)?)),
         _ => return Err(Malformed),
     };
@@ -1583,6 +1658,28 @@ impl Reader<'_> {
     /// An RDB length that is a number in its own right.
     pub(crate) fn number(&mut self) -> Decoded<u64> {
         Ok(self.len_or_encoding()?.0)
+    }
+
+    /// A plain RDB length (`rdbLoadLen(rdb, NULL)`): refuses `0xc0..=0xff`.
+    fn plain_len(&mut self) -> Decoded<u64> {
+        match self.len_or_encoding()? {
+            (value, false) => Ok(value),
+            (_, true) => Err(Malformed),
+        }
+    }
+
+    fn module_uint(&mut self) -> Decoded<u64> {
+        if self.plain_len()? != MODULE_OPCODE_UINT {
+            return Err(Malformed);
+        }
+        self.plain_len()
+    }
+
+    fn module_string(&mut self) -> Decoded<Bytes> {
+        if self.plain_len()? != MODULE_OPCODE_STRING {
+            return Err(Malformed);
+        }
+        self.string()
     }
 
     /// A stream ID as two lengths.
@@ -1686,6 +1783,158 @@ fn read_stream(kind: u8, reader: &mut Reader<'_>, now: u64) -> Decoded<Stream> {
         stream.idmp.duplicates = reader.number()?;
     }
     Ok(stream)
+}
+
+/// Read a `RDB_TYPE_MODULE_2` `vectorset` (encver 0) value after its type byte.
+fn read_vector_dump(reader: &mut Reader<'_>) -> Decoded<VectorSet> {
+    if reader.plain_len()? != VECTORSET_MODULE_ID {
+        return Err(Malformed);
+    }
+    let dim = reader.module_uint()?;
+    if dim == 0 || dim > MAX_VECTOR_DIM {
+        return Err(Malformed);
+    }
+    let dim_u32 = u32::try_from(dim).map_err(|_| Malformed)?;
+    let dim_usize = dim_u32 as usize;
+
+    let num_elements = reader.module_uint()?;
+    // Every node takes at least name (2B), raw_vec (2B), word_count (2B) and
+    // 6 uint opcodes (12B) = 18 bytes in the stream.
+    if num_elements == 0 || num_elements > (reader.data.len() / 18) as u64 {
+        return Err(Malformed);
+    }
+    let count = usize::try_from(num_elements).map_err(|_| Malformed)?;
+
+    let header_flags = reader.module_uint()?;
+    let quant = match header_flags & 0xff {
+        0 => Quant::F32,
+        1 => Quant::Q8,
+        2 => Quant::Bin,
+        _ => return Err(Malformed),
+    };
+    let m = header_flags >> 8;
+    if !(4..=4096).contains(&m) {
+        return Err(Malformed);
+    }
+    let m_u32 = m as u32;
+
+    let extra_flags = reader.module_uint()?;
+    if extra_flags & !0x3 != 0 {
+        return Err(Malformed);
+    }
+    let has_projection = extra_flags & 0x1 != 0;
+    let has_attributes = extra_flags & 0x2 != 0;
+
+    let (proj_input, proj_matrix) = if has_projection {
+        let input = reader.module_uint()?;
+        if input == 0 || input > MAX_VECTOR_DIM {
+            return Err(Malformed);
+        }
+        let input_u32 = u32::try_from(input).map_err(|_| Malformed)?;
+        let floats = (input_u32 as usize).checked_mul(dim_usize).ok_or(Malformed)?;
+        let expected_bytes = floats.checked_mul(4).ok_or(Malformed)?;
+        let raw = reader.module_string()?;
+        if raw.len() != expected_bytes {
+            return Err(Malformed);
+        }
+        let matrix: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        (input_u32, Some(matrix))
+    } else {
+        (0, None)
+    };
+
+    let expected_vec_bytes = match quant {
+        Quant::F32 => dim_usize.checked_mul(4).ok_or(Malformed)?,
+        Quant::Q8 => dim_usize,
+        Quant::Bin => dim_usize.div_ceil(64).checked_mul(8).ok_or(Malformed)?,
+    };
+    let max_word_count = 3 + (crate::vector::MAX_LEVEL + 1) * 3 + 18 * (m_u32 as usize);
+
+    let mut nodes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = reader.module_string()?;
+        let attr = if has_attributes {
+            let bytes = reader.module_string()?;
+            (!bytes.is_empty()).then_some(bytes)
+        } else {
+            None
+        };
+        let raw_vec = reader.module_string()?;
+        if raw_vec.len() != expected_vec_bytes {
+            return Err(Malformed);
+        }
+
+        let word_count = usize::try_from(reader.module_uint()?).map_err(|_| Malformed)?;
+        if word_count < 6 || word_count > max_word_count || word_count > reader.data.len() / 2 {
+            return Err(Malformed);
+        }
+        let mut words = Vec::with_capacity(word_count);
+        for _ in 0..word_count {
+            words.push(reader.module_uint()?);
+        }
+
+        let uid = words[0];
+        let w1 = words[1];
+        let level = (w1 & 0xff_ffff) as usize;
+        if uid == 0 || level > crate::vector::MAX_LEVEL || (w1 >> 32) != 0 {
+            return Err(Malformed);
+        }
+
+        let mut at = 2usize;
+        let mut layers = Vec::with_capacity(level + 1);
+        for layer in 0..=level {
+            if at + 3 > word_count {
+                return Err(Malformed);
+            }
+            let num_links = usize::try_from(words[at]).map_err(|_| Malformed)?;
+            let max_links = words[at + 1];
+            at += 2;
+            let expected_max = if layer == 0 { u64::from(m_u32) * 2 } else { u64::from(m_u32) };
+            if max_links != expected_max || (num_links as u64) > max_links {
+                return Err(Malformed);
+            }
+            if at + num_links + 1 > word_count {
+                return Err(Malformed);
+            }
+            let neighbors = words[at..at + num_links].to_vec();
+            at += num_links;
+            let worst_word = words[at];
+            at += 1;
+            let worst_idx = (worst_word & 0xffff_ffff) as usize;
+            if (num_links == 0 && worst_idx != 0) || (num_links > 0 && worst_idx >= num_links) {
+                return Err(Malformed);
+            }
+            layers.push(neighbors);
+        }
+        if at + 1 != word_count {
+            return Err(Malformed);
+        }
+        let scale_word = words[at];
+        let l2 = f32::from_bits(scale_word as u32);
+        let range = match quant {
+            Quant::Q8 => f32::from_bits((scale_word >> 32) as u32),
+            Quant::F32 | Quant::Bin => 0.0,
+        };
+
+        nodes.push(RestoredNode {
+            name,
+            attr,
+            raw_vec,
+            uid,
+            l2,
+            range,
+            layers,
+        });
+    }
+
+    if reader.plain_len()? != MODULE_OPCODE_EOF {
+        return Err(Malformed);
+    }
+
+    VectorSet::from_dump(dim_u32, quant, m_u32, proj_input, proj_matrix, nodes).map_err(|_| Malformed)
 }
 
 /// Add to `stream` the node keyed `master` whose listpack holds `elements`
@@ -2424,6 +2673,56 @@ mod tests {
             "zset" => format!("{:?}", raw(e, &[b"ZRANGE", key, b"0", b"-1", b"WITHSCORES"])),
             "stream" => format!("{:?}", raw(e, &[b"XINFO", b"STREAM", key, b"FULL"])),
             "array" => format!("{:?}", raw(e, &[b"ARGETRANGE", key, b"0", b"-1"])),
+            "vectorset" => {
+                let mut proj_input = 0i64;
+                let info = match raw(e, &[b"VINFO", key]) {
+                    Resp::Array(items) | Resp::Map(items) => {
+                        let mut kept = Vec::new();
+                        for pair in items.chunks(2) {
+                            if pair[0] == Resp::Simple(Bytes::from_static(b"projection-input-dim")) {
+                                if let Resp::Integer(n) = pair[1] {
+                                    proj_input = n;
+                                }
+                            }
+                            if pair[0] != Resp::Simple(Bytes::from_static(b"vset-uid")) {
+                                kept.extend_from_slice(pair);
+                            }
+                        }
+                        kept
+                    }
+                    other => panic!("unexpected {other:?}"),
+                };
+                let Resp::Array(names) = raw(e, &[b"VRANGE", key, b"-", b"+"]) else {
+                    panic!("expected VRANGE array");
+                };
+                let mut details = Vec::with_capacity(names.len());
+                for item in &names {
+                    let Resp::Bulk(name) = item else { panic!("expected bulk name") };
+                    details.push((
+                        name.clone(),
+                        raw(e, &[b"VEMB", key, name, b"RAW"]),
+                        raw(e, &[b"VGETATTR", key, name]),
+                        raw(e, &[b"VLINKS", key, name, b"WITHSCORES"]),
+                    ));
+                }
+                let count_str = names.len().max(1).to_string();
+                let scan = names.first().map(|first| {
+                    let Resp::Bulk(name) = first else { panic!("expected bulk name") };
+                    sorted(
+                        raw(e, &[b"VSIM", key, b"ELE", name, b"WITHSCORES", b"WITHATTRIBS", b"TRUTH", b"COUNT", count_str.as_bytes()]),
+                        3,
+                    )
+                });
+                let projected = (1..=64).contains(&proj_input).then(|| {
+                    let n_str = proj_input.to_string();
+                    let vals: Vec<String> = (1..=proj_input).map(|i| i.to_string()).collect();
+                    let mut args: Vec<&[u8]> = vec![b"VSIM", key, b"VALUES", n_str.as_bytes()];
+                    args.extend(vals.iter().map(String::as_bytes));
+                    args.extend([&b"WITHSCORES"[..], b"TRUTH", b"COUNT", count_str.as_bytes()]);
+                    sorted(raw(e, &args), 2)
+                });
+                format!("{info:?} {details:?} {scan:?} {projected:?}")
+            }
             other => panic!("unexpected type {other}"),
         };
         format!("{kind} {value}")
@@ -3807,6 +4106,42 @@ mod tests {
                 feed(&shorter, &format!("{} without byte {at}", vector.name));
             }
         }
+        // Vector set (`RDB_TYPE_MODULE_2` `vectorset`) payloads across all
+        // quantizations, attributes, and `REDUCE` projections.
+        let vset_engine = engine();
+        for line in [
+            "VADD vq8 VALUES 3 1 2 3 a",
+            "VADD vq8 VALUES 3 3 2 1 b SETATTR {\"x\":5}",
+            "VADD vf32 VALUES 2 1 0 a NOQUANT M 8",
+            "VADD vf32 VALUES 2 0 1 b NOQUANT M 8",
+            "VADD vbin VALUES 5 1 -2 3 0 -0.5 a BIN",
+            "VADD vproj REDUCE 2 VALUES 4 1 2 3 4 a NOQUANT",
+        ] {
+            assert!(!matches!(run(&vset_engine, line), Resp::Error(_)));
+        }
+        for name in ["vq8", "vf32", "vbin", "vproj"] {
+            let payload = dump_of(&vset_engine, name.as_bytes());
+            let body = &payload[..payload.len() - FOOTER_LEN];
+            for len in 0..body.len() {
+                feed(&body[..len], &format!("{name} cut to {len}"));
+            }
+            for at in 0..body.len() {
+                let old = body[at];
+                for value in [0, 1, 2, 5, 0x3f, 0x40, 0x7f, 0x80, 0x81, 0xc0, 0xc3, 0xff, old ^ 1, old ^ 0x80, old.wrapping_add(1)] {
+                    let mut corrupt = body.to_vec();
+                    corrupt[at] = value;
+                    feed(&corrupt, &format!("{name} with byte {at} = {value:#04x}"));
+                }
+            }
+            for at in 0..body.len() {
+                let mut longer = body.to_vec();
+                longer.insert(at, 0xff);
+                feed(&longer, &format!("{name} with 0xff put in at {at}"));
+                let mut shorter = body.to_vec();
+                shorter.remove(at);
+                feed(&shorter, &format!("{name} without byte {at}"));
+            }
+        }
         // Both happen: the test is not vacuous either way.
         assert!(accepted > 1_000 && refused > 10_000, "{accepted} accepted, {refused} refused");
     }
@@ -3915,6 +4250,297 @@ mod tests {
         let (recovered, journal) = dir.open();
         journal.close().unwrap();
         assert_eq!(everything(&recovered), before);
+    }
+
+    #[test]
+    fn vector_sets_dump_and_restore_as_redis_module2() {
+        // Construct a Redis 8.12.2 `RDB_TYPE_MODULE_2` (`0x07`) `vectorset`
+        // (encver 0) payload directly from the wire specification for a 2-node
+        // Q8 set (`b` added first as uid=1 with attr, `a` added second as uid=2,
+        // written in rax lexicographical order `"a"` then `"b"`).
+        let mut body = vec![TYPE_MODULE_2];
+        write_len(&mut body, VECTORSET_MODULE_ID);
+        assert_eq!(&body[..10], b"\x07\x81\xbd\xe7-\xa2\xbb\x1e\xb4\x00");
+
+        let u = |out: &mut Vec<u8>, v: u64| {
+            write_len(out, MODULE_OPCODE_UINT);
+            write_len(out, v);
+        };
+        let s = |out: &mut Vec<u8>, bytes: &[u8]| {
+            write_len(out, MODULE_OPCODE_STRING);
+            write_string(out, bytes);
+        };
+
+        // Header: dim=3, num_elements=2, m=16 | Q8(1), extra_flags=HAS_ATTRIBUTES(0x2).
+        u(&mut body, 3);
+        u(&mut body, 2);
+        u(&mut body, (16 << 8) | 1);
+        u(&mut body, 0x2);
+
+        // Node `"a"` (uid=2, vector=[1, 2, 3] => Q8 [42, 85, 127], l2=0x406f7751, range=0x3f4d41b2).
+        let dist_ab: f32 = 1.0 - (42.0 * 127.0 + 85.0 * 85.0 + 127.0 * 42.0) * (0.8017837 / 127.0) * (0.8017837 / 127.0);
+        let worst_word = u64::from(dist_ab.to_bits()) << 32;
+        let q8_scale_word: u64 = (0x3f4d_41b2u64 << 32) | 0x406f_7751u64;
+
+        s(&mut body, b"a");
+        s(&mut body, b"");
+        s(&mut body, &[42, 85, 127]);
+        u(&mut body, 7); // word_count: 2 + (3 + 1) + 1
+        u(&mut body, 2); // uid = 2 (newer than b)
+        u(&mut body, 1 << 24); // level = 0
+        u(&mut body, 1); // num_links = 1
+        u(&mut body, 32); // max_links = 2 * 16
+        u(&mut body, 1); // neighbor_uid = 1 ("b")
+        u(&mut body, worst_word);
+        u(&mut body, q8_scale_word);
+
+        // Node `"b"` (uid=1, vector=[3, 2, 1] => Q8 [127, 85, 42], attr={"x":5}).
+        s(&mut body, b"b");
+        s(&mut body, b"{\"x\":5}");
+        s(&mut body, &[127, 85, 42]);
+        u(&mut body, 7);
+        u(&mut body, 1); // uid = 1
+        u(&mut body, 1 << 24);
+        u(&mut body, 1);
+        u(&mut body, 32);
+        u(&mut body, 2); // neighbor_uid = 2 ("a")
+        u(&mut body, worst_word);
+        u(&mut body, q8_scale_word);
+
+        write_len(&mut body, MODULE_OPCODE_EOF);
+        let payload = sealed(&body);
+
+        let e = engine();
+        assert_eq!(raw(&e, &[b"RESTORE", b"q8", b"0", &payload]), Resp::ok());
+        assert_eq!(run(&e, "TYPE q8"), Resp::simple("vectorset"));
+        assert_eq!(run(&e, "VCARD q8"), Resp::Integer(2));
+        assert_eq!(run(&e, "VDIM q8"), Resp::Integer(3));
+        assert_eq!(run(&e, "VRANGE q8 - +"), bulks(&["a", "b"]));
+        assert_eq!(run(&e, "VGETATTR q8 a"), Resp::Null);
+        assert_eq!(run(&e, "VGETATTR q8 b"), bulk("{\"x\":5}"));
+        // Round-trip DUMP -> RESTORE reverses the linked list once (matching
+        // Redis's head-insertion on RESTORE), so a second DUMP reproduces the
+        // exact original payload byte-for-byte.
+        let redumped = dump_of(&e, b"q8");
+        assert_eq!(redumped[0], TYPE_MODULE_2);
+        assert_eq!(&redumped[1..10], b"\x81\xbd\xe7-\xa2\xbb\x1e\xb4\x00");
+        assert_eq!(raw(&e, &[b"RESTORE", b"q8_copy", b"0", &redumped]), Resp::ok());
+        assert_eq!(contents(&e, b"q8_copy"), contents(&e, b"q8"));
+        assert_eq!(dump_of(&e, b"q8_copy"), payload);
+
+        // EVAL round-trip and VINFO extraction (as in tests/compat/vectors.txt).
+        assert_eq!(
+            raw(&e, &[b"EVAL", b"local d = redis.call('DUMP', 'q8'); return redis.call('RESTORE', 'q8_lua', 0, d)", b"0"]),
+            Resp::ok()
+        );
+        assert_eq!(
+            raw(&e, &[b"EVAL", b"local t = redis.call('VINFO', 'q8_lua'); return {t[2], t[4], t[6], t[8], t[10], t[14], t[18]}", b"0"]),
+            Resp::Array(vec![
+                Resp::simple("int8"),
+                Resp::Integer(16),
+                Resp::Integer(3),
+                Resp::Integer(0),
+                Resp::Integer(2),
+                Resp::Integer(1),
+                Resp::Integer(2),
+            ])
+        );
+
+        // Verify DEBUG OBJECT works on a vector set key now that DUMP succeeds.
+        let debug_args = [
+            Bytes::from_static(b"DEBUG"),
+            Bytes::from_static(b"OBJECT"),
+            Bytes::from_static(b"q8"),
+        ];
+        match crate::diagnostics::debug(&e, 0, &debug_args, true, false) {
+            Ok(Resp::Simple(line)) => {
+                let text = String::from_utf8(line.to_vec()).unwrap();
+                let expected_len = format!("serializedlength:{}", redumped.len() - 11);
+                assert!(text.contains("encoding:raw"), "{text}");
+                assert!(text.contains(&expected_len), "{text}");
+            }
+            other => panic!("expected DEBUG OBJECT status, got {other:?}"),
+        }
+
+        // Verify `REDUCE` projection dump emits Redis 8.12.2's exact 32-byte
+        // Hadamard matrix `[0.5, 0.5, 0.5, 0.5, 0.5, -0.5, 0.5, -0.5]` for
+        // `proj_input=4, dim=2`, and also verify custom stored projection matrices!
+        run(&e, "VADD vp REDUCE 2 VALUES 4 1 2 3 4 a NOQUANT");
+        let vp_dump = dump_of(&e, b"vp");
+        let mut vp_reader = Reader { data: &vp_dump[1..] };
+        assert_eq!(vp_reader.plain_len().unwrap(), VECTORSET_MODULE_ID);
+        assert_eq!(vp_reader.module_uint().unwrap(), 2); // dim
+        assert_eq!(vp_reader.module_uint().unwrap(), 1); // num_elements
+        assert_eq!(vp_reader.module_uint().unwrap(), 16 << 8); // m=16, F32(0)
+        assert_eq!(vp_reader.module_uint().unwrap(), 0x1); // HAS_PROJECTION
+        assert_eq!(vp_reader.module_uint().unwrap(), 4); // proj_input
+        let matrix_blob = vp_reader.module_string().unwrap();
+        assert_eq!(
+            matrix_blob.as_ref(),
+            b"\x00\x00\x00?\x00\x00\x00?\x00\x00\x00?\x00\x00\x00?\x00\x00\x00?\x00\x00\x00\xbf\x00\x00\x00?\x00\x00\x00\xbf"
+        );
+
+        // Custom projection matrix restored from RDB is used by VADD, VSIM, and DUMP.
+        let custom_matrix: [f32; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let custom_bytes: Vec<u8> = custom_matrix.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut custom_body = vec![TYPE_MODULE_2];
+        write_len(&mut custom_body, VECTORSET_MODULE_ID);
+        u(&mut custom_body, 2); // dim = 2
+        u(&mut custom_body, 1); // num_elements = 1
+        u(&mut custom_body, 16 << 8); // m = 16, F32
+        u(&mut custom_body, 0x1); // HAS_PROJECTION
+        u(&mut custom_body, 4); // proj_input = 4
+        s(&mut custom_body, &custom_bytes);
+        s(&mut custom_body, b"e1");
+        let e1_vec: Vec<u8> = [1.0f32, 0.0f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        s(&mut custom_body, &e1_vec);
+        u(&mut custom_body, 6);
+        u(&mut custom_body, 1);
+        u(&mut custom_body, 1 << 24);
+        u(&mut custom_body, 0);
+        u(&mut custom_body, 32);
+        u(&mut custom_body, 0);
+        u(&mut custom_body, u64::from(1.0f32.to_bits()));
+        write_len(&mut custom_body, MODULE_OPCODE_EOF);
+
+        assert_eq!(raw(&e, &[b"RESTORE", b"custom_proj", b"0", &sealed(&custom_body)]), Resp::ok());
+        // Under custom_matrix, [0, 99, 88, 2] projects to [0, 2]!
+        assert_eq!(run(&e, "VADD custom_proj REDUCE 2 VALUES 4 0 99 88 2 e2 NOQUANT"), Resp::Integer(1));
+        assert_eq!(run(&e, "VEMB custom_proj e2"), bulks(&["0", "2"]));
+        assert_eq!(run(&e, "VSIM custom_proj VALUES 4 0 50 60 1 COUNT 1 TRUTH"), bulks(&["e2"]));
+        let custom_redump = dump_of(&e, b"custom_proj");
+        assert_eq!(raw(&e, &[b"RESTORE", b"custom_proj2", b"0", &custom_redump]), Resp::ok());
+        assert_eq!(contents(&e, b"custom_proj2"), contents(&e, b"custom_proj"));
+
+        // Multi-layer F32 and multi-word Bin round-trips.
+        for i in 0..80 {
+            run(&e, &format!("VADD bigf32 VALUES 4 {} {} {} 1 n{i} NOQUANT M 4", i + 1, i % 7, i % 5));
+            let vals: String = (0..70).map(|j| if (i + j) % 2 == 0 { " 1" } else { " -1" }).collect();
+            run(&e, &format!("VADD bigbin VALUES 70{vals} b{i} BIN M 4"));
+        }
+        for key in ["bigf32", "bigbin"] {
+            let d = dump_of(&e, key.as_bytes());
+            let copy = format!("{key}_copy");
+            let copy2 = format!("{key}_copy2");
+            assert_eq!(raw(&e, &[b"RESTORE", copy.as_bytes(), b"0", &d]), Resp::ok());
+            assert_eq!(contents(&e, copy.as_bytes()), contents(&e, key.as_bytes()));
+            let d2 = dump_of(&e, copy.as_bytes());
+            assert_eq!(raw(&e, &[b"RESTORE", copy2.as_bytes(), b"0", &d2]), Resp::ok());
+            assert_eq!(dump_of(&e, copy2.as_bytes()), d);
+        }
+    }
+
+    #[test]
+    fn restore_refuses_malformed_vector_sets() {
+        let u = |out: &mut Vec<u8>, v: u64| {
+            write_len(out, MODULE_OPCODE_UINT);
+            write_len(out, v);
+        };
+        let s = |out: &mut Vec<u8>, bytes: &[u8]| {
+            write_len(out, MODULE_OPCODE_STRING);
+            write_string(out, bytes);
+        };
+        // Minimal valid 1-node Q8 set (dim=2, m=4).
+        let base = |mod_id: u64, dim: u64, count: u64, flags: u64, extra: u64| {
+            let mut b = vec![TYPE_MODULE_2];
+            write_len(&mut b, mod_id);
+            u(&mut b, dim);
+            u(&mut b, count);
+            u(&mut b, flags);
+            u(&mut b, extra);
+            b
+        };
+        let add_node = |b: &mut Vec<u8>, name: &[u8], vec_bytes: &[u8], uid: u64, level: u64, links: &[(&[u64], u64, u64)]| {
+            s(b, name);
+            s(b, vec_bytes);
+            let wc = 2 + links.iter().map(|(l, _, _)| 3 + l.len()).sum::<usize>() + 1;
+            u(b, wc as u64);
+            u(b, uid);
+            u(b, (1 << 24) | level);
+            for (neighbors, max_l, worst) in links {
+                u(b, neighbors.len() as u64);
+                u(b, *max_l);
+                for &n in *neighbors {
+                    u(b, n);
+                }
+                u(b, *worst);
+            }
+            u(b, u64::from(1.0f32.to_bits()));
+        };
+
+        let mut valid = base(VECTORSET_MODULE_ID, 2, 1, (4 << 8) | 1, 0);
+        add_node(&mut valid, b"a", &[127, 0], 1, 0, &[(&[], 8, 0)]);
+        write_len(&mut valid, MODULE_OPCODE_EOF);
+        assert_eq!(restored(&valid).0, Resp::ok());
+
+        // Wrong module name, wrong encver, missing EOF.
+        let mut wrong_encver = base(VECTORSET_MODULE_ID | 1, 2, 1, (4 << 8) | 1, 0);
+        add_node(&mut wrong_encver, b"a", &[127, 0], 1, 0, &[(&[], 8, 0)]);
+        write_len(&mut wrong_encver, MODULE_OPCODE_EOF);
+        assert!(bad_data(&restored(&wrong_encver).0));
+
+        let mut wrong_mod = base(0x1234_5678_9abc_dc00, 2, 1, (4 << 8) | 1, 0);
+        add_node(&mut wrong_mod, b"a", &[127, 0], 1, 0, &[(&[], 8, 0)]);
+        write_len(&mut wrong_mod, MODULE_OPCODE_EOF);
+        assert!(bad_data(&restored(&wrong_mod).0));
+
+        let mut no_eof = valid[..valid.len() - 1].to_vec();
+        write_len(&mut no_eof, MODULE_OPCODE_UINT);
+        assert!(bad_data(&restored(&no_eof).0));
+
+        // Invalid header fields: dim=0, huge dim, count=0, huge count, bad quant, bad M, bad extra_flags.
+        for bad_hdr in [
+            base(VECTORSET_MODULE_ID, 0, 1, (4 << 8) | 1, 0),
+            base(VECTORSET_MODULE_ID, u64::MAX, 1, (4 << 8) | 1, 0),
+            base(VECTORSET_MODULE_ID, 2, 0, (4 << 8) | 1, 0),
+            base(VECTORSET_MODULE_ID, 2, u64::MAX, (4 << 8) | 1, 0),
+            base(VECTORSET_MODULE_ID, 2, 1_000_000, (4 << 8) | 1, 0),
+            base(VECTORSET_MODULE_ID, 2, 1, (4 << 8) | 3, 0),
+            base(VECTORSET_MODULE_ID, 2, 1, (3 << 8) | 1, 0),
+            base(VECTORSET_MODULE_ID, 2, 1, (4097 << 8) | 1, 0),
+            base(VECTORSET_MODULE_ID, 2, 1, (4 << 8) | 1, 0x4),
+        ] {
+            let mut b = bad_hdr;
+            add_node(&mut b, b"a", &[127, 0], 1, 0, &[(&[], 8, 0)]);
+            write_len(&mut b, MODULE_OPCODE_EOF);
+            assert!(bad_data(&restored(&b).0));
+        }
+
+        // Bad node fields: uid=0, level > MAX_LEVEL, wrong raw_vec len, bad max_links, bad worst_idx, self-link.
+        for (vec_bytes, uid, level, links) in [
+            (&[127u8, 0][..], 0u64, 0u64, vec![(&[][..], 8u64, 0u64)]),
+            (&[127, 0], 1, 17, vec![(&[][..], 8, 0); 18]),
+            (&[127], 1, 0, vec![(&[][..], 8, 0)]),
+            (&[127, 0], 1, 0, vec![(&[][..], 4, 0)]),
+            (&[127, 0], 1, 0, vec![(&[][..], 8, 1)]),
+            (&[127, 0], 1, 0, vec![(&[1u64][..], 8, 0)]),
+            (&[127, 0], 1, 0, vec![(&[99u64][..], 8, 0)]),
+        ] {
+            let mut b = base(VECTORSET_MODULE_ID, 2, 1, (4 << 8) | 1, 0);
+            add_node(&mut b, b"a", vec_bytes, uid, level, &links);
+            write_len(&mut b, MODULE_OPCODE_EOF);
+            assert!(bad_data(&restored(&b).0));
+        }
+
+        // Non-zero unused tail bits in Quant::Bin (dim=5, byte has bit 5 set).
+        let mut bad_bin = base(VECTORSET_MODULE_ID, 5, 1, (4 << 8) | 2, 0);
+        add_node(&mut bad_bin, b"a", &(1u64 << 5).to_le_bytes(), 1, 0, &[(&[], 8, 0)]);
+        write_len(&mut bad_bin, MODULE_OPCODE_EOF);
+        assert!(bad_data(&restored(&bad_bin).0));
+
+        // Duplicate name, duplicate uid, and one-way link in a 2-node set.
+        for (name2, uid2, links1, links2) in [
+            (&b"a"[..], 2u64, &[1u64][..], &[2u64][..]), // self-links + dup name
+            (b"a", 2, &[], &[]),                         // duplicate name
+            (b"b", 1, &[], &[]),                         // duplicate uid
+            (b"b", 2, &[2], &[]),                        // one-way link 1 -> 2 without 2 -> 1
+        ] {
+            let mut b = base(VECTORSET_MODULE_ID, 2, 2, (4 << 8) | 1, 0);
+            add_node(&mut b, b"a", &[127, 0], 1, 0, &[(links1, 8, 0)]);
+            add_node(&mut b, name2, &[0, 127], uid2, 0, &[(links2, 8, 0)]);
+            write_len(&mut b, MODULE_OPCODE_EOF);
+            assert!(bad_data(&restored(&b).0));
+        }
     }
 
     #[test]

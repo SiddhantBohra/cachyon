@@ -1322,6 +1322,9 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
 //   ZSET   key expiry member score-bits...  (f64::to_bits, in decimal)
 //   STREAM key expiry kind ...           (see `commands::streams::dump`)
 //
+// A key protected by `BLESS SET key NO-EVICT` is followed by one record
+// `BLESS SET key NO-EVICT`.
+//
 // A record of a database other than 0 has `SELECT db` before all that (see
 // "Databases" in the module docs).
 //
@@ -1338,6 +1341,7 @@ fn dump_database(shard: &Shard, db: u32, records: &mut Vec<Vec<Bytes>>) {
     // Where a record's data starts.
     let data = if db == 0 { 3 } else { 3 + DATABASE_TAG };
     for (key, value, expiry) in shard.iter_all() {
+        let blessed = shard.is_blessed(key);
         let key = Bytes::copy_from_slice(key);
         let expiry = expiry.map_or_else(Bytes::new, |at| bytes(&at.to_string()));
         let head = |kind: &'static [u8]| {
@@ -1430,6 +1434,17 @@ fn dump_database(shard: &Shard, db: u32, records: &mut Vec<Vec<Bytes>>) {
                 records.push(record);
             }),
         }
+        if blessed {
+            records.push(in_database(
+                db,
+                vec![
+                    Bytes::from_static(b"BLESS"),
+                    Bytes::from_static(b"SET"),
+                    key,
+                    Bytes::from_static(b"NO-EVICT"),
+                ],
+            ));
+        }
     }
 }
 
@@ -1445,6 +1460,17 @@ fn load_record(engine: &Engine, record: &[Bytes]) -> io::Result<()> {
     }
     let (db, record) = database_of(record).ok_or_else(|| corrupt_record("no such database"))?;
     let store = engine.database(db);
+    if let [kind, sub, key, flag] = record {
+        if kind.as_ref() == b"BLESS" {
+            if sub.eq_ignore_ascii_case(b"SET") && flag.eq_ignore_ascii_case(b"NO-EVICT") {
+                if store.lock(key).bless_loaded(key) {
+                    return Ok(());
+                }
+                return Err(corrupt_record("blessed key missing"));
+            }
+            return Err(corrupt_record("bless"));
+        }
+    }
     let [kind, key, expiry, data @ ..] = record else {
         return Err(corrupt_record("too short"));
     };
@@ -1816,5 +1842,148 @@ mod tests {
         for line in ["INCR n", "INCRBY n 5", "RPUSH l a b", "HSET h f v", "MSET a 1 b 2", "DEL a"] {
             assert_eq!(effect(line, 1_000), line);
         }
+    }
+
+    #[test]
+    fn himport_set_logs_self_contained_effects_and_replays_without_session_state() {
+        use crate::commands::hashes::{FieldsetScope, Fieldsets};
+        use crate::transaction::Turn;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cachyon-journal-himport-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let now = 1_700_000_000_000u64;
+        {
+            let mut engine = Engine::new(Store::new(4));
+            let (journal, _) = Journal::open(&engine, &dir, FsyncPolicy::Always, 0).unwrap();
+            engine.set_journal(Arc::clone(&journal));
+            let records = || journal.dir().wal().stats().records;
+
+            let fieldsets = Fieldsets::new();
+            let _scope = FieldsetScope::enter(Some(fieldsets));
+
+            // PREPARE, DISCARD, DISCARDALL and failed SETs write nothing to the WAL.
+            assert_eq!(engine.execute_at(&args("HIMPORT PREPARE tmp a"), now), Resp::ok());
+            assert_eq!(engine.execute_at(&args("HIMPORT DISCARD tmp"), now), Resp::Integer(1));
+            assert_eq!(engine.execute_at(&args("HIMPORT PREPARE fs b a c"), now), Resp::ok());
+            assert!(matches!(
+                engine.execute_at(&args("HIMPORT SET h nosuch 1"), now),
+                Resp::Error(_)
+            ));
+            assert!(matches!(
+                engine.execute_at(&args("HIMPORT SET h fs 1"), now),
+                Resp::Error(_)
+            ));
+            assert_eq!(records(), 0);
+
+            // HIMPORT SET on a missing key logs one self-contained HSET record.
+            assert_eq!(engine.execute_at(&args("HIMPORT SET h_new fs 10 20 30"), now), Resp::ok());
+            assert_eq!(records(), 1);
+
+            // Overwriting an existing hash with extra fields, key TTL, and field TTL
+            // logs [DEL, HSET] so old fields and TTLs are cleared on replay.
+            assert_eq!(engine.execute_at(&args("HSET h_over old 99 b 1"), now), Resp::Integer(2));
+            assert_eq!(engine.execute_at(&args("EXPIRE h_over 100"), now), Resp::Integer(1));
+            assert_eq!(
+                engine.execute_at(&args("HEXPIRE h_over 100 FIELDS 1 old"), now),
+                Resp::Array(vec![Resp::Integer(1)])
+            );
+            let before_over = records();
+            assert_eq!(engine.execute_at(&args("HIMPORT SET h_over fs 1 2 3"), now), Resp::ok());
+            assert_eq!(records(), before_over + 2);
+
+            // Non-zero database (db 3).
+            assert_eq!(engine.execute_in(3, &args("HSET h_db3 stale 5"), now), Resp::Integer(1));
+            assert_eq!(engine.execute_in(3, &args("EXPIRE h_db3 50"), now), Resp::Integer(1));
+            assert_eq!(engine.execute_in(3, &args("HIMPORT SET h_db3 fs 7 8 9"), now), Resp::ok());
+
+            // Inside MULTI / EXEC transaction (with PREPARE + SET + DISCARD).
+            let mut watches = Vec::new();
+            let queue = vec![
+                args("HIMPORT PREPARE txfs f2 f1"),
+                args("HIMPORT SET h_tx txfs x y"),
+                args("HIMPORT DISCARD txfs"),
+            ];
+            let (tx_reply, tx_ticket) =
+                engine.exec_with(&queue, &mut watches, 2, |_| Turn::Run(2), now);
+            if let Some(ticket) = tx_ticket {
+                journal.wait_blocking(ticket);
+            }
+            assert_eq!(
+                tx_reply,
+                Resp::Array(vec![Resp::ok(), Resp::ok(), Resp::Integer(1)])
+            );
+
+            // Inside Lua EVAL script.
+            let eval_cmd = [
+                bytes("EVAL"),
+                bytes(
+                    "redis.call('HIMPORT','PREPARE','lfs','la','lb'); \
+                     return redis.call('HIMPORT','SET','h_lua','lfs','11','22')",
+                ),
+                bytes("0"),
+            ];
+            assert_eq!(engine.execute_at(&eval_cmd, now), Resp::ok());
+
+            assert_eq!(engine.execute_at(&args("HIMPORT DISCARDALL"), now), Resp::Integer(1));
+            journal.close().unwrap();
+        }
+
+        // Reopen into a fresh Engine with NO session fieldsets: WAL replay must
+        // reconstruct every hash, clear old fields/TTLs, and succeed cleanly.
+        {
+            let mut recovered = Engine::new(Store::new(4));
+            let (journal, _) = Journal::open(&recovered, &dir, FsyncPolicy::EverySec, 0).unwrap();
+            recovered.set_journal(Arc::clone(&journal));
+
+            assert_eq!(
+                recovered.execute_at(&args("HMGET h_new b a c"), now),
+                Resp::Array(vec![Resp::bulk("10"), Resp::bulk("20"), Resp::bulk("30")])
+            );
+            assert_eq!(
+                recovered.execute_at(&args("HMGET h_over b a c old"), now),
+                Resp::Array(vec![Resp::bulk("1"), Resp::bulk("2"), Resp::bulk("3"), Resp::Null])
+            );
+            assert_eq!(recovered.execute_at(&args("TTL h_over"), now), Resp::Integer(-1));
+            assert_eq!(
+                recovered.execute_at(&args("HTTL h_over FIELDS 2 b a"), now),
+                Resp::Array(vec![Resp::Integer(-1), Resp::Integer(-1)])
+            );
+            assert_eq!(
+                recovered.execute_in(3, &args("HMGET h_db3 b a c stale"), now),
+                Resp::Array(vec![Resp::bulk("7"), Resp::bulk("8"), Resp::bulk("9"), Resp::Null])
+            );
+            assert_eq!(recovered.execute_in(3, &args("TTL h_db3"), now), Resp::Integer(-1));
+            assert_eq!(
+                recovered.execute_in(2, &args("HMGET h_tx f2 f1"), now),
+                Resp::Array(vec![Resp::bulk("x"), Resp::bulk("y")])
+            );
+            assert_eq!(
+                recovered.execute_at(&args("HMGET h_lua la lb"), now),
+                Resp::Array(vec![Resp::bulk("11"), Resp::bulk("22")])
+            );
+
+            // Compact into a snapshot and reopen once more to verify snapshot round-trip.
+            journal.snapshot(recovered.store()).unwrap();
+            journal.close().unwrap();
+        }
+        {
+            let snapped = Engine::new(Store::new(4));
+            let (journal, _) = Journal::open(&snapped, &dir, FsyncPolicy::EverySec, 0).unwrap();
+            assert_eq!(
+                snapped.execute_at(&args("HMGET h_over b a c old"), now),
+                Resp::Array(vec![Resp::bulk("1"), Resp::bulk("2"), Resp::bulk("3"), Resp::Null])
+            );
+            assert_eq!(
+                snapped.execute_in(2, &args("HMGET h_tx f2 f1"), now),
+                Resp::Array(vec![Resp::bulk("x"), Resp::bulk("y")])
+            );
+            journal.close().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -158,13 +158,28 @@ fn should_shrink(len: usize, capacity: usize) -> bool {
 /// A field whose time has come is still here until someone takes it out
 /// with [`Hash::take_expired`]. The store does that before it lends a hash
 /// (see `Shard::settle_fields`), so commands only ever see live fields.
+/// Which templated encoding Redis 8.12 uses for a hash created by `HIMPORT SET`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TemplateEncoding {
+    #[default]
+    None,
+    Listpack,
+    Array,
+}
+
+#[derive(Clone)]
+enum HashExtra {
+    Template(TemplateEncoding),
+    Expiring(Expiring),
+}
+
 #[derive(Clone, Default)]
 pub struct Hash {
     fields: HashMap<Bytes, Bytes>,
-    /// `None` until a field is first given an expiry, and kept from then on,
-    /// even when no field has one any more: Redis's encoding of a small hash
-    /// (`listpackex`) records the same history.
-    expiring: Option<Box<Expiring>>,
+    /// `None` until a field is first given an expiry (kept from then on,
+    /// even when no field has one any more, as Redis's `listpackex` does) or
+    /// the hash was created by `HIMPORT SET` ([`HashExtra::Template`]).
+    extra: Option<Box<HashExtra>>,
 }
 
 /// The fields of a hash, or the members of a set, that have an expiry.
@@ -227,15 +242,97 @@ impl Expiring {
     }
 }
 
+const HASH_LISTPACK_MAX_ENTRIES: usize = 512;
+const HASH_LISTPACK_MAX_VALUE: usize = 64;
+
 impl Hash {
     pub fn new() -> Hash {
         Hash::default()
+    }
+
+    /// Build a hash for `HIMPORT SET` from `fields` and `values` (same length).
+    pub fn from_template(fields: &[Bytes], values: &[Bytes], copy_value: fn(&[u8]) -> Bytes) -> Hash {
+        let mut map = HashMap::with_capacity(fields.len());
+        let mut fits_listpack = fields.len() <= HASH_LISTPACK_MAX_ENTRIES;
+        for (field, value) in fields.iter().zip(values) {
+            if fits_listpack && (field.len() > HASH_LISTPACK_MAX_VALUE || value.len() > HASH_LISTPACK_MAX_VALUE) {
+                fits_listpack = false;
+            }
+            map.insert(field.clone(), copy_value(value));
+        }
+        let template = if fits_listpack {
+            TemplateEncoding::Listpack
+        } else {
+            TemplateEncoding::Array
+        };
+        Hash {
+            fields: map,
+            extra: Some(Box::new(HashExtra::Template(template))),
+        }
+    }
+
+    /// The templated encoding of this hash, if it still has one.
+    pub fn template_encoding(&self) -> TemplateEncoding {
+        match self.extra.as_deref() {
+            Some(HashExtra::Template(template)) => *template,
+            _ => TemplateEncoding::None,
+        }
+    }
+
+    /// Note that an existing field's value was replaced with one of `len` bytes.
+    pub fn note_updated_value(&mut self, len: usize) {
+        if len > HASH_LISTPACK_MAX_VALUE
+            && matches!(self.extra.as_deref(), Some(HashExtra::Template(TemplateEncoding::Listpack)))
+        {
+            self.extra = None;
+        }
+    }
+
+    fn expiring(&self) -> Option<&Expiring> {
+        match self.extra.as_deref() {
+            Some(HashExtra::Expiring(expiring)) => Some(expiring),
+            _ => None,
+        }
+    }
+
+    fn expiring_mut(&mut self) -> Option<&mut Expiring> {
+        match self.extra.as_deref_mut() {
+            Some(HashExtra::Expiring(expiring)) => Some(expiring),
+            _ => None,
+        }
+    }
+
+    fn ensure_expiring(&mut self) -> &mut Expiring {
+        if !self.tracks_expiry() {
+            self.extra = Some(Box::new(HashExtra::Expiring(Expiring::default())));
+        }
+        match self.extra.as_deref_mut() {
+            Some(HashExtra::Expiring(expiring)) => expiring,
+            _ => unreachable!("just set to Expiring"),
+        }
     }
 
     /// Set `field` to `value` and return the value it had. An existing
     /// field keeps the name it was stored with and its expiry: a caller
     /// that overwrites as `HSET` does clears it with [`Hash::persist`].
     pub fn insert(&mut self, field: Bytes, value: Bytes) -> Option<Bytes> {
+        match self.extra.as_deref() {
+            Some(HashExtra::Template(TemplateEncoding::Array)) => {
+                if !self.fields.contains_key(&field) {
+                    self.extra = None;
+                }
+            }
+            Some(HashExtra::Template(TemplateEncoding::Listpack)) => {
+                let new_field = !self.fields.contains_key(&field);
+                if field.len() > HASH_LISTPACK_MAX_VALUE
+                    || value.len() > HASH_LISTPACK_MAX_VALUE
+                    || (new_field && self.fields.len() >= HASH_LISTPACK_MAX_ENTRIES)
+                {
+                    self.extra = None;
+                }
+            }
+            _ => {}
+        }
         self.fields.insert(field, value)
     }
 
@@ -247,8 +344,10 @@ impl Hash {
     /// Remove `field`, and its expiry with it. Returns its value.
     pub fn remove(&mut self, field: &[u8]) -> Option<Bytes> {
         let value = self.fields.remove(field)?;
-        if self.expiring.is_some() {
+        if self.tracks_expiry() {
             self.persist(field);
+        } else if matches!(self.extra.as_deref(), Some(HashExtra::Template(TemplateEncoding::Array))) {
+            self.extra = None;
         }
         Some(value)
     }
@@ -256,18 +355,18 @@ impl Hash {
     /// Whether a field of this hash was ever given an expiry, whether or
     /// not any has one now.
     pub fn tracks_expiry(&self) -> bool {
-        self.expiring.is_some()
+        self.expiring().is_some()
     }
 
     /// Note that this hash has held a field with an expiry, without giving
     /// one to any field: what `RESTORE` and a snapshot bring back.
     pub fn track_expiry(&mut self) {
-        self.expiring.get_or_insert_with(Box::default);
+        let _ = self.ensure_expiring();
     }
 
     /// The time `field` expires at, if it has one.
     pub fn expiry_of(&self, field: &[u8]) -> Option<u64> {
-        self.expiring.as_ref()?.times.get(field).copied()
+        self.expiring()?.times.get(field).copied()
     }
 
     /// Make `field` expire at `at`. Returns false, and does nothing, if
@@ -276,18 +375,19 @@ impl Hash {
         let Some((name, _)) = self.fields.get_key_value(field) else {
             return false;
         };
-        self.expiring.get_or_insert_with(Box::default).set(name, at);
+        let name = name.clone();
+        self.ensure_expiring().set(&name, at);
         true
     }
 
     /// Take away `field`'s expiry. Returns whether it had one.
     pub fn persist(&mut self, field: &[u8]) -> bool {
-        self.expiring.as_mut().is_some_and(|expiring| expiring.clear(field))
+        self.expiring_mut().is_some_and(|expiring| expiring.clear(field))
     }
 
     /// The soonest time a field expires at, if any field has an expiry.
     pub fn soonest_expiry(&self) -> Option<u64> {
-        self.expiring.as_ref()?.soonest()
+        self.expiring()?.soonest()
     }
 
     /// Whether some field has expired by `now` and is still here.
@@ -298,14 +398,15 @@ impl Hash {
     /// Whether every field has expired by `now`: the hash is as good as
     /// gone.
     pub fn all_expired(&self, now: u64) -> bool {
-        self.expiring.as_ref().is_some_and(|expiring| expiring.all_expired(self.fields.len(), now))
+        let len = self.fields.len();
+        self.expiring().is_some_and(|expiring| expiring.all_expired(len, now))
     }
 
     /// Remove up to `limit` of the fields that have expired by `now`,
     /// soonest first, and return their names.
     pub fn take_expired(&mut self, now: u64, limit: usize) -> Vec<Bytes> {
         let mut taken = Vec::new();
-        let Some(expiring) = self.expiring.as_mut() else {
+        let Some(HashExtra::Expiring(expiring)) = self.extra.as_deref_mut() else {
             return taken;
         };
         while taken.len() < limit {
@@ -320,12 +421,12 @@ impl Hash {
 
     /// The fields that have an expiry, with it, soonest first.
     pub fn expiries(&self) -> impl Iterator<Item = (&Bytes, u64)> {
-        self.expiring.iter().flat_map(|expiring| expiring.order.iter().map(|(at, name)| (name, *at)))
+        self.expiring().into_iter().flat_map(|expiring| expiring.order.iter().map(|(at, name)| (name, *at)))
     }
 
     /// Number of fields that have an expiry.
     pub fn expiring_len(&self) -> usize {
-        self.expiring.as_ref().map_or(0, |expiring| expiring.times.len())
+        self.expiring().map_or(0, |expiring| expiring.times.len())
     }
 }
 
@@ -343,14 +444,14 @@ impl PartialEq for Hash {
     fn eq(&self, other: &Hash) -> bool {
         self.fields == other.fields
             && self.tracks_expiry() == other.tracks_expiry()
-            && self.expiring.as_ref().map(|expiring| &expiring.times)
-                == other.expiring.as_ref().map(|expiring| &expiring.times)
+            && self.expiring().map(|expiring| &expiring.times)
+                == other.expiring().map(|expiring| &expiring.times)
     }
 }
 
 impl std::fmt::Debug for Hash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.expiring {
+        match self.expiring() {
             None => self.fields.fmt(f),
             Some(expiring) => f
                 .debug_struct("Hash")
@@ -363,7 +464,7 @@ impl std::fmt::Debug for Hash {
 
 impl From<HashMap<Bytes, Bytes>> for Hash {
     fn from(fields: HashMap<Bytes, Bytes>) -> Hash {
-        Hash { fields, expiring: None }
+        Hash { fields, extra: None }
     }
 }
 

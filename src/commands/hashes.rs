@@ -20,7 +20,8 @@
 //! `RENAME`, `COPY` and `DUMP`/`RESTORE` carry them along.
 
 use crate::engine::{
-    HexFloat, NOT_INTEGER, Reply, SYNTAX, WRONG_TYPE, c_str, parse_i64, wrong_arity,
+    HexFloat, NOT_INTEGER, Reply, SYNTAX, WRONG_TYPE, c_str, error_from_bytes, parse_i64,
+    wrong_arity,
 };
 use crate::commands::keyspace::glob_match;
 use crate::commands::owned;
@@ -29,7 +30,11 @@ use crate::resp::Resp;
 use crate::store::{Shard, Store};
 use crate::value::{Hash, Value, ValueRef};
 use bytes::Bytes;
+use parking_lot::Mutex;
 use rand::RngExt;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 const NOT_FLOAT: &str = "ERR value is not a valid float";
 const NAN_OR_INFINITY: &str = "ERR value is NaN or Infinity";
@@ -85,6 +90,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"HPERSIST" => hpersist(store, args, now),
         b"HGETEX" => hgetex(store, args, now),
         b"HSETEX" => hsetex(store, args, now),
+        b"HIMPORT" => himport(store, args, now),
         b"HDEL" => hdel(store, args, now),
         b"HGETALL" => hgetall(store, args, now),
         b"HLEN" => hlen(store, args, now),
@@ -139,7 +145,9 @@ fn hset(store: &Store, name: &str, args: &[Bytes], now: u64) -> Result<usize, Re
         // An existing field keeps its stored name; only a new one is copied.
         match hash.value_mut(&pair[0]) {
             Some(slot) => {
+                let len = value.len();
                 *slot = value;
+                hash.note_updated_value(len);
                 // Writing a field takes its expiry away.
                 if hash.tracks_expiry() {
                     persisted |= hash.persist(&pair[0]);
@@ -860,7 +868,11 @@ fn hsetex(store: &Store, args: &[Bytes], now: u64) -> Reply {
         }
         let value = owned(&pair[1]);
         match hash.value_mut(field) {
-            Some(slot) => *slot = value,
+            Some(slot) => {
+                let len = value.len();
+                *slot = value;
+                hash.note_updated_value(len);
+            }
             None => {
                 hash.insert(owned(field), value);
             }
@@ -996,7 +1008,11 @@ fn hincrby(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let hash = write_hash(&mut shard, key, now)?;
     // An existing field keeps its expiry.
     match hash.value_mut(field) {
-        Some(slot) => *slot = value,
+        Some(slot) => {
+            let len = value.len();
+            *slot = value;
+            hash.note_updated_value(len);
+        }
         None => {
             hash.insert(owned(field), value);
         }
@@ -1032,7 +1048,11 @@ fn hincrbyfloat(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let hash = write_hash(&mut shard, key, now)?;
     // An existing field keeps its expiry.
     match hash.value_mut(field) {
-        Some(slot) => *slot = text.clone(),
+        Some(slot) => {
+            let len = text.len();
+            *slot = text.clone();
+            hash.note_updated_value(len);
+        }
         None => {
             hash.insert(owned(field), text.clone());
         }
@@ -1229,6 +1249,154 @@ fn hrandfield(store: &Store, args: &[Bytes], now: u64) -> Reply {
         }
     }
     Ok(if with_values { Resp::Pairs(items) } else { Resp::Array(items) })
+}
+
+// ---------------------------------------------------------------------------
+// HIMPORT
+// ---------------------------------------------------------------------------
+
+/// The prepared fieldsets (`HIMPORT PREPARE`) of one session: a connection,
+/// an `EVAL` interpreter, or an `FCALL` interpreter.
+#[derive(Clone, Default)]
+pub struct Fieldsets(Arc<Mutex<HashMap<Bytes, Arc<[Bytes]>>>>);
+
+impl Fieldsets {
+    pub fn new() -> Fieldsets {
+        Fieldsets::default()
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().clear();
+    }
+}
+
+thread_local! {
+    static FIELDSETS: RefCell<Option<Fieldsets>> = const { RefCell::new(None) };
+}
+
+/// Lends a session's [`Fieldsets`] to commands running on this thread,
+/// restoring any previous scope when dropped.
+pub struct FieldsetScope {
+    previous: Option<Fieldsets>,
+}
+
+impl FieldsetScope {
+    #[inline]
+    pub fn enter(fieldsets: Option<Fieldsets>) -> FieldsetScope {
+        let previous = FIELDSETS.with(|slot| slot.replace(fieldsets));
+        FieldsetScope { previous }
+    }
+}
+
+impl Drop for FieldsetScope {
+    #[inline]
+    fn drop(&mut self) {
+        FIELDSETS.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+/// The [`Fieldsets`] currently active on this thread, if any.
+pub(crate) fn current_fieldsets() -> Option<Fieldsets> {
+    FIELDSETS.with(|slot| slot.borrow().clone())
+}
+
+/// `HIMPORT PREPARE|SET|DISCARD|DISCARDALL ...`. `args` is what follows
+/// `HIMPORT`.
+fn himport(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [subcommand, rest @ ..] = args else {
+        return Err(wrong_arity("himport"));
+    };
+    if subcommand.eq_ignore_ascii_case(b"PREPARE") {
+        let [fieldset, fields @ ..] = rest else {
+            return Err(wrong_arity("himport|prepare"));
+        };
+        if fields.is_empty() {
+            return Err(wrong_arity("himport|prepare"));
+        }
+        let mut seen = HashSet::with_capacity(fields.len());
+        for field in fields {
+            if !seen.insert(&field[..]) {
+                return Err(Resp::error("ERR duplicate field name in fieldset"));
+            }
+        }
+        let owned_fields: Arc<[Bytes]> = fields.iter().map(|field| owned(field)).collect();
+        let name = owned(fieldset);
+        FIELDSETS.with(|slot| {
+            if let Some(fieldsets) = slot.borrow().as_ref() {
+                fieldsets.0.lock().insert(name, owned_fields);
+            }
+        });
+        Ok(Resp::ok())
+    } else if subcommand.eq_ignore_ascii_case(b"SET") {
+        let [key, fieldset, values @ ..] = rest else {
+            return Err(wrong_arity("himport|set"));
+        };
+        if values.is_empty() {
+            return Err(wrong_arity("himport|set"));
+        }
+        let mut shard = store.lock(key);
+        let existed = read_hash(&mut shard, key, now)?.is_some();
+        let fields = FIELDSETS.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .and_then(|fieldsets| fieldsets.0.lock().get(fieldset.as_ref()).cloned())
+        });
+        let Some(fields) = fields else {
+            return Err(Resp::error("ERR no such fieldset"));
+        };
+        if values.len() != fields.len() {
+            return Err(Resp::error("ERR value count does not match fieldset field count"));
+        }
+        let hash = Hash::from_template(&fields, values, owned);
+        shard.set(key, Value::Hash(hash), None);
+        if journal::recording() {
+            let mut records = Vec::with_capacity(1 + usize::from(existed));
+            let key = owned(key);
+            if existed {
+                records.push(vec![Bytes::from_static(b"DEL"), key.clone()]);
+            }
+            let mut hset_record = Vec::with_capacity(2 + fields.len() * 2);
+            hset_record.push(Bytes::from_static(b"HSET"));
+            hset_record.push(key);
+            for (field, value) in fields.iter().zip(values) {
+                hset_record.push(field.clone());
+                hset_record.push(owned(value));
+            }
+            records.push(hset_record);
+            journal::set_effect(records);
+        }
+        Ok(Resp::ok())
+    } else if subcommand.eq_ignore_ascii_case(b"DISCARD") {
+        let [fieldset] = rest else {
+            return Err(wrong_arity("himport|discard"));
+        };
+        let removed = FIELDSETS.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|fieldsets| fieldsets.0.lock().remove(fieldset.as_ref()).is_some())
+        });
+        Ok(Resp::Integer(i64::from(removed)))
+    } else if subcommand.eq_ignore_ascii_case(b"DISCARDALL") {
+        if !rest.is_empty() {
+            return Err(wrong_arity("himport|discardall"));
+        }
+        let count = FIELDSETS.with(|slot| {
+            slot.borrow().as_ref().map_or(0, |fieldsets| {
+                let mut map = fieldsets.0.lock();
+                let count = map.len();
+                map.clear();
+                count
+            })
+        });
+        Ok(Resp::Integer(count as i64))
+    } else {
+        let sub = c_str(subcommand);
+        let sub = &sub[..sub.len().min(128)];
+        let message = [b"ERR unknown subcommand '", sub, b"'. Try HIMPORT HELP."].concat();
+        Err(error_from_bytes(&message))
+    }
 }
 
 /// A field's place in `HSCAN`'s total order (FNV-1a), which, unlike `SCAN`'s
@@ -2397,5 +2565,105 @@ mod tests {
         assert_eq!(run(&e, "HPTTL h FIELDS 2 a b"), ints(&[-2, 1]));
         assert_eq!(run(&e, &format!("HSETEX h PXAT {NOW} FIELDS 1 b 2")), Resp::Integer(1));
         assert_eq!(run(&e, "EXISTS h"), Resp::Integer(0));
+    }
+
+    // -------------------------------------------------------------- HIMPORT
+
+    #[test]
+    fn himport_prepare_set_discard_discardall_and_encodings() {
+        use super::{FieldsetScope, Fieldsets};
+        use crate::engine::WRONG_TYPE;
+
+        let e = engine();
+        let fieldsets = Fieldsets::new();
+        let _scope = FieldsetScope::enter(Some(fieldsets));
+
+        // Arity and unknown subcommand checks (note: no HIMPORT HELP).
+        for (line, expected) in [
+            ("HIMPORT", "ERR wrong number of arguments for 'himport' command"),
+            ("HIMPORT HELP", "ERR unknown subcommand 'HELP'. Try HIMPORT HELP."),
+            ("HIMPORT BOGUS a b", "ERR unknown subcommand 'BOGUS'. Try HIMPORT HELP."),
+            ("HIMPORT PREPARE", "ERR wrong number of arguments for 'himport|prepare' command"),
+            ("HIMPORT PREPARE fs", "ERR wrong number of arguments for 'himport|prepare' command"),
+            ("HIMPORT SET", "ERR wrong number of arguments for 'himport|set' command"),
+            ("HIMPORT SET h", "ERR wrong number of arguments for 'himport|set' command"),
+            ("HIMPORT SET h fs", "ERR wrong number of arguments for 'himport|set' command"),
+            ("HIMPORT DISCARD", "ERR wrong number of arguments for 'himport|discard' command"),
+            ("HIMPORT DISCARD fs extra", "ERR wrong number of arguments for 'himport|discard' command"),
+            ("HIMPORT DISCARDALL extra", "ERR wrong number of arguments for 'himport|discardall' command"),
+        ] {
+            assert_eq!(run(&e, line), Resp::error(expected), "{line}");
+        }
+
+        // Exact argument order, duplicate rejection, and overwrite.
+        assert_eq!(run(&e, "HIMPORT PREPARE fs b a c"), Resp::ok());
+        assert_eq!(
+            run(&e, "HIMPORT PREPARE fsdup a b a"),
+            Resp::error("ERR duplicate field name in fieldset")
+        );
+        assert_eq!(
+            run(&e, "HIMPORT SET h fsdup 1 2 3"),
+            Resp::error("ERR no such fieldset")
+        );
+        // Duplicate re-prepare does not overwrite an existing fieldset.
+        assert_eq!(
+            run(&e, "HIMPORT PREPARE fs x y x"),
+            Resp::error("ERR duplicate field name in fieldset")
+        );
+        assert_eq!(run(&e, "HIMPORT SET h fs 10 20 30"), Resp::ok());
+        assert_eq!(run(&e, "HMGET h b a c"), bulks(&["10", "20", "30"]));
+        assert_eq!(run(&e, "OBJECT ENCODING h"), bulk("template-listpack"));
+
+        // Adding a short field keeps template-listpack; a long (>64B) value on
+        // HIMPORT SET creates template-array; a long HSET converts to hashtable.
+        assert_eq!(run(&e, "HSET h w 40"), Resp::Integer(1));
+        assert_eq!(run(&e, "OBJECT ENCODING h"), bulk("template-listpack"));
+        let long = "v".repeat(100);
+        assert_eq!(run(&e, &format!("HIMPORT SET hbig fs {long} 20 30")), Resp::ok());
+        assert_eq!(run(&e, "OBJECT ENCODING hbig"), bulk("template-array"));
+        assert_eq!(run(&e, &format!("HSET h w {long}")), Resp::Integer(0));
+        assert_eq!(run(&e, "OBJECT ENCODING h"), bulk("hashtable"));
+
+        // Overwriting an existing hash clears old fields, key TTL, and field TTLs.
+        run(&e, "HSET hexist z 9 b 1");
+        run(&e, "EXPIRE hexist 100");
+        run(&e, "HEXPIRE hexist 100 FIELDS 1 z");
+        assert_eq!(run(&e, "HIMPORT PREPARE fs x y"), Resp::ok());
+        assert_eq!(run(&e, "HIMPORT SET hexist fs 7 8"), Resp::ok());
+        assert_eq!(run(&e, "TTL hexist"), Resp::Integer(-1));
+        assert_eq!(run(&e, "HMGET hexist x y z b"), Resp::Array(vec![bulk("7"), bulk("8"), Resp::Null, Resp::Null]));
+        assert_eq!(run(&e, "HTTL hexist FIELDS 2 x y"), ints(&[-1, -1]));
+        for index in 0..e.store().shard_count() {
+            e.store().lock_shard(index).check_field_expiries();
+        }
+
+        // Error precedence: WRONGTYPE -> missing fieldset -> count mismatch.
+        run(&e, "SET str plain");
+        assert_eq!(
+            run(&e, "HIMPORT SET str nosuch 1"),
+            Resp::error(WRONG_TYPE)
+        );
+        assert_eq!(
+            run(&e, "HIMPORT SET str fs 1"),
+            Resp::error(WRONG_TYPE)
+        );
+        assert_eq!(
+            run(&e, "HIMPORT SET str fs 1 2"),
+            Resp::error(WRONG_TYPE)
+        );
+        assert_eq!(run(&e, "GET str"), bulk("plain"));
+
+        // DISCARD and DISCARDALL.
+        assert_eq!(run(&e, "HIMPORT PREPARE fs2 only"), Resp::ok());
+        assert_eq!(run(&e, "HIMPORT DISCARD nosuch"), Resp::Integer(0));
+        assert_eq!(run(&e, "HIMPORT DISCARD fs2"), Resp::Integer(1));
+        assert_eq!(run(&e, "HIMPORT DISCARD fs2"), Resp::Integer(0));
+        assert_eq!(run(&e, "HIMPORT PREPARE fs3 p q"), Resp::ok());
+        assert_eq!(run(&e, "HIMPORT DISCARDALL"), Resp::Integer(2));
+        assert_eq!(run(&e, "HIMPORT DISCARDALL"), Resp::Integer(0));
+        assert_eq!(
+            run(&e, "HIMPORT SET h fs 1 2"),
+            Resp::error("ERR no such fieldset")
+        );
     }
 }
