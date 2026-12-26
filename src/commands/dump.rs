@@ -405,6 +405,9 @@ fn restore(store: &Store, args: &[Bytes], now: u64) -> Reply {
         }
         _ => payload.clone(),
     };
+    if replace {
+        shard.settle_expired(key, now);
+    }
     shard.set(key, value, expires_at);
     if crate::journal::recording() {
         let deadline = expires_at.unwrap_or(0).to_string();

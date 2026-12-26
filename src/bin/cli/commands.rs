@@ -154,6 +154,7 @@ pub const COMMANDS: &[Command] = &[
         "Create a key from a DUMP payload",
     ),
     c("OBJECT", "ENCODING key|FREQ key|IDLETIME key|REFCOUNT key|HELP", "keyspace", "Inspect internal properties of a key's value"),
+    c("BLESS", "SET key NO-EVICT|GET key|CLEAR key NO-EVICT|SCAN cursor NO-EVICT [COUNT count]", "keyspace", "Manage eviction-protection flags on keys"),
     c("EXPIRE", "key seconds [NX|XX|GT|LT]", "keyspace", "Set a key's time to live in seconds"),
     c("PEXPIRE", "key milliseconds [NX|XX|GT|LT]", "keyspace", "Set a key's time to live in milliseconds"),
     c("EXPIREAT", "key unix-time-seconds [NX|XX|GT|LT]", "keyspace", "Set a key's expiry as a Unix timestamp in seconds"),
@@ -206,6 +207,7 @@ pub const COMMANDS: &[Command] = &[
     c("HEXPIRETIME", "key FIELDS numfields field [field ...]", "hash", "Expiry timestamp of hash fields in seconds"),
     c("HPEXPIRETIME", "key FIELDS numfields field [field ...]", "hash", "Expiry timestamp of hash fields in milliseconds"),
     c("HPERSIST", "key FIELDS numfields field [field ...]", "hash", "Remove the expiry from hash fields"),
+    c("HIMPORT", "PREPARE fieldset field [field ...]|SET key fieldset value [value ...]|DISCARD fieldset|DISCARDALL", "hash", "Import hashes using session-local prepared fieldsets"),
 
     // Lists
     c("LPUSH", "key element [element ...]", "list", "Add elements to the head of a list"),

@@ -4244,6 +4244,10 @@ mod tests {
         ("ARSEEK", &["ARSET A 0 x y"], "ARSEEK A 7"),
         ("ARSET", &[], "ARSET A 0 x y"),
         ("AUTH", &[], "AUTH default pw"),
+        ("BLESS|CLEAR", &["SET A 1", "BLESS SET A NO-EVICT"], "BLESS CLEAR A NO-EVICT"),
+        ("BLESS|GET", &["SET A 1", "BLESS SET A NO-EVICT"], "BLESS GET A"),
+        ("BLESS|SCAN", &["SET A 1", "BLESS SET A NO-EVICT", "SET B 1", "BLESS SET B NO-EVICT"], "BLESS SCAN 0 NO-EVICT COUNT 1000"),
+        ("BLESS|SET", &["SET A 1"], "BLESS SET A NO-EVICT"),
         ("CLIENT|GETNAME", &[], "CLIENT GETNAME"),
         ("CLIENT|ID", &[], "CLIENT ID"),
         ("CLIENT|SETINFO", &[], "CLIENT SETINFO lib-name x"),
@@ -4611,9 +4615,9 @@ mod tests {
     /// Implemented commands with no sample: a container is run through its
     /// subcommands, and these a transaction never queues.
     const NEVER_QUEUED: &[&str] = &[
-        "ACL", "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HIMPORT", "HOTKEYS", "LATENCY",
-        "MEMORY", "MULTI", "OBJECT", "PUBSUB", "QUIT", "RESET", "SCRIPT", "SLOWLOG", "WATCH",
-        "XGROUP", "XINFO",
+        "ACL", "BLESS", "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HIMPORT", "HOTKEYS",
+        "LATENCY", "MEMORY", "MULTI", "OBJECT", "PUBSUB", "QUIT", "RESET", "SCRIPT", "SLOWLOG",
+        "WATCH", "XGROUP", "XINFO",
         // Refused inside a transaction, as on the reference.
         "SAVE", "SHUTDOWN",
     ];
