@@ -61,6 +61,8 @@ pub struct Engine {
     journal: Option<Arc<Journal>>,
     /// The script interpreter and what is known of the script it runs.
     scripting: Scripting,
+    /// When the engine started, and whether `SHUTDOWN` has asked it to stop.
+    lifecycle: commands::persistence::Lifecycle,
 }
 
 impl Default for Engine {
@@ -75,7 +77,14 @@ impl Engine {
             databases: (0..DATABASES as u32).map(|db| store.database(db)).collect(),
             journal: None,
             scripting: Scripting::new(),
+            lifecycle: commands::persistence::Lifecycle::new(),
         }
+    }
+
+    /// When the engine started, and whether `SHUTDOWN` has asked whoever
+    /// serves it to stop: see [`commands::persistence`].
+    pub fn lifecycle(&self) -> &commands::persistence::Lifecycle {
+        &self.lifecycle
     }
 
     /// What the server keeps for scripts: see [`crate::scripting`].
@@ -267,6 +276,7 @@ impl Engine {
             // only ask for the help.
             b"FUNCTION" => self.function(rest, Some(scripting::LOAD_TIMEOUT)),
             other => commands::dispatch(store, other, rest, now)
+                .or_else(|| commands::persistence::dispatch(self, other, rest, now))
                 .or_else(|| crate::transaction::without_connection(other, rest))
                 .unwrap_or_else(|| Err(unknown_command(name, rest))),
         };

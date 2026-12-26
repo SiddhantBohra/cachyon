@@ -26,6 +26,8 @@ use bytes::Bytes;
 pub(crate) static IMPLEMENTED: &[&str] = &[
     "APPEND",
     "AUTH",
+    "BGREWRITEAOF",
+    "BGSAVE",
     "BITCOUNT",
     "BITFIELD",
     "BITFIELD_RO",
@@ -156,6 +158,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "INCREX",
     "INFO",
     "KEYS",
+    "LASTSAVE",
     "LCS",
     "LINDEX",
     "LINSERT",
@@ -217,6 +220,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "RPUSHX",
     "SADD",
     "SADDEX",
+    "SAVE",
     "SCAN",
     "SCARD",
     "SCRIPT",
@@ -238,6 +242,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "SEXPIRE",
     "SEXPIREAT",
     "SEXPIRETIME",
+    "SHUTDOWN",
     "SINTER",
     "SINTERCARD",
     "SINTERSTORE",
@@ -274,6 +279,8 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "UNLINK",
     "UNSUBSCRIBE",
     "UNWATCH",
+    "WAIT",
+    "WAITAOF",
     "WATCH",
     "XACK",
     "XACKDEL",
@@ -640,6 +647,8 @@ const KEYLESS_AND_STORELESS: &[&str] = &[
     "CONFIG|GET", "CONFIG|SET", "FUNCTION|DUMP", "FUNCTION|HELP", "FUNCTION|KILL", "FUNCTION|LIST",
     "FUNCTION|STATS", "OBJECT|HELP", "PFSELFTEST", "PUBSUB|HELP", "SCRIPT|DEBUG", "SCRIPT|EXISTS",
     "SCRIPT|FLUSH", "SCRIPT|HELP", "SCRIPT|KILL", "SCRIPT|LOAD", "TIME", "XGROUP|HELP", "XINFO|HELP",
+    // Inside `EXEC` these only ask the snapshot thread, or read a time.
+    "BGREWRITEAOF", "BGSAVE", "LASTSAVE",
 ];
 
 /// Which shards `args` (a whole command, already accepted by [`check`])

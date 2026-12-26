@@ -14,6 +14,7 @@ pub mod hashes;
 pub mod hll;
 pub mod keyspace;
 pub mod lists;
+pub mod persistence;
 pub mod sets;
 pub mod sort;
 pub mod streams;
