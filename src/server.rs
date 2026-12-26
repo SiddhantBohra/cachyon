@@ -62,6 +62,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+mod lifecycle;
+
 /// Replies are flushed once this many bytes are waiting, so a long pipeline
 /// cannot grow the reply buffer without bound.
 const FLUSH_AT: usize = 64 * 1024;
@@ -119,7 +121,8 @@ pub async fn serve(listener: TcpListener, engine: Arc<Engine>) -> io::Result<()>
 }
 
 /// Accept connections on `listener`, running commands on `engine`, until
-/// `shutdown` completes. Then stop accepting, let every connection finish the
+/// `shutdown` completes or a client sends `SHUTDOWN`
+/// ([`crate::commands::persistence`]). Then stop accepting, let every connection finish the
 /// command it is running and send the replies it owes (for at most
 /// `options.shutdown_grace`), close them all and return.
 pub async fn serve_until(
@@ -136,6 +139,8 @@ pub async fn serve_until(
     loop {
         tokio::select! {
             () = &mut shutdown => break,
+            // A client sent SHUTDOWN.
+            () = engine.lifecycle().stop_requested() => break,
             accepted = listener.accept() => {
                 let (socket, peer) = match accepted {
                     Ok(accepted) => accepted,
@@ -588,7 +593,7 @@ impl Blocking<'_> {
                     // If it has just been served instead, the reply is on
                     // its way and is waited for without a timeout.
                     if engine.unblock(&waiter) {
-                        break Resp::NullArray;
+                        break waiter.timeout_reply();
                     }
                     deadline = None;
                 }
@@ -832,6 +837,9 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
             Some(name) if matches!(name.first(), Some(b'b' | b'B' | b'x' | b'X')) && may_block(name) => {
                 blocking_command(engine, client, args)
             }
+            // SHUTDOWN, and what may keep the connection waiting or runs
+            // in the background: see `lifecycle`.
+            Some(name) if lifecycle::owns(name) => lifecycle::run(engine, client, args),
             // Likewise the commands of scripts and functions: an E, an F
             // or an S, and not SET.
             Some(name) if matches!(name.first(), Some(b'e' | b'E' | b'f' | b'F' | b's' | b'S')) && name.len() > 3 => {
@@ -2238,12 +2246,14 @@ fn client_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply
             if reason.first().is_some_and(|reason| !is_word(reason, "timeout") && !is_word(reason, "error")) {
                 return Err(Resp::error("ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR"));
             }
+            let peer = u64::try_from(id).ok().and_then(|id| client.shared.clients.lock().get(&id).cloned());
             let reply = if reason.first().is_some_and(|reason| is_word(reason, "error")) {
                 Resp::error("UNBLOCKED client unblocked via CLIENT UNBLOCK")
             } else {
-                Resp::NullArray
+                // What the command answers when its time runs out.
+                let blocked = peer.as_ref().and_then(|peer| peer.blocked.lock().clone());
+                blocked.map_or(Resp::NullArray, |waiter| waiter.timeout_reply())
             };
-            let peer = u64::try_from(id).ok().and_then(|id| client.shared.clients.lock().get(&id).cloned());
             let unblocked = peer.is_some_and(|peer| unblock(engine, client, &peer, Some(reply)));
             Ok(Resp::Integer(i64::from(unblocked)))
         }
@@ -4020,6 +4030,11 @@ mod tests {
         ("FUNCTION|LOAD", &[], LIBRARY),
         ("FUNCTION|RESTORE", &[], "FUNCTION RESTORE x"),
         ("FUNCTION|STATS", &[LIBRARY], "FUNCTION STATS"),
+        ("BGREWRITEAOF", &[], "BGREWRITEAOF"),
+        ("BGSAVE", &[], "BGSAVE"),
+        ("LASTSAVE", &[], "LASTSAVE"),
+        ("WAIT", &[], "WAIT 1 0"),
+        ("WAITAOF", &[], "WAITAOF 0 1 0"),
     ];
 
     /// Implemented commands with no sample: a container is run through its
@@ -4027,6 +4042,8 @@ mod tests {
     const NEVER_QUEUED: &[&str] = &[
         "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "MULTI", "OBJECT", "PUBSUB", "QUIT", "RESET",
         "SCRIPT", "WATCH", "XGROUP", "XINFO",
+        // Refused inside a transaction, as on the reference.
+        "SAVE", "SHUTDOWN",
     ];
 
     /// Samples allowed to reply with an error (CONFIG SET refuses every
@@ -4036,6 +4053,8 @@ mod tests {
     const SAMPLES_THAT_FAIL: &[&str] = &[
         "CLIENT|CACHING", "CONFIG|SET", "FUNCTION|KILL", "FUNCTION|RESTORE", "OBJECT|FREQ", "RESTORE",
         "SCRIPT|DEBUG", "SCRIPT|KILL",
+        // These engines keep nothing on disk, and so have nothing to save.
+        "BGREWRITEAOF", "BGSAVE",
     ];
 
     /// `EXEC` locks the shards the command table says a queued command
@@ -4133,7 +4152,11 @@ mod tests {
             // (`SCRIPT DEBUG` is refused to a transaction and to nobody else.)
             let varies = ["SPOP", "SRANDMEMBER", "HRANDFIELD", "TIME", "CLIENT|ID", "HELLO",
                 "CLIENT|INFO", "CLIENT|LIST", "SCRIPT|DEBUG",
-                "INFO", "SCAN", "KEYS", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL"];
+                "INFO", "SCAN", "KEYS", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL",
+                // Two engines may have started a second apart; and the
+                // sample that asks for a replica waits for it when sent
+                // alone, which nothing here could end.
+                "LASTSAVE", "WAIT", "WAITAOF"];
             // Sets and hashes list their members in an order of their own,
             // which differs from store to store.
             fn sorted(reply: &Resp) -> Resp {
