@@ -1,5 +1,6 @@
 //! Cachyon — an AI-native, in-memory data store speaking RESP2.
 
+pub mod array;
 pub mod blocking;
 pub mod commands;
 pub mod engine;

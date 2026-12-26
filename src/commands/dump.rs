@@ -539,9 +539,9 @@ const LZF_HASH_BITS: u32 = 16;
 
 /// The payload is not what it should be.
 #[derive(Debug, PartialEq)]
-struct Malformed;
+pub(crate) struct Malformed;
 
-type Decoded<T> = Result<T, Malformed>;
+pub(crate) type Decoded<T> = Result<T, Malformed>;
 
 /// Decompress LZF data that must come to exactly `expected` bytes.
 ///
@@ -901,6 +901,7 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
             }
         }
         ValueRef::Stream(stream) => write_stream(&mut out, stream, now),
+        ValueRef::Array(array) => crate::commands::arrays::write_dump(&mut out, array),
     }
     seal(out)
 }
@@ -1017,7 +1018,7 @@ fn node_listpack(node: &NodeView<'_>) -> Vec<u8> {
 }
 
 /// An RDB length: 6, 14, 32 or 64 bits, whichever is the first to hold it.
-fn write_len(out: &mut Vec<u8>, len: u64) {
+pub(crate) fn write_len(out: &mut Vec<u8>, len: u64) {
     if len < 1 << 6 {
         out.push(len as u8);
     } else if len < 1 << 14 {
@@ -1034,7 +1035,7 @@ fn write_len(out: &mut Vec<u8>, len: u64) {
 /// An RDB string, as Redis chooses to write it: a short canonical integer
 /// that fits 32 bits as that integer; anything over 20 bytes compressed, if
 /// that saves at least 4 bytes; everything else as its length and bytes.
-fn write_string(out: &mut Vec<u8>, text: &[u8]) {
+pub(crate) fn write_string(out: &mut Vec<u8>, text: &[u8]) {
     if text.len() <= 11 {
         if let Some(number) = parse_i64(text) {
             if let Ok(number) = i8::try_from(number) {
@@ -1283,7 +1284,7 @@ fn set_field_expiry(hash: &mut Hash, field: &[u8], at: u64) -> Decoded<()> {
 }
 
 /// A cursor over a payload. Every read is checked against what is left.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
 }
 
@@ -1297,11 +1298,11 @@ impl<'a> Reader<'a> {
         Ok(taken)
     }
 
-    fn array<const N: usize>(&mut self) -> Decoded<[u8; N]> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Decoded<[u8; N]> {
         self.take(N)?.try_into().map_err(|_| Malformed)
     }
 
-    fn byte(&mut self) -> Decoded<u8> {
+    pub(crate) fn byte(&mut self) -> Decoded<u8> {
         Ok(self.array::<1>()?[0])
     }
 
@@ -1327,7 +1328,7 @@ impl<'a> Reader<'a> {
 
     /// An RDB string: bytes, an integer written in binary (read back as its
     /// decimal text), or LZF-compressed bytes.
-    fn string(&mut self) -> Decoded<Bytes> {
+    pub(crate) fn string(&mut self) -> Decoded<Bytes> {
         let (len, encoded) = self.len_or_encoding()?;
         if !encoded {
             let len = usize::try_from(len).map_err(|_| Malformed)?;
@@ -1562,6 +1563,7 @@ fn decode(payload: &[u8], now: u64) -> Decoded<Value> {
         kind @ (TYPE_STREAM | TYPE_STREAM_2 | TYPE_STREAM_3 | TYPE_STREAM_IDMP | TYPE_STREAM_NACK) => {
             Value::Stream(Box::new(read_stream(kind, &mut reader, now)?))
         }
+        crate::commands::arrays::TYPE_ARRAY => Value::Array(Box::new(crate::commands::arrays::read_dump(&mut reader)?)),
         _ => return Err(Malformed),
     };
     // No key holds an empty collection.
@@ -1570,7 +1572,7 @@ fn decode(payload: &[u8], now: u64) -> Decoded<Value> {
 
 impl Reader<'_> {
     /// An RDB length that is a number in its own right.
-    fn number(&mut self) -> Decoded<u64> {
+    pub(crate) fn number(&mut self) -> Decoded<u64> {
         Ok(self.len_or_encoding()?.0)
     }
 

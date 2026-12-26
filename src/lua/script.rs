@@ -519,6 +519,16 @@ fn resp_to_lua(lua: &mut Lua, r: &Resp, resp3: bool) -> Value {
                 lua.new_string_bytes(text.clone())
             }
         }
+        Resp::BigNumber(text) => {
+            if resp3 {
+                let t = lua.new_table(0, 1);
+                let s = lua.new_string_bytes(text.clone());
+                lua.raw_set_str(t, "big_number", s);
+                Value::Table(t)
+            } else {
+                lua.new_string_bytes(text.clone())
+            }
+        }
         Resp::Verbatim(text) => {
             if resp3 {
                 let inner = lua.new_table(0, 2);

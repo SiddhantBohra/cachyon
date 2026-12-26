@@ -1571,7 +1571,7 @@ const LONG_DOUBLE_MIN_EXPONENT: i32 = -4966;
 /// What Redis's `string2ld` accepts: a number, or an infinity (which
 /// INCRBYFLOAT then refuses). A NaN, a malformed number and a value out of
 /// range are [`None`].
-enum LongDouble {
+pub(crate) enum LongDouble {
     Finite(Decimal),
     Infinite,
 }
@@ -1587,14 +1587,14 @@ impl LongDouble {
 /// `digits` holds the significant digits, most significant first, with no
 /// leading or trailing zero; no digits at all means zero.
 #[derive(Clone)]
-struct Decimal {
-    negative: bool,
-    digits: Vec<u8>,
-    exp: i32,
+pub(crate) struct Decimal {
+    pub(crate) negative: bool,
+    pub(crate) digits: Vec<u8>,
+    pub(crate) exp: i32,
 }
 
 impl Decimal {
-    fn zero() -> Decimal {
+    pub(crate) fn zero() -> Decimal {
         Decimal {
             negative: false,
             digits: Vec::new(),
@@ -1604,7 +1604,7 @@ impl Decimal {
 
     /// The exact sum. Adding two decimals cannot lose a digit, so the result
     /// only has to be written in the canonical form (no surrounding zeros).
-    fn add(&self, other: &Decimal) -> Decimal {
+    pub(crate) fn add(&self, other: &Decimal) -> Decimal {
         if self.digits.is_empty() {
             return other.clone();
         }
@@ -1644,7 +1644,7 @@ impl Decimal {
 
     /// Drop the leading zeros and move the trailing ones into the exponent, so
     /// that equal values have equal fields.
-    fn normalized(mut self) -> Decimal {
+    pub(crate) fn normalized(mut self) -> Decimal {
         let start = self
             .digits
             .iter()
@@ -1681,7 +1681,7 @@ impl Decimal {
 
     /// Order two numbers. Both must be in the canonical form (see
     /// [`Decimal::normalized`]), as parsed numbers and sums are.
-    fn compare(&self, other: &Decimal) -> std::cmp::Ordering {
+    pub(crate) fn compare(&self, other: &Decimal) -> std::cmp::Ordering {
         match (self.negative, other.negative) {
             (false, true) => std::cmp::Ordering::Greater,
             (true, false) => std::cmp::Ordering::Less,
@@ -1963,7 +1963,7 @@ impl HexFloat {
     /// its magnitude: 2^16384 and above, where `strtold` gives an infinity,
     /// and below the smallest subnormal, where it gives zero. Redis refuses
     /// both.
-    fn to_decimal(&self) -> Option<Decimal> {
+    pub(crate) fn to_decimal(&self) -> Option<Decimal> {
         /// The powers of two of the largest long double's leading bit and of
         /// the smallest subnormal (of the 128-bit format, the deeper one).
         const MAX_LEADING: i64 = 16383;
@@ -2033,7 +2033,7 @@ fn limbs_to_digits(limbs: &[u64]) -> Vec<u8> {
 }
 
 /// Read a number the way Redis's `string2ld` does, keeping the digits exact.
-fn parse_long_double(text: &[u8]) -> Option<LongDouble> {
+pub(crate) fn parse_long_double(text: &[u8]) -> Option<LongDouble> {
     /// Redis copies the text into a fixed buffer; anything longer is no number.
     const MAX_CHARS: usize = 5 * 1024;
     if text.is_empty() || text.len() >= MAX_CHARS || text[0].is_ascii_whitespace() {

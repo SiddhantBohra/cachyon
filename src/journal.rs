@@ -1364,6 +1364,11 @@ fn dump_database(shard: &Shard, db: u32, records: &mut Vec<Vec<Bytes>>) {
                 record.extend(data);
                 records.push(record);
             }),
+            ValueRef::Array(array) => crate::commands::arrays::dump(array, CHUNK, &mut |data| {
+                let mut record = head(b"ARRAY");
+                record.extend(data);
+                records.push(record);
+            }),
         }
     }
 }
@@ -1501,6 +1506,20 @@ fn load_record(engine: &Engine, record: &[Bytes]) -> io::Result<()> {
                 return Err(corrupt_record("stream without its header, or after another type"));
             };
             crate::commands::streams::load(stream, data).map_err(corrupt_record)?;
+        }
+        (b"ARRAY", existing) => {
+            // The header record makes the array; the others add to it.
+            let array = match (existing, data.first().map(|kind| kind.as_ref())) {
+                (None, Some(b"H")) => {
+                    shard.set(key, Value::Array(Box::default()), expiry);
+                    shard.get_mut(key, REPLAY_NOW)
+                }
+                (existing, _) => existing,
+            };
+            let Some(Value::Array(array)) = array else {
+                return Err(corrupt_record("array without its header, or after another type"));
+            };
+            crate::commands::arrays::load(array, data).map_err(corrupt_record)?;
         }
         _ => return Err(corrupt_record("unknown type, or a key repeated")),
     }
