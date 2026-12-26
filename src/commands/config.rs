@@ -22,6 +22,7 @@
 
 use super::keyspace::glob_match;
 use crate::acl::Acl;
+use crate::diagnostics;
 use crate::engine::{c_str, error_from_bytes, parse_i64, wrong_arity, Engine, Reply, SYNTAX};
 use crate::persist::FsyncPolicy;
 use crate::resp::Resp;
@@ -63,6 +64,8 @@ enum Setting {
     Bind,
     /// Password of the `default` user (`--requirepass`).
     RequirePass,
+    /// One of the slow log settings (`crate::diagnostics`).
+    Slowlog(&'static str),
 }
 
 /// Every parameter `CONFIG` knows, by name. Two names may be one setting.
@@ -82,6 +85,10 @@ const PARAMETERS: &[(&str, Setting)] = &[
     ("proto-max-bulk-len", Setting::Fixed("536870912")),
     ("requirepass", Setting::RequirePass),
     ("save", Setting::Fixed("")),
+    ("slowlog-entry-max-argc", Setting::Slowlog("slowlog-entry-max-argc")),
+    ("slowlog-entry-max-string-len", Setting::Slowlog("slowlog-entry-max-string-len")),
+    ("slowlog-log-slower-than", Setting::Slowlog("slowlog-log-slower-than")),
+    ("slowlog-max-len", Setting::Slowlog("slowlog-max-len")),
     ("timeout", Setting::Fixed("0")),
 ];
 
@@ -112,6 +119,15 @@ fn value(engine: &Engine, acl: Option<&Acl>, setting: Setting) -> Option<Resp> {
             Some(acl) => Resp::Bulk(acl.requirepass()),
             None => Resp::bulk(""),
         },
+        Setting::Slowlog(name) => {
+            let value = engine
+                .diagnostics()
+                .settings()
+                .into_iter()
+                .find(|(setting, _)| *setting == name)?
+                .1;
+            Resp::bulk(value)
+        }
     })
 }
 
@@ -216,7 +232,7 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             ));
         };
         match setting {
-            Setting::MaxClients | Setting::ScriptTimeLimit => {}
+            Setting::MaxClients | Setting::ScriptTimeLimit | Setting::Slowlog(_) => {}
             Setting::RequirePass if acl.is_some() => {}
             // Redis fsyncs as it is told from one write to the next;
             // Cachyon's log is opened with its policy and keeps it.
@@ -237,12 +253,21 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
         MaxClients(u64),
         ScriptTimeLimit(u64),
         RequirePass(&'a Bytes),
+        Slowlog(diagnostics::Setting),
     }
     let mut changes: Vec<Change<'_>> = Vec::new();
     for (pair, &setting) in args.chunks_exact(2).zip(&settings) {
         let name = c_str(&pair[0]);
         if setting == Setting::RequirePass {
             changes.push(Change::RequirePass(&pair[1]));
+            continue;
+        }
+        if let Setting::Slowlog(canonical) = setting {
+            match diagnostics::Setting::parse(canonical.as_bytes(), &pair[1]) {
+                Some(Ok(parsed)) => changes.push(Change::Slowlog(parsed)),
+                Some(Err(why)) => return Err(failed(name, &why)),
+                None => {}
+            }
             continue;
         }
         let (least, most) = match setting {
@@ -269,6 +294,7 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
                     acl.set_requirepass(password);
                 }
             }
+            Change::Slowlog(setting) => engine.diagnostics().set(setting),
         }
     }
     Ok(Resp::ok())

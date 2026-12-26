@@ -93,6 +93,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "CONFIG|SET",
     "COPY",
     "DBSIZE",
+    "DEBUG",
     "DECR",
     "DECRBY",
     "DEL",
@@ -181,6 +182,14 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "INCREX",
     "INFO",
     "KEYS",
+    "LATENCY",
+    "LATENCY|DOCTOR",
+    "LATENCY|GRAPH",
+    "LATENCY|HELP",
+    "LATENCY|HISTOGRAM",
+    "LATENCY|HISTORY",
+    "LATENCY|LATEST",
+    "LATENCY|RESET",
     "LASTSAVE",
     "LCS",
     "LINDEX",
@@ -206,6 +215,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "MEMORY|STATS",
     "MEMORY|USAGE",
     "MGET",
+    "MONITOR",
     "MOVE",
     "MSET",
     "MSETEX",
@@ -279,6 +289,11 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "SINTERCARD",
     "SINTERSTORE",
     "SISMEMBER",
+    "SLOWLOG",
+    "SLOWLOG|GET",
+    "SLOWLOG|HELP",
+    "SLOWLOG|LEN",
+    "SLOWLOG|RESET",
     "SMEMBERS",
     "SMISMEMBER",
     "SMOVE",
@@ -685,6 +700,11 @@ const KEYLESS_AND_STORELESS: &[&str] = &[
     "SCRIPT|FLUSH", "SCRIPT|HELP", "SCRIPT|KILL", "SCRIPT|LOAD", "TIME", "XGROUP|HELP", "XINFO|HELP",
     // Inside `EXEC` these only ask the snapshot thread, or read a time.
     "BGREWRITEAOF", "BGSAVE", "LASTSAVE",
+    // What the server tells about itself: see `crate::diagnostics`. (DEBUG is
+    // not here: it sleeps on every shard, and reads and makes keys.)
+    "LATENCY|DOCTOR", "LATENCY|GRAPH", "LATENCY|HELP", "LATENCY|HISTOGRAM", "LATENCY|HISTORY",
+    "LATENCY|LATEST", "LATENCY|RESET", "MONITOR", "SLOWLOG|GET", "SLOWLOG|HELP", "SLOWLOG|LEN",
+    "SLOWLOG|RESET",
 ];
 
 /// Which shards `args` (a whole command, already accepted by [`check`])

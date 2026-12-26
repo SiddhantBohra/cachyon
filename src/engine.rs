@@ -1,6 +1,7 @@
 //! Command dispatch and execution.
 
 use crate::commands;
+use crate::diagnostics::Diagnostics;
 use crate::journal::{self, Journal};
 use crate::persist::Ticket;
 use crate::resp::Resp;
@@ -66,6 +67,9 @@ pub struct Engine {
     /// What the server counts and can be told about itself: see
     /// [`commands::stats`].
     stats: Arc<commands::stats::ServerStats>,
+    /// The slow log, the monitors and the latencies: see
+    /// [`crate::diagnostics`].
+    diagnostics: Diagnostics,
 }
 
 impl Default for Engine {
@@ -82,6 +86,7 @@ impl Engine {
             scripting: Scripting::new(),
             lifecycle: commands::persistence::Lifecycle::new(),
             stats: Arc::default(),
+            diagnostics: Diagnostics::default(),
         }
     }
 
@@ -95,6 +100,12 @@ impl Engine {
     #[inline]
     pub fn stats(&self) -> &Arc<commands::stats::ServerStats> {
         &self.stats
+    }
+
+    /// What the server can tell about itself: see [`crate::diagnostics`].
+    #[inline]
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
     }
 
     /// What the server keeps for scripts: see [`crate::scripting`].

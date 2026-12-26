@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use cachyon::diagnostics::DebugCommand;
 use cachyon::engine::Engine;
 use cachyon::journal::{Journal, DEFAULT_SNAPSHOT_THRESHOLD};
 use cachyon::persist::FsyncPolicy;
@@ -16,6 +17,7 @@ const MAX_SHARDS: usize = 1024;
 const USAGE: &str = "\
 Usage: cachyon [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
                [--requirepass PASSWORD] [--aclfile PATH]
+               [--enable-debug-command no|local|yes]
                [--dir PATH [--appendfsync always|everysec] [--snapshot-threshold SIZE]]
 
   --bind ADDR       address to listen on (default 127.0.0.1)
@@ -27,6 +29,9 @@ Usage: cachyon [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
                     with it before anything else (default: none)
   --aclfile PATH    the file ACL SAVE writes the users to and ACL LOAD reads
                     them from; read at startup if it exists
+  --enable-debug-command no|local|yes
+                    who may send DEBUG: nobody (default), connections from
+                    this machine, or everybody
 
 Persistence (off unless --dir is given):
   --dir PATH        keep data in PATH (created if missing): a write-ahead log
@@ -56,6 +61,7 @@ struct Config {
     max_clients: usize,
     requirepass: Option<String>,
     aclfile: Option<PathBuf>,
+    debug_command: DebugCommand,
     dir: Option<PathBuf>,
     fsync: FsyncPolicy,
     snapshot_threshold: u64,
@@ -86,6 +92,7 @@ fn parse_args() -> Result<Config> {
         max_clients: server::DEFAULT_MAX_CLIENTS,
         requirepass: None,
         aclfile: None,
+        debug_command: DebugCommand::No,
         dir: None,
         fsync: FsyncPolicy::EverySec,
         snapshot_threshold: DEFAULT_SNAPSHOT_THRESHOLD,
@@ -113,6 +120,14 @@ fn parse_args() -> Result<Config> {
             }
             "--requirepass" => config.requirepass = Some(value()?),
             "--aclfile" => config.aclfile = Some(PathBuf::from(value()?)),
+            "--enable-debug-command" => {
+                config.debug_command = match value()?.to_ascii_lowercase().as_str() {
+                    "no" => DebugCommand::No,
+                    "local" => DebugCommand::Local,
+                    "yes" => DebugCommand::Yes,
+                    other => bail!("--enable-debug-command must be no, local or yes, not '{other}'"),
+                }
+            }
             "--dir" => config.dir = Some(PathBuf::from(value()?)),
             "--appendfsync" => {
                 needs_dir = Some("--appendfsync");
@@ -246,6 +261,7 @@ async fn run() -> Result<()> {
         max_clients: config.max_clients,
         requirepass: config.requirepass.clone(),
         aclfile: config.aclfile.clone(),
+        enable_debug_command: config.debug_command,
         ..Options::default()
     };
     // Returns once a shutdown signal or a client's SHUTDOWN has arrived and

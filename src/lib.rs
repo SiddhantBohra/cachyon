@@ -3,6 +3,7 @@
 pub(crate) mod acl;
 pub mod blocking;
 pub mod commands;
+pub mod diagnostics;
 pub mod engine;
 pub mod journal;
 pub mod lua;

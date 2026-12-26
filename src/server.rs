@@ -43,6 +43,7 @@ use crate::commands::keyspace::{
     attribute_error, database_index, is_library_attribute, is_plain_token, token_error, REDIS_VERSION,
 };
 use crate::commands::owned;
+use crate::diagnostics::{self, Caller, DebugCommand, Monitors, Seen};
 use crate::engine::{c_str, error_from_bytes, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX};
 use crate::engine::Engine;
 use crate::persist::Ticket;
@@ -113,6 +114,9 @@ pub struct Options {
     /// Where `ACL SAVE` writes the users and `ACL LOAD` reads them
     /// (`--aclfile`); read at startup if it exists.
     pub aclfile: Option<std::path::PathBuf>,
+    /// Who may send `DEBUG` (`enable-debug-command`): nobody, unless this
+    /// says otherwise, as on the reference.
+    pub enable_debug_command: DebugCommand,
 }
 
 impl Default for Options {
@@ -122,6 +126,7 @@ impl Default for Options {
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             requirepass: None,
             aclfile: None,
+            enable_debug_command: DebugCommand::No,
         }
     }
 }
@@ -152,6 +157,7 @@ pub async fn serve_until(
     if let Ok(address) = listener.local_addr() {
         stats.listen(address);
     }
+    engine.diagnostics().enable_debug_command(options.enable_debug_command);
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
@@ -338,6 +344,10 @@ pub async fn sweep_expired(engine: Arc<Engine>) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
+        // `DEBUG SET-ACTIVE-EXPIRE 0`: keys expire only when they are read.
+        if !engine.diagnostics().active_expire() {
+            continue;
+        }
         let engine = Arc::clone(&engine);
         let sweep = tokio::task::spawn_blocking(move || {
             engine.sweep(now_ms(), SWEEP_LIMIT);
@@ -402,6 +412,7 @@ async fn handle(
                 Ok(Some(args)) => {
                     let Some(name) = args.first() else { continue };
                     if name.eq_ignore_ascii_case(b"QUIT") {
+                        session.client.ran(engine, args, Instant::now());
                         if session.client.mode & SILENT == 0 {
                             Resp::ok().encode(&mut output);
                         }
@@ -783,9 +794,9 @@ fn answer_special(
     args: &[Bytes],
     output: &mut BytesMut,
 ) -> (Option<Ticket>, Next) {
-    if client.mode & SUBSCRIBED != 0 {
+    if client.mode & (SUBSCRIBED | MONITOR) != 0 {
         // What was published before this command was read goes out before
-        // its reply.
+        // its reply, and so does what a monitor was to be shown.
         client.deliver(output);
         if client.mode & CLOSING != 0 {
             return (None, Next::Close);
@@ -798,6 +809,11 @@ fn answer_special(
                 return (None, client.answered(&reply, output));
             }
         }
+        // (As on the reference, a DEBUG that may not be sent is told that
+        // before it is told that this is no place for it.)
+        if let Some(refusal) = diagnostics::debug_refused(engine, args, client.peer.local) {
+            return (None, client.answered(&refusal, output));
+        }
         if let Some(mut reply) = subscribed_command(args) {
             if args.first().is_some_and(|name| name.eq_ignore_ascii_case(b"EXEC")) {
                 // As on the reference, an EXEC that is refused is told so
@@ -806,8 +822,18 @@ fn answer_special(
                 engine.unwatch(&mut client.watches);
                 client.peer.watching.store(0, Ordering::Relaxed);
                 reply = exec_abort(&reply);
+                client.show(engine, args);
             }
             return (None, client.answered(&reply, output));
+        }
+    }
+    if client.mode & MONITOR != 0 {
+        if let Some(refusal) = diagnostics::monitor_may_not(args) {
+            // Refused before it is queued, which spoils a transaction.
+            if let Some(multi) = client.multi.as_mut() {
+                multi.failed = true;
+            }
+            return (None, client.answered(&refusal, output));
         }
     }
     // The few commands whose work depends on the protocol are told it here;
@@ -865,6 +891,30 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
             return (refusal, None);
         }
     }
+    let started = Instant::now();
+    let queueing = client.multi.is_some();
+    let done = run_unobserved(engine, client, args);
+    // What a transaction queued, or refused to queue, has not run: EXEC
+    // observes each command as it runs it.
+    if queueing {
+        let its_own = args.first().is_some_and(|name| TransactionCommand::of(name).is_some());
+        if !its_own || matches!(&done.0, Resp::Simple(status) if status.as_ref() == b"QUEUED") {
+            return done;
+        }
+    }
+    engine.diagnostics().observe(
+        &mut client.seen,
+        args,
+        &done.0,
+        started,
+        Caller { addr: &client.peer.addr, name: client.name.as_ref(), db: client.db },
+    );
+    done
+}
+
+/// [`run_command`], without telling [`crate::diagnostics`] of it.
+#[inline]
+fn run_unobserved(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, Option<Ticket>) {
     if let Some(done) = transaction_command(engine, client, args) {
         return done;
     }
@@ -902,6 +952,8 @@ fn script_command(
     args: &[Bytes],
 ) -> (Resp, Option<Ticket>) {
     let _user = access::script_scope(client);
+    // A monitor is shown the script before the commands it calls.
+    client.show_script(engine, args);
     let shared = &client.shared;
     let mut outside = |args: &[Bytes]| called_by_script(shared, args);
     engine.script_command(kind, client.db, args, client.mode & RESP3 != 0, &mut outside, None)
@@ -1115,6 +1167,10 @@ fn transaction_step(
         multi.failed = true;
         return reply(refusal);
     }
+    if let Some(refusal) = diagnostics::debug_refused(engine, args, client.peer.local) {
+        multi.failed = true;
+        return reply(refusal);
+    }
     match kind {
         Some(TransactionCommand::Exec) => {
             let multi = client.multi.take()?;
@@ -1139,7 +1195,21 @@ fn transaction_step(
             let db = client.db;
             let shared = Arc::clone(&client.shared);
             let _user = access::script_scope(client);
+            // When the command now running was started on. It is observed
+            // (see `crate::diagnostics`) once it has run: when the next
+            // one is asked about, or when the transaction is over.
+            let mut step: Option<Instant> = None;
+            let queue = &multi.queue;
+            // What a connection that is itself a monitor was shown after
+            // each command. The reference writes a monitor its lines as
+            // the commands run, so these come in the middle of the reply
+            // to EXEC, each after the reply to the command it shows.
+            let mut shown: Vec<Bytes> = Vec::new();
             let run = |args: &[Bytes]| {
+                if let Some(started) = step.replace(Instant::now()) {
+                    client.ran(engine, &queue[ran - 1], started);
+                    client.take_lines(ran - 1, &mut shown);
+                }
                 // What the user may no longer do since it was queued is
                 // refused in its place.
                 if !client.access.free() {
@@ -1151,6 +1221,7 @@ fn transaction_step(
                         return Turn::Answered(refusal);
                     }
                 }
+                client.show_script(engine, args);
                 // No command is refused here for the connection having
                 // subscriptions (it was accepted when it was queued), but
                 // PING answers as it does to such a connection.
@@ -1189,6 +1260,10 @@ fn transaction_step(
             let mut outside = |args: &[Bytes]| called_by_script(&shared, args);
             let (mut reply, ticket) =
                 engine.exec_for(&multi.queue, &mut watches, db, run, &mut outside, now_ms());
+            if let (Some(started), Some(last)) = (step, ran.checked_sub(1)) {
+                client.ran(engine, &multi.queue[last], started);
+                client.take_lines(last, &mut shown);
+            }
             client.executing = None;
             // What a queued CLIENT UNBLOCK or CLIENT KILL could not do
             // while the transaction held its shards.
@@ -1201,15 +1276,21 @@ fn transaction_step(
             }
             // (CLIENT REPLY SKIP is not sent a reply of its own, and silences
             // the command after EXEC: the rest of the array is sent.)
-            let plain = written.is_empty() && before == Replies::On && client.mode & SILENT == 0;
+            let plain = written.is_empty()
+                && shown.is_empty()
+                && before == Replies::On
+                && client.mode & SILENT == 0;
             if let (false, Resp::Array(replies)) = (plain, &reply) {
                 let mut wire = BytesMut::new();
                 if before == Replies::On {
                     wire.put_slice(format!("*{}\r\n", replies.len()).as_bytes());
                 }
                 written.resize(replies.len(), start);
-                for (reply, written) in replies.iter().zip(&written) {
+                for (at, (reply, written)) in replies.iter().zip(&written).enumerate() {
                     write_reply(reply, written & RESP3 != 0, written & SILENT == 0, &mut wire);
+                    if let Some(lines) = shown.get(at) {
+                        wire.put_slice(lines);
+                    }
                 }
                 // Not as a reply: it has been through CLIENT REPLY already.
                 reply = Resp::Several(vec![Resp::Wire(wire.freeze())]);
@@ -1262,6 +1343,8 @@ struct Peer {
     addr: String,
     laddr: String,
     fd: i64,
+    /// Whether the client is on this machine, for `enable-debug-command`.
+    local: bool,
     connected: Instant,
     /// Commands queued by MULTI (-1 outside a transaction) and keys watched.
     /// Stored after each transaction command, read by CLIENT LIST.
@@ -1286,6 +1369,8 @@ struct Status {
     resp3: bool,
     no_evict: bool,
     no_touch: bool,
+    /// It is monitoring (`MONITOR`).
+    monitor: bool,
     /// The database selected.
     db: u32,
     /// Channels, patterns and shard channels subscribed to.
@@ -1315,6 +1400,9 @@ impl Peer {
         out: &mut Vec<u8>,
     ) {
         let mut flags = String::new();
+        if status.monitor {
+            flags.push('O');
+        }
         if status.subscriptions.iter().any(|&count| count > 0) {
             flags.push('P');
         }
@@ -1391,6 +1479,10 @@ const CLOSING: u8 = 16;
 /// Its command waits ([`Client::blocked`]): no reply yet, and no further
 /// command until there is one.
 const BLOCKED: u8 = 32;
+/// It is monitoring (`MONITOR`): lines of the feed may be waiting in its
+/// mailbox, and it may not send the commands [`diagnostics::monitor_may_not`]
+/// refuses.
+const MONITOR: u8 = 64;
 
 /// `CLIENT REPLY`: whether the connection is sent the replies to its
 /// commands. (It is sent messages and the confirmations of subscriptions
@@ -1462,6 +1554,10 @@ struct Client {
     shared: Arc<Shared>,
     /// Who the connection is: see [`access`].
     access: access::Session,
+    /// The monitors it is one of, from `MONITOR` until `RESET` or its end.
+    monitoring: Option<Arc<Monitors>>,
+    /// The command it sent last, for [`crate::diagnostics`].
+    seen: Seen,
 }
 
 /// A connection's place in the queues of the keys it waits for, and when it
@@ -1507,6 +1603,7 @@ impl Client {
             addr: socket.map(|socket| address(socket.peer_addr())).unwrap_or_default(),
             laddr: socket.map(|socket| address(socket.local_addr())).unwrap_or_default(),
             fd,
+            local: socket.is_none_or(|socket| socket.peer_addr().is_ok_and(|peer| peer.ip().is_loopback())),
             connected: Instant::now(),
             queued: AtomicI64::new(-1),
             watching: AtomicUsize::new(0),
@@ -1535,7 +1632,60 @@ impl Client {
             peer,
             shared: Arc::clone(shared),
             access: access::Session::new(&shared.acl),
+            monitoring: None,
+            seen: Seen::default(),
         }
+    }
+
+    /// Who this connection is, for the slow log and the monitors.
+    fn caller(&self) -> Caller<'_> {
+        Caller { addr: &self.peer.addr, name: self.name.as_ref(), db: self.db }
+    }
+
+    /// The connection's command `args` has run, from `started` to now: see
+    /// [`crate::diagnostics`]. For a command [`run_command`] does not see
+    /// run: one of a transaction, and `QUIT`.
+    fn ran(&mut self, engine: &Engine, args: &[Bytes], started: Instant) {
+        let caller = Caller { addr: &self.peer.addr, name: self.name.as_ref(), db: self.db };
+        engine.diagnostics().ran(&mut self.seen, args, started, caller);
+    }
+
+    /// Show the monitors `args`, which no command that ran would show them:
+    /// an `EXEC` that was refused.
+    #[cold]
+    fn show(&self, engine: &Engine, args: &[Bytes]) {
+        engine.diagnostics().show(args, self.caller());
+    }
+
+    /// Show the monitors `args` now if it is a command that runs a script:
+    /// they see it before the commands the script calls.
+    #[inline]
+    fn show_script(&self, engine: &Engine, args: &[Bytes]) {
+        if engine.diagnostics().monitored() {
+            engine.diagnostics().show_script(args, self.caller());
+        }
+    }
+
+    /// If the connection is a monitor, move the lines waiting for it to
+    /// `shown[step]`: what command `step` of its transaction showed it.
+    fn take_lines(&mut self, step: usize, shown: &mut Vec<Bytes>) {
+        if self.mode & MONITOR == 0 {
+            return;
+        }
+        let mut lines = BytesMut::new();
+        self.deliver(&mut lines);
+        if !lines.is_empty() {
+            shown.resize(step, Bytes::new());
+            shown.push(lines.freeze());
+        }
+    }
+
+    /// Stop monitoring, if the connection is.
+    fn stop_monitoring(&mut self) {
+        if let Some(monitors) = self.monitoring.take() {
+            monitors.leave(&self.peer.mailbox);
+        }
+        self.mode &= !MONITOR;
     }
 
     /// A connection of a server of its own.
@@ -1565,6 +1715,7 @@ impl Client {
             resp3: self.mode & RESP3 != 0,
             no_evict: self.no_evict,
             no_touch: self.no_touch,
+            monitor: self.mode & MONITOR != 0,
             db: self.db,
             subscriptions: [0, 1, 2].map(|slot| self.subscriptions[slot].len()),
             user: self.access.user.name.clone(),
@@ -1576,7 +1727,7 @@ impl Client {
     /// names, the flags and the database. (These change rarely; no data
     /// command does.)
     fn changed(&mut self) {
-        let mut mode = self.mode & (RESP3 | CLOSING | BLOCKED);
+        let mut mode = self.mode & (RESP3 | CLOSING | BLOCKED | MONITOR);
         if self.subscriptions.iter().any(|names| !names.is_empty()) {
             mode |= SUBSCRIBED;
             if mode & RESP3 == 0 {
@@ -1606,7 +1757,7 @@ impl Client {
             }
             self.changed();
         }
-        if self.mode & SUBSCRIBED != 0 {
+        if self.mode & (SUBSCRIBED | MONITOR) != 0 {
             self.deliver(output);
         }
         self.mode & CLOSING != 0
@@ -1662,6 +1813,14 @@ impl Client {
                     output.put_slice(&frame[1..]);
                 } else {
                     output.put_slice(&frame);
+                }
+            }
+            // A reply like any other to the reference, which does not send
+            // it to a connection that `CLIENT REPLY` has silenced.
+            Event::Line(line) => {
+                self.peer.mailbox.taken(line.len());
+                if self.replies == Replies::On {
+                    output.put_slice(&line);
                 }
             }
             Event::Kill => self.mode |= CLOSING,
@@ -1730,6 +1889,7 @@ impl Drop for Client {
     /// channels it was subscribed to and the list of clients.
     fn drop(&mut self) {
         self.leave_all();
+        self.stop_monitoring();
         self.shared.clients.lock().remove(&self.id);
     }
 }
@@ -1749,12 +1909,18 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
         4 if is(b"AUTH") => access::auth(client, name, rest),
         5 if is(b"HELLO") => hello(client, name, rest),
         5 if is(b"RESET") => reset(client, rest),
+        5 if is(b"DEBUG") => {
+            diagnostics::debug(engine, client.db, args, client.peer.local, client.executing.is_some())
+        }
         6 if is(b"CLIENT") => client_command(engine, client, args),
         6 if is(b"SELECT") => select(client, rest),
         6 if is(b"CONFIG") => {
             crate::commands::config::config_with_acl(engine, Some(&client.shared.acl), rest)
         }
         6 if is(b"PUBSUB") => pubsub(&client.shared.hub, args),
+        7 if is(b"SLOWLOG") => engine.diagnostics().slowlog(args),
+        7 if is(b"LATENCY") => engine.diagnostics().latency(args),
+        7 if is(b"MONITOR") => monitor(engine, client, rest),
         7 if is(b"PUBLISH") => publish(&client.shared.hub, Kind::Channel, rest),
         8 if is(b"SPUBLISH") => publish(&client.shared.hub, Kind::Shard, rest),
         9 if is(b"SUBSCRIBE") => subscribe(client, Kind::Channel, rest),
@@ -1902,12 +2068,36 @@ fn reset(client: &mut Client, args: &[Bytes]) -> Reply {
     client.mode &= !RESP3;
     // The `default` user again, which may ask for its password.
     client.access = access::Session::new(&client.shared.acl);
+    client.stop_monitoring();
     client.changed();
     if replies.is_empty() {
         return Ok(Resp::simple("RESET"));
     }
     replies.push(Resp::simple("RESET"));
     Ok(Resp::Several(replies))
+}
+
+/// `MONITOR`: from now on the connection is sent a line for every command
+/// the server runs (see [`crate::diagnostics`]), its own included, until it
+/// sends `RESET` or goes away. As on the reference, a connection that is
+/// monitoring already is not answered at all, and a transaction may not
+/// start a monitor.
+fn monitor(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
+    if !args.is_empty() {
+        return Err(wrong_arity("monitor"));
+    }
+    if client.executing.is_some() {
+        return Err(Resp::error("ERR MONITOR isn't allowed for DENY BLOCKING client"));
+    }
+    if client.mode & MONITOR != 0 {
+        return Ok(Resp::Several(Vec::new()));
+    }
+    let monitors = Arc::clone(engine.diagnostics().monitors());
+    monitors.join(&client.peer.mailbox);
+    client.monitoring = Some(monitors);
+    client.mode |= MONITOR;
+    client.changed();
+    Ok(Resp::ok())
 }
 
 // ---------------------------------------------------------------- pub/sub
@@ -2651,6 +2841,9 @@ mod tests {
     /// reads of at most `read` bytes, and return the allocations made after
     /// the first `warm_up` bytes and the commands run meanwhile.
     fn serve_bytes(engine: &Engine, wire: &[u8], read: usize, warm_up: usize) -> (usize, usize) {
+        // A command the scheduler kept waiting for ten milliseconds is a
+        // slow one, and logging it allocates: that is not what is measured.
+        engine.diagnostics().set(diagnostics::Setting::slower_than(-1));
         let mut connection = Connection::new();
         connection.feed(engine, &wire[..warm_up], read);
         let warm = connection.commands;
@@ -3897,13 +4090,26 @@ mod tests {
         ("LASTSAVE", &[], "LASTSAVE"),
         ("WAIT", &[], "WAIT 1 0"),
         ("WAITAOF", &[], "WAITAOF 0 1 0"),
+        ("DEBUG", &["SET A 1"], "DEBUG SLEEP 0"),
+        ("LATENCY|DOCTOR", &[], "LATENCY DOCTOR"),
+        ("LATENCY|GRAPH", &[], "LATENCY GRAPH command"),
+        ("LATENCY|HELP", &[], "LATENCY HELP"),
+        ("LATENCY|HISTOGRAM", &[], "LATENCY HISTOGRAM nosuch"),
+        ("LATENCY|HISTORY", &[], "LATENCY HISTORY command"),
+        ("LATENCY|LATEST", &[], "LATENCY LATEST"),
+        ("LATENCY|RESET", &[], "LATENCY RESET"),
+        ("MONITOR", &[], "MONITOR"),
+        ("SLOWLOG|GET", &[], "SLOWLOG GET 0"),
+        ("SLOWLOG|HELP", &[], "SLOWLOG HELP"),
+        ("SLOWLOG|LEN", &[], "SLOWLOG LEN"),
+        ("SLOWLOG|RESET", &[], "SLOWLOG RESET"),
     ];
 
     /// Implemented commands with no sample: a container is run through its
     /// subcommands, and these a transaction never queues.
     const NEVER_QUEUED: &[&str] = &[
-        "ACL", "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HOTKEYS", "MEMORY", "MULTI", "OBJECT",
-        "PUBSUB", "QUIT", "RESET", "SCRIPT", "WATCH", "XGROUP", "XINFO",
+        "ACL", "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HOTKEYS", "LATENCY", "MEMORY", "MULTI",
+        "OBJECT", "PUBSUB", "QUIT", "RESET", "SCRIPT", "SLOWLOG", "WATCH", "XGROUP", "XINFO",
         // Refused inside a transaction, as on the reference.
         "SAVE", "SHUTDOWN",
     ];
@@ -3911,11 +4117,11 @@ mod tests {
     /// Samples allowed to reply with an error (CONFIG REWRITE has no file
     /// to rewrite, OBJECT FREQ needs an LFU policy, as it does in Redis at its
     /// defaults, SCRIPT KILL and FUNCTION KILL find nothing running, and
-    /// the payload of a FUNCTION RESTORE is not text).
+    /// the payload of a FUNCTION RESTORE is not text; the latency monitor has
+    /// no samples to draw, and a transaction may not start a monitor).
     const SAMPLES_THAT_FAIL: &[&str] = &[
         "ACL|LOAD", "ACL|SAVE", "CLIENT|CACHING", "CONFIG|REWRITE", "FUNCTION|KILL", "FUNCTION|RESTORE",
-        "OBJECT|FREQ", "RESTORE",
-        "SCRIPT|DEBUG", "SCRIPT|KILL",
+        "LATENCY|GRAPH", "MONITOR", "OBJECT|FREQ", "RESTORE", "SCRIPT|DEBUG", "SCRIPT|KILL",
         // These engines keep nothing on disk, and so have nothing to save.
         "BGREWRITEAOF", "BGSAVE",
     ];
@@ -4012,9 +4218,10 @@ mod tests {
             // The same command on its own gives the same reply (unless it
             // draws at random or reads the clock) and the same store.
             let alone = send(&plain, &mut other, &line);
-            // (`SCRIPT DEBUG` is refused to a transaction and to nobody else.)
+            // (`SCRIPT DEBUG` and `MONITOR` are refused to a transaction and
+            // to nobody else.)
             let varies = ["SPOP", "SRANDMEMBER", "HRANDFIELD", "TIME", "CLIENT|ID", "HELLO",
-                "CLIENT|INFO", "CLIENT|LIST", "SCRIPT|DEBUG", "ACL|GENPASS",
+                "CLIENT|INFO", "CLIENT|LIST", "SCRIPT|DEBUG", "ACL|GENPASS", "MONITOR",
                 "INFO", "SCAN", "KEYS", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL",
                 // Two engines may have started a second apart; and the
                 // sample that asks for a replica waits for it when sent
