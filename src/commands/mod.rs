@@ -18,6 +18,7 @@ pub mod sets;
 pub mod sort;
 pub mod streams;
 pub mod table;
+pub mod vectors;
 pub mod zsets;
 
 /// A copy of `arg` in an allocation of exactly its size, for keeping in the
@@ -48,6 +49,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         .or_else(|| sort::dispatch(store, name, args, now))
         .or_else(|| dump::dispatch(store, name, args, now))
         .or_else(|| streams::dispatch(store, name, args, now))
+        .or_else(|| vectors::dispatch(store, name, args, now))
 }
 
 /// Helpers shared by the command modules' tests.

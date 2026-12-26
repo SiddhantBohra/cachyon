@@ -14,4 +14,6 @@ pub mod store;
 pub mod stream;
 pub mod transaction;
 pub mod value;
+pub mod vector;
+pub mod vector_filter;
 pub mod xxh3;

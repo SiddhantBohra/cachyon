@@ -1,0 +1,317 @@
+# Vector sets: VADD VREM VSIM VCARD VDIM VEMB VISMEMBER VGETATTR VSETATTR
+# VINFO VLINKS VRANDMEMBER VRANGE.
+# Syntax and annotations are described at the top of tests/compat.rs.
+#
+# What uses annotations:
+# * VINFO includes `vset-uid`, which counts sets created since server start.
+# * VRANDMEMBER chooses randomly.
+# * VLINKS depends on the HNSW graph structure when a set has more than a
+#   handful of nodes or multiple layers.
+# * VSIM without TRUTH uses the approximate HNSW graph; small sets or TRUTH
+#   keep results deterministic.
+
+# --- missing key
+VCARD missing
+VDIM missing
+VEMB missing a
+VEMB missing a RAW
+VISMEMBER missing a
+VGETATTR missing a
+VSETATTR missing a "{\"x\":1}"
+VREM missing a
+VINFO missing
+VLINKS missing a
+VLINKS missing a WITHSCORES
+VRANDMEMBER missing
+VRANDMEMBER missing 3
+VRANDMEMBER missing -3
+VRANDMEMBER missing 0
+VRANGE missing - +
+VRANGE missing [a [z 5
+VSIM missing VALUES 3 1 2 3
+VSIM missing ELE a
+VSIM missing VALUES 3 1 2 3 WITHSCORES
+VSIM missing VALUES 3 1 2 3 WITHATTRIBS
+VSIM missing VALUES 3 1 2 3 WITHSCORES WITHATTRIBS
+TYPE missing
+OBJECT ENCODING missing
+DUMP missing
+EXISTS missing
+
+# --- arity
+VADD
+VADD k
+VADD k VALUES
+VADD k VALUES 2 1 2
+VREM
+VREM k
+VREM k a b
+VSIM
+VSIM k
+VSIM k ELE
+VCARD
+VCARD k extra
+VDIM
+VDIM k extra
+VEMB
+VEMB k
+VEMB k a extra
+VEMB k a RAW extra
+VISMEMBER
+VISMEMBER k
+VISMEMBER k a b
+VGETATTR
+VGETATTR k
+VGETATTR k a b
+VSETATTR
+VSETATTR k
+VSETATTR k a
+VSETATTR k a "{}" extra
+VINFO
+VINFO k extra
+VLINKS
+VLINKS k
+VLINKS k a extra
+VLINKS k a WITHSCORES extra
+VRANDMEMBER
+VRANDMEMBER k 1 extra
+VRANGE
+VRANGE k
+VRANGE k -
+VRANGE k - + 1 extra
+
+# --- VADD VALUES, Q8 (default), NOQUANT, BIN, FP32, CAS, EF, M, SETATTR
+VADD q8 VALUES 3 1 2 3 a
+VADD q8 VALUES 3 3 2 1 b SETATTR "{\"x\":5,\"tag\":\"warm\"}"
+VADD q8 VALUES 3 -1 0 1 c EF 50 CAS
+VADD q8 VALUES 3 1 2 3 a
+VADD q8 values 3 1 2 3 d q8 ef 100 setattr "{\"x\":10}"
+TYPE q8
+OBJECT ENCODING q8
+VCARD q8
+VDIM q8
+VISMEMBER q8 a
+VISMEMBER q8 z
+VEMB q8 a
+VEMB q8 a RAW
+VEMB q8 missing
+VEMB q8 missing RAW
+VGETATTR q8 a
+VGETATTR q8 b
+VGETATTR q8 d
+VGETATTR q8 missing
+VSETATTR q8 a "{\"x\":1}"
+VGETATTR q8 a
+VSETATTR q8 a "{\"x\":2}"
+VGETATTR q8 a
+VSETATTR q8 a ""
+VGETATTR q8 a
+VSETATTR q8 missing "{}"
+VADD q8 VALUES 3 1 2 3 emptyattr SETATTR ""
+VGETATTR q8 emptyattr
+VADD q8 VALUES 3 1 2 3 emptyattr
+VGETATTR q8 emptyattr
+VADD q8 VALUES 3 1 2 3 emptyattr SETATTR ""
+VGETATTR q8 emptyattr
+VADD q8 VALUES 3 0 0 0 zero
+VEMB q8 zero
+VEMB q8 zero RAW
+
+# --- NOQUANT / f32 with VALUES and FP32
+VADD f32 VALUES 3 1 2 3 a NOQUANT M 8
+VADD f32 FP32 "\x00\x00\x40\x40\x00\x00\x00\x40\x00\x00\x80\x3f" b NOQUANT M 8
+VADD f32 VALUES 3 -1 0 1 c noquant m 8 SETATTR "{\"name\":\"c\",\"n\":3}"
+TYPE f32
+OBJECT ENCODING f32
+VCARD f32
+VDIM f32
+VEMB f32 a
+VEMB f32 a RAW
+VEMB f32 b
+VEMB f32 b RAW
+
+# --- BIN
+VADD bin VALUES 5 1 -2 3 0 -0.5 a BIN
+VADD bin VALUES 5 -1 -2 3 4 0.5 b bin
+VADD bin VALUES 5 1 2 3 4 0.5 c BIN
+VADD bin VALUES 5 0 0 0 0 0 z BIN
+VEMB bin a
+VEMB bin a RAW
+VEMB bin z
+VEMB bin z RAW
+VSIM bin VALUES 5 0 0 0 0 0 WITHSCORES TRUTH
+VSIM bin ELE a WITHSCORES TRUTH
+
+# --- REDUCE (projection)
+VADD proj REDUCE 2 VALUES 4 1 2 3 4 a NOQUANT
+VADD proj REDUCE 2 FP32 "\x00\x00\x80\x40\x00\x00\x40\x40\x00\x00\x00\x40\x00\x00\x80\x3f" b NOQUANT
+VDIM proj
+VEMB proj a
+VEMB proj b
+VSIM proj VALUES 4 1 2 3 4 WITHSCORES TRUTH
+VSIM proj VALUES 2 5 -1 WITHSCORES TRUTH
+VADD proj VALUES 4 1 2 3 4 bad NOQUANT
+VADD proj REDUCE 2 VALUES 3 1 2 3 bad NOQUANT
+VADD f32 REDUCE 2 VALUES 3 1 2 3 bad NOQUANT M 8
+VSIM proj VALUES 3 1 2 3
+
+# --- VADD errors
+VADD q8 VALUES 2 1 2 bad
+VADD q8 VALUES 3 1 2 3 bad NOQUANT
+VADD q8 VALUES 3 1 2 3 bad BIN
+VADD q8 VALUES 3 1 2 3 bad M 8
+VADD q8 VALUES 3 1 2 3 bad EF 0
+VADD q8 VALUES 3 1 2 3 bad EF 1000001
+VADD q8 VALUES 3 1 2 3 bad EF abc
+VADD q8 VALUES 3 1 2 3 bad M 3
+VADD q8 VALUES 3 1 2 3 bad M 4097
+VADD q8 VALUES 3 1 2 3 bad M abc
+VADD q8 VALUES 3 1 2 3 bad UNKNOWN
+VADD q8 VALUES 0 bad
+VADD q8 VALUES 2 1 bad
+VADD q8 VALUES 2 1 notanum bad
+VADD q8 FP32 "" bad
+VADD q8 FP32 "\x01\x02\x03" bad
+VADD q8 BADFMT 3 1 2 3 bad
+VADD q8 REDUCE 0 VALUES 3 1 2 3 bad
+VADD q8 REDUCE 4 VALUES 3 1 2 3 bad
+VADD q8 REDUCE abc VALUES 3 1 2 3 bad
+
+# --- VSIM modes, options, and FILTER
+VADD sim VALUES 3 1 0 0 x1 NOQUANT SETATTR "{\"cat\":\"a\",\"score\":10,\"name\":\"alpha\"}"
+VADD sim VALUES 3 0.9 0.1 0 x2 NOQUANT SETATTR "{\"cat\":\"b\",\"score\":20,\"name\":\"beta\"}"
+VADD sim VALUES 3 0 1 0 x3 NOQUANT SETATTR "{\"cat\":\"a\",\"score\":30,\"name\":\"gamma\"}"
+VADD sim VALUES 3 -1 0 0 x4 NOQUANT SETATTR "{\"cat\":\"c\",\"score\":40,\"name\":\"delta\"}"
+VADD sim VALUES 3 0 -1 0 x5 NOQUANT
+VSIM sim ELE x1 TRUTH
+VSIM sim ELE x1 WITHSCORES TRUTH
+VSIM sim ELE x1 WITHATTRIBS TRUTH
+VSIM sim ELE x1 WITHSCORES WITHATTRIBS TRUTH
+VSIM sim VALUES 3 1 0 0 COUNT 2 WITHSCORES TRUTH
+VSIM sim FP32 "\x00\x00\x80\x3f\x00\x00\x00\x00\x00\x00\x00\x00" COUNT 2 WITHSCORES TRUTH
+VSIM sim ELE x1 EPSILON 0.5 WITHSCORES TRUTH
+VSIM sim ELE x1 EF 50 NOTHREAD TRUTH
+VSIM sim ELE x1 COUNT 2
+VSIM sim ELE x1 FILTER ".cat == \"a\"" TRUTH
+VSIM sim ELE x1 FILTER ".score >= 20 and .score <= 30" TRUTH
+VSIM sim ELE x1 FILTER ".score == 10 || .cat == \"c\"" TRUTH
+VSIM sim ELE x1 FILTER "not (.cat == \"a\")" TRUTH
+VSIM sim ELE x1 FILTER "!.score" TRUTH
+VSIM sim ELE x1 FILTER ".cat in [\"a\",\"c\"]" TRUTH
+VSIM sim ELE x1 FILTER "\"ph\" in .name" TRUTH
+VSIM sim ELE x1 FILTER ".score + 10 == 30" TRUTH
+VSIM sim ELE x1 FILTER ".score * 2 - 20 == 0" TRUTH
+VSIM sim ELE x1 FILTER ".score / 10 == 3" TRUTH
+VSIM sim ELE x1 FILTER ".score % 30 == 10" TRUTH
+VSIM sim ELE x1 FILTER "(.score / 10) ** 2 == 9" TRUTH
+VSIM sim ELE x1 FILTER ".missing == null" TRUTH
+VSIM sim ELE x1 FILTER ".cat == \"a\"" FILTER-EF 10 TRUTH
+VSIM sim ELE x1 FILTER ".cat == \"a\"" WITHSCORES WITHATTRIBS TRUTH
+VSIM sim ELE x1 FILTER ".cat == \"a\"" FILTER-EF 50
+VSIM sim ELE x1 FILTER ".score > 100" TRUTH
+
+# --- VSIM errors
+VSIM sim ELE nope
+VSIM sim VALUES 2 1 0
+VSIM sim VALUES 3 1 0 0 COUNT 0
+VSIM sim VALUES 3 1 0 0 COUNT -1
+VSIM sim VALUES 3 1 0 0 COUNT abc
+VSIM sim VALUES 3 1 0 0 EPSILON 0
+VSIM sim VALUES 3 1 0 0 EPSILON -0.5
+VSIM sim VALUES 3 1 0 0 EPSILON abc
+VSIM sim VALUES 3 1 0 0 EF 0
+VSIM sim VALUES 3 1 0 0 EF 1000001
+VSIM sim VALUES 3 1 0 0 EF abc
+VSIM sim VALUES 3 1 0 0 FILTER-EF 0
+VSIM sim VALUES 3 1 0 0 FILTER-EF abc
+VSIM sim VALUES 3 1 0 0 FILTER ""
+VSIM sim VALUES 3 1 0 0 FILTER "1 +"
+VSIM sim VALUES 3 1 0 0 FILTER "(1 == 1"
+VSIM sim VALUES 3 1 0 0 FILTER "not not 1"
+VSIM sim VALUES 3 1 0 0 BOGUS
+VSIM sim FP32 "\x01\x02"
+
+# --- VINFO
+@type VINFO q8
+@type VINFO f32
+@type VINFO bin
+@type VINFO proj
+
+# --- VLINKS
+@type VLINKS f32 a
+@type VLINKS f32 a WITHSCORES
+VLINKS f32 nope
+VADD pair VALUES 2 1 0 p1 NOQUANT
+VADD pair VALUES 2 0 1 p2 NOQUANT
+@type VLINKS pair p1
+@type VLINKS pair p1 WITHSCORES
+
+# --- VRANDMEMBER
+@skip VRANDMEMBER q8
+@skip VRANDMEMBER q8 2
+@skip VRANDMEMBER q8 -5
+VRANDMEMBER q8 0
+@unordered VRANDMEMBER pair 10
+VRANDMEMBER q8 notanum
+VRANDMEMBER q8 -9223372036854775808
+
+# --- VRANGE
+VADD rng VALUES 2 1 0 a
+VADD rng VALUES 2 1 0 b
+VADD rng VALUES 2 1 0 c
+VADD rng VALUES 2 1 0 d
+VADD rng VALUES 2 1 0 e
+VRANGE rng - +
+VRANGE rng - + -1
+VRANGE rng - + 0
+VRANGE rng - + 2
+VRANGE rng - + 100
+VRANGE rng [b [d
+VRANGE rng (b (d
+VRANGE rng [b (d
+VRANGE rng (b [d
+VRANGE rng [d [b
+VRANGE rng [b +
+VRANGE rng - [c
+VRANGE rng - (c
+VRANGE rng [x [z
+VRANGE rng + -
+VRANGE rng + [a
+VRANGE rng [a -
+VRANGE rng bad +
+VRANGE rng - bad
+VRANGE rng [ +
+VRANGE rng - (
+VRANGE rng - + abc
+
+# --- VREM and deleting last element
+VREM pair p1
+VCARD pair
+VISMEMBER pair p1
+VISMEMBER pair p2
+VREM pair p1
+VREM pair p2
+EXISTS pair
+TYPE pair
+VCARD pair
+
+# --- DUMP, COPY, WRONGTYPE
+DUMP q8
+COPY q8 q8copy
+SET s hello
+VADD s VALUES 3 1 2 3 a
+VREM s a
+VSIM s ELE a
+VSIM s VALUES 3 1 2 3
+VCARD s
+VDIM s
+VEMB s a
+VISMEMBER s a
+VGETATTR s a
+VSETATTR s a "{}"
+VINFO s
+VLINKS s a
+VRANDMEMBER s
+VRANDMEMBER s 2
+VRANDMEMBER s 0
+VRANGE s - +
