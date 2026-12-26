@@ -37,9 +37,11 @@ Persistence (off unless --dir is given):
                     compact the log into a snapshot once it reaches SIZE
                     bytes (suffixes k, m, g; default 64m; 0 never compacts)
 
-SIGTERM or SIGINT shuts the server down: it stops accepting clients, lets each
-connection finish its running command and send its replies, flushes and
-fsyncs the log, then exits.";
+SIGTERM, SIGINT or a client's SHUTDOWN shuts the server down: it stops
+accepting clients, lets each connection finish its running command and send
+its replies, flushes and fsyncs the log, then exits. SHUTDOWN also compacts
+the log into a snapshot first, unless it is SHUTDOWN NOSAVE; SAVE and BGSAVE
+do so at any time.";
 
 struct Config {
     bind: String,
@@ -170,7 +172,13 @@ fn main() -> Result<()> {
     if asked.unwrap_or(cores) < 2 {
         runtime.worker_threads(2);
     }
-    runtime.build().context("cannot start the runtime")?.block_on(run())
+    let runtime = runtime.build().context("cannot start the runtime")?;
+    let result = runtime.block_on(run());
+    // Every connection has ended by now, except one whose command does not
+    // end (a script in an endless loop, stopped by `SHUTDOWN NOSAVE` or a
+    // signal): its thread is not waited for, or the server would never exit.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
 
 async fn run() -> Result<()> {
@@ -232,8 +240,10 @@ async fn run() -> Result<()> {
         max_clients: config.max_clients,
         ..Options::default()
     };
-    // Returns once a shutdown signal has arrived and every connection has
-    // finished (or the grace period has run out). No command runs after this.
+    // Returns once a shutdown signal or a client's SHUTDOWN has arrived and
+    // every connection has finished (or the grace period has run out). No
+    // command runs after this, but one that would not end: what it changes
+    // from here on is not logged, and nobody is told it succeeded.
     server::serve_until(listener, Arc::clone(&engine), options, shutdown).await?;
     sweeper.abort();
     let _ = sweeper.await;

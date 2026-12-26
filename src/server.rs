@@ -92,6 +92,10 @@ pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
 /// Default time connections get to finish their work at shutdown.
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// How long connections dropped at shutdown, after their grace, are waited
+/// for: one in the middle of a command that does not end is left behind.
+const ABORT_GRACE: Duration = Duration::from_millis(500);
+
 /// Sent, as Redis does, to a client that connects while `max_clients` are
 /// already connected; the connection is then closed.
 const MAX_CLIENTS_REPLY: &[u8] = b"-ERR max number of clients reached\r\n";
@@ -124,7 +128,9 @@ pub async fn serve(listener: TcpListener, engine: Arc<Engine>) -> io::Result<()>
 /// `shutdown` completes or a client sends `SHUTDOWN`
 /// ([`crate::commands::persistence`]). Then stop accepting, let every connection finish the
 /// command it is running and send the replies it owes (for at most
-/// `options.shutdown_grace`), close them all and return.
+/// `options.shutdown_grace`), close them all and return. A connection whose
+/// command still has not ended by then (a script that never does) is left
+/// behind, running: the caller should not wait for it either.
 pub async fn serve_until(
     listener: TcpListener,
     engine: Arc<Engine>,
@@ -187,7 +193,21 @@ pub async fn serve_until(
             connections = connections.len(),
             "closing connections that did not finish in time"
         );
-        connections.shutdown().await;
+        // A connection is dropped where it next waits for something. One
+        // that waits for nothing (it runs a script that does not end, or
+        // waits for a shard that script holds) cannot be dropped at all,
+        // and must not keep the server from stopping: `SHUTDOWN NOSAVE` is
+        // what a busy server tells its clients to send. It is left behind,
+        // and what it still changes is neither logged nor answered.
+        connections.abort_all();
+        let dropped = async { while connections.join_next().await.is_some() {} };
+        if tokio::time::timeout(ABORT_GRACE, dropped).await.is_err() {
+            tracing::warn!(
+                connections = connections.len(),
+                "leaving behind connections whose command does not end"
+            );
+            connections.detach_all();
+        }
     }
     Ok(())
 }
