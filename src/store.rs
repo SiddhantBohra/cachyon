@@ -409,6 +409,10 @@ pub struct Shard {
     /// makes a key worth another look pays for one `is_empty` and nothing
     /// else.
     waiting: HashMap<Box<[u8]>, Queue>,
+    /// The keys tracking connections read, whatever their database: see
+    /// [`crate::tracking`]. Every change to a key pays for one test of its
+    /// flag and nothing else unless a connection tracks.
+    pub(crate) tracking: crate::tracking::Keys,
 }
 
 /// A shard's slice of a database that is not the open one: what
@@ -1091,6 +1095,9 @@ impl Shard {
 
     pub fn clear(&mut self) {
         self.changed = true;
+        if self.tracking.active {
+            self.tracking.clear();
+        }
         if !self.watched.is_empty() {
             self.touch_all_present();
         }
@@ -1231,6 +1238,9 @@ impl Shard {
         if !self.watched.is_empty() {
             self.touch_watched(key);
         }
+        if self.tracking.active {
+            self.tracking.touched(key);
+        }
     }
 
     #[cold]
@@ -1243,14 +1253,16 @@ impl Shard {
     /// Note that the value of `key` is being lent for changing in place.
     #[inline]
     fn lend(&mut self, key: &[u8]) {
-        if !self.watched.is_empty() {
+        if !self.watched.is_empty() || self.tracking.active {
             self.note_lent(key);
         }
     }
 
     #[cold]
     fn note_lent(&mut self, key: &[u8]) {
-        if self.watched.contains_key(key) && !self.lent.iter().any(|lent| &**lent == key) {
+        if (self.watched.contains_key(key) || self.tracking.cares(key))
+            && !self.lent.iter().any(|lent| &**lent == key)
+        {
             self.lent.push(key.into());
         }
     }
@@ -1261,6 +1273,9 @@ impl Shard {
     fn touch_lent(&mut self) {
         for key in std::mem::take(&mut self.lent) {
             self.touch_watched(&key);
+            if self.tracking.active {
+                self.tracking.touched(&key);
+            }
         }
     }
 
@@ -1553,6 +1568,8 @@ struct Counters {
     /// zero: a command that has just run reads this once to learn that it
     /// has nobody to serve.
     blocked: AtomicUsize,
+    /// The connections that track keys: see [`crate::tracking`].
+    tracking: crate::tracking::Table,
 }
 
 impl Store {
@@ -1743,6 +1760,39 @@ impl Store {
         } else {
             self.counters.blocked.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    // ---- tracking ----------------------------------------------------------
+
+    /// The tracking connections of this key space.
+    #[inline]
+    pub(crate) fn tracking(&self) -> &crate::tracking::Table {
+        &self.counters.tracking
+    }
+
+    /// Remember that the connection of `tracker` read `key` (in whichever
+    /// database): see [`crate::tracking`]. Locks the key's shard, or uses
+    /// it if this thread holds it.
+    pub(crate) fn remember(&self, key: &[u8], tracker: &Arc<crate::tracking::Tracker>) {
+        self.read_shard(self.shard_index(key)).tracking.remember(key, tracker);
+    }
+
+    /// Tell every shard whether any connection is in `BCAST` mode, after
+    /// that may have changed. Returns false, having done nothing, if this
+    /// thread holds shards for a transaction: it may not lock the others,
+    /// and is to call this again once it holds none.
+    pub(crate) fn sync_broadcast(&self) -> bool {
+        if HOLDING.get() {
+            return false;
+        }
+        // One pass at a time, each reading the count once it has its turn,
+        // so the last pass leaves what the last change asked for.
+        let _pass = self.counters.tracking.sync.lock();
+        let on = self.counters.tracking.broadcasting();
+        for shard in self.shards.iter() {
+            patiently(&shard.0).tracking.set_broadcast(on);
+        }
+        true
     }
 
     // ---- watching -----------------------------------------------------------
@@ -2001,6 +2051,16 @@ impl Store {
         }
         self.counters.sweep_start
             .store((start + 1) % count, Ordering::Relaxed);
+        removed
+    }
+
+    /// [`Store::sweep`], and then the `BCAST` connections are told of what
+    /// it removed.
+    pub(crate) fn sweep_and_tell(&self, now: u64, batch: usize) -> usize {
+        let removed = self.sweep(now, batch);
+        if self.counters.tracking.broadcasting() {
+            self.counters.tracking.broadcast();
+        }
         removed
     }
 

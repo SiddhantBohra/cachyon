@@ -791,6 +791,8 @@ fn flush(store: &Store, args: &[Bytes], all: bool) -> Reply {
     } else {
         store.clear();
     }
+    // Whoever cached a key is told to drop every one: see `crate::tracking`.
+    store.tracking().flushed();
     Ok(Resp::ok())
 }
 

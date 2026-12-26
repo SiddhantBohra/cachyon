@@ -47,6 +47,7 @@ use crate::pubsub::{Event, Hub, Kind, Mailbox};
 use crate::resp::{CommandParser, ParseError, Resp};
 use crate::scripting;
 use crate::store::{now_ms, Watch};
+use crate::tracking::{self, Tracker};
 use crate::transaction::{exec_abort, Turn, EXEC_ABORT};
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
@@ -733,7 +734,9 @@ fn answer(
     args: &[Bytes],
     output: &mut BytesMut,
 ) -> (Option<Ticket>, Next) {
-    if client.mode == PLAIN {
+    // (And nobody tracks keys, which is one load to learn: a write would
+    // have to say whose it is, see `crate::tracking`.)
+    if client.mode == PLAIN && !engine.store().tracking().active() {
         let (reply, ticket) = run_command(engine, client, args);
         if client.mode == PLAIN {
             reply.encode(output);
@@ -752,7 +755,7 @@ fn answer_special(
     args: &[Bytes],
     output: &mut BytesMut,
 ) -> (Option<Ticket>, Next) {
-    if client.mode & SUBSCRIBED != 0 {
+    if client.mode & (SUBSCRIBED | TRACKING) != 0 {
         // What was published before this command was read goes out before
         // its reply.
         client.deliver(output);
@@ -776,7 +779,44 @@ fn answer_special(
     // The few commands whose work depends on the protocol are told it here;
     // a plain connection never comes this way.
     let _protocol = (client.mode & RESP3 != 0).then(crate::resp::Resp3Scope::enter);
+    let table = engine.store().tracking();
+    if !table.active() {
+        let (reply, ticket) = run_command(engine, client, args);
+        return (ticket, client.answered(&reply, output));
+    }
+    // Some connection tracks keys: the writes of this command are this
+    // connection's, and its reads are remembered if it is one that tracks
+    // them (before the command and after it, see `crate::tracking`; what a
+    // transaction or a script reads is remembered as it runs).
+    let reader = client.remembering().cloned();
+    let alone = client.multi.is_none();
+    let scope = tracking::Scope::enter(table, client.id, reader.clone());
+    let reader = reader.filter(|_| alone);
+    if let Some(reader) = &reader {
+        tracking::remember(engine.store(), reader, args);
+    }
     let (reply, ticket) = run_command(engine, client, args);
+    if let Some(reader) = &reader {
+        tracking::remember(engine.store(), reader, args);
+    }
+    // CLIENT CACHING is about the next command, which this was unless it
+    // was another CLIENT, or the connection is queueing a transaction.
+    if client.caching
+        && client.multi.is_none()
+        && !args.first().is_some_and(|name| name.eq_ignore_ascii_case(b"CLIENT"))
+    {
+        client.caching = false;
+    }
+    // Before the reply is written, so that what this command makes the
+    // connection hear follows the reply at once.
+    drop(scope);
+    // But for a FLUSHALL or FLUSHDB of its own, which the reference tells a
+    // connection of before it answers it (not one run by EXEC or a script).
+    if args.first().is_some_and(|name| {
+        name.eq_ignore_ascii_case(b"FLUSHALL") || name.eq_ignore_ascii_case(b"FLUSHDB")
+    }) {
+        client.deliver(output);
+    }
     (ticket, client.answered(&reply, output))
 }
 
@@ -935,6 +975,8 @@ impl Drop for Session<'_> {
     fn drop(&mut self) {
         self.engine.unwatch(&mut self.client.watches);
         self.client.end_block(self.engine);
+        self.client.stop_tracking(self.engine);
+        self.client.peer.tracker.gone();
     }
 }
 
@@ -1122,13 +1164,23 @@ fn transaction_step(
                 ran += 1;
                 // What is not the connection's own runs in the database it
                 // has selected by now: a SELECT queued earlier was answered
-                // above.
+                // above. What it reads is remembered for a connection that
+                // tracks keys, under the locks the transaction holds.
+                if reply.is_none() {
+                    if let Some(reader) = client.remembering() {
+                        tracking::remember(engine.store(), reader, args);
+                    }
+                }
                 reply.map_or(Turn::Run(client.db), Turn::Answered)
             };
             let mut outside = |args: &[Bytes]| called_by_script(&shared, args);
             let (mut reply, ticket) =
                 engine.exec_for(&multi.queue, &mut watches, db, run, &mut outside, now_ms());
             client.executing = None;
+            // What a queued CLIENT TRACKING could not tell the shards.
+            if std::mem::take(&mut client.sync_pending) {
+                engine.store().sync_broadcast();
+            }
             // What a queued CLIENT UNBLOCK or CLIENT KILL could not do
             // while the transaction held its shards.
             for (peer, waiter, reply) in std::mem::take(&mut client.unblocking) {
@@ -1211,6 +1263,9 @@ struct Peer {
     /// UNBLOCK and CLIENT KILL. Taken by whoever ends the wait. Never held
     /// while anything else is locked.
     blocked: Mutex<Option<Arc<Waiter>>>,
+    /// `CLIENT TRACKING`, as the shards that remember keys for the
+    /// connection see it: see [`crate::tracking`].
+    tracker: Arc<Tracker>,
 }
 
 /// The part of a connection's state `CLIENT LIST` reports that changes
@@ -1323,6 +1378,8 @@ const CLOSING: u8 = 16;
 /// Its command waits ([`Client::blocked`]): no reply yet, and no further
 /// command until there is one.
 const BLOCKED: u8 = 32;
+/// `CLIENT TRACKING` is on: invalidations may be waiting in its mailbox.
+const TRACKING: u8 = 64;
 
 /// `CLIENT REPLY`: whether the connection is sent the replies to its
 /// commands. (It is sent messages and the confirmations of subscriptions
@@ -1387,6 +1444,12 @@ struct Client {
     /// `EXEC` means to take out of their queues, with the reply each is to
     /// get: done once the transaction has let go of its shards.
     unblocking: Vec<(Arc<Peer>, Arc<Waiter>, Option<Resp>)>,
+    /// `CLIENT CACHING` was sent, and the command it is about has not ended.
+    caching: bool,
+    /// A `CLIENT TRACKING` run by `EXEC` changed whether any connection is
+    /// in `BCAST` mode, which the shards are told once the transaction has
+    /// let go of them.
+    sync_pending: bool,
     /// What other connections sent this one: see [`Mailbox`].
     events: UnboundedReceiver<Event>,
     /// This connection as the others see it.
@@ -1433,6 +1496,7 @@ impl Client {
         let fd = -1;
         let peer = Arc::new(Peer {
             id,
+            tracker: Tracker::new(&mailbox),
             mailbox,
             addr: socket.map(|socket| address(socket.peer_addr())).unwrap_or_default(),
             laddr: socket.map(|socket| address(socket.local_addr())).unwrap_or_default(),
@@ -1461,6 +1525,8 @@ impl Client {
             subscriptions: Default::default(),
             blocked: None,
             unblocking: Vec::new(),
+            caching: false,
+            sync_pending: false,
             events,
             peer,
             shared: Arc::clone(shared),
@@ -1514,6 +1580,9 @@ impl Client {
         if self.replies != Replies::On || self.skip_next {
             mode |= SILENT;
         }
+        if self.peer.tracker.flags() & tracking::ON != 0 {
+            mode |= TRACKING;
+        }
         self.mode = mode;
         *self.peer.status.lock() = self.status();
     }
@@ -1534,10 +1603,29 @@ impl Client {
             }
             self.changed();
         }
-        if self.mode & SUBSCRIBED != 0 {
+        if self.mode & (SUBSCRIBED | TRACKING) != 0 {
             self.deliver(output);
         }
         self.mode & CLOSING != 0
+    }
+
+    /// The connection's tracker, if the keys the command about to run reads
+    /// are to be remembered for it.
+    fn remembering(&self) -> Option<&Arc<Tracker>> {
+        let tracker = &self.peer.tracker;
+        tracker.remembers(self.caching).then_some(tracker)
+    }
+
+    /// `CLIENT TRACKING OFF`, and what `RESET` and the end of the
+    /// connection do about tracking.
+    fn stop_tracking(&mut self, engine: &Engine) {
+        let store = engine.store();
+        let broadcast = self.peer.tracker.flags() & tracking::BCAST != 0;
+        store.tracking().disable(&self.peer.tracker);
+        self.caching = false;
+        if broadcast && !store.sync_broadcast() {
+            self.sync_pending = true;
+        }
     }
 
     /// [`Client::reply`] to a command of the connection's own, and what the
@@ -1590,6 +1678,25 @@ impl Client {
                     output.put_slice(&frame[1..]);
                 } else {
                     output.put_slice(&frame);
+                }
+            }
+            // Written as the connection's protocol has it. A RESP2
+            // connection cannot be pushed to: it hears of the keys another
+            // connection redirects to it, as messages on a channel, once it
+            // is subscribed to anything; and of nothing else.
+            Event::Invalidate(keys, redirected) => {
+                self.peer.mailbox.taken(keys.as_ref().map_or(0, Bytes::len));
+                if self.mode & RESP3 != 0 {
+                    output.put_slice(b">2\r\n$10\r\ninvalidate\r\n");
+                    output.put_slice(keys.as_deref().unwrap_or(b"_\r\n"));
+                } else if redirected && self.mode & SUBSCRIBED != 0 {
+                    output.put_slice(b"*3\r\n$7\r\nmessage\r\n$20\r\n__redis__:invalidate\r\n");
+                    output.put_slice(keys.as_deref().unwrap_or(b"$-1\r\n"));
+                }
+            }
+            Event::RedirectBroken(id) => {
+                if self.mode & RESP3 != 0 {
+                    output.put_slice(format!(">2\r\n$21\r\ntracking-redir-broken\r\n:{id}\r\n").as_bytes());
                 }
             }
             Event::Kill => self.mode |= CLOSING,
@@ -1659,6 +1766,8 @@ impl Drop for Client {
     fn drop(&mut self) {
         self.leave_all();
         self.shared.clients.lock().remove(&self.id);
+        // Whoever redirects its invalidations here finds it gone.
+        self.peer.mailbox.disconnected();
     }
 }
 
@@ -1675,7 +1784,7 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
     let reply = match name.len() {
         4 if is(b"AUTH") => auth(rest),
         5 if is(b"HELLO") => hello(client, rest),
-        5 if is(b"RESET") => reset(client, rest),
+        5 if is(b"RESET") => reset(engine, client, rest),
         6 if is(b"CLIENT") => client_command(engine, client, args),
         6 if is(b"SELECT") => select(client, rest),
         6 if is(b"CONFIG") => config(rest),
@@ -1832,10 +1941,11 @@ fn check_password(user: &[u8], _password: &[u8]) -> Reply {
 /// UNSUBSCRIBE sends), and it speaks RESP2 with replies on again. Its
 /// transaction and watched keys go too, which [`transaction_command`] sees
 /// to before this runs. It is back in database 0.
-fn reset(client: &mut Client, args: &[Bytes]) -> Reply {
+fn reset(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     if !args.is_empty() {
         return Err(wrong_arity("reset"));
     }
+    client.stop_tracking(engine);
     client.leave_all();
     // What was published before the subscriptions ended is still owed, in
     // the protocol they were made in.
@@ -2201,20 +2311,62 @@ fn client_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply
             client.changed();
             Ok(reply)
         }
-        ("CLIENT|TRACKING", _) => client_tracking(client, rest),
-        ("CLIENT|TRACKINGINFO", _) => Ok(Resp::Map(vec![
-            Resp::bulk("flags"),
-            Resp::Set(vec![Resp::bulk("off")]),
-            Resp::bulk("redirect"),
-            Resp::Integer(-1),
-            Resp::bulk("prefixes"),
-            Resp::Array(Vec::new()),
-        ])),
-        ("CLIENT|GETREDIR", _) => Ok(Resp::Integer(-1)),
-        ("CLIENT|CACHING", _) => Err(Resp::error(
-            "ERR CLIENT CACHING can be called only when the client is in tracking mode with \
-             OPTIN or OPTOUT mode enabled",
-        )),
+        ("CLIENT|TRACKING", _) => client_tracking(engine, client, rest),
+        ("CLIENT|TRACKINGINFO", _) => {
+            let tracker = &client.peer.tracker;
+            let flags = tracker.flags();
+            let mut names = Vec::new();
+            if flags & tracking::ON == 0 {
+                names.push("off");
+            } else {
+                names.push("on");
+                let caching = client.caching;
+                for (flag, name, cached) in [
+                    (tracking::BCAST, "bcast", ""),
+                    (tracking::OPTIN, "optin", "caching-yes"),
+                    (tracking::OPTOUT, "optout", "caching-no"),
+                    (tracking::NOLOOP, "noloop", ""),
+                    (tracking::BROKEN, "broken_redirect", ""),
+                ] {
+                    if flags & flag != 0 {
+                        names.push(name);
+                        if caching && !cached.is_empty() {
+                            names.push(cached);
+                        }
+                    }
+                }
+            }
+            Ok(Resp::Map(vec![
+                Resp::bulk("flags"),
+                Resp::Set(names.into_iter().map(Resp::bulk).collect()),
+                Resp::bulk("redirect"),
+                Resp::Integer(redirection(tracker)),
+                Resp::bulk("prefixes"),
+                Resp::bulk_array(engine.store().tracking().prefixes_of(tracker)),
+            ]))
+        }
+        ("CLIENT|GETREDIR", _) => Ok(Resp::Integer(redirection(&client.peer.tracker))),
+        ("CLIENT|CACHING", [switch]) => {
+            let flags = client.peer.tracker.flags();
+            if flags & tracking::ON == 0 {
+                return Err(Resp::error(
+                    "ERR CLIENT CACHING can be called only when the client is in tracking mode \
+                     with OPTIN or OPTOUT mode enabled",
+                ));
+            }
+            let (mode, error) = if is_word(switch, "yes") {
+                (tracking::OPTIN, "ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.")
+            } else if is_word(switch, "no") {
+                (tracking::OPTOUT, "ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.")
+            } else {
+                return Err(Resp::error(SYNTAX));
+            };
+            if flags & mode == 0 {
+                return Err(Resp::error(error));
+            }
+            client.caching = true;
+            Ok(Resp::ok())
+        }
         ("CLIENT|PAUSE", [timeout, mode @ ..]) => {
             if mode.len() > 1 {
                 return Err(subcommand_syntax_error(&args[1], "CLIENT"));
@@ -2450,17 +2602,27 @@ fn client_kill(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     }
 }
 
+/// What `CLIENT GETREDIR` answers: the id of the connection invalidations
+/// are redirected to, 0 if they are not, and -1 if tracking is off.
+fn redirection(tracker: &Tracker) -> i64 {
+    if tracker.flags() & tracking::ON == 0 {
+        return -1;
+    }
+    tracker.redirect().map_or(0, |id| i64::try_from(id).unwrap_or(i64::MAX))
+}
+
 /// `CLIENT TRACKING ON|OFF [REDIRECT id] [PREFIX prefix ...] [BCAST] [OPTIN]
-/// [OPTOUT] [NOLOOP]`: the options are checked as the reference checks them,
-/// `OFF` is `OK` (nothing is tracked), and `ON` is refused: see
-/// [`client_command`].
-fn client_tracking(client: &Client, args: &[Bytes]) -> Reply {
+/// [OPTOUT] [NOLOOP]`: see [`crate::tracking`]. The options are checked as
+/// the reference checks them, in its order; `ON` for a connection that is
+/// tracking already sets the options anew, and may not change `BCAST`, nor
+/// `OPTIN` to `OPTOUT` or back.
+fn client_tracking(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     let [switch, options @ ..] = args else {
         return Err(wrong_arity("client|tracking"));
     };
-    let (mut bcast, mut optin, mut optout) = (false, false, false);
+    let (mut bcast, mut optin, mut optout, mut noloop) = (false, false, false, false);
     let mut redirect = None;
-    let mut prefixes: Vec<&[u8]> = Vec::new();
+    let mut prefixes: Vec<&Bytes> = Vec::new();
     let mut options = options.iter();
     while let Some(option) = options.next() {
         if is_word(option, "redirect") {
@@ -2478,26 +2640,41 @@ fn client_tracking(client: &Client, args: &[Bytes]) -> Reply {
         } else if is_word(option, "optout") {
             optout = true;
         } else if is_word(option, "noloop") {
+            noloop = true;
         } else if is_word(option, "prefix") {
             prefixes.push(options.next().ok_or_else(|| Resp::error(SYNTAX))?);
         } else {
             return Err(Resp::error(SYNTAX));
         }
     }
+    let mut target = None;
     if let Some(id) = redirect {
-        let exists = u64::try_from(id)
-            .is_ok_and(|id| client.shared.clients.lock().contains_key(&id));
-        if !exists {
+        let peer = u64::try_from(id)
+            .ok()
+            .and_then(|id| client.shared.clients.lock().get(&id).cloned());
+        let Some(peer) = peer else {
             return Err(Resp::error(
                 "ERR The client ID you want redirect to does not exist",
             ));
-        }
+        };
+        target = Some((peer.id, Arc::downgrade(&peer.mailbox)));
     }
     if !on_or_off(switch)? {
+        client.stop_tracking(engine);
+        client.changed();
         return Ok(Resp::ok());
     }
+    let table = engine.store().tracking();
+    let tracker = &client.peer.tracker;
+    let flags = tracker.flags();
     if !bcast && !prefixes.is_empty() {
         return Err(Resp::error("ERR PREFIX option requires BCAST mode to be enabled"));
+    }
+    if flags & tracking::ON != 0 && (flags & tracking::BCAST != 0) != bcast {
+        return Err(Resp::error(
+            "ERR You can't switch BCAST mode on/off before disabling tracking for this client, \
+             and then re-enabling it with a different mode.",
+        ));
     }
     if bcast && (optin || optout) {
         return Err(Resp::error("ERR OPTIN and OPTOUT are not compatible with BCAST"));
@@ -2507,26 +2684,54 @@ fn client_tracking(client: &Client, args: &[Bytes]) -> Reply {
             "ERR You can't specify both OPTIN mode and OPTOUT mode",
         ));
     }
+    if (optin && flags & tracking::OPTOUT != 0) || (optout && flags & tracking::OPTIN != 0) {
+        return Err(Resp::error(
+            "ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, \
+             and then re-enabling it with a different mode.",
+        ));
+    }
+    let overlap = |prefix: &[u8], kind: &str, other: &[u8]| {
+        let message = [
+            b"ERR Prefix '",
+            c_str(prefix),
+            b"' overlaps with ",
+            kind.as_bytes(),
+            b" prefix '",
+            c_str(other),
+            b"'. Prefixes for a single client must not overlap.",
+        ]
+        .concat();
+        error_from_bytes(&message)
+    };
     for (at, prefix) in prefixes.iter().enumerate() {
+        if let Some(other) = table.overlapping(tracker, prefix) {
+            return Err(overlap(prefix, "an existing", &other));
+        }
         if let Some(other) = prefixes[at + 1..]
             .iter()
             .find(|other| other.starts_with(prefix) || prefix.starts_with(other))
         {
-            let message = [
-                b"ERR Prefix '",
-                c_str(prefix),
-                b"' overlaps with another provided prefix '",
-                c_str(other),
-                b"'. Prefixes for a single client must not overlap.",
-            ]
-            .concat();
-            return Err(error_from_bytes(&message));
+            return Err(overlap(prefix, "another provided", other));
         }
     }
-    Err(Resp::error(
-        "ERR CLIENT TRACKING ON is not supported: this server does not track the keys a \
-         connection reads, so it could never invalidate them",
-    ))
+    let mut options = 0;
+    for (given, flag) in [
+        (bcast, tracking::BCAST),
+        (optin, tracking::OPTIN),
+        (optout, tracking::OPTOUT),
+        (noloop, tracking::NOLOOP),
+    ] {
+        if given {
+            options |= flag;
+        }
+    }
+    let prefixes: Vec<Bytes> = prefixes.into_iter().map(|prefix| owned(prefix)).collect();
+    table.enable(tracker, options, target, &prefixes);
+    if bcast && !engine.store().sync_broadcast() {
+        client.sync_pending = true;
+    }
+    client.changed();
+    Ok(Resp::ok())
 }
 
 /// The settings CONFIG GET reports, as (name, value). Only settings whose value
@@ -4530,9 +4735,10 @@ mod tests {
         ] {
             assert_eq!(wire(&engine, &mut bob, line), format!("-{error} "), "{line}");
         }
-        // Tracking is refused, not pretended.
-        assert!(wire(&engine, &mut bob, "CLIENT TRACKING on").starts_with("-ERR CLIENT TRACKING ON is not supported"));
         for (line, reply) in [
+            ("CLIENT TRACKING on", "+OK "),
+            ("CLIENT GETREDIR", ":0 "),
+            ("CLIENT TRACKINGINFO", "*6 $5 flags *1 $2 on $8 redirect :0 $8 prefixes *0 "),
             ("CLIENT TRACKING off", "+OK "),
             ("CLIENT TRACKING off BCAST PREFIX a", "+OK "),
             ("CLIENT GETREDIR", ":-1 "),

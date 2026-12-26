@@ -190,7 +190,7 @@ impl Engine {
     /// Reclaim up to `limit` expired keys per shard, as of `now` (see
     /// [`Store::sweep`]), and tell those blocked on a key that went.
     pub fn sweep(&self, now: u64, limit: usize) -> usize {
-        let removed = self.store().sweep(now, limit);
+        let removed = self.store().sweep_and_tell(now, limit);
         self.serve_blocked();
         removed
     }

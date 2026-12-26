@@ -655,6 +655,8 @@ pub(crate) fn on_script_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
         return work();
     }
     let resp3 = crate::resp::for_resp3();
+    // Whose command this is, for `crate::tracking`.
+    let tracking = crate::tracking::context();
     // The runtime of the calling thread, for `wake_the_runtime`.
     let runtime = tokio::runtime::Handle::try_current().ok();
     let done = std::thread::scope(|scope| {
@@ -666,14 +668,15 @@ pub(crate) fn on_script_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
                 let _runtime = runtime.as_ref().map(|runtime| runtime.enter());
                 // The protocol of the connection is this thread's to know.
                 let _protocol = ProtocolScope::set(resp3);
-                let done = work();
-                (done, crate::store::hold_stats())
+                let (done, written) = crate::tracking::adopted(tracking, work);
+                (done, written, crate::store::hold_stats())
             })
             .expect("a thread to run a script on")
             .join()
     });
     match done {
-        Ok((done, stats)) => {
+        Ok((done, written, stats)) => {
+            crate::tracking::rejoin(written);
             // For whoever asks this thread what its last hold lent.
             crate::store::note_hold_stats(stats);
             done
@@ -739,6 +742,8 @@ impl ScriptHost for Held<'_, '_> {
             }
             _ => {}
         }
+        // What the script reads is remembered for a connection that tracks.
+        crate::tracking::remember_in_script(self.engine.store(), row, args);
         // The few commands whose work depends on the protocol are told the
         // script's.
         let _protocol = ProtocolScope::set(resp3);

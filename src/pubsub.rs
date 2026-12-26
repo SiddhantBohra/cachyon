@@ -45,6 +45,15 @@ pub(crate) enum Event {
     /// served, or `CLIENT UNBLOCK` ended its wait. The reply may be sent
     /// once the ticket, if any, is durable. See [`crate::blocking`].
     Unblocked(Resp, Option<Ticket>),
+    /// Keys the connection, or one that redirects its invalidations here
+    /// (`true`), may have cached were changed: their names as the frame of
+    /// a RESP array, or `None` for all of them (`FLUSHALL`). The receiver
+    /// writes it as its protocol has it, or drops it: see
+    /// [`crate::tracking`].
+    Invalidate(Option<Bytes>, bool),
+    /// The connection this one redirects its invalidations to (its id) is
+    /// gone.
+    RedirectBroken(u64),
 }
 
 /// The sending side of a connection's event queue.
@@ -91,6 +100,42 @@ impl Mailbox {
         }
         // An error means the connection is gone; so is the need to tell it.
         let _ = self.sender.send(Event::Push(frame.clone()));
+    }
+
+    /// Queue an invalidation ([`Event::Invalidate`]). Never blocks, and
+    /// counts against [`MAILBOX_LIMIT`] as a message does.
+    pub(crate) fn invalidate(&self, keys: Option<Bytes>, redirected: bool) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let size = keys.as_ref().map_or(0, Bytes::len);
+        if self.waiting.fetch_add(size, Ordering::Relaxed) + size > MAILBOX_LIMIT {
+            self.kill();
+            return;
+        }
+        let _ = self.sender.send(Event::Invalidate(keys, redirected));
+    }
+
+    /// Queue [`Event::RedirectBroken`]. Never blocks.
+    pub(crate) fn redirect_broken(&self, id: u64) {
+        if !self.closed.load(Ordering::Relaxed) {
+            let _ = self.sender.send(Event::RedirectBroken(id));
+        }
+    }
+
+    /// The connection has ended: nothing more is queued for it.
+    pub(crate) fn disconnected(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the connection has ended or been told to.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    /// The id of the connection this is the mailbox of.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// Hand a blocked connection the reply to its command. Never blocks.
@@ -294,6 +339,8 @@ mod tests {
                 Event::Push(frame) => String::from_utf8_lossy(&frame).replace("\r\n", " "),
                 Event::Kill => "KILL".to_string(),
                 Event::Unblocked(..) => "UNBLOCKED".to_string(),
+                Event::Invalidate(..) => "INVALIDATE".to_string(),
+                Event::RedirectBroken(..) => "BROKEN".to_string(),
             });
         }
         out
