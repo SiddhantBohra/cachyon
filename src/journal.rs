@@ -1322,6 +1322,9 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
 //   ZSET   key expiry member score-bits...  (f64::to_bits, in decimal)
 //   STREAM key expiry kind ...           (see `commands::streams::dump`)
 //
+// A key protected by `BLESS SET key NO-EVICT` is followed by one record
+// `BLESS SET key NO-EVICT`.
+//
 // A record of a database other than 0 has `SELECT db` before all that (see
 // "Databases" in the module docs).
 //
@@ -1338,6 +1341,7 @@ fn dump_database(shard: &Shard, db: u32, records: &mut Vec<Vec<Bytes>>) {
     // Where a record's data starts.
     let data = if db == 0 { 3 } else { 3 + DATABASE_TAG };
     for (key, value, expiry) in shard.iter_all() {
+        let blessed = shard.is_blessed(key);
         let key = Bytes::copy_from_slice(key);
         let expiry = expiry.map_or_else(Bytes::new, |at| bytes(&at.to_string()));
         let head = |kind: &'static [u8]| {
@@ -1430,6 +1434,17 @@ fn dump_database(shard: &Shard, db: u32, records: &mut Vec<Vec<Bytes>>) {
                 records.push(record);
             }),
         }
+        if blessed {
+            records.push(in_database(
+                db,
+                vec![
+                    Bytes::from_static(b"BLESS"),
+                    Bytes::from_static(b"SET"),
+                    key,
+                    Bytes::from_static(b"NO-EVICT"),
+                ],
+            ));
+        }
     }
 }
 
@@ -1445,6 +1460,17 @@ fn load_record(engine: &Engine, record: &[Bytes]) -> io::Result<()> {
     }
     let (db, record) = database_of(record).ok_or_else(|| corrupt_record("no such database"))?;
     let store = engine.database(db);
+    if let [kind, sub, key, flag] = record {
+        if kind.as_ref() == b"BLESS" {
+            if sub.eq_ignore_ascii_case(b"SET") && flag.eq_ignore_ascii_case(b"NO-EVICT") {
+                if store.lock(key).bless_loaded(key) {
+                    return Ok(());
+                }
+                return Err(corrupt_record("blessed key missing"));
+            }
+            return Err(corrupt_record("bless"));
+        }
+    }
     let [kind, key, expiry, data @ ..] = record else {
         return Err(corrupt_record("too short"));
     };

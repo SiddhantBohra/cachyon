@@ -455,6 +455,7 @@ fn attempt_sort(
         shard.delete(destination, now);
     } else {
         let list: VecDeque<Bytes> = output.into_iter().map(Option::unwrap_or_default).collect();
+        shard.settle_expired(destination, now);
         shard.set(destination, Value::List(list), None);
     }
     Ok(Some(Resp::Integer(stored as i64)))

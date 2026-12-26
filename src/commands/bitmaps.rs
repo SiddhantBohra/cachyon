@@ -486,9 +486,9 @@ fn bitop(store: &Store, args: &[Bytes], now: u64) -> Reply {
         BitOp::One => fold(&mut result, &repeated, |seen, repeated| seen & !repeated),
         _ => {}
     }
-    locked
-        .shard(destination)
-        .set(destination, Value::String(Bytes::from(result)), None);
+    let dst = locked.shard(destination);
+    dst.settle_expired(destination, now);
+    dst.set(destination, Value::String(Bytes::from(result)), None);
     Ok(Resp::Integer(length as i64))
 }
 

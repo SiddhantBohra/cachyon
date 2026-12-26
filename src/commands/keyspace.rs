@@ -32,7 +32,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"SETNX" => setnx(store, args, now),
         b"SETEX" => setex(store, args, now),
         b"MGET" => mget(store, args, now),
-        b"MSET" => mset(store, args),
+        b"MSET" => mset(store, args, now),
         b"DIGEST" => digest_cmd(store, args, now),
         b"TYPE" => type_cmd(store, args, now),
         b"RENAME" => rename(store, args, now),
@@ -40,6 +40,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         b"COPY" => copy(store, args, now),
         b"RANDOMKEY" => randomkey(store, args, now),
         b"OBJECT" => object(store, args, now),
+        b"BLESS" => bless(store, args, now),
         b"KEYS" => keys(store, args, now),
         b"SCAN" => scan(store, args, now),
         b"MOVE" => move_key(store, args, now),
@@ -146,9 +147,9 @@ fn setex(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let expires_at = deadline(seconds, 1000, now)
         .filter(|_| seconds > 0)
         .ok_or_else(|| invalid_expire("setex"))?;
-    store
-        .lock(key)
-        .set_string(key, value, Some(expires_at));
+    let mut shard = store.lock(key);
+    shard.settle_expired(key, now);
+    shard.set_string(key, value, Some(expires_at));
     Ok(Resp::ok())
 }
 
@@ -198,16 +199,16 @@ pub(crate) fn digest(value: &[u8]) -> [u8; DIGEST_LEN] {
 
 /// `MSET key value [key value ...]`: all keys are set in one atomic step.
 /// Like SET, it replaces values of any type and discards expiries.
-fn mset(store: &Store, args: &[Bytes]) -> Reply {
+fn mset(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if args.is_empty() || !args.len().is_multiple_of(2) {
         return Err(wrong_arity("mset"));
     }
     let keys: Vec<&Bytes> = args.iter().step_by(2).collect();
     let mut locked = store.lock_many(&keys);
     for pair in args.chunks_exact(2) {
-        locked
-            .shard(&pair[0])
-            .set_string(&pair[0], &pair[1], None);
+        let shard = locked.shard(&pair[0]);
+        shard.settle_expired(&pair[0], now);
+        shard.set_string(&pair[0], &pair[1], None);
     }
     Ok(Resp::ok())
 }
@@ -235,8 +236,12 @@ fn rename(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if from == to {
         return Ok(Resp::ok());
     }
+    let blessed = locked.shard(from).is_blessed(from);
     if let Some(value) = locked.shard(from).remove(from, now) {
-        locked.shard(to).set(to, value, expires_at);
+        let dst = locked.shard(to);
+        dst.settle_expired(to, now);
+        dst.set(to, value, expires_at);
+        dst.set_blessed_raw(to, blessed);
     }
     Ok(Resp::ok())
 }
@@ -256,8 +261,11 @@ fn renamenx(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if from == to || locked.shard(to).contains(to, now) {
         return Ok(Resp::Integer(0));
     }
+    let blessed = locked.shard(from).is_blessed(from);
     if let Some(value) = locked.shard(from).remove(from, now) {
-        locked.shard(to).set(to, value, expires_at);
+        let dst = locked.shard(to);
+        dst.set(to, value, expires_at);
+        dst.set_blessed_raw(to, blessed);
     }
     Ok(Resp::Integer(1))
 }
@@ -315,6 +323,7 @@ fn copy(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if !replace && locked.shard_in(db, destination).contains(destination, now) {
         return Ok(Resp::Integer(0));
     }
+    let blessed = locked.shard(source).is_blessed(source);
     let Some(value) = locked.shard(source).get(source, now) else {
         return Ok(Resp::Integer(0));
     };
@@ -324,7 +333,12 @@ fn copy(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Err(Resp::error("ERR not supported for this module key"));
     }
     let value = value.to_value();
-    locked.shard_in(db, destination).set(destination, value, expires_at);
+    let dst = locked.shard_in(db, destination);
+    if replace {
+        dst.settle_expired(destination, now);
+    }
+    dst.set(destination, value, expires_at);
+    dst.set_blessed_raw(destination, blessed);
     Ok(Resp::Integer(1))
 }
 
@@ -356,10 +370,14 @@ fn move_key(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if shard.in_database(db, |shard| shard.contains(key, now)) {
         return Ok(Resp::Integer(0));
     }
+    let blessed = shard.is_blessed(key);
     let Some(value) = shard.remove(key, now) else {
         return Ok(Resp::Integer(0));
     };
-    shard.in_database(db, |shard| shard.set(key, value, expires_at));
+    shard.in_database(db, |shard| {
+        shard.set(key, value, expires_at);
+        shard.set_blessed_raw(key, blessed);
+    });
     Ok(Resp::Integer(1))
 }
 
@@ -755,6 +773,76 @@ fn scan(store: &Store, args: &[Bytes], now: u64) -> Reply {
         Resp::bulk(next.to_string()),
         Resp::bulk_array(found),
     ]))
+}
+
+/// `BLESS SET|CLEAR key NO-EVICT`, `BLESS GET key`, and
+/// `BLESS SCAN cursor NO-EVICT [COUNT count]`.
+fn bless(store: &Store, args: &[Bytes], now: u64) -> Reply {
+    let [subcommand, rest @ ..] = args else {
+        return Err(wrong_arity("bless"));
+    };
+    let is = |name: &[u8]| subcommand.eq_ignore_ascii_case(name);
+    if is(b"SET") || is(b"CLEAR") {
+        let set = is(b"SET");
+        let name = if set { "bless|set" } else { "bless|clear" };
+        let [key, flag] = rest else {
+            return Err(wrong_arity(name));
+        };
+        if !c_str(flag).eq_ignore_ascii_case(b"NO-EVICT") {
+            return Err(Resp::error(SYNTAX));
+        }
+        let mut shard = store.lock(key);
+        let Some(changed) = shard.set_blessed(key, set, now) else {
+            return Err(Resp::error("ERR no such key"));
+        };
+        Ok(Resp::Integer(i64::from(changed)))
+    } else if is(b"GET") {
+        let [key] = rest else {
+            return Err(wrong_arity("bless|get"));
+        };
+        let mut shard = store.lock(key);
+        let Some(blessed) = shard.is_live_blessed(key, now) else {
+            return Err(Resp::error("ERR no such key"));
+        };
+        let flags = if blessed {
+            vec![Resp::Bulk(Bytes::from_static(b"NO-EVICT"))]
+        } else {
+            Vec::new()
+        };
+        Ok(Resp::Array(flags))
+    } else if is(b"SCAN") {
+        let [cursor, flag, options @ ..] = rest else {
+            return Err(wrong_arity("bless|scan"));
+        };
+        let cursor = parse_cursor(cursor).ok_or_else(|| Resp::error("ERR invalid cursor"))?;
+        if !c_str(flag).eq_ignore_ascii_case(b"NO-EVICT") {
+            return Err(Resp::error(SYNTAX));
+        }
+        let mut count: usize = 10;
+        for option in options.chunks(2) {
+            let [option, value] = option else {
+                return Err(Resp::error(SYNTAX));
+            };
+            if c_str(option).eq_ignore_ascii_case(b"COUNT") {
+                let value = parse_i64(value).ok_or_else(|| Resp::error(NOT_INTEGER))?;
+                if value < 1 {
+                    return Err(Resp::error(
+                        "ERR value is out of range, value must between 1 and 9223372036854775807",
+                    ));
+                }
+                count = usize::try_from(value).unwrap_or(usize::MAX);
+            } else {
+                return Err(Resp::error(SYNTAX));
+            }
+        }
+        let (next, found) = store.scan_blessed(cursor, count, now);
+        Ok(Resp::Array(vec![
+            Resp::bulk(next.to_string()),
+            Resp::bulk_array(found),
+        ]))
+    } else {
+        Err(unknown_subcommand(b"BLESS", subcommand))
+    }
 }
 
 /// A SCAN cursor, read as Redis's `string2ull` reads it. The text is a C
@@ -3529,5 +3617,150 @@ mod tests {
         for name in ["GET", "LPUSH", "SAVE", "BGSAVE", "SHUTDOWN", "append", "NOPE"] {
             assert!(dispatch(&store, name.as_bytes(), &[], NOW).is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn bless_subcommands_errors_and_lifecycle() {
+        let e = engine();
+        assert_eq!(run(&e, "BLESS"), Resp::error("ERR wrong number of arguments for 'bless' command"));
+        assert_eq!(run(&e, "BLESS HELP"), Resp::error("ERR unknown subcommand 'HELP'. Try BLESS HELP."));
+        assert_eq!(run(&e, "BLESS BOGUS"), Resp::error("ERR unknown subcommand 'BOGUS'. Try BLESS HELP."));
+        assert_eq!(
+            raw(&e, &[b"BLESS", b"SET\0x", b"k", b"NO-EVICT"]),
+            Resp::error("ERR unknown subcommand 'SET'. Try BLESS HELP.")
+        );
+        for (line, name) in [
+            ("BLESS SET", "bless|set"),
+            ("BLESS SET k", "bless|set"),
+            ("BLESS SET k NO-EVICT NO-EVICT", "bless|set"),
+            ("BLESS CLEAR", "bless|clear"),
+            ("BLESS CLEAR k", "bless|clear"),
+            ("BLESS CLEAR k NO-EVICT NO-EVICT", "bless|clear"),
+            ("BLESS GET", "bless|get"),
+            ("BLESS GET a b", "bless|get"),
+            ("BLESS SCAN", "bless|scan"),
+            ("BLESS SCAN 0", "bless|scan"),
+        ] {
+            assert_eq!(
+                run(&e, line),
+                Resp::error(format!("ERR wrong number of arguments for '{name}' command")),
+                "{line}"
+            );
+        }
+
+        // Flag syntax is checked before key existence.
+        assert_eq!(run(&e, "BLESS SET missing BOGUS"), Resp::error("ERR syntax error"));
+        assert_eq!(run(&e, "BLESS CLEAR missing BOGUS"), Resp::error("ERR syntax error"));
+        assert_eq!(run(&e, "BLESS SET missing NO-EVICT"), Resp::error("ERR no such key"));
+        assert_eq!(run(&e, "BLESS CLEAR missing NO-EVICT"), Resp::error("ERR no such key"));
+        assert_eq!(run(&e, "BLESS GET missing"), Resp::error("ERR no such key"));
+
+        // Every value type can be blessed, and BLESS GET replies with an Array in both RESP2 and RESP3.
+        for setup in [
+            "SET s 1",
+            "RPUSH l a",
+            "HSET h f v",
+            "SADD st m",
+            "ZADD z 1 m",
+            "XADD x 1-1 f v",
+            "ARSET ar 0 v",
+            "VADD vs VALUES 2 1 0 m",
+        ] {
+            run(&e, setup);
+        }
+        for key in ["s", "l", "h", "st", "z", "x", "ar", "vs"] {
+            assert_eq!(run(&e, &format!("BLESS GET {key}")), bulks(&[]));
+            assert_eq!(run(&e, &format!("BLESS SET {key} no-evict")), Resp::Integer(1));
+            assert_eq!(run(&e, &format!("BLESS SET {key} NO-EVICT")), Resp::Integer(0));
+            let reply = e
+                .execute_deferred(&[Bytes::from("BLESS"), Bytes::from("GET"), Bytes::copy_from_slice(key.as_bytes())])
+                .0;
+            assert_eq!(reply.to_bytes().as_ref(), b"*1\r\n$8\r\nNO-EVICT\r\n");
+            assert_eq!(reply.to_bytes3().as_ref(), b"*1\r\n$8\r\nNO-EVICT\r\n");
+        }
+
+        // Overwrites preserve blessing; deletions and empty-collection removals clear it.
+        run(&e, "SET s 2");
+        run(&e, "INCR s");
+        run(&e, "MSET s 4");
+        run(&e, "SETEX s 100 5");
+        assert_eq!(run(&e, "BLESS GET s"), bulks(&["NO-EVICT"]));
+        assert_eq!(run(&e, "GETDEL s"), bulk("5"));
+        assert_eq!(run(&e, "BLESS GET s"), Resp::error("ERR no such key"));
+        run(&e, "SET s fresh");
+        assert_eq!(run(&e, "BLESS GET s"), bulks(&[]));
+
+        assert_eq!(run(&e, "LPOP l"), bulk("a"));
+        run(&e, "RPUSH l b");
+        assert_eq!(run(&e, "BLESS GET l"), bulks(&[]));
+
+        assert_eq!(run(&e, "HDEL h f"), Resp::Integer(1));
+        run(&e, "HSET h f v2");
+        assert_eq!(run(&e, "BLESS GET h"), bulks(&[]));
+
+        assert_eq!(run(&e, "SREM st m"), Resp::Integer(1));
+        run(&e, "SADD st m2");
+        assert_eq!(run(&e, "BLESS GET st"), bulks(&[]));
+
+        assert_eq!(run(&e, "ZREM z m"), Resp::Integer(1));
+        run(&e, "ZADD z 1 m2");
+        assert_eq!(run(&e, "BLESS GET z"), bulks(&[]));
+
+        assert_eq!(run(&e, "ARDEL ar 0"), Resp::Integer(1));
+        run(&e, "ARSET ar 0 v2");
+        assert_eq!(run(&e, "BLESS GET ar"), bulks(&[]));
+
+        assert_eq!(run(&e, "VREM vs m"), Resp::Integer(1));
+        run(&e, "VADD vs VALUES 2 1 0 m2");
+        assert_eq!(run(&e, "BLESS GET vs"), bulks(&[]));
+
+        // RENAME, RENAMENX, COPY, MOVE, RESTORE.
+        run(&e, "FLUSHALL");
+        run(&e, "SET k1 v1");
+        run(&e, "BLESS SET k1 NO-EVICT");
+        run(&e, "COPY k1 k2");
+        assert_eq!(run(&e, "BLESS GET k2"), bulks(&["NO-EVICT"]));
+        run(&e, "SET plain p");
+        run(&e, "COPY plain k2 REPLACE");
+        assert_eq!(run(&e, "BLESS GET k2"), bulks(&[]));
+        run(&e, "BLESS SET k2 NO-EVICT");
+        run(&e, "RENAME plain k2");
+        assert_eq!(run(&e, "BLESS GET k2"), bulks(&[]));
+        run(&e, "RENAMENX k1 k3");
+        assert_eq!(run(&e, "BLESS GET k3"), bulks(&["NO-EVICT"]));
+        run(&e, "MOVE k3 1");
+        assert_eq!(e.execute_in(1, &[Bytes::from("BLESS"), Bytes::from("GET"), Bytes::from("k3")], NOW), bulks(&["NO-EVICT"]));
+
+        run(&e, "SET src hello");
+        run(&e, "BLESS SET src NO-EVICT");
+        let Resp::Bulk(payload) = run(&e, "DUMP src") else { panic!("expected dump") };
+        e.execute_at(&[Bytes::from("RESTORE"), Bytes::from("rest_new"), Bytes::from("0"), payload.clone()], NOW);
+        assert_eq!(run(&e, "BLESS GET rest_new"), bulks(&[]));
+        run(&e, "SET rest_rep old");
+        run(&e, "BLESS SET rest_rep NO-EVICT");
+        e.execute_at(&[Bytes::from("RESTORE"), Bytes::from("rest_rep"), Bytes::from("0"), payload, Bytes::from("REPLACE")], NOW);
+        assert_eq!(run(&e, "BLESS GET rest_rep"), bulks(&["NO-EVICT"]));
+
+        // BLESS SCAN validation and scan.
+        assert_eq!(run(&e, "BLESS SCAN abc NO-EVICT"), Resp::error("ERR invalid cursor"));
+        assert_eq!(run(&e, "BLESS SCAN 0 BOGUS"), Resp::error("ERR syntax error"));
+        assert_eq!(run(&e, "BLESS SCAN 0 NO-EVICT COUNT"), Resp::error("ERR syntax error"));
+        assert_eq!(run(&e, "BLESS SCAN 0 NO-EVICT MATCH *"), Resp::error("ERR syntax error"));
+        assert_eq!(run(&e, "BLESS SCAN 0 NO-EVICT COUNT abc"), Resp::error("ERR value is not an integer or out of range"));
+        assert_eq!(
+            run(&e, "BLESS SCAN 0 NO-EVICT COUNT 0"),
+            Resp::error("ERR value is out of range, value must between 1 and 9223372036854775807")
+        );
+        assert_eq!(
+            run(&e, "BLESS SCAN 0 NO-EVICT COUNT -5"),
+            Resp::error("ERR value is out of range, value must between 1 and 9223372036854775807")
+        );
+        let Resp::Array(scan_reply) = run(&e, "BLESS SCAN 0 no-evict count 100") else {
+            panic!("expected scan array");
+        };
+        assert_eq!(scan_reply[0], bulk("0"));
+        let Resp::Array(mut keys) = scan_reply[1].clone() else { panic!("expected keys") };
+        keys.sort_by_key(|k| format!("{k:?}"));
+        assert_eq!(keys, vec![bulk("rest_rep"), bulk("src")]);
     }
 }
