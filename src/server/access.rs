@@ -403,3 +403,138 @@ fn enforce(engine: &Engine, client: &mut Client, change: &Change) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::run_command;
+    use super::*;
+    use crate::commands::command::IMPLEMENTED;
+    use crate::commands::table;
+    use crate::store::Store;
+
+    fn send(engine: &Engine, client: &mut Client, parts: &[&str]) -> Resp {
+        let args: Vec<Bytes> = parts.iter().map(|part| Bytes::copy_from_slice(part.as_bytes())).collect();
+        run_command(engine, client, &args).0
+    }
+
+    fn error_text(reply: &Resp) -> String {
+        match reply {
+            Resp::Error(message) => String::from_utf8_lossy(message).into_owned(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// Every implemented command as a whole command with the fewest
+    /// arguments its arity takes: `(row, words)`. A container is not a
+    /// command of its own unless it may be sent bare (`COMMAND`).
+    fn every_command() -> Vec<(&'static Command, Vec<&'static str>)> {
+        let mut commands = Vec::new();
+        for name in IMPLEMENTED {
+            let row = table::lookup(name.as_bytes()).expect("an implemented command is in the table");
+            let mut words: Vec<&'static str> = name.split('|').collect();
+            if !row.subcommands.is_empty() && row.arity.unsigned_abs() as usize > words.len() {
+                continue;
+            }
+            while words.len() < row.arity.unsigned_abs() as usize {
+                words.push("x");
+            }
+            commands.push((row, words));
+        }
+        assert!(commands.len() > 200, "the list of commands is not what it was");
+        commands
+    }
+
+    /// No command gets past the check: every name in `IMPLEMENTED`, sent by
+    /// a user that may run nothing, is refused with `NOPERM`: sent as it is,
+    /// queued in a transaction, and called by a script. (But for the
+    /// commands the reference lets anyone send: `AUTH`, `HELLO`, `RESET` and
+    /// `QUIT`, which are how a connection says who it is, or leaves.)
+    #[test]
+    fn a_user_with_no_permission_is_refused_every_command() {
+        let engine = Engine::new(Store::new(4));
+        let mut admin = Client::new();
+        assert_eq!(send(&engine, &mut admin, &["ACL", "SETUSER", "nobody", "on", "nopass"]), Resp::ok());
+        assert_eq!(send(&engine, &mut admin, &["ACL", "SETUSER", "queuer", "on", "nopass", "+multi", "+exec"]), Resp::ok());
+        assert_eq!(send(&engine, &mut admin, &["ACL", "SETUSER", "scripter", "on", "nopass", "+eval"]), Resp::ok());
+        let mut refused = 0;
+        for (row, words) in every_command() {
+            let open = row.flags.contains(&"no_auth") || row.name == "QUIT";
+
+            // Sent as it is. (A connection for each command: one that was
+            // let through may have changed what the connection is.)
+            let mut client = Client::connect(&admin.shared, None);
+            assert_eq!(send(&engine, &mut client, &["AUTH", "nobody", "x"]), Resp::ok());
+            let reply = send(&engine, &mut client, &words);
+            let expected = format!("NOPERM User nobody has no permissions to run the '{}' command", row.spelling);
+            if open {
+                assert!(!error_text(&reply).starts_with("NOPERM"), "{words:?}: {reply:?}");
+            } else if row.name == "EXEC" {
+                // A refused EXEC is told as a transaction that was discarded.
+                let wrapped = format!("EXECABORT Transaction discarded because of: {expected}");
+                assert_eq!(error_text(&reply), wrapped, "{words:?}");
+                refused += 1;
+            } else {
+                assert_eq!(error_text(&reply), expected, "{words:?}");
+                refused += 1;
+            }
+
+            // Queued in a transaction: refused at once, and EXEC refuses too.
+            if !open && !matches!(row.name, "MULTI" | "EXEC") {
+                let mut client = Client::connect(&admin.shared, None);
+                assert_eq!(send(&engine, &mut client, &["AUTH", "queuer", "x"]), Resp::ok());
+                assert_eq!(send(&engine, &mut client, &["MULTI"]), Resp::ok());
+                let reply = send(&engine, &mut client, &words);
+                assert_eq!(
+                    error_text(&reply),
+                    expected.replace("nobody", "queuer"),
+                    "{words:?} in MULTI"
+                );
+                let reply = send(&engine, &mut client, &["EXEC"]);
+                assert!(error_text(&reply).starts_with("EXECABORT"), "{words:?}: EXEC answered {reply:?}");
+            }
+
+            // Called by a script: refused as the script's caller is, unless
+            // no script may call it at all.
+            if row.name != "EVAL" {
+                let mut client = Client::connect(&admin.shared, None);
+                assert_eq!(send(&engine, &mut client, &["AUTH", "scripter", "x"]), Resp::ok());
+                let mut eval = vec!["EVAL", "return redis.pcall(unpack(ARGV))", "0"];
+                eval.extend(&words);
+                let reply = error_text(&send(&engine, &mut client, &eval));
+                let denied = format!(
+                    "ERR ACL failure in script: User scripter has no permissions to run the '{}' command",
+                    row.spelling
+                );
+                if row.flags.contains(&"noscript") {
+                    assert_eq!(reply, "ERR This Redis command is not allowed from script", "{words:?}");
+                } else if !open {
+                    assert_eq!(reply, denied, "{words:?} from a script");
+                }
+            }
+        }
+        assert!(refused > 200);
+        // And nothing any of them was sent was run.
+        assert_eq!(send(&engine, &mut admin, &["DBSIZE"]), Resp::Integer(0));
+    }
+
+    /// A connection whose user may do everything is not looked at twice:
+    /// its session is `open` at the current epoch, which is all a command
+    /// reads. A change to the users makes it look again, once.
+    #[test]
+    fn an_unrestricted_connection_passes_on_the_epoch_alone() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+        assert!(client.access.open);
+        assert_eq!(client.access.epoch, client.shared.acl.epoch());
+        assert_eq!(send(&engine, &mut client, &["ACL", "SETUSER", "other", "on"]), Resp::ok());
+        assert_ne!(client.access.epoch, client.shared.acl.epoch());
+        assert_eq!(send(&engine, &mut client, &["PING"]), Resp::simple("PONG"));
+        assert!(client.access.open);
+        assert_eq!(client.access.epoch, client.shared.acl.epoch());
+        // The default user restricted: the connection hears of it at once.
+        assert_eq!(send(&engine, &mut client, &["ACL", "SETUSER", "default", "-get"]), Resp::ok());
+        let reply = send(&engine, &mut client, &["GET", "k"]);
+        assert_eq!(error_text(&reply), "NOPERM User default has no permissions to run the 'get' command");
+        assert!(!client.access.open);
+    }
+}

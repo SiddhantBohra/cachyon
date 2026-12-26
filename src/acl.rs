@@ -688,7 +688,7 @@ impl Denied {
         let reason = match self {
             Denied::Command => "no permission to execute the command or subcommand",
             Denied::Key(_) => "no permission to touch the specified keys",
-            Denied::Channel(_) => "no permission to access the specified channel",
+            Denied::Channel(_) => "no permission to access one of the channels used as arguments",
         };
         format!(
             "NOPERM ACLs rules changed between the moment the transaction was accumulated and the \
@@ -766,7 +766,9 @@ impl User {
     /// Apply one rule of `ACL SETUSER`.
     fn apply(&mut self, op: &[u8]) -> Result<(), RuleError> {
         let is = |word: &str| op.eq_ignore_ascii_case(word.as_bytes());
-        if is("on") {
+        if op.is_empty() {
+            // An empty rule is accepted, and is none.
+        } else if is("on") {
             self.enabled = true;
         } else if is("off") {
             self.enabled = false;
