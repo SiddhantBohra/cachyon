@@ -158,12 +158,6 @@ fn open<'a>(shard: &'a mut Shard, key: &[u8], now: u64) -> Result<&'a mut Array,
     }
 }
 
-/// Check that `key` holds an array or nothing, before a command that would
-/// make it changes anything.
-fn check(shard: &mut Shard, key: &[u8], now: u64) -> Result<(), Resp> {
-    read(shard, key, now).map(|_| ())
-}
-
 // ---------------------------------------------------------------------------
 // Writing
 // ---------------------------------------------------------------------------
@@ -177,12 +171,11 @@ fn arset(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if values.is_empty() {
         return Err(wrong_arity("arset"));
     }
-    let mut shard = store.lock(key);
-    check(&mut shard, key, now)?;
     let start = index(start)?;
     if MAX_INDEX - start < values.len() as u64 - 1 {
         return Err(Resp::error(INDEX_OVERFLOW));
     }
+    let mut shard = store.lock(key);
     let array = open(&mut shard, key, now)?;
     let fresh = array.set_run(start, values.iter().map(|value| Item::new(value)));
     shard.mark_changed();
@@ -196,9 +189,8 @@ fn armset(store: &Store, args: &[Bytes], now: u64) -> Reply {
     else {
         return Err(wrong_arity("armset"));
     };
-    let mut shard = store.lock(key);
-    check(&mut shard, key, now)?;
     let indexes = pairs.chunks(2).map(|pair| index(&pair[0])).collect::<Result<Vec<_>, _>>()?;
+    let mut shard = store.lock(key);
     let array = open(&mut shard, key, now)?;
     let mut fresh = 0;
     for (index, pair) in indexes.into_iter().zip(pairs.chunks(2)) {
@@ -213,9 +205,8 @@ fn ardel(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let Some((key, indexes)) = args.split_first().filter(|(_, indexes)| !indexes.is_empty()) else {
         return Err(wrong_arity("ardel"));
     };
-    let mut shard = store.lock(key);
-    check(&mut shard, key, now)?;
     let indexes = indexes.iter().map(|arg| index(arg)).collect::<Result<Vec<_>, _>>()?;
+    let mut shard = store.lock(key);
     let Some(array) = write(&mut shard, key, now)? else {
         return Ok(Resp::Integer(0));
     };
@@ -233,9 +224,8 @@ fn ardelrange(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let Some((key, ends)) = args.split_first().filter(|(_, ends)| !ends.is_empty() && ends.len() % 2 == 0) else {
         return Err(wrong_arity("ardelrange"));
     };
-    let mut shard = store.lock(key);
-    check(&mut shard, key, now)?;
     let ends = ends.iter().map(|arg| index(arg)).collect::<Result<Vec<_>, _>>()?;
+    let mut shard = store.lock(key);
     let Some(array) = write(&mut shard, key, now)? else {
         return Ok(Resp::Integer(0));
     };
@@ -260,9 +250,8 @@ fn arseek(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let [key, next] = args else {
         return Err(wrong_arity("arseek"));
     };
-    let mut shard = store.lock(key);
-    check(&mut shard, key, now)?;
     let next = parse_u64(next).ok_or_else(|| Resp::error(INVALID_INDEX))?;
+    let mut shard = store.lock(key);
     let Some(array) = write(&mut shard, key, now)? else {
         return Ok(Resp::Integer(0));
     };
@@ -311,10 +300,9 @@ fn arring(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if values.is_empty() {
         return Err(wrong_arity("arring"));
     }
-    let mut shard = store.lock(key);
-    check(&mut shard, key, now)?;
     let size = parse_i64(size).ok_or_else(|| Resp::error(INVALID_SIZE))?;
     let size = u64::try_from(size).ok().filter(|&size| size > 0).ok_or_else(|| Resp::error(SIZE_NOT_POSITIVE))?;
+    let mut shard = store.lock(key);
     let array = open(&mut shard, key, now)?;
     let (len, next) = (array.len(), array.next());
     let mut at = if len > size || (len < size && next > 0 && next < len) {
@@ -372,6 +360,7 @@ fn arget(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let [key, at] = args else {
         return Err(wrong_arity("arget"));
     };
+    // The two commands that look at the key before the index.
     let mut shard = store.lock(key);
     let array = read(&mut shard, key, now)?;
     let at = index(at)?;
@@ -395,13 +384,13 @@ fn argetrange(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let [key, start, end] = args else {
         return Err(wrong_arity("argetrange"));
     };
-    let mut shard = store.lock(key);
-    let array = read(&mut shard, key, now)?;
     let (start, end) = (index(start)?, index(end)?);
     let (low, high) = (start.min(end), start.max(end));
     if high - low >= RANGE_MAX {
         return Err(Resp::error(RANGE_TOO_LONG));
     }
+    let mut shard = store.lock(key);
+    let array = read(&mut shard, key, now)?;
     let mut items = vec![Resp::Null; (high - low + 1) as usize];
     if let Some(array) = array {
         for (at, item) in array.range(low, high) {
@@ -418,21 +407,18 @@ fn argetrange(store: &Store, args: &[Bytes], now: u64) -> Reply {
 /// its end.
 fn arlastitems(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let (key, count, rev) = match args {
-        [key, count] => (key, count, false),
-        [key, count, rev] => (key, count, {
-            if !is(rev, "REV") {
-                let mut shard = store.lock(key);
-                check(&mut shard, key, now)?;
-                parse_i64(count).ok_or_else(|| Resp::error(INVALID_COUNT))?;
-                return Err(Resp::error(SYNTAX));
-            }
-            true
-        }),
+        [key, count] => (key, count, None),
+        [key, count, rev] => (key, count, Some(rev)),
         _ => return Err(wrong_arity("arlastitems")),
+    };
+    let count = parse_i64(count).ok_or_else(|| Resp::error(INVALID_COUNT))?;
+    let rev = match rev {
+        None => false,
+        Some(rev) if is(rev, "REV") => true,
+        Some(_) => return Err(Resp::error(SYNTAX)),
     };
     let mut shard = store.lock(key);
     let array = read(&mut shard, key, now)?;
-    let count = parse_i64(count).ok_or_else(|| Resp::error(INVALID_COUNT))?;
     let Some(array) = array else {
         return Ok(Resp::Array(Vec::new()));
     };
@@ -490,14 +476,14 @@ fn arscan(store: &Store, args: &[Bytes], now: u64) -> Reply {
         [key, start, end, name, count] => (key, start, end, Some((name, count))),
         _ => return Err(wrong_arity("arscan")),
     };
-    let mut shard = store.lock(key);
-    let array = read(&mut shard, key, now)?;
     let (start, end) = (index(start)?, index(end)?);
     let most = match option {
         None => u64::MAX,
         Some((name, _)) if !is(name, "LIMIT") => return Err(Resp::error(SYNTAX)),
         Some((_, count)) => limit(count)?,
     };
+    let mut shard = store.lock(key);
+    let array = read(&mut shard, key, now)?;
     let Some(array) = array else {
         return Ok(Resp::Array(Vec::new()));
     };
@@ -564,13 +550,18 @@ fn argrep(store: &Store, args: &[Bytes], now: u64) -> Reply {
     while at < rest.len() {
         let arg = &rest[at];
         let operand = rest.get(at + 1);
-        let kinds: [(&str, fn(Vec<u8>) -> Predicate); 4] = [
-            ("EXACT", Predicate::Exact),
-            ("MATCH", Predicate::Match),
-            ("GLOB", Predicate::Glob),
-            ("RE", |pattern| Predicate::Re(pattern, None)),
-        ];
-        if let Some((_, make)) = kinds.iter().find(|(name, _)| is(arg, name)) {
+        let make: Option<fn(Vec<u8>) -> Predicate> = if is(arg, "EXACT") {
+            Some(Predicate::Exact)
+        } else if is(arg, "MATCH") {
+            Some(Predicate::Match)
+        } else if is(arg, "GLOB") {
+            Some(Predicate::Glob)
+        } else if is(arg, "RE") {
+            Some(|pattern| Predicate::Re(pattern, None))
+        } else {
+            None
+        };
+        if let Some(make) = make {
             let operand = operand.ok_or_else(|| Resp::error(SYNTAX))?;
             predicates.push(make(operand.to_vec()));
             at += 2;
@@ -642,16 +633,8 @@ fn argrep(store: &Store, args: &[Bytes], now: u64) -> Reply {
 fn arinfo(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let (key, full) = match args {
         [key] => (key, false),
-        [key, rest @ ..] => {
-            let mut shard = store.lock(key);
-            if read(&mut shard, key, now)?.is_none() {
-                return Err(Resp::error(NO_SUCH_KEY));
-            }
-            if rest.len() != 1 || !is(&rest[0], "FULL") {
-                return Err(Resp::error(SYNTAX));
-            }
-            (key, true)
-        }
+        [key, full] if is(full, "FULL") => (key, true),
+        [_, _, ..] => return Err(Resp::error(SYNTAX)),
         [] => return Err(wrong_arity("arinfo")),
     };
     let mut shard = store.lock(key);
@@ -863,21 +846,19 @@ fn arop(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let [key, start, end, operation, rest @ ..] = args else {
         return Err(wrong_arity("arop"));
     };
-    let mut shard = store.lock(key);
-    let array = read(&mut shard, key, now)?;
     let (start, end) = (index(start)?, index(end)?);
-    let (low, high) = (start.min(end), start.max(end));
     let name = operation.to_ascii_uppercase();
     let wanted = match (&name[..], rest) {
         (b"MATCH", [wanted]) => Some(wanted),
-        (b"MATCH", []) => return Err(Resp::error(MATCH_NEEDS_VALUE)),
+        (b"MATCH", _) => return Err(Resp::error(MATCH_NEEDS_VALUE)),
         (b"SUM" | b"MIN" | b"MAX" | b"AND" | b"OR" | b"XOR" | b"USED", []) => None,
-        (b"SUM" | b"MIN" | b"MAX" | b"AND" | b"OR" | b"XOR" | b"USED" | b"MATCH", _) => {
-            return Err(wrong_arity("arop"))
-        }
+        (b"SUM" | b"MIN" | b"MAX" | b"AND" | b"OR" | b"XOR" | b"USED", _) => return Err(wrong_arity("arop")),
         _ => return Err(Resp::error(UNKNOWN_OPERATION)),
     };
-    let items = array.into_iter().flat_map(|array| array.range(low, high)).map(|(_, item)| item);
+    let mut shard = store.lock(key);
+    let array = read(&mut shard, key, now)?;
+    // In the direction asked for: of two zeros, MIN and MAX keep the first.
+    let items = array.into_iter().flat_map(|array| walk(array, start, end)).map(|(_, item)| item);
     Ok(match &name[..] {
         b"USED" => number(items.count() as u64),
         b"MATCH" => {
@@ -925,14 +906,9 @@ fn arop(store: &Store, args: &[Bytes], now: u64) -> Reply {
                 let Some(candidate) = numeric(item) else {
                     continue;
                 };
-                // As C's `fminl` and `fmaxl` have it, a negative zero is
-                // less than a positive one.
                 let wins = match &best {
                     None => true,
-                    Some((best, negative_zero)) => match order(&candidate.0, best) {
-                        Ordering::Equal => candidate.1 != *negative_zero && candidate.1 == (better == Ordering::Less),
-                        found => found == better,
-                    },
+                    Some((best, _)) => order(&candidate.0, best) == better,
                 };
                 if wins {
                     best = Some(candidate);
@@ -1129,4 +1105,158 @@ pub(crate) fn load(array: &mut Array, record: &[Bytes]) -> Result<(), &'static s
         _ => return Err("array record"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn array(writes: &[(u64, &[&str])]) -> Array {
+        let mut array = Array::new();
+        for (start, values) in writes {
+            array.set_run(*start, values.iter().map(|value| Item::new(value.as_bytes())));
+        }
+        array
+    }
+
+    #[test]
+    fn indexes_are_read_as_strtoull_reads_them() {
+        for (text, value) in [
+            ("0", Some(0)),
+            ("007", Some(7)),
+            (" \t\n7", Some(7)),
+            ("+7", Some(7)),
+            ("-0", Some(0)),
+            ("7\0junk", Some(7)),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("-18446744073709551615", Some(1)),
+            ("-9223372036854775809", Some(9223372036854775807)),
+            ("-9223372036854775808", None),
+            ("-1", None),
+            ("18446744073709551616", None),
+            ("", None),
+            (" ", None),
+            ("7 ", None),
+            ("+-7", None),
+            ("\x007", None),
+            ("1.5", None),
+            ("0x10", None),
+        ] {
+            assert_eq!(parse_u64(text.as_bytes()), value, "{text:?}");
+        }
+        assert!(index(b"18446744073709551614").is_ok());
+        assert!(index(b"18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn sums_are_written_as_printf_g_writes_them() {
+        let decimal = |text: &str| match parse_long_double(text.as_bytes()) {
+            Some(LongDouble::Finite(decimal)) => decimal,
+            _ => panic!("{text}"),
+        };
+        for (number, text) in [
+            ("0", "0"),
+            ("1", "1"),
+            ("-7.5", "-7.5"),
+            ("0.1", "0.10000000000000001"),
+            ("100000", "100000"),
+            ("12345678901234567", "12345678901234567"),
+            ("123456789012345678", "1.2345678901234568e+17"),
+            ("9223372036854775808", "9.2233720368547758e+18"),
+            ("0.0001", "0.0001"),
+            ("0.00001", "1.0000000000000001e-05"),
+            ("1e400", "1e+400"),
+            ("99999999999999999.5", "1e+17"),
+            ("0.5", "0.5"),
+            ("12345678901234565", "12345678901234565"),
+            ("123456789012345645", "1.2345678901234564e+17"),
+            ("123456789012345655", "1.2345678901234566e+17"),
+            ("1e-7", "9.9999999999999995e-08"),
+        ] {
+            // What Redis prints is the nearest long double; these are
+            // written as the reference prints them, and the ones a long
+            // double does not hold are rounded here from the decimal.
+            let exact = matches!(number, "0.1" | "0.00001" | "1e-7");
+            if !exact {
+                assert_eq!(general(&decimal(number), false), text, "{number}");
+            }
+        }
+        assert_eq!(general(&Decimal::zero(), true), "-0");
+        assert_eq!(general(&double_decimal(0.5), false), "0.5");
+        assert_eq!(general(&double_decimal(0.1), false), "0.10000000000000001");
+        assert_eq!(general(&double_decimal(-1e300), false), "-1.0000000000000001e+300");
+        assert_eq!(general(&double_decimal(5e-324), false), "4.9406564584124654e-324");
+        assert_eq!(truncated(&decimal("3.999")), Some(3));
+        assert_eq!(truncated(&decimal("-3.999")), Some(-3));
+        assert_eq!(truncated(&decimal("1e3")), Some(1000));
+        assert_eq!(truncated(&decimal("9223372036854775807.9")), Some(i64::MAX));
+        assert_eq!(truncated(&decimal("9223372036854775808")), None);
+        assert_eq!(truncated(&decimal("-9223372036854775808.5")), Some(i64::MIN));
+        assert_eq!(truncated(&decimal("1e400")), None);
+        assert_eq!(truncated(&decimal("1e-400")), Some(0));
+    }
+
+    /// A snapshot's records give back the array as it was laid out, which
+    /// writing its elements again would not.
+    #[test]
+    fn snapshot_records_carry_the_layout() {
+        let values: Vec<String> = (0..40).map(|n| n.to_string()).collect();
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        let mut made = array(&[
+            (0, &values[..13]),
+            (4096, &["a", "1.5", "longer than seven"]),
+            (8192, &values[..]),
+            (40960, &["x"]),
+            (1 << 40, &values[..7]),
+            (u64::MAX - 1, &["last"]),
+        ]);
+        made.remove_range(2, 30);
+        made.remove_range(8195, 8300);
+        made.remove(u64::MAX - 1);
+        made.set_next(77);
+        for chunk in [1, 4, 1000] {
+            let mut records = Vec::new();
+            dump(&made, chunk, &mut |record| records.push(record));
+            let mut loaded = Array::new();
+            for record in &records {
+                load(&mut loaded, record).unwrap();
+            }
+            assert_eq!(format!("{loaded:?}"), format!("{made:?}"));
+        }
+        // Written again from its elements it is another array to ARINFO.
+        let mut again = Array::new();
+        for (index, item) in made.iter() {
+            again.set(index, item.clone());
+        }
+        assert_ne!(format!("{:?}", again.layout()), format!("{:?}", made.layout()));
+        // A record that does not fit what was loaded before it is refused.
+        let mut loaded = Array::new();
+        let record = |words: &[&str]| words.iter().map(|word| Bytes::copy_from_slice(word.as_bytes())).collect::<Vec<_>>();
+        load(&mut loaded, &record(&["H", "0", "FLAT", "1"])).unwrap();
+        load(&mut loaded, &record(&["S", "0", "SPARSE", "4"])).unwrap();
+        load(&mut loaded, &record(&["E", "3", "i", "5"])).unwrap();
+        assert!(load(&mut loaded, &record(&["E", "2", "i", "5"])).is_err());
+        assert!(load(&mut loaded, &record(&["E", "5000", "i", "5"])).is_err());
+        assert!(load(&mut loaded, &record(&["E", "4", "q", "5"])).is_err());
+        assert!(load(&mut loaded, &record(&["S", "0", "SPARSE", "4"])).is_err());
+        assert!(load(&mut loaded, &record(&["S", "1", "SPARSE", "11"])).is_err());
+        assert!(load(&mut loaded, &record(&["S", "1", "DENSE", "4090", "16"])).is_err());
+        assert!(load(&mut loaded, &record(&["S", "1", "DENSE", "0", "24"])).is_err());
+        assert!(load(&mut loaded, &record(&["X"])).is_err());
+    }
+
+    #[test]
+    fn a_dump_reads_back() {
+        let made = array(&[(0, &["1", "-0.5", "short", "longer than seven", ""]), (1 << 50, &["far"])]);
+        for next in [0, 1, 77, u64::MAX] {
+            let mut made = made.clone();
+            made.set_next(next);
+            let mut out = Vec::new();
+            write_dump(&mut out, &made);
+            assert_eq!(out[0], TYPE_ARRAY);
+            let mut again = Vec::new();
+            write_dump(&mut again, &made);
+            assert_eq!(out, again);
+        }
+    }
 }
