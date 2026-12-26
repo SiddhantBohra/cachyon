@@ -1,27 +1,38 @@
 # Cachyon
 
 An in-memory data store and cache written in Rust that speaks the Redis wire
-protocol (RESP2), so `redis-cli` and existing Redis client libraries work
-with it unchanged.
+protocol (RESP2 and RESP3), so `redis-cli` and existing Redis client libraries
+work with it unchanged.
 
 **Status: early development. Not ready for production use.**
 
 ## What works today
 
-- Strings, counters and expiry: `GET`, `SET` (with its options), `INCR`,
-  `EXPIRE`, `TTL`, `MGET`, `MSET`, `APPEND` and more.
-- Hashes, lists, sets and sorted sets.
-- Key-space commands: `DEL`, `EXISTS`, `TYPE`, `RENAME`, `KEYS`, `SCAN`,
-  `DBSIZE`, `FLUSHALL`, `INFO`.
+- Strings, counters, bitmaps and expiry: `GET`, `SET` (with its options),
+  `INCR`, `EXPIRE`, `TTL`, `MGET`, `MSET`, `APPEND`, `LCS`, `BITFIELD` and more.
+- Hashes (with per-field expiry: `HEXPIRE`, `HTTL`, `HGETEX`, `HSETEX`),
+  lists, sets (with per-member expiry), sorted sets, streams, HyperLogLog,
+  Geo, sliced arrays (`AR*`) and vector sets (`V*`, HNSW search with `FILTER`).
+- Key-space commands: `DEL`, `EXISTS`, `TYPE`, `RENAME`, `COPY`, `KEYS`,
+  `SCAN`, `SORT`, `DUMP`, `RESTORE`, `DBSIZE`, `SELECT`, `FLUSHALL`.
+- Transactions (`MULTI`/`EXEC`/`WATCH`), blocking commands (`BLPOP`, `BZPOPMIN`,
+  `XREAD BLOCK`, `CLIENT UNBLOCK`), pub/sub (including sharded channels), Lua
+  scripting (`EVAL`, `EVALSHA`, `SCRIPT`) and `FUNCTION`/`FCALL`.
+- Access control (`ACL`, `AUTH`, `--requirepass`, `--aclfile`), connection
+  features (`CLIENT TRACKING`, `CLIENT PAUSE`, `CLIENT LIST`/`INFO`),
+  persistence commands (`SAVE`, `BGSAVE`, `BGREWRITEAOF`, `LASTSAVE`,
+  `SHUTDOWN`, `WAIT`, `WAITAOF`), introspection (`INFO`, `CONFIG`, `MEMORY`,
+  `ROLE`, `LOLWUT`, `HOTKEYS`) and diagnostics (`SLOWLOG`, `LATENCY`,
+  `MONITOR`, `DEBUG`).
 - A sharded, multi-threaded key space with lazy and background expiry.
 
 Replies are checked against real Redis 8.12.2 by a compatibility suite
-(`tests/compat.rs`).
+(`tests/compat.rs`) in both RESP2 and RESP3.
 
 ## Planned
 
-Vector search, a semantic cache for LLM responses, durable queues and
-multi-tenancy. See [PLAN.md](PLAN.md).
+A semantic cache for LLM responses, durable queues, multi-tenancy, and
+multi-node clustering/replication. See [PLAN.md](PLAN.md).
 
 ## Build and run
 
@@ -30,7 +41,8 @@ cargo build --release
 ./target/release/cachyon --port 6379
 ```
 
-Options: `--bind ADDR`, `--port PORT`, `--shards N`, `--maxclients N`.
+Options: `--bind ADDR`, `--port PORT`, `--shards N`, `--maxclients N`,
+`--requirepass PASSWORD`, `--aclfile PATH`, `--enable-debug-command no|local|yes`.
 
 Persistence is off unless `--dir PATH` is given. Then every change is
 appended to a write-ahead log in `PATH`, the log is compacted into a snapshot
@@ -52,12 +64,13 @@ directory is locked: a second server cannot use it at the same time.
 printf 'SET a 1\nINCR a\n' | ./target/release/cachyon-cli   # commands from a pipe
 ```
 
-The prompt completes command names with Tab, shows each command's arguments
-as you type, and has `help`, `help <command>` and `help @<group>`. Output is
-readable on a terminal and plain when piped; `--raw`, `--no-raw` and `--json`
-choose explicitly. The exit status is 0 on success, 1 if the server answered
-any command with an error, and 2 for a usage or connection problem. Run
-`cachyon-cli --help` for every option.
+`cachyon://HOST:PORT/DB` (or `redis://HOST:PORT/DB`) selects database `DB`
+after connecting. The prompt completes command names with Tab, shows each
+command's arguments as you type, and has `help`, `help <command>` and
+`help @<group>`. Output is readable on a terminal and plain when piped;
+`--raw`, `--no-raw` and `--json` choose explicitly. The exit status is 0 on
+success, 1 if the server answered any command with an error, and 2 for a usage
+or connection problem. Run `cachyon-cli --help` for every option.
 
 ### Measuring: `bench` and `latency`
 

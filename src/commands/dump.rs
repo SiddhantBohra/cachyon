@@ -2423,6 +2423,7 @@ mod tests {
             "hash" => sorted(raw(e, &[b"HGETALL", key]), 2),
             "zset" => format!("{:?}", raw(e, &[b"ZRANGE", key, b"0", b"-1", b"WITHSCORES"])),
             "stream" => format!("{:?}", raw(e, &[b"XINFO", b"STREAM", key, b"FULL"])),
+            "array" => format!("{:?}", raw(e, &[b"ARGETRANGE", key, b"0", b"-1"])),
             other => panic!("unexpected type {other}"),
         };
         format!("{kind} {value}")

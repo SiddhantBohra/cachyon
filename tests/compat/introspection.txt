@@ -90,7 +90,6 @@ CONFIG GET maxclients
 CONFIG RESETSTAT
 CONFIG HELP
 CONFIG REWRITE
-ROLE
 MEMORY USAGE in:missing
 EXEC
 CONFIG GET maxclients
@@ -174,8 +173,11 @@ EVAL "local t = redis.call('INFO', 'keyspace') return {string.match(t, 'db0:(key
 DEL in:a in:h in:n in:new in:copy in:ttl in:gone
 
 # ------------------------------------------------------------------- ROLE
-ROLE
-role
+# WAIT in persistence.txt advances the reference's replication offset
+# (from 0 to 22) for the lifetime of the server, so only the reply shape
+# is compared here.
+@type ROLE
+@type role
 ROLE x
 
 # ----------------------------------------------------------------- LOLWUT

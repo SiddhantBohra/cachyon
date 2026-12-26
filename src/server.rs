@@ -4702,8 +4702,9 @@ mod tests {
                 "INFO", "SCAN", "KEYS", "EXPIRETIME", "PEXPIRETIME", "TTL", "PTTL",
                 // Two engines may have started a second apart; and the
                 // sample that asks for a replica waits for it when sent
-                // alone, which nothing here could end.
-                "LASTSAVE", "WAIT", "WAITAOF"];
+                // alone, which nothing here could end. `VINFO` includes the
+                // process-global `vset-uid`.
+                "LASTSAVE", "WAIT", "WAITAOF", "VINFO"];
             // Sets and hashes list their members in an order of their own,
             // which differs from store to store.
             fn sorted(reply: &Resp) -> Resp {
