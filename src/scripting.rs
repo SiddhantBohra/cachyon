@@ -707,6 +707,7 @@ impl ScriptHost for Held<'_, '_> {
             Ok(found) => found,
             Err(refused) => return Resp::error(refused.message()),
         };
+        self.engine.stats().scripted();
         if writes && !self.wrote {
             if !self.engine.scripting().writes() {
                 // Killed between two looks: the script hears of it here.
@@ -1181,9 +1182,15 @@ impl Engine {
         }
     }
 
+    /// How long a script may run before the server is busy
+    /// (`lua-time-limit`).
+    pub fn script_time_limit(&self) -> Duration {
+        self.scripting().limit()
+    }
+
     /// Change how long a script may run before the server is busy
-    /// ([`TIME_LIMIT`] unless this is called). For tests, which cannot
-    /// wait five seconds for each case.
+    /// ([`TIME_LIMIT`] unless this is called): `CONFIG SET lua-time-limit`,
+    /// and tests, which cannot wait five seconds for each case.
     pub fn set_script_time_limit(&self, limit: Duration) {
         self.scripting().time_limit.store(limit.as_millis() as u64, Ordering::Relaxed);
     }
