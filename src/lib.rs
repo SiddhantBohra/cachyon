@@ -7,6 +7,7 @@ pub mod journal;
 pub mod lua;
 pub mod persist;
 pub mod pubsub;
+pub mod regex;
 pub mod resp;
 pub mod scripting;
 pub mod server;
