@@ -682,17 +682,12 @@ fn shutdown_ends_the_connections_that_wait() {
 }
 
 /// A server that a script keeps busy tells its clients to send `SHUTDOWN
-/// NOSAVE`, so that must stop it: the script is left behind, and since it
-/// never ended nothing it did is kept.
+/// NOSAVE`, so that must stop it, though the script never ends: at once,
+/// keeping what was acknowledged and nothing of the script.
 #[test]
 fn shutdown_nosave_stops_a_server_that_a_script_keeps_busy() {
     let dir = TempDir::new("busy-script");
-    let args: Vec<std::ffi::OsString> = ["--port", "0", "--shards", "4", "--dir"]
-        .iter()
-        .map(Into::into)
-        .chain([dir.path().into()])
-        .collect();
-    let server = Server::spawn_with(&args).listening();
+    let server = Server::start(dir.path(), &[]);
     let mut c = server.client();
     assert_eq!(c.run("SET kept v"), Resp::ok());
     let mut looping = server.client();
@@ -708,16 +703,72 @@ fn shutdown_nosave_stops_a_server_that_a_script_keeps_busy() {
     assert!(busy(&c.run("SHUTDOWN SAVE")));
     assert!(busy(&c.run("SHUTDOWN NOW FORCE")));
     assert_eq!(c.run("SHUTDOWN ABORT"), error("ERR No shutdown in progress."));
+    assert_eq!(c.run("SHUTDOWN NOSAVE SAVE"), error("ERR syntax error"));
+    let asked = Instant::now();
     closes(&mut c, "SHUTDOWN NOSAVE");
     let (status, log) = server.exit();
     assert!(status.success(), "exit {status:?}; log:\n{log}");
-    assert!(log.contains("cachyon stopped"), "{log}");
+    assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+    assert!(log.contains("stopping at once"), "{log}");
+    // The script was never answered.
+    let mut rest = Vec::new();
+    let _ = looping.socket.read_to_end(&mut rest);
+    assert!(rest.is_empty(), "{:?}", String::from_utf8_lossy(&rest));
 
     let server = Server::start(dir.path(), &[]);
     let mut c = server.client();
     assert_eq!(c.run("GET kept"), bulk("v"));
     assert_eq!(c.run("GET unfinished"), Resp::Null);
     server.stop();
+}
+
+/// A script that is running when the server is told to stop, and has not
+/// made it busy, is waited for; and whatever the timing, a script that was
+/// answered is a script whose writes were kept.
+#[test]
+fn a_script_answered_during_shutdown_is_kept() {
+    for (how, spins) in [("SHUTDOWN NOSAVE", 3_000_000u64), ("SHUTDOWN", 3_000_000), ("TERM", 3_000_000), ("SHUTDOWN NOSAVE", 300_000_000)] {
+        let dir = TempDir::new("late-script");
+        let server = Server::start(dir.path(), &[]);
+        let mut c = server.client();
+        let mut slow = server.client();
+        let script = format!("redis.call('SET','late','v') for i=1,{spins} do end return 'done'");
+        slow.socket
+            .write_all(&Resp::bulk_array(["EVAL".to_owned(), script, "0".to_owned()]).to_bytes())
+            .unwrap();
+        // Sent while the script runs, if it is still running.
+        std::thread::sleep(Duration::from_millis(20));
+        if how == "TERM" {
+            let status = Command::new("kill").args(["-TERM", &server.child.id().to_string()]).status().unwrap();
+            assert!(status.success());
+        } else {
+            // Closed without a reply, or refused because the script has
+            // made the server busy meanwhile (then NOSAVE stops it).
+            match c.try_run(how) {
+                Err(_) => {}
+                Ok(Resp::Error(message)) if message.starts_with(b"BUSY") => closes(&mut c, "SHUTDOWN NOSAVE"),
+                Ok(reply) => panic!("{how}: {reply:?}"),
+            }
+        }
+        let mut answer = Vec::new();
+        let _ = slow.socket.read_to_end(&mut answer);
+        let (status, log) = server.exit();
+        assert!(status.success(), "{how}: exit {status:?}; log:\n{log}");
+        let answered = match answer.as_slice() {
+            b"$4\r\ndone\r\n" => true,
+            b"" => false,
+            other => panic!("{how}: the script was answered {:?}", String::from_utf8_lossy(other)),
+        };
+
+        let server = Server::start(dir.path(), &[]);
+        let kept = server.client().run("GET late") == bulk("v");
+        assert!(kept || !answered, "{how}, {spins} spins: the script was answered and its write is gone");
+        // A short script has ended long before the grace period has.
+        if spins < 10_000_000 {
+            assert!(answered && kept, "{how}: answered {answered}, kept {kept}");
+        }
+        server.stop();
+    }
 }
 
 // ---- WAIT, WAITAOF --------------------------------------------------------

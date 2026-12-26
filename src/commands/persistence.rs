@@ -61,7 +61,11 @@
 //! * `ABORT` answers `ERR No shutdown in progress.`: a shutdown here never
 //!   waits for anything a client could interrupt.
 //! * While a script has made the server busy only `SHUTDOWN NOSAVE` is
-//!   accepted, as on the reference.
+//!   accepted, as on the reference, and it stops the server on the spot
+//!   ([`exit_now`]): the script may never end, so nothing can wait for it.
+//!   The log is fsynced first, so every write that was acknowledged is
+//!   kept; the script itself is all or nothing (it is one record, written
+//!   when it ends), and so is gone, as on the reference.
 //!
 //! # `WAIT` and `WAITAOF`
 //!
@@ -394,6 +398,27 @@ impl Shutdown {
     }
 }
 
+/// Stop the process at once, for `SHUTDOWN NOSAVE` on a server that a
+/// script keeps busy. The orderly way (every connection finishes its
+/// command, then the log is closed) would wait for the script, which may
+/// never end; and going on without waiting would close the log under a
+/// script that may yet end and be answered for writes nobody kept.
+///
+/// What was acknowledged is safe: the log is fsynced here, and a record is
+/// acknowledged only once it is at least written to the file, which
+/// outlives the process. What was not acknowledged may or may not be kept,
+/// as when the process is killed. A failed fsync stops the server too, the
+/// other way ([`journal::fail_stop`]).
+fn exit_now(engine: &Engine) -> ! {
+    if let Some(journal) = engine.journal() {
+        if let Err(error) = journal.dir().wal().sync() {
+            journal::fail_stop("write-ahead log", &error);
+        }
+    }
+    tracing::info!("received SHUTDOWN NOSAVE while a script is running: stopping at once");
+    std::process::exit(0)
+}
+
 /// `SHUTDOWN [NOSAVE|SAVE] [NOW] [FORCE] [ABORT]`: save as the arguments
 /// say, then ask the server to stop ([`Lifecycle::request_stop`]). `Ok`
 /// means it will; the connection that asked is then closed with no reply.
@@ -402,11 +427,13 @@ pub(crate) fn shutdown(engine: &Engine, args: &[Bytes]) -> Result<(), Resp> {
     if how.abort {
         return Err(Resp::error("ERR No shutdown in progress."));
     }
-    if !how.nosave {
-        // The script holds every shard: nothing can be saved until it ends.
-        if let Some(busy) = engine.scripting().busy() {
+    if let Some(busy) = engine.scripting().busy() {
+        if !how.nosave {
+            // The script holds every shard: nothing can be saved until it
+            // ends.
             return Err(Resp::error(busy));
         }
+        exit_now(engine);
     }
     let saved = match engine.journal() {
         Some(journal) if !how.nosave => off_worker(|| journal.snapshot(engine.store())).map(drop),

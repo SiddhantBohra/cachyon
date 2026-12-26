@@ -172,13 +172,7 @@ fn main() -> Result<()> {
     if asked.unwrap_or(cores) < 2 {
         runtime.worker_threads(2);
     }
-    let runtime = runtime.build().context("cannot start the runtime")?;
-    let result = runtime.block_on(run());
-    // Every connection has ended by now, except one whose command does not
-    // end (a script in an endless loop, stopped by `SHUTDOWN NOSAVE` or a
-    // signal): its thread is not waited for, or the server would never exit.
-    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
-    result
+    runtime.build().context("cannot start the runtime")?.block_on(run())
 }
 
 async fn run() -> Result<()> {
@@ -242,8 +236,7 @@ async fn run() -> Result<()> {
     };
     // Returns once a shutdown signal or a client's SHUTDOWN has arrived and
     // every connection has finished (or the grace period has run out). No
-    // command runs after this, but one that would not end: what it changes
-    // from here on is not logged, and nobody is told it succeeded.
+    // command runs after this.
     server::serve_until(listener, Arc::clone(&engine), options, shutdown).await?;
     sweeper.abort();
     let _ = sweeper.await;
