@@ -134,7 +134,9 @@ EVAL "local t = redis.call('INFO') return {string.find(t, '# Clients', 1, true) 
 
 # The counters of `# Stats`, read by a script so that only the numbers are
 # compared. Each read is made after CONFIG RESETSTAT, so nothing the harness
-# or another script did before is counted.
+# or another script did before is counted. (expired_keys is not compared
+# before it is reset: whether the key that expired was counted before the
+# reset or after is up to the reference's expiry cycle.)
 SET in:a 1
 SET in:gone 1 PX 1
 HSET in:h f v
@@ -161,7 +163,7 @@ SET in:a 3 GET
 SET in:new 3 GET
 COPY in:a in:copy
 COPY in:missing in:copy2
-EVAL "local t = redis.call('INFO', 'stats') return {string.match(t, 'keyspace_hits:(%d+)'), string.match(t, 'keyspace_misses:(%d+)'), string.match(t, 'expired_keys:(%d+)')}" 0
+EVAL "local t = redis.call('INFO', 'stats') return {string.match(t, 'keyspace_hits:(%d+)'), string.match(t, 'keyspace_misses:(%d+)')}" 0
 CONFIG RESETSTAT
 EVAL "local t = redis.call('INFO', 'stats') return {string.match(t, 'keyspace_hits:(%d+)'), string.match(t, 'keyspace_misses:(%d+)'), string.match(t, 'expired_keys:(%d+)'), string.match(t, 'total_error_replies:(%d+)')}" 0
 
