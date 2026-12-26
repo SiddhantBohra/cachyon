@@ -41,7 +41,7 @@ use crate::resp::Resp;
 use crate::store::{Locked, Shard, Store};
 use crate::value::{Set, Value, ValueRef};
 use bytes::Bytes;
-use rand::Rng;
+use rand::RngExt;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 
@@ -307,10 +307,10 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let Some(set) = write_set(&mut shard, key, now)? else {
         return Ok(if count.is_some() { Resp::Set(Vec::new()) } else { Resp::Null });
     };
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let Some(count) = count else {
         // A stored set is never empty, but do not rely on it for the index.
-        let member = (!set.is_empty()).then(|| set.swap_remove(rng.gen_range(0..set.len())));
+        let member = (!set.is_empty()).then(|| set.swap_remove(rng.random_range(0..set.len())));
         let refile = set.tracks_expiry();
         if let Some(member) = &member {
             log_popped(key, std::slice::from_ref(member));
@@ -330,7 +330,7 @@ fn spop(store: &Store, args: &[Bytes], now: u64) -> Reply {
     // Drawing without replacement, one uniform pick at a time, gives every
     // subset of `count` members the same chance, in O(count).
     let popped: Vec<Bytes> = (0..count)
-        .map(|_| set.swap_remove(rng.gen_range(0..set.len())))
+        .map(|_| set.swap_remove(rng.random_range(0..set.len())))
         .collect();
     let refile = set.tracks_expiry();
     if !popped.is_empty() {
@@ -380,11 +380,11 @@ fn srandmember(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut shard = store.lock(key);
     let set = read_set(&mut shard, key, now)?;
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let set = set.filter(|set| !set.is_empty());
     // One uniformly chosen member; the set is not empty.
     let pick = |set: &Set, rng: &mut rand::rngs::ThreadRng| {
-        Resp::Bulk(set.get(rng.gen_range(0..set.len())).cloned().unwrap_or_default())
+        Resp::Bulk(set.get(rng.random_range(0..set.len())).cloned().unwrap_or_default())
     };
     let Some(count) = count else {
         return Ok(set.map_or(Resp::Null, |set| pick(set, &mut rng)));

@@ -18,7 +18,7 @@ use cachyon::scripting;
 use cachyon::server::{self, Options};
 use cachyon::store::{Store, DATABASES};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
@@ -642,8 +642,8 @@ fn account(n: usize) -> String {
 }
 
 fn two_accounts(rng: &mut StdRng) -> (usize, usize) {
-    let from = rng.gen_range(0..ACCOUNTS);
-    let to = (from + rng.gen_range(1..ACCOUNTS)) % ACCOUNTS;
+    let from = rng.random_range(0..ACCOUNTS);
+    let to = (from + rng.random_range(1..ACCOUNTS)) % ACCOUNTS;
     (from, to)
 }
 
@@ -657,8 +657,8 @@ async fn teller(addr: SocketAddr, shared: Arc<Shared>, number: usize) {
     while !shared.draining.load(Ordering::Relaxed) {
         let (from, to) = two_accounts(&mut rng);
         let (from_key, to_key) = (account(from), account(to));
-        let amount = rng.gen_range(1..40).to_string();
-        match rng.gen_range(0..13) {
+        let amount = rng.random_range(1..40).to_string();
+        match rng.random_range(0..13) {
             0..=2 => {
                 let reply = client.eval(TRANSFER, &[&from_key, &to_key], &[&amount]).await;
                 assert!(matches!(reply, Resp::Integer(0 | 1)), "{reply:?}");
@@ -684,7 +684,7 @@ async fn teller(addr: SocketAddr, shared: Arc<Shared>, number: usize) {
                 client.run("FCALL_RO total 0").await;
                 // Now and then the library is loaded over itself, between
                 // two calls of its functions.
-                let reload = rng.gen_range(0..20) == 0;
+                let reload = rng.random_range(0..20) == 0;
                 if reload {
                     let round = shared.loaded.fetch_add(1, Ordering::Relaxed) + 1;
                     client.call(&["FUNCTION", "LOAD", "REPLACE", &bank(round)]).await;
@@ -741,8 +741,8 @@ async fn teller(addr: SocketAddr, shared: Arc<Shared>, number: usize) {
                 client.run(&format!("WATCH {from_key} {to_key}")).await;
                 let have = integer(&client.run(&format!("GET {from_key}")).await);
                 let other = integer(&client.run(&format!("GET {to_key}")).await);
-                if rng.gen_range(0..3) == 0 {
-                    tokio::time::sleep(Duration::from_micros(rng.gen_range(20..400))).await;
+                if rng.random_range(0..3) == 0 {
+                    tokio::time::sleep(Duration::from_micros(rng.random_range(20..400))).await;
                 }
                 client.run("MULTI").await;
                 client.run(&format!("SET {from_key} {}", have - 3)).await;
@@ -771,7 +771,7 @@ async fn auditor(addr: SocketAddr, shared: Arc<Shared>, number: usize) {
     let all = accounts.join(" ");
     let expected = ACCOUNTS as i64 * OPENING;
     while !shared.draining.load(Ordering::Relaxed) {
-        match rng.gen_range(0..6) {
+        match rng.random_range(0..6) {
             0 => assert_eq!(client.call(&["EVAL", TOTAL, "0"]).await, Resp::Integer(expected)),
             1 => assert_eq!(client.call(&["EVAL_RO", TOTAL, "0"]).await, Resp::Integer(expected)),
             2 => {
@@ -811,9 +811,9 @@ async fn writer(addr: SocketAddr, shared: Arc<Shared>, number: usize) -> u64 {
     let mine = format!("ss:plain:{number}");
     let mut written = 0;
     while !shared.draining.load(Ordering::Relaxed) {
-        match rng.gen_range(0..6) {
+        match rng.random_range(0..6) {
             0 => {
-                let value = rng.gen_range(0..1_000_000).to_string();
+                let value = rng.random_range(0..1_000_000).to_string();
                 assert_eq!(client.eval(PAIR, &[], &[&value]).await, Resp::Integer(1));
             }
             1 => {
@@ -843,9 +843,9 @@ async fn producer(addr: SocketAddr, shared: Arc<Shared>, number: usize) {
     };
     while !shared.draining.load(Ordering::Relaxed) {
         let (first, second) = (value(), value());
-        let one = QUEUES[rng.gen_range(0..QUEUES.len())];
-        let two = QUEUES[rng.gen_range(0..QUEUES.len())];
-        match rng.gen_range(0..4) {
+        let one = QUEUES[rng.random_range(0..QUEUES.len())];
+        let two = QUEUES[rng.random_range(0..QUEUES.len())];
+        match rng.random_range(0..4) {
             0 | 1 => {
                 let reply = client.eval(PRODUCE, &[one, two], &[&first, &second]).await;
                 assert!(matches!(reply, Resp::Integer(_)), "{reply:?}");
@@ -864,8 +864,8 @@ async fn producer(addr: SocketAddr, shared: Arc<Shared>, number: usize) {
             }
         }
         shared.produced.lock().unwrap().extend([first, second]);
-        if rng.gen_range(0..3) == 0 {
-            tokio::time::sleep(Duration::from_micros(rng.gen_range(50..500))).await;
+        if rng.random_range(0..3) == 0 {
+            tokio::time::sleep(Duration::from_micros(rng.random_range(50..500))).await;
         }
     }
 }
@@ -878,15 +878,15 @@ async fn consumer(addr: SocketAddr, shared: Arc<Shared>, number: usize) -> Vec<S
     let mut queues = QUEUES;
     loop {
         let draining = shared.draining.load(Ordering::Relaxed);
-        queues.rotate_left(rng.gen_range(0..3));
-        let reply = if rng.gen_range(0..4) == 0 {
+        queues.rotate_left(rng.random_range(0..3));
+        let reply = if rng.random_range(0..4) == 0 {
             match client.eval(CONSUME, &[queues[0], queues[1]], &[]).await {
                 Resp::Bulk(value) => Some(String::from_utf8_lossy(&value).into_owned()),
                 Resp::Null => None,
                 other => panic!("{other:?}"),
             }
         } else {
-            let timeout = if draining { "0.02" } else { ["0", "0.002", "0.05"][rng.gen_range(0..3)] };
+            let timeout = if draining { "0.02" } else { ["0", "0.002", "0.05"][rng.random_range(0..3)] };
             // One that waits for ever is woken by the push that ends the run.
             let line = format!("BLPOP {} {timeout}", queues.join(" "));
             match client.run(&line).await {

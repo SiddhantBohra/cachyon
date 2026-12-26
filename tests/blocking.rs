@@ -15,7 +15,7 @@ use cachyon::resp::{parse, ParseError, Resp};
 use cachyon::server::{self, Options};
 use cachyon::store::{Store, DATABASES};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::net::SocketAddr;
@@ -580,10 +580,10 @@ const RUN_FOR: Duration = Duration::from_secs(11);
 
 /// A timeout in seconds: mostly short, now and then for ever.
 fn some_timeout(rng: &mut StdRng) -> String {
-    match rng.gen_range(0..10) {
+    match rng.random_range(0..10) {
         0 => "0".to_owned(),
         1..=4 => "0.002".to_owned(),
-        _ => format!("0.{:03}", rng.gen_range(5..120)),
+        _ => format!("0.{:03}", rng.random_range(5..120)),
     }
 }
 
@@ -598,19 +598,19 @@ async fn producer(addr: SocketAddr, shared: Arc<Shared>, number: usize) {
         format!("{kind}{number}-{next}")
     };
     while !shared.draining.load(Ordering::Relaxed) {
-        let count = rng.gen_range(1..4);
-        match rng.gen_range(0..10) {
+        let count = rng.random_range(1..4);
+        match rng.random_range(0..10) {
             0..=2 => {
                 let values: Vec<String> = (0..count).map(|_| value("m")).collect();
-                let key = MOVED_FROM[rng.gen_range(0..MOVED_FROM.len())];
-                let push = if rng.gen_bool(0.5) { "RPUSH" } else { "LPUSH" };
+                let key = MOVED_FROM[rng.random_range(0..MOVED_FROM.len())];
+                let push = if rng.random_bool(0.5) { "RPUSH" } else { "LPUSH" };
                 let reply = client.run(&format!("{push} {key} {}", values.join(" "))).await;
                 assert!(matches!(reply, Resp::Integer(_)), "{reply:?}");
                 shared.pushed.lock().unwrap().extend(values);
             }
             3..=5 => {
                 let values: Vec<String> = (0..count).map(|_| value("p")).collect();
-                let key = POPPED_FROM[rng.gen_range(0..POPPED_FROM.len())];
+                let key = POPPED_FROM[rng.random_range(0..POPPED_FROM.len())];
                 let reply = client.run(&format!("RPUSH {key} {}", values.join(" "))).await;
                 assert!(matches!(reply, Resp::Integer(_)), "{reply:?}");
                 shared.popped.lock().unwrap().extend(values);
@@ -628,9 +628,9 @@ async fn producer(addr: SocketAddr, shared: Arc<Shared>, number: usize) {
             }
             7..=8 => {
                 let members: Vec<String> = (0..count).map(|_| value("z")).collect();
-                let key = SCORED_IN[rng.gen_range(0..SCORED_IN.len())];
+                let key = SCORED_IN[rng.random_range(0..SCORED_IN.len())];
                 let scored: Vec<String> =
-                    members.iter().map(|member| format!("{} {member}", rng.gen_range(0..1000))).collect();
+                    members.iter().map(|member| format!("{} {member}", rng.random_range(0..1000))).collect();
                 let reply = client.run(&format!("ZADD {key} {}", scored.join(" "))).await;
                 assert_eq!(reply, Resp::Integer(count as i64));
                 shared.scored.lock().unwrap().extend(members);
@@ -642,8 +642,8 @@ async fn producer(addr: SocketAddr, shared: Arc<Shared>, number: usize) {
                 shared.added.lock().unwrap().push(entry);
             }
         }
-        if rng.gen_range(0..4) == 0 {
-            tokio::time::sleep(Duration::from_micros(rng.gen_range(50..600))).await;
+        if rng.random_range(0..4) == 0 {
+            tokio::time::sleep(Duration::from_micros(rng.random_range(50..600))).await;
         }
     }
 }
@@ -682,9 +682,9 @@ async fn mover(addr: SocketAddr, shared: Arc<Shared>, number: usize) {
         shared.ids.lock().unwrap().insert(name.clone(), id);
         loop {
             let draining = shared.draining.load(Ordering::Relaxed);
-            let source = MOVED_FROM[rng.gen_range(0..MOVED_FROM.len())];
+            let source = MOVED_FROM[rng.random_range(0..MOVED_FROM.len())];
             let timeout = if draining { "0.02".to_owned() } else { some_timeout(&mut rng) };
-            let line = match rng.gen_range(0..4) {
+            let line = match rng.random_range(0..4) {
                 0 => format!("BLMOVE {source} {mine} LEFT RIGHT {timeout}"),
                 1 => format!("BRPOPLPUSH {source} {mine} {timeout}"),
                 2 => format!("BLMOVEM {source} {mine} RIGHT LEFT {timeout} COUNT 3 BULK"),
@@ -722,10 +722,10 @@ async fn popper(addr: SocketAddr, shared: Arc<Shared>, number: usize) -> (Vec<St
     loop {
         let draining = shared.draining.load(Ordering::Relaxed);
         let timeout = if draining { "0.02".to_owned() } else { some_timeout(&mut rng) };
-        lists.rotate_left(rng.gen_range(0..3));
+        lists.rotate_left(rng.random_range(0..3));
         let keys = lists.join(" ");
-        let zsets = if rng.gen_bool(0.5) { "st:z0 st:z1" } else { "st:z1 st:z0" };
-        let kind = if draining { rng.gen_range(0..5) } else { rng.gen_range(0..6) };
+        let zsets = if rng.random_bool(0.5) { "st:z0 st:z1" } else { "st:z1 st:z0" };
+        let kind = if draining { rng.random_range(0..5) } else { rng.random_range(0..6) };
         let line = match kind {
             0 => format!("BLPOP {keys} {timeout}"),
             1 => format!("BRPOP {keys} {timeout}"),
@@ -772,7 +772,7 @@ async fn reader(addr: SocketAddr, shared: Arc<Shared>, number: usize) -> Vec<Str
     let mut read = Vec::new();
     loop {
         let draining = shared.draining.load(Ordering::Relaxed);
-        let block = if draining { 20 } else { [0, 2, 2, 30, 80][rng.gen_range(0..5)] };
+        let block = if draining { 20 } else { [0, 2, 2, 30, 80][rng.random_range(0..5)] };
         let line = format!("XREADGROUP GROUP grp c{number} COUNT 3 BLOCK {block} NOACK STREAMS {STREAM} >");
         let reply = client.run(&line).await;
         if !count_outcome(&shared, &line, &reply) {
@@ -802,19 +802,19 @@ async fn chaos(addr: SocketAddr, shared: Arc<Shared>, done: Arc<AtomicBool>) {
         let draining = shared.draining.load(Ordering::Relaxed);
         let picked = {
             let ids = shared.ids.lock().unwrap();
-            let at = rng.gen_range(0..ids.len().max(1));
+            let at = rng.random_range(0..ids.len().max(1));
             ids.iter().nth(at).map(|(name, id)| (name.clone(), *id))
         };
         let Some((name, id)) = picked else {
             tokio::time::sleep(Duration::from_millis(1)).await;
             continue;
         };
-        let line = match rng.gen_range(0..6) {
+        let line = match rng.random_range(0..6) {
             0 | 1 if !draining && name.starts_with("mover") => format!("CLIENT KILL ID {id}"),
             2 => format!("CLIENT UNBLOCK {id} ERROR"),
             _ => format!("CLIENT UNBLOCK {id}"),
         };
-        let done_one = if rng.gen_range(0..4) == 0 {
+        let done_one = if rng.random_range(0..4) == 0 {
             client.run("MULTI").await;
             client.run(&line).await;
             client.run(&format!("RPUSH {} filler", "st:filler")).await;
@@ -830,7 +830,7 @@ async fn chaos(addr: SocketAddr, shared: Arc<Shared>, done: Arc<AtomicBool>) {
             let count = if line.starts_with("CLIENT KILL") { &shared.kills } else { &shared.unblocks };
             count.fetch_add(1, Ordering::Relaxed);
         }
-        tokio::time::sleep(Duration::from_micros(rng.gen_range(200..3000))).await;
+        tokio::time::sleep(Duration::from_micros(rng.random_range(200..3000))).await;
     }
 }
 

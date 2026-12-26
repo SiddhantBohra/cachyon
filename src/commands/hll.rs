@@ -899,14 +899,14 @@ fn pfselftest(args: &[Bytes]) -> Reply {
 /// with each other and stay within six standard errors of the truth at every
 /// power of ten.
 fn selftest(cycles: usize, elements: u64) -> Result<(), String> {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
+    use rand::RngExt;
+    let mut rng = rand::rng();
     let mut dense = BytesMut::zeroed(DENSE_SIZE);
     dense[..4].copy_from_slice(b"HYLL");
     let mut expected = vec![0u8; REGISTERS];
     for _ in 0..cycles {
         for (index, slot) in expected.iter_mut().enumerate() {
-            *slot = rng.gen_range(0..64);
+            *slot = rng.random_range(0..64);
             dense_put(&mut dense[HDR..], index, *slot);
         }
         for (index, &value) in expected.iter().enumerate() {
@@ -920,7 +920,7 @@ fn selftest(cycles: usize, elements: u64) -> Result<(), String> {
     dense[HDR..].fill(0);
     let mut sparse = new_sparse();
     let relative_error = 1.04 / (REGISTERS as f64).sqrt();
-    let seed: u64 = rng.gen();
+    let seed: u64 = rng.random();
     let mut checkpoint = 1u64;
     for j in 1..=elements {
         let element = (j ^ seed).to_le_bytes();
