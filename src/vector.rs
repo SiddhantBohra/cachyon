@@ -210,7 +210,11 @@ fn distance_q8(x: &[i8], x_range: f32, y: &[i8], y_range: f32) -> f32 {
         return 1.0;
     }
     let scale = (x_range / 127.0) * (y_range / 127.0);
-    let distance = (-(dot_i8(x, y) as f32)).mul_add(scale, 1.0);
+    // The reference computes `1 - dot * scale` in C. Its arm64 build fuses
+    // the multiplication into the subtraction and its x86-64 build does not,
+    // so the last bit of a score follows the processor of the build.
+    let dot = dot_i8(x, y) as f32;
+    let distance = if cfg!(target_arch = "aarch64") { (-dot).mul_add(scale, 1.0) } else { 1.0 - dot * scale };
     distance.clamp(0.0, 2.0)
 }
 

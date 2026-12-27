@@ -3477,11 +3477,16 @@ mod tests {
     fn info_section_arguments() {
         let e = engine();
         run(&e, "SET a 1");
-        // What INFO prints, but for the line that reads the clock.
+        // What INFO prints, but for the lines that read the clock, the
+        // processor time or the memory of the process, which move between
+        // two calls.
         let info_text = |e: &Engine, now: u64, line: &str| {
             let text = info_text(e, now, line);
-            let steady: Vec<&str> =
-                text.split_inclusive("\r\n").filter(|line| !line.starts_with("server_time_usec:")).collect();
+            let moving = ["server_time_usec:", "uptime_in_", "used_cpu_", "used_memory"];
+            let steady: Vec<&str> = text
+                .split_inclusive("\r\n")
+                .filter(|line| !moving.iter().any(|field| line.starts_with(field)))
+                .collect();
             steady.concat()
         };
         let everything = info_text(&e, NOW, "INFO");
