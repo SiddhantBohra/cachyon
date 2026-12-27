@@ -1787,7 +1787,17 @@ mod tests {
         set.add(b"z", f32s(&["0", "0", "0", "0", "0"]), None, 200);
         let query = set.query(set.embedding(b"a").unwrap());
         let shown: Vec<String> = set.scan(&query, 10, 100, None).iter().map(|hit| score(hit.distance).to_string()).collect();
-        assert_eq!(shown, ["1", "0.7834232002496719", "0.6367057859897614", "0.5", "0.23416286706924438"]);
+        // The last bit of a Q8 score follows the processor (`distance_q8`).
+        // The arm64 replies are the reference's own. The x86-64 ones are
+        // what this code gives there: the reference's x86-64 build crashes
+        // under emulation, so they were not read from it, and stand on the
+        // one Q8 score CI compares with it (tests/compat/vectors.txt).
+        let expected = if cfg!(target_arch = "aarch64") {
+            ["1", "0.7834232002496719", "0.6367057859897614", "0.5", "0.23416286706924438"]
+        } else {
+            ["1", "0.7834231853485107", "0.6367058157920837", "0.5", "0.23416286706924438"]
+        };
+        assert_eq!(shown, expected);
         // The same in a 1 bit set.
         let mut set = VectorSet::new(5, Quant::Bin, 16, 0);
         set.add(b"a", f32s(&["1", "-2", "3", "0", "-0.5"]), None, 200);
