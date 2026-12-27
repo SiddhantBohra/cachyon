@@ -655,6 +655,9 @@ pub(crate) fn on_script_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
         return work();
     }
     let resp3 = crate::resp::for_resp3();
+    let caller = crate::acl::caller();
+    // Whose command this is, for `crate::tracking`.
+    let tracking = crate::tracking::context();
     // The runtime of the calling thread, for `wake_the_runtime`.
     let runtime = tokio::runtime::Handle::try_current().ok();
     let done = std::thread::scope(|scope| {
@@ -666,14 +669,17 @@ pub(crate) fn on_script_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
                 let _runtime = runtime.as_ref().map(|runtime| runtime.enter());
                 // The protocol of the connection is this thread's to know.
                 let _protocol = ProtocolScope::set(resp3);
-                let done = work();
-                (done, crate::store::hold_stats())
+                // And the user the script runs for.
+                let _user = crate::acl::Scope::enter(caller);
+                let (done, written) = crate::tracking::adopted(tracking, work);
+                (done, written, crate::store::hold_stats())
             })
             .expect("a thread to run a script on")
             .join()
     });
     match done {
-        Ok((done, stats)) => {
+        Ok((done, written, stats)) => {
+            crate::tracking::rejoin(written);
             // For whoever asks this thread what its last hold lent.
             crate::store::note_hold_stats(stats);
             done
@@ -707,6 +713,35 @@ impl ScriptHost for Held<'_, '_> {
             Ok(found) => found,
             Err(refused) => return Resp::error(refused.message()),
         };
+        // What the script's caller may not run, the script may not either.
+        if let Some(refusal) = crate::acl::refused_in_script(row, args) {
+            return refusal;
+        }
+        self.engine.stats().scripted();
+        // It runs from here on, and is timed, logged and shown to the
+        // monitors as a command of its own: see `crate::diagnostics`.
+        let started = std::time::Instant::now();
+        let reply = self.run(row, writes, args, resp3);
+        self.engine.diagnostics().called_by_script(row, self.db, args, started);
+        reply
+    }
+
+    fn killed(&mut self) -> bool {
+        self.engine.scripting().poll()
+    }
+
+    fn permitted(&mut self, args: &[Bytes]) -> Result<bool, &'static str> {
+        match command::lookup(args) {
+            Ok(row) => Ok(crate::acl::permitted_in_script(row, args)),
+            Err(Refused::Arity) => Err("ERR Wrong number of args for redis.acl_check_cmd()"),
+            Err(_) => Err("ERR Invalid command passed to redis.acl_check_cmd()"),
+        }
+    }
+}
+
+impl Held<'_, '_> {
+    /// Run `args`, which is the command `row` and may be called.
+    fn run(&mut self, row: &crate::commands::table::Command, writes: bool, args: &[Bytes], resp3: bool) -> Resp {
         if writes && !self.wrote {
             if !self.engine.scripting().writes() {
                 // Killed between two looks: the script hears of it here.
@@ -731,14 +766,21 @@ impl ScriptHost for Held<'_, '_> {
                 let part = |number: u64| Resp::Bulk(Bytes::from(number.to_string()));
                 return Resp::Array(vec![part(self.now / 1000), part(self.now % 1000 * 1000)]);
             }
+            // What the engine keeps of its own, and no command module has.
+            name if name.starts_with("SLOWLOG|") => {
+                return self.engine.diagnostics().slowlog(args).unwrap_or_else(|error| error);
+            }
+            "LATENCY|HELP" => return self.engine.diagnostics().latency(args).unwrap_or_else(|error| error),
             // What only a server with connections can answer.
-            name if name.starts_with("PUB") || name == "SPUBLISH" || name == "CLIENT|HELP" => {
+            name if name.starts_with("PUB") || name == "SPUBLISH" || name == "CLIENT|HELP" || name == "ACL|HELP" => {
                 if let Some(reply) = (self.outside)(args) {
                     return reply;
                 }
             }
             _ => {}
         }
+        // What the script reads is remembered for a connection that tracks.
+        crate::tracking::remember_in_script(self.engine.store(), row, args);
         // The few commands whose work depends on the protocol are told the
         // script's.
         let _protocol = ProtocolScope::set(resp3);
@@ -747,19 +789,6 @@ impl ScriptHost for Held<'_, '_> {
         match self.running.log.as_mut() {
             Some((journal, log)) => journal.step(log, &mut self.running.hold, db, args, now, run),
             None => run(),
-        }
-    }
-
-    fn killed(&mut self) -> bool {
-        self.engine.scripting().poll()
-    }
-
-    fn permitted(&mut self, args: &[Bytes]) -> Result<bool, &'static str> {
-        // There are no users: whatever exists may be run.
-        match command::lookup(args) {
-            Ok(_) => Ok(true),
-            Err(Refused::Arity) => Err("ERR Wrong number of args for redis.acl_check_cmd()"),
-            Err(_) => Err("ERR Invalid command passed to redis.acl_check_cmd()"),
         }
     }
 }
@@ -1181,9 +1210,15 @@ impl Engine {
         }
     }
 
+    /// How long a script may run before the server is busy
+    /// (`lua-time-limit`).
+    pub fn script_time_limit(&self) -> Duration {
+        self.scripting().limit()
+    }
+
     /// Change how long a script may run before the server is busy
-    /// ([`TIME_LIMIT`] unless this is called). For tests, which cannot
-    /// wait five seconds for each case.
+    /// ([`TIME_LIMIT`] unless this is called): `CONFIG SET lua-time-limit`,
+    /// and tests, which cannot wait five seconds for each case.
     pub fn set_script_time_limit(&self, limit: Duration) {
         self.scripting().time_limit.store(limit.as_millis() as u64, Ordering::Relaxed);
     }

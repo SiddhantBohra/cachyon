@@ -1,0 +1,251 @@
+# Persistence and lifecycle commands: SAVE BGSAVE BGREWRITEAOF LASTSAVE WAIT
+# WAITAOF. Syntax and annotations are described at the top of tests/compat.rs.
+#
+# What is here is what the two servers answer alike as they are started for
+# this suite: the reference with its dump and no append-only file, Cachyon
+# with no data directory. So only the refusals of SAVE, BGSAVE and
+# BGREWRITEAOF are here. A save that works is in tests/lifecycle.rs, which
+# starts the real server with --dir; and without one Cachyon refuses to save,
+# where the reference, which always has a directory, answers OK (see
+# src/commands/persistence.rs).
+#
+# Left out on purpose: SHUTDOWN in every form (tests/lifecycle.rs and the
+# unit tests of src/commands/persistence.rs have it).
+#
+# A wait for replicas is written as blocking.txt writes its waits: with a
+# short timeout when it is to time out, and with `@replies=0`, `@sleep` and
+# `@read` when another connection ends it.
+
+# ------------------------------------------------- SAVE, BGSAVE, LASTSAVE ---
+SAVE x
+SAVE x y
+save X
+BGSAVE x
+BGSAVE SCHEDULE x
+BGSAVE schedule schedule
+BGSAVE cancel
+bgsave NOW
+BGREWRITEAOF x
+bgrewriteaof x y
+LASTSAVE x
+lastsave x y
+@type LASTSAVE
+@type lastsave
+
+# Not from a script, except LASTSAVE.
+EVAL "return redis.call('save')" 0
+EVAL "return redis.call('bgsave')" 0
+EVAL "return redis.call('bgrewriteaof')" 0
+EVAL "return redis.pcall('save')" 0
+@type EVAL "return redis.call('lastsave')" 0
+EVAL "return type(redis.call('lastsave'))" 0
+EVAL "return redis.call('lastsave', 'x')" 0
+
+# SAVE is refused inside a transaction, and spoils it.
+MULTI
+SAVE
+PING
+EXEC
+MULTI
+SAVE x
+EXEC
+MULTI
+LASTSAVE x
+EXEC
+MULTI
+BGSAVE x
+BGREWRITEAOF x
+BGSAVE SCHEDULE x
+EXEC
+
+# ------------------------------------------------------------------- WAIT ---
+WAIT
+WAIT 0
+WAIT 0 0 0
+WAIT a 0
+WAIT 0 a
+WAIT a b
+WAIT a -1
+WAIT "" 0
+WAIT 0 ""
+WAIT +1 0
+WAIT 0 +5
+WAIT " 1" 0
+WAIT 0x10 0
+WAIT 1.0 0
+WAIT 0 1.5
+WAIT 0 -1
+WAIT 1 -1
+WAIT 0 -9223372036854775808
+WAIT 99999999999999999999 0
+WAIT 0 99999999999999999999
+WAIT 0 9223372036854775807
+WAIT 1 9223372036854775807
+WAIT 0 9223372036854775806
+
+# No replica is asked for: answered at once, whatever the timeout.
+WAIT 0 0
+wait 0 0
+WAIT 0 100000
+WAIT -1 0
+WAIT -1 100000
+WAIT -9223372036854775808 0
+# The reference keeps the number in 32 bits: these ask for none.
+WAIT 2147483648 0
+WAIT 4294967296 0
+WAIT 9223372036854775807 0
+WAIT 4294967295 0
+
+# A replica is asked for and there is none: the timeout passes.
+WAIT 1 10
+WAIT 2147483647 10
+WAIT 4294967297 10
+wait 3 1
+
+# Ended by another connection.
+@conn=2 @replies=0 WAIT 1 0
+@sleep 60
+CLIENT UNBLOCK @id=2
+@conn=2 @read 1
+CLIENT UNBLOCK @id=2
+@conn=2 @replies=0 WAIT 1 0
+@sleep 60
+CLIENT UNBLOCK @id=2 TIMEOUT
+@conn=2 @read 1
+@conn=2 @replies=0 WAIT 5 100000
+@sleep 60
+CLIENT UNBLOCK @id=2 ERROR
+@conn=2 @read 1
+# What follows it on the connection waits too.
+@conn=2 @replies=0 WAIT 1 0
+@conn=2 @replies=0 PING after
+@sleep 60
+CLIENT UNBLOCK @id=2
+@conn=2 @read 2
+@conn=2 PING
+
+# Inside a transaction or a script nothing waits.
+MULTI
+WAIT 1 0
+WAIT 0 0
+WAIT 1 100000
+WAIT a 0
+WAIT 0 -1
+EXEC
+MULTI
+WAIT 1
+EXEC
+EVAL "return redis.call('wait', 1, 0)" 0
+EVAL "return redis.call('wait', 0, 0)" 0
+EVAL "return redis.call('wait', 1, 100000)" 0
+EVAL "return redis.call('wait', 'a', 0)" 0
+EVAL "return redis.call('wait', 1, -1)" 0
+EVAL "return redis.call('wait', 1)" 0
+EVAL_RO "return redis.call('wait', 1, 0)" 0
+
+# ---------------------------------------------------------------- WAITAOF ---
+WAITAOF
+WAITAOF 0
+WAITAOF 0 0
+WAITAOF 0 0 0 0
+WAITAOF a 0 0
+WAITAOF a b c
+WAITAOF "" 0 0
+WAITAOF +0 +0 +0
+WAITAOF 0 +0 0
+WAITAOF 0 0 +0
+WAITAOF 1.0 0 0
+WAITAOF 2 0 0
+WAITAOF -1 0 0
+WAITAOF 3 0 0
+WAITAOF 2 a b
+WAITAOF 2 -1 -1
+WAITAOF 2 0 a
+WAITAOF 99999999999999999999 0 0
+WAITAOF 9223372036854775807 0 0
+WAITAOF 0 a 0
+WAITAOF 0 "" 0
+WAITAOF 0 -1 0
+WAITAOF 0 -1 -1
+WAITAOF 0 a b
+WAITAOF 1 a b
+WAITAOF 1 -1 0
+WAITAOF 0 1.0 0
+WAITAOF 0 99999999999999999999 0
+WAITAOF 0 0 a
+WAITAOF 0 0 ""
+WAITAOF 0 0 1.5
+WAITAOF 0 0 -1
+WAITAOF 0 1 -1
+WAITAOF 0 0 99999999999999999999
+WAITAOF 0 0 9223372036854775807
+WAITAOF 0 1 9223372036854775807
+# The timeout is checked before the append-only file is found to be off.
+WAITAOF 1 0 a
+WAITAOF 1 1 a
+WAITAOF 1 0 -1
+WAITAOF 1 0 9223372036854775807
+
+# Neither server has an append-only file here.
+WAITAOF 1 0 0
+waitaof 1 0 0
+WAITAOF 1 1 0
+WAITAOF 1 0 100
+WAITAOF 1 2147483648 0
+
+# No replica is asked for: answered at once.
+WAITAOF 0 0 0
+waitaof 0 0 0
+WAITAOF 0 0 100000
+WAITAOF 0 0 9223372036854775806
+WAITAOF 0 2147483648 0
+WAITAOF 0 4294967296 0
+WAITAOF 0 9223372036854775807 0
+
+# A replica is asked for: the timeout passes.
+WAITAOF 0 1 10
+WAITAOF 0 2147483647 10
+WAITAOF 0 4294967297 10
+waitaof 0 3 1
+
+# Ended by another connection.
+@conn=2 @replies=0 WAITAOF 0 1 0
+@sleep 60
+CLIENT UNBLOCK @id=2
+@conn=2 @read 1
+@conn=2 @replies=0 WAITAOF 0 1 0
+@sleep 60
+CLIENT UNBLOCK @id=2 TIMEOUT
+@conn=2 @read 1
+@conn=2 @replies=0 WAITAOF 0 2 100000
+@sleep 60
+CLIENT UNBLOCK @id=2 ERROR
+@conn=2 @read 1
+@conn=2 PING
+
+# Inside a transaction or a script nothing waits.
+MULTI
+WAITAOF 0 1 0
+WAITAOF 0 0 0
+WAITAOF 1 0 0
+WAITAOF 1 1 0
+WAITAOF 2 0 0
+WAITAOF 0 1 -1
+EXEC
+MULTI
+WAITAOF 0 1
+EXEC
+EVAL "return redis.call('waitaof', 0, 1, 0)" 0
+EVAL "return redis.call('waitaof', 0, 0, 0)" 0
+EVAL "return redis.call('waitaof', 0, 1, 100000)" 0
+EVAL "return redis.call('waitaof', 1, 0, 0)" 0
+EVAL "return redis.pcall('waitaof', 1, 0, 0)" 0
+EVAL "return redis.call('waitaof', 2, 0, 0)" 0
+EVAL "return redis.call('waitaof', 0, 1)" 0
+EVAL_RO "return redis.call('waitaof', 0, 1, 0)" 0
+
+# The commands are listed, with what the reference says of them.
+COMMAND INFO save bgsave bgrewriteaof lastsave shutdown wait waitaof
+COMMAND GETKEYS wait 0 0
+COMMAND GETKEYS waitaof 0 0 0
+COMMAND GETKEYS save

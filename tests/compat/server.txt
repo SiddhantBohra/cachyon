@@ -227,9 +227,8 @@ CONFIG BOGUS
 CONFIG bogus x
 
 # --- CONFIG SET
-# Every setting is immutable here, so nothing is ever reconfigured. Lines whose
-# reference reply is a +OK are left out, since they would change the shared
-# reference server for the rest of the run.
+# Only refusals here, so nothing is reconfigured. The settings that can be
+# changed are changed, and put back, in introspection.txt.
 CONFIG SET databases 1
 CONFIG SET databases 16
 CONFIG SET nosuch 1

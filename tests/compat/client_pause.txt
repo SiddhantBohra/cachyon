@@ -1,0 +1,81 @@
+# CLIENT PAUSE / CLIENT UNPAUSE and CLIENT LIST / CLIENT INFO.
+#
+# Replies that contain server-local connection fields (id, address, fd, age,
+# idle, byte/command counts) are compared by type only; blocking timing
+# assertions live in tests/client_pause.rs.
+
+# ------------------------------------------------------ argument validation
+CLIENT PAUSE
+CLIENT PAUSE abc
+CLIENT PAUSE -1
+CLIENT PAUSE 10 BOGUS
+CLIENT PAUSE 10 all x
+CLIENT PAUSE 10 write x
+CLIENT PAUSE 0
+CLIENT PAUSE 0 WRITE
+CLIENT PAUSE 0 ALL
+CLIENT UNPAUSE
+CLIENT UNPAUSE x
+
+# --------------------------------------------------------------- WRITE mode
+# Reads, CLIENT UNPAUSE, CLIENT LIST/INFO, and invalid commands still run
+# immediately during CLIENT PAUSE WRITE.
+SET cp:k initial
+CLIENT PAUSE 10000 WRITE
+@conn=2 GET cp:k
+@conn=2 PING
+@conn=2 DBSIZE
+@conn=2 EXISTS cp:k
+@conn=2 SELECT 2
+@conn=2 SELECT 0
+@conn=2 EVAL_RO "return 1" 0
+@conn=2 @type CLIENT LIST
+@conn=2 @type CLIENT INFO
+@conn=2 NOSUCH
+@conn=2 SET
+@conn=2 GET a b
+@conn=2 CLIENT UNPAUSE
+# Writes work again as soon as CLIENT UNPAUSE completes.
+@conn=2 SET cp:k after-unpause
+GET cp:k
+
+# Extending/replacing a WRITE pause still lets CLIENT UNPAUSE through.
+CLIENT PAUSE 10000 WRITE
+CLIENT PAUSE 50 WRITE
+@conn=2 CLIENT UNPAUSE
+SET cp:k2 ok
+GET cp:k2
+
+# ----------------------------------------------------------------- ALL mode
+# Short ALL pause expires on its own; invalid commands are refused right away.
+CLIENT PAUSE 150 ALL
+@sleep 250
+@conn=2 PING
+@conn=2 SET cp:k3 after-all
+GET cp:k3
+
+# Default mode (no mode argument) is ALL.
+CLIENT PAUSE 150
+@sleep 250
+@conn=2 PING
+@conn=2 CLIENT UNPAUSE
+
+# ----------------------------------------------- CLIENT LIST / CLIENT INFO
+CLIENT SETNAME cp-main
+CLIENT SETINFO lib-name cachyon-test
+CLIENT SETINFO lib-ver 1.0
+CLIENT NO-EVICT on
+CLIENT NO-TOUCH on
+SELECT 2
+@type CLIENT INFO
+@type CLIENT LIST
+@type CLIENT LIST TYPE normal
+CLIENT LIST TYPE pubsub
+CLIENT LIST ID 999999999
+CLIENT NO-EVICT off
+CLIENT NO-TOUCH off
+SELECT 0
+@conn=2 CLIENT TRACKING on
+@conn=2 @type CLIENT INFO
+@conn=2 @type CLIENT LIST
+@conn=2 CLIENT TRACKING off

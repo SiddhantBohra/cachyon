@@ -519,6 +519,16 @@ fn resp_to_lua(lua: &mut Lua, r: &Resp, resp3: bool) -> Value {
                 lua.new_string_bytes(text.clone())
             }
         }
+        Resp::BigNumber(text) => {
+            if resp3 {
+                let t = lua.new_table(0, 1);
+                let s = lua.new_string_bytes(text.clone());
+                lua.raw_set_str(t, "big_number", s);
+                Value::Table(t)
+            } else {
+                lua.new_string_bytes(text.clone())
+            }
+        }
         Resp::Verbatim(text) => {
             if resp3 {
                 let inner = lua.new_table(0, 2);
@@ -532,6 +542,14 @@ fn resp_to_lua(lua: &mut Lua, r: &Resp, resp3: bool) -> Value {
             }
         }
         Resp::Wire(bytes) => lua.new_string_bytes(bytes.clone()),
+        Resp::Boolean(yes) => {
+            if resp3 {
+                Value::Bool(*yes)
+            } else {
+                Value::Num(f64::from(u8::from(*yes)))
+            }
+        }
+        Resp::Either(forms) => resp_to_lua(lua, if resp3 { &forms.1 } else { &forms.0 }, resp3),
     }
 }
 

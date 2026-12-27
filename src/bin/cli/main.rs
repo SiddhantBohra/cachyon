@@ -48,7 +48,7 @@ upper case, 'cachyon-cli LATENCY DOCTOR').
 Options:
   -h, --host HOST       server host (default: 127.0.0.1)
   -p, --port PORT       server port (default: 6379)
-  -u, --url URL         cachyon://HOST:PORT (redis://HOST:PORT also works)
+  -u, --url URL         cachyon://HOST[:PORT][/DB] (redis://... also works)
       --raw             print values as they are, one per line
                         (the default when output is not a terminal)
       --no-raw          print typed, quoted values even when piped
@@ -76,7 +76,23 @@ Examples:
 pub struct Target {
     host: String,
     port: u16,
+    db: Option<u32>,
     timeout: Duration,
+}
+
+/// Failure opening a connection or selecting the URL's database.
+pub enum ConnectError {
+    Io(io::Error),
+    Select { db: u32, message: String },
+}
+
+impl ConnectError {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            ConnectError::Io(_) => 2,
+            ConnectError::Select { .. } => 1,
+        }
+    }
 }
 
 impl Default for Target {
@@ -84,18 +100,45 @@ impl Default for Target {
         Target {
             host: "127.0.0.1".to_string(),
             port: 6379,
+            db: None,
             timeout: Duration::from_secs(5),
         }
     }
 }
 
+fn select_db(client: &mut Client, db: u32) -> Result<(), ConnectError> {
+    let db_arg = db.to_string();
+    match client
+        .call([b"SELECT".as_slice(), db_arg.as_bytes()])
+        .map_err(ConnectError::Io)?
+    {
+        Reply::Error(message) => Err(ConnectError::Select {
+            db,
+            message: String::from_utf8_lossy(&message).into_owned(),
+        }),
+        _ => Ok(()),
+    }
+}
+
 impl Target {
-    pub fn connect(&self) -> io::Result<Client> {
-        Client::connect(&self.host, self.port, self.timeout)
+    pub fn connect(&self) -> Result<Client, ConnectError> {
+        let mut client =
+            Client::connect(&self.host, self.port, self.timeout).map_err(ConnectError::Io)?;
+        if let Some(db) = self.db {
+            select_db(&mut client, db)?;
+        }
+        Ok(client)
     }
 
-    pub fn connect_stream(&self) -> io::Result<std::net::TcpStream> {
-        client::connect_stream(&self.host, self.port, self.timeout)
+    pub fn connect_stream(&self) -> Result<std::net::TcpStream, ConnectError> {
+        let stream =
+            client::connect_stream(&self.host, self.port, self.timeout).map_err(ConnectError::Io)?;
+        if let Some(db) = self.db {
+            let mut client = Client::from_stream(stream).map_err(ConnectError::Io)?;
+            select_db(&mut client, db)?;
+            return Ok(client.into_stream());
+        }
+        Ok(stream)
     }
 
     pub fn label(&self) -> String {
@@ -106,8 +149,18 @@ impl Target {
         }
     }
 
-    pub fn connect_error(&self, error: &io::Error) -> String {
-        format!("Could not connect to Cachyon at {}: {error}", self.label())
+    pub fn connect_error(&self, error: &ConnectError) -> String {
+        match error {
+            ConnectError::Io(error) => {
+                format!("Could not connect to Cachyon at {}: {error}", self.label())
+            }
+            ConnectError::Select { db, message } => {
+                format!(
+                    "Could not select database {db} at {}: {message}",
+                    self.label()
+                )
+            }
+        }
     }
 }
 
@@ -178,9 +231,10 @@ fn target_option(
         "-h" | "--host" => target.host = value()?,
         "-p" | "--port" => target.port = parse_port(&value()?)?,
         "-u" | "--url" => {
-            let (host, port) = parse_url(&value()?)?;
+            let (host, port, db) = parse_url(&value()?)?;
             target.host = host;
             target.port = port;
+            target.db = db;
         }
         "--connect-timeout" => target.timeout = parse_seconds(name, &value()?)?,
         _ => return Ok(false),
@@ -283,21 +337,31 @@ fn parse_seconds(option: &str, text: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("{option} needs a number of seconds, not {text:?}"))
 }
 
-/// `cachyon://host:port` or `redis://host:port`, with an optional `/0`.
-fn parse_url(url: &str) -> Result<(String, u16), String> {
+fn parse_db(raw: &str, url: &str) -> Result<u32, String> {
+    if raw.contains('/') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid database {raw:?} in URL {url:?}"));
+    }
+    raw.parse::<u32>()
+        .map_err(|_| format!("invalid database {raw:?} in URL {url:?}"))
+}
+
+/// `cachyon://host[:port][/db]` or `redis://host[:port][/db]`.
+fn parse_url(url: &str) -> Result<(String, u16, Option<u32>), String> {
     let rest = url
         .strip_prefix("cachyon://")
         .or_else(|| url.strip_prefix("redis://"))
         .ok_or_else(|| format!("URL must start with cachyon:// or redis://, not {url:?}"))?;
-    let authority = rest.split('/').next().unwrap_or_default();
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
     if authority.contains('@') {
         return Err("the server has no authentication yet; remove user:password@ from the URL".into());
     }
-    if let Some(db) = rest.split_once('/').map(|(_, db)| db) {
-        if !db.is_empty() && db != "0" {
-            return Err(format!("a URL cannot choose database {db} yet; connect and send SELECT {db}"));
-        }
-    }
+    let db = match path {
+        None | Some("") => None,
+        Some(raw) => Some(parse_db(raw, url)?),
+    };
     let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
         let (host, after) = inner
             .split_once(']')
@@ -314,7 +378,7 @@ fn parse_url(url: &str) -> Result<(String, u16), String> {
         Some(port) => parse_port(port)?,
         None => 6379,
     };
-    Ok((host.to_string(), port))
+    Ok((host.to_string(), port, db))
 }
 
 /// Print `reply`. An error reply goes to standard error in raw mode, so that
@@ -343,7 +407,7 @@ fn one_shot(options: &Options, mode: Mode) -> i32 {
         Ok(client) => client,
         Err(error) => {
             eprintln!("{}", options.target.connect_error(&error));
-            return 2;
+            return error.exit_code();
         }
     };
     let mut failed = false;
@@ -376,7 +440,7 @@ fn piped(target: &Target, mode: Mode) -> i32 {
         Ok(client) => client,
         Err(error) => {
             eprintln!("{}", target.connect_error(&error));
-            return 2;
+            return error.exit_code();
         }
     };
     let (mut sender, mut receiver) = client.split();
@@ -517,11 +581,19 @@ mod tests {
 
     #[test]
     fn urls() {
-        assert_eq!(parse_url("cachyon://db.local:7000").unwrap(), ("db.local".into(), 7000));
-        assert_eq!(parse_url("redis://localhost").unwrap(), ("localhost".into(), 6379));
-        assert_eq!(parse_url("cachyon://[::1]:6380/0").unwrap(), ("::1".into(), 6380));
+        assert_eq!(parse_url("cachyon://db.local:7000").unwrap(), ("db.local".into(), 7000, None));
+        assert_eq!(parse_url("redis://localhost").unwrap(), ("localhost".into(), 6379, None));
+        assert_eq!(parse_url("cachyon://[::1]:6380/0").unwrap(), ("::1".into(), 6380, Some(0)));
+        assert_eq!(parse_url("cachyon://127.0.0.1:6379/2").unwrap(), ("127.0.0.1".into(), 6379, Some(2)));
+        assert_eq!(parse_url("redis://db.local/15").unwrap(), ("db.local".into(), 6379, Some(15)));
+        assert_eq!(parse_url("cachyon://db.local:7000/").unwrap(), ("db.local".into(), 7000, None));
+        assert_eq!(run(&["-u", "cachyon://127.0.0.1:6380/3", "GET", "k"]).target.db, Some(3));
         assert!(parse_url("http://x").is_err());
         assert!(parse_url("cachyon://u:p@x:1").is_err());
-        assert!(parse_url("cachyon://x:1/3").is_err());
+        assert!(parse_url("cachyon://x:1/foo").is_err());
+        assert!(parse_url("cachyon://x:1/1/2").is_err());
+        assert!(parse_url("cachyon://x:1/-1").is_err());
+        assert!(parse_url("cachyon://x:1/+1").is_err());
+        assert!(parse_url("cachyon://x:1/4294967296").is_err());
     }
 }

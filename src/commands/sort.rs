@@ -370,7 +370,13 @@ fn attempt_sort(
         Some(ValueRef::List(list)) => list.len(),
         Some(ValueRef::Set(set)) => set.len(),
         Some(ValueRef::ZSet(zset)) => zset.len(),
-        Some(ValueRef::String(_) | ValueRef::Hash(_) | ValueRef::Stream(_)) => 0,
+        Some(
+            ValueRef::String(_)
+                | ValueRef::Hash(_)
+                | ValueRef::Stream(_)
+                | ValueRef::Array(_)
+                | ValueRef::VectorSet(_),
+        ) => 0,
     };
     let (start, end) = limit_range(options.limit, len);
     let direct = dont_sort && source != Source::Set;

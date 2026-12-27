@@ -24,8 +24,42 @@ use bytes::Bytes;
 /// added to the engine goes here, and into the samples of
 /// `transaction::tests::every_command_runs_inside_exec`.
 pub(crate) static IMPLEMENTED: &[&str] = &[
+    "ACL",
+    "ACL|CAT",
+    "ACL|DELUSER",
+    "ACL|DRYRUN",
+    "ACL|GENPASS",
+    "ACL|GETUSER",
+    "ACL|HELP",
+    "ACL|LIST",
+    "ACL|LOAD",
+    "ACL|LOG",
+    "ACL|SAVE",
+    "ACL|SETUSER",
+    "ACL|USERS",
+    "ACL|WHOAMI",
     "APPEND",
+    "ARCOUNT",
+    "ARDEL",
+    "ARDELRANGE",
+    "ARGET",
+    "ARGETRANGE",
+    "ARGREP",
+    "ARINFO",
+    "ARINSERT",
+    "ARLASTITEMS",
+    "ARLEN",
+    "ARMGET",
+    "ARMSET",
+    "ARNEXT",
+    "AROP",
+    "ARRING",
+    "ARSCAN",
+    "ARSEEK",
+    "ARSET",
     "AUTH",
+    "BGREWRITEAOF",
+    "BGSAVE",
     "BITCOUNT",
     "BITFIELD",
     "BITFIELD_RO",
@@ -71,9 +105,13 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "COMMAND|LIST",
     "CONFIG",
     "CONFIG|GET",
+    "CONFIG|HELP",
+    "CONFIG|RESETSTAT",
+    "CONFIG|REWRITE",
     "CONFIG|SET",
     "COPY",
     "DBSIZE",
+    "DEBUG",
     "DECR",
     "DECRBY",
     "DEL",
@@ -137,6 +175,12 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "HLEN",
     "HMGET",
     "HMSET",
+    "HOTKEYS",
+    "HOTKEYS|GET",
+    "HOTKEYS|HELP",
+    "HOTKEYS|RESET",
+    "HOTKEYS|START",
+    "HOTKEYS|STOP",
     "HPERSIST",
     "HPEXPIRE",
     "HPEXPIREAT",
@@ -156,6 +200,15 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "INCREX",
     "INFO",
     "KEYS",
+    "LASTSAVE",
+    "LATENCY",
+    "LATENCY|DOCTOR",
+    "LATENCY|GRAPH",
+    "LATENCY|HELP",
+    "LATENCY|HISTOGRAM",
+    "LATENCY|HISTORY",
+    "LATENCY|LATEST",
+    "LATENCY|RESET",
     "LCS",
     "LINDEX",
     "LINSERT",
@@ -163,6 +216,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "LMOVE",
     "LMOVEM",
     "LMPOP",
+    "LOLWUT",
     "LPOP",
     "LPOS",
     "LPUSH",
@@ -171,7 +225,15 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "LREM",
     "LSET",
     "LTRIM",
+    "MEMORY",
+    "MEMORY|DOCTOR",
+    "MEMORY|HELP",
+    "MEMORY|MALLOC-STATS",
+    "MEMORY|PURGE",
+    "MEMORY|STATS",
+    "MEMORY|USAGE",
     "MGET",
+    "MONITOR",
     "MOVE",
     "MSET",
     "MSETEX",
@@ -211,12 +273,14 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "RENAMENX",
     "RESET",
     "RESTORE",
+    "ROLE",
     "RPOP",
     "RPOPLPUSH",
     "RPUSH",
     "RPUSHX",
     "SADD",
     "SADDEX",
+    "SAVE",
     "SCAN",
     "SCARD",
     "SCRIPT",
@@ -238,10 +302,16 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "SEXPIRE",
     "SEXPIREAT",
     "SEXPIRETIME",
+    "SHUTDOWN",
     "SINTER",
     "SINTERCARD",
     "SINTERSTORE",
     "SISMEMBER",
+    "SLOWLOG",
+    "SLOWLOG|GET",
+    "SLOWLOG|HELP",
+    "SLOWLOG|LEN",
+    "SLOWLOG|RESET",
     "SMEMBERS",
     "SMISMEMBER",
     "SMOVE",
@@ -274,6 +344,21 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "UNLINK",
     "UNSUBSCRIBE",
     "UNWATCH",
+    "VADD",
+    "VCARD",
+    "VDIM",
+    "VEMB",
+    "VGETATTR",
+    "VINFO",
+    "VISMEMBER",
+    "VLINKS",
+    "VRANDMEMBER",
+    "VRANGE",
+    "VREM",
+    "VSETATTR",
+    "VSIM",
+    "WAIT",
+    "WAITAOF",
     "WATCH",
     "XACK",
     "XACKDEL",
@@ -373,8 +458,14 @@ fn find(name: &[u8], subcommand: Option<&[u8]>) -> Option<&'static Command> {
 /// the container itself. `None` if it is not implemented.
 fn invoked(args: &[Bytes]) -> Option<&'static Command> {
     let (name, rest) = args.split_first()?;
+    of_words(name, rest.first().map(|subcommand| &subcommand[..]))
+}
+
+/// [`invoked`], of a command's first word and its second, if it has one:
+/// what `CLIENT LIST` says a connection's last command was.
+pub(crate) fn of_words(name: &[u8], second: Option<&[u8]>) -> Option<&'static Command> {
     let command = find(name, None)?;
-    match rest.first() {
+    match second {
         Some(subcommand) if !command.subcommands.is_empty() => find(name, Some(subcommand)),
         _ => Some(command),
     }
@@ -482,6 +573,15 @@ impl Refused {
 /// not among those `COMMAND INFO` prints, so it is not in the table.
 const MAY_REPLICATE: &[&str] = &["PFCOUNT", "PFDEBUG", "PUBLISH", "SPUBLISH"];
 
+/// Whether `command` writes or may be replicated: what `CLIENT PAUSE ...
+/// WRITE` holds. The reference marks the commands that run a script that
+/// may write as ones that may replicate too.
+pub(crate) fn may_replicate(command: &Command) -> bool {
+    has_flag(command, "write")
+        || MAY_REPLICATE.contains(&command.name)
+        || (has_flag(command, "script_runner") && !has_flag(command, "readonly"))
+}
+
 /// The row of the command `args` invokes, without any check but that it
 /// exists: for `redis.acl_check_cmd`, and for a server that is busy.
 pub(crate) fn lookup(args: &[Bytes]) -> Result<&'static Command, Refused> {
@@ -532,7 +632,7 @@ pub(crate) struct NoKeys;
 /// Where `command`'s keys are in `args` (the whole command, name first), as
 /// (argument index, the key specification's flags), in specification order.
 /// This is Redis's `getKeysUsingKeySpecs`.
-fn key_positions(
+pub(crate) fn key_positions(
     command: &Command,
     args: &[Bytes],
 ) -> Result<Vec<(usize, &'static [&'static str])>, NoKeys> {
@@ -637,9 +737,20 @@ pub(crate) enum Shards<'a> {
 /// what FUNCTION reads; what it changes is changed under a shard's lock
 /// (see `crate::scripting`), and those subcommands are not here.
 const KEYLESS_AND_STORELESS: &[&str] = &[
-    "CONFIG|GET", "CONFIG|SET", "FUNCTION|DUMP", "FUNCTION|HELP", "FUNCTION|KILL", "FUNCTION|LIST",
+    "ACL|CAT", "ACL|DELUSER", "ACL|DRYRUN", "ACL|GENPASS", "ACL|GETUSER", "ACL|HELP", "ACL|LIST", "ACL|LOAD",
+    "ACL|LOG", "ACL|SAVE", "ACL|SETUSER", "ACL|USERS", "ACL|WHOAMI",
+    "CONFIG|GET", "CONFIG|HELP", "CONFIG|REWRITE", "CONFIG|SET", "HOTKEYS|GET", "HOTKEYS|HELP",
+    "HOTKEYS|RESET", "HOTKEYS|START", "HOTKEYS|STOP", "LOLWUT", "MEMORY|HELP", "MEMORY|MALLOC-STATS",
+    "MEMORY|PURGE", "ROLE", "FUNCTION|DUMP", "FUNCTION|HELP", "FUNCTION|KILL", "FUNCTION|LIST",
     "FUNCTION|STATS", "OBJECT|HELP", "PFSELFTEST", "PUBSUB|HELP", "SCRIPT|DEBUG", "SCRIPT|EXISTS",
     "SCRIPT|FLUSH", "SCRIPT|HELP", "SCRIPT|KILL", "SCRIPT|LOAD", "TIME", "XGROUP|HELP", "XINFO|HELP",
+    // Inside `EXEC` these only ask the snapshot thread, or read a time.
+    "BGREWRITEAOF", "BGSAVE", "LASTSAVE",
+    // What the server tells about itself: see `crate::diagnostics`. (DEBUG is
+    // not here: it sleeps on every shard, and reads and makes keys.)
+    "LATENCY|DOCTOR", "LATENCY|GRAPH", "LATENCY|HELP", "LATENCY|HISTOGRAM", "LATENCY|HISTORY",
+    "LATENCY|LATEST", "LATENCY|RESET", "MONITOR", "SLOWLOG|GET", "SLOWLOG|HELP", "SLOWLOG|LEN",
+    "SLOWLOG|RESET",
 ];
 
 /// Which shards `args` (a whole command, already accepted by [`check`])
@@ -932,7 +1043,7 @@ fn getkeys(args: &[Bytes], with_flags: bool) -> Reply {
 /// the flags the reference reports for `args`, or `None` for every other
 /// command. Each rule reads the arguments as the reference does, which is
 /// more loosely than the command itself would.
-fn variable_flags(command: &Command, args: &[Bytes]) -> Option<&'static [&'static str]> {
+pub(crate) fn variable_flags(command: &Command, args: &[Bytes]) -> Option<&'static [&'static str]> {
     let is = |arg: &Bytes, word: &str| arg.eq_ignore_ascii_case(word.as_bytes());
     match command.name {
         // SET reads the old value only with GET, wherever it comes after

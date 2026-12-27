@@ -6,18 +6,26 @@ use crate::engine::Reply;
 use crate::store::Store;
 use bytes::Bytes;
 
+pub mod arrays;
 pub mod bitmaps;
 pub mod command;
+pub mod config;
 pub mod dump;
 pub mod geo;
 pub mod hashes;
 pub mod hll;
+pub mod hotkeys;
+pub mod info;
 pub mod keyspace;
 pub mod lists;
+pub mod memory;
+pub mod persistence;
 pub mod sets;
 pub mod sort;
+pub mod stats;
 pub mod streams;
 pub mod table;
+pub mod vectors;
 pub mod zsets;
 
 /// A copy of `arg` in an allocation of exactly its size, for keeping in the
@@ -48,6 +56,8 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         .or_else(|| sort::dispatch(store, name, args, now))
         .or_else(|| dump::dispatch(store, name, args, now))
         .or_else(|| streams::dispatch(store, name, args, now))
+        .or_else(|| arrays::dispatch(store, name, args, now))
+        .or_else(|| vectors::dispatch(store, name, args, now))
 }
 
 /// Helpers shared by the command modules' tests.

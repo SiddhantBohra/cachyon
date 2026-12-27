@@ -497,3 +497,82 @@ fn bench_runs_for_a_duration() {
     // it may report a hair under what it was asked for.
     assert!((0.29..5.0).contains(&seconds), "{report}");
 }
+
+#[test]
+fn url_selects_database_and_reports_invalid_db() {
+    let port = start_server(|_| {});
+    let out = cli_stdin(port, &[], b"SELECT 2\nSET k in-db-2\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // One-shot reads from DB 2 using cachyon:// and redis:// URLs.
+    let url = format!("cachyon://127.0.0.1:{port}/2");
+    let out = Command::new(CLI)
+        .args(["-u", &url, "GET", "k"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "in-db-2\n");
+
+    let redis_url = format!("redis://127.0.0.1:{port}/2");
+    let out = Command::new(CLI)
+        .args(["-u", &redis_url, "GET", "k"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "in-db-2\n");
+
+    // DB 0 does not see DB 2's key.
+    assert_eq!(stdout(&cli(port, &["GET", "k"])), "\n");
+
+    // Piped mode also selects the URL database.
+    let mut child = Command::new(CLI)
+        .args(["-u", &url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"GET k\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "in-db-2\n");
+
+    // bench and latency select the URL database cleanly.
+    let out = Command::new(CLI)
+        .args(["-u", &url, "bench", "-t", "get", "-k", "1", "-c", "1", "-n", "10", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = Command::new(CLI)
+        .args(["-u", &url, "latency", "-n", "2", "-i", "0"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Out-of-range DB fails cleanly with server error (exit 1).
+    let bad_db_url = format!("cachyon://127.0.0.1:{port}/99");
+    let out = Command::new(CLI)
+        .args(["-u", &bad_db_url, "GET", "k"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("Could not select database 99"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("ERR DB index is out of range"), "{}", stderr(&out));
+
+    // Invalid URL databases fail cleanly as usage errors (exit 2).
+    for invalid in ["/foo", "/1/2", "/-1"] {
+        let bad_url = format!("cachyon://127.0.0.1:{port}{invalid}");
+        let out = Command::new(CLI)
+            .args(["-u", &bad_url, "GET", "k"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{invalid}: {}", stderr(&out));
+        assert!(stderr(&out).contains("invalid database"), "{invalid}: {}", stderr(&out));
+    }
+}

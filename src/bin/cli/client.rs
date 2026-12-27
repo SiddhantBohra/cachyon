@@ -14,11 +14,23 @@ impl Client {
     /// Connect to `host:port`, trying each address it resolves to.
     pub fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<Client> {
         let stream = connect_stream(host, port, timeout)?;
+        Client::from_stream(stream)
+    }
+
+    /// Wrap an already-connected stream.
+    pub fn from_stream(stream: TcpStream) -> io::Result<Client> {
         let writer = stream.try_clone()?;
         Ok(Client {
             reader: BufReader::with_capacity(64 * 1024, stream),
             writer,
         })
+    }
+
+    /// Recover the underlying stream. Only call when no unread reply bytes
+    /// remain buffered in the reader.
+    pub fn into_stream(self) -> TcpStream {
+        drop(self.writer);
+        self.reader.into_inner()
     }
 
     /// Send commands without waiting for their replies.

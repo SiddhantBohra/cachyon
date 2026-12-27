@@ -122,6 +122,9 @@ struct Expiries {
     buckets: BTreeMap<u64, Packed<BlockAddr>>,
     /// Entries in `pairs` plus those of every bucket.
     total: usize,
+    /// The expiry times of all of them, added up: what `INFO` works the
+    /// average time to live out of without reading every entry.
+    sum: u128,
 }
 
 /// A time with more keys than this moves them from pairs into a bucket of
@@ -147,6 +150,7 @@ impl Expiries {
 
     fn insert(&mut self, at: u64, block: BlockAddr) {
         self.total += 1;
+        self.sum += u128::from(at);
         if let Some(bucket) = self.buckets.get_mut(&at) {
             bucket.insert(block);
             return;
@@ -167,10 +171,12 @@ impl Expiries {
         if let Some(bucket) = self.buckets.get_mut(&at) {
             if bucket.remove(&block) {
                 self.total -= 1;
+                self.sum -= u128::from(at);
                 self.shrunk(at);
             }
         } else if self.pairs.remove(&(at, block)) {
             self.total -= 1;
+            self.sum -= u128::from(at);
         }
     }
 
@@ -202,18 +208,19 @@ impl Expiries {
     fn pop_expired(&mut self, now: u64) -> Option<BlockAddr> {
         let pair = self.pairs.first().filter(|&(at, _)| at <= now);
         let bucket = self.buckets.first_key_value().map(|(&at, _)| at);
-        let block = match (pair, bucket) {
-            (Some((at, _)), Some(bucket)) if at <= bucket => self.pairs.pop_first()?.1,
-            (Some(_), None) => self.pairs.pop_first()?.1,
+        let (at, block) = match (pair, bucket) {
+            (Some((at, _)), Some(bucket)) if at <= bucket => self.pairs.pop_first()?,
+            (Some(_), None) => self.pairs.pop_first()?,
             (_, Some(at)) if at <= now => {
                 let bucket = self.buckets.get_mut(&at).expect("found above");
                 let block = bucket.pop_last().expect("a bucket is never empty");
                 self.shrunk(at);
-                block
+                (at, block)
             }
             _ => return None,
         };
         self.total -= 1;
+        self.sum -= u128::from(at);
         Some(block)
     }
 
@@ -230,6 +237,31 @@ impl Expiries {
 
     fn len(&self) -> usize {
         self.total
+    }
+
+    /// The expiry times of the entries [`Expiries::expired_len`] counts,
+    /// added up.
+    fn expired_sum(&self, now: u64) -> u128 {
+        let pairs: u128 = self
+            .pairs
+            .iter()
+            .take_while(|&(at, _)| at <= now)
+            .map(|(at, _)| u128::from(at))
+            .sum();
+        let grouped: u128 = self
+            .buckets
+            .range(..=now)
+            .map(|(&at, bucket)| u128::from(at) * bucket.len() as u128)
+            .sum();
+        pairs + grouped
+    }
+
+    /// How long the entries that have not expired by `now` have left, in
+    /// milliseconds and added up, and how many they are.
+    fn remaining(&self, now: u64) -> (u128, usize) {
+        let live = self.total - self.expired_len(now);
+        let sum = self.sum - self.expired_sum(now);
+        (sum - u128::from(now) * live as u128, live)
     }
 
     #[cfg(test)]
@@ -251,6 +283,8 @@ impl Expiries {
             assert!(self.pairs_at(at).next().is_none(), "time {at} is in both");
             entries.extend(bucket.iter().map(|block| (at, block)));
         }
+        assert_eq!(entries.len(), self.total);
+        assert_eq!(entries.iter().map(|&(at, _)| u128::from(at)).sum::<u128>(), self.sum);
         entries
     }
 
@@ -258,6 +292,7 @@ impl Expiries {
         self.pairs = Packed::new();
         self.buckets.clear();
         self.total = 0;
+        self.sum = 0;
     }
 }
 
@@ -409,6 +444,84 @@ pub struct Shard {
     /// makes a key worth another look pays for one `is_empty` and nothing
     /// else.
     waiting: HashMap<Box<[u8]>, Queue>,
+    /// The keys tracking connections read, whatever their database: see
+    /// [`crate::tracking`]. Every change to a key pays for one test of its
+    /// flag and nothing else unless a connection tracks.
+    pub(crate) tracking: crate::tracking::Keys,
+    /// What `INFO` counts of this shard, in every database together. Plain
+    /// numbers, moved on under the shard's lock: counting costs the
+    /// commands nothing they would notice.
+    tally: Tally,
+}
+
+thread_local! {
+    /// Whether the lookups this thread makes are counted as hits and
+    /// misses: see [`count_lookups`].
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Count the lookups this thread makes from now until the returned guard
+/// is dropped, through [`Shard::get`], [`Shard::contains`] and [`Shard::expiry`] as
+/// `keyspace_hits` and `keyspace_misses`.
+///
+/// Redis counts the lookups of the commands that read a key, and not those
+/// of the commands that look one up in order to change it. A shard cannot
+/// tell the two apart, so whoever runs a command says which it is: the
+/// engine turns counting on around the commands that read
+/// ([`crate::commands::stats::reads`]), and it is off otherwise.
+#[inline]
+pub(crate) fn count_lookups() -> CountingLookups {
+    COUNTING.set(true);
+    CountingLookups
+}
+
+/// The lookups of this thread are counted until this is dropped.
+pub(crate) struct CountingLookups;
+
+impl Drop for CountingLookups {
+    #[inline]
+    fn drop(&mut self) {
+        COUNTING.set(false);
+    }
+}
+
+/// What a shard has counted since it was made or [`Store::reset_tally`] last
+/// ran. The stores' own sum of these is what `INFO` reports under `# Stats`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// Lookups ([`Shard::get`], [`Shard::contains`], [`Shard::expiry`]) by
+    /// commands that read, that found a live key.
+    pub hits: u64,
+    /// Lookups that found none.
+    pub misses: u64,
+    /// Keys removed because their time had come, by a lookup or the sweep.
+    pub expired_keys: u64,
+    /// Fields taken out of hashes, and members out of sets, likewise.
+    pub expired_subkeys: u64,
+}
+
+impl Tally {
+    fn add(&mut self, other: &Tally) {
+        self.hits += other.hits;
+        self.misses += other.misses;
+        self.expired_keys += other.expired_keys;
+        self.expired_subkeys += other.expired_subkeys;
+    }
+}
+
+/// What `INFO` says of one database under `# Keyspace`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Keyspace {
+    /// Live keys.
+    pub keys: usize,
+    /// Live keys that have an expiry.
+    pub expires: usize,
+    /// Hashes that have a field with an expiry, and sets that have a member
+    /// with one.
+    pub subexpiry: usize,
+    /// How long the keys that have an expiry have left on average, in
+    /// milliseconds (0 when none has one).
+    pub avg_ttl: u64,
 }
 
 /// A shard's slice of a database that is not the open one: what
@@ -711,6 +824,7 @@ impl Shard {
             self.refile(at);
         }
         let count = fields.len();
+        self.tally.expired_subkeys += count as u64;
         if self.journaled {
             self.expired_fields.push(Reaped { db: self.open, key, set, names: fields });
         }
@@ -790,6 +904,7 @@ impl Shard {
 
     /// Note that `key` was removed because it had expired.
     fn note_expired(&mut self, key: &[u8]) {
+        self.tally.expired_keys += 1;
         self.touch(key);
         self.signal(key);
         if self.journaled {
@@ -829,8 +944,23 @@ impl Shard {
     }
 
     pub fn get(&mut self, key: &[u8], now: u64) -> Option<ValueRef<'_>> {
-        let at = self.find_live(key, now)?;
+        let at = self.find_live(key, now);
+        let at = self.looked_up(at)?;
         Some(self.table.block(at).value())
+    }
+
+    /// Count a lookup as a hit or a miss for `INFO`, if the command this
+    /// thread is running is one whose lookups count ([`count_lookups`]),
+    /// and hand it back.
+    #[inline]
+    fn looked_up(&mut self, found: Option<usize>) -> Option<usize> {
+        if COUNTING.get() {
+            match found {
+                Some(_) => self.tally.hits += 1,
+                None => self.tally.misses += 1,
+            }
+        }
+        found
     }
 
     /// The value under a live key, for changing it in place (its expiry
@@ -848,7 +978,8 @@ impl Shard {
     }
 
     pub fn contains(&mut self, key: &[u8], now: u64) -> bool {
-        self.find_live(key, now).is_some()
+        let at = self.find_live(key, now);
+        self.looked_up(at).is_some()
     }
 
     /// Store `value` under `key`, replacing any old value and expiry.
@@ -1055,7 +1186,8 @@ impl Shard {
     /// The expiry of a live key: `None` if the key is missing, `Some(None)`
     /// if it never expires, `Some(Some(t))` if it expires at `t`.
     pub fn expiry(&mut self, key: &[u8], now: u64) -> Option<Option<u64>> {
-        let at = self.find_live(key, now)?;
+        let at = self.find_live(key, now);
+        let at = self.looked_up(at)?;
         Some(self.table.block(at).expiry())
     }
 
@@ -1091,6 +1223,9 @@ impl Shard {
 
     pub fn clear(&mut self) {
         self.changed = true;
+        if self.tracking.active {
+            self.tracking.clear();
+        }
         if !self.watched.is_empty() {
             self.touch_all_present();
         }
@@ -1231,6 +1366,9 @@ impl Shard {
         if !self.watched.is_empty() {
             self.touch_watched(key);
         }
+        if self.tracking.active {
+            self.tracking.touched(key);
+        }
     }
 
     #[cold]
@@ -1243,14 +1381,16 @@ impl Shard {
     /// Note that the value of `key` is being lent for changing in place.
     #[inline]
     fn lend(&mut self, key: &[u8]) {
-        if !self.watched.is_empty() {
+        if !self.watched.is_empty() || self.tracking.active {
             self.note_lent(key);
         }
     }
 
     #[cold]
     fn note_lent(&mut self, key: &[u8]) {
-        if self.watched.contains_key(key) && !self.lent.iter().any(|lent| &**lent == key) {
+        if (self.watched.contains_key(key) || self.tracking.cares(key))
+            && !self.lent.iter().any(|lent| &**lent == key)
+        {
             self.lent.push(key.into());
         }
     }
@@ -1261,6 +1401,9 @@ impl Shard {
     fn touch_lent(&mut self) {
         for key in std::mem::take(&mut self.lent) {
             self.touch_watched(&key);
+            if self.tracking.active {
+                self.tracking.touched(&key);
+            }
         }
     }
 
@@ -1446,6 +1589,18 @@ impl Shard {
     pub fn field_expiring_len(&self, now: u64) -> usize {
         self.fields.filed.len() - self.spent_hashes(now).0
     }
+
+    /// How long the keys of the open database whose expiry has not been
+    /// reached by `now` have left, in milliseconds and added up, and how
+    /// many they are.
+    pub fn remaining_ttl(&self, now: u64) -> (u128, usize) {
+        self.expiries.remaining(now)
+    }
+
+    /// What this shard has counted for `INFO`.
+    pub fn tally(&self) -> Tally {
+        self.tally
+    }
 }
 
 /// A shard's lock, alone on its cache lines (128 bytes covers the line size
@@ -1553,6 +1708,8 @@ struct Counters {
     /// zero: a command that has just run reads this once to learn that it
     /// has nobody to serve.
     blocked: AtomicUsize,
+    /// The connections that track keys: see [`crate::tracking`].
+    tracking: crate::tracking::Table,
 }
 
 impl Store {
@@ -1727,6 +1884,58 @@ impl Store {
         locked
     }
 
+    // ---- what INFO reports ----------------------------------------------------
+
+    /// What the shards have counted, added up (every database together).
+    pub fn tally(&self) -> Tally {
+        let mut total = Tally::default();
+        let mut all = self.lock_all_to_read();
+        for shard in all.shards_mut() {
+            total.add(&shard.tally);
+        }
+        total
+    }
+
+    /// Start every shard's count again from nothing (`CONFIG RESETSTAT`).
+    pub fn reset_tally(&self) {
+        let mut all = self.lock_all_to_read();
+        for shard in all.shards_mut() {
+            shard.tally = Tally::default();
+        }
+    }
+
+    /// How many connections are blocked on a key of this store (in any
+    /// database).
+    pub fn blocked(&self) -> usize {
+        self.counters.blocked.load(Ordering::Relaxed)
+    }
+
+    /// What `INFO` says of each database, by index, as one point-in-time
+    /// snapshot.
+    pub fn keyspace(&self, now: u64) -> [Keyspace; DATABASES] {
+        let mut spaces = [Keyspace::default(); DATABASES];
+        let mut left = [0u128; DATABASES];
+        let mut timed = [0usize; DATABASES];
+        let mut all = self.lock_all_to_read();
+        for shard in all.shards_mut() {
+            shard.each_database(|db, shard| {
+                let space = &mut spaces[db as usize];
+                space.keys += shard.live_len(now);
+                space.expires += shard.expiring_len(now);
+                space.subexpiry += shard.field_expiring_len(now);
+                let (sum, count) = shard.remaining_ttl(now);
+                left[db as usize] += sum;
+                timed[db as usize] += count;
+            });
+        }
+        for (space, (left, timed)) in spaces.iter_mut().zip(left.into_iter().zip(timed)) {
+            if timed > 0 {
+                space.avg_ttl = u64::try_from(left / timed as u128).unwrap_or(u64::MAX);
+            }
+        }
+        spaces
+    }
+
     // ---- blocked connections ------------------------------------------------
 
     /// Whether any connection is blocked on a key of this store.
@@ -1743,6 +1952,39 @@ impl Store {
         } else {
             self.counters.blocked.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    // ---- tracking ----------------------------------------------------------
+
+    /// The tracking connections of this key space.
+    #[inline]
+    pub(crate) fn tracking(&self) -> &crate::tracking::Table {
+        &self.counters.tracking
+    }
+
+    /// Remember that the connection of `tracker` read `key` (in whichever
+    /// database): see [`crate::tracking`]. Locks the key's shard, or uses
+    /// it if this thread holds it.
+    pub(crate) fn remember(&self, key: &[u8], tracker: &Arc<crate::tracking::Tracker>) {
+        self.read_shard(self.shard_index(key)).tracking.remember(key, tracker);
+    }
+
+    /// Tell every shard whether any connection is in `BCAST` mode, after
+    /// that may have changed. Returns false, having done nothing, if this
+    /// thread holds shards for a transaction: it may not lock the others,
+    /// and is to call this again once it holds none.
+    pub(crate) fn sync_broadcast(&self) -> bool {
+        if HOLDING.get() {
+            return false;
+        }
+        // One pass at a time, each reading the count once it has its turn,
+        // so the last pass leaves what the last change asked for.
+        let _pass = self.counters.tracking.sync.lock();
+        let on = self.counters.tracking.broadcasting();
+        for shard in self.shards.iter() {
+            patiently(&shard.0).tracking.set_broadcast(on);
+        }
+        true
     }
 
     // ---- watching -----------------------------------------------------------
@@ -2001,6 +2243,16 @@ impl Store {
         }
         self.counters.sweep_start
             .store((start + 1) % count, Ordering::Relaxed);
+        removed
+    }
+
+    /// [`Store::sweep`], and then the `BCAST` connections are told of what
+    /// it removed.
+    pub(crate) fn sweep_and_tell(&self, now: u64, batch: usize) -> usize {
+        let removed = self.sweep(now, batch);
+        if self.counters.tracking.broadcasting() {
+            self.counters.tracking.broadcast();
+        }
         removed
     }
 

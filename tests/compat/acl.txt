@@ -1,0 +1,621 @@
+# Users and permissions: ACL, AUTH, HELLO ... AUTH, requirepass, and what a
+# restricted user is refused, on every path a command takes.
+#
+# Every script shares one reference server, so this one leaves it as it found
+# it: each user it makes is deleted, the default user is never restricted
+# (only given a password and switched off, both taken back at once, by a
+# connection that authenticated while it still could) and requirepass ends
+# empty.
+#
+# What is not compared, because it differs from run to run: ACL GENPASS
+# (random), and the entries of ACL LOG (ids, ages, times and the client's
+# line), whose fields tests/acl.rs checks instead.
+
+# ------------------------------------------------------------ as it starts
+ACL
+ACL NOSUCH
+ACL WHOAMI
+ACL WHOAMI x
+ACL USERS
+ACL USERS x
+ACL LIST
+ACL LIST x
+ACL GETUSER default
+ACL GETUSER nosuch
+ACL GETUSER
+ACL GETUSER a b
+ACL HELP
+ACL HELP x
+ACL SAVE
+ACL LOAD
+ACL SAVE x
+
+# -------------------------------------------------------------- categories
+ACL CAT
+ACL CAT nosuch
+ACL CAT a b
+@unordered ACL CAT hyperloglog
+@unordered ACL CAT HyperLogLog
+@unordered ACL CAT keyspace
+@unordered ACL CAT connection
+@unordered ACL CAT scripting
+@unordered ACL CAT transaction
+@unordered ACL CAT pubsub
+@unordered ACL CAT dangerous
+@unordered ACL CAT admin
+@unordered ACL CAT fast
+@unordered ACL CAT blocking
+@unordered ACL CAT json
+
+# ----------------------------------------------------------------- genpass
+@type ACL GENPASS
+@type ACL GENPASS 1
+@type ACL GENPASS 4096
+ACL GENPASS 0
+ACL GENPASS -1
+ACL GENPASS 4097
+ACL GENPASS x
+ACL GENPASS 4096 x
+EVAL "return #redis.call('acl','help')" 0
+EVAL "return redis.pcall('acl','whoami')" 0
+EVAL "return redis.pcall('acl','list')" 0
+
+# ---------------------------------------------------------- the rule language
+ACL SETUSER
+ACL SETUSER acl:u
+ACL LIST
+ACL GETUSER acl:u
+ACL USERS
+ACL SETUSER acl:u on >pw ~k* +get
+ACL LIST
+ACL SETUSER acl:u +GET +Set -get +client|ID -client|id +client|id +@read -@read +@read +select|0 +SELECT|1
+ACL LIST
+ACL SETUSER acl:u -select
+ACL LIST
+ACL SETUSER acl:u -client +client|id +client|setname -client|id
+ACL LIST
+ACL SETUSER acl:u +@all -get
+ACL LIST
+ACL SETUSER acl:u allcommands
+ACL LIST
+ACL SETUSER acl:u nocommands +get
+ACL LIST
+ACL SETUSER acl:u -@all +client -client|kill +client|kill
+ACL LIST
+ACL SETUSER acl:u -@all +client|kill +client
+ACL LIST
+ACL SETUSER acl:u -@all +getex +get +getex|x
+ACL LIST
+ACL SETUSER acl:u -@all +getex +get -get
+ACL LIST
+ACL SETUSER acl:u -@all +select|0 +select|00 -@all +select|0 +@fast +select|1
+ACL LIST
+ACL SETUSER acl:u +@ALL -@Read
+ACL LIST
+ACL SETUSER acl:u +@all +select|0
+ACL LIST
+ACL SETUSER acl:u -@all +json.get +ft.search -bf.add
+ACL LIST
+ACL SETUSER acl:u -@all
+
+# Key patterns.
+ACL SETUSER acl:u %R~r* %W~w* %RW~rw* %WR~wr* %R~x %W~x ~k*
+ACL LIST
+ACL SETUSER acl:u %R~k*
+ACL LIST
+ACL SETUSER acl:u ~*
+ACL LIST
+ACL SETUSER acl:u ~foo
+ACL SETUSER acl:u %R~foo
+ACL SETUSER acl:u allkeys
+ACL SETUSER acl:u resetkeys %R~*
+ACL LIST
+ACL SETUSER acl:u %R~* ~*
+ACL LIST
+ACL SETUSER acl:u resetkeys %R~a %W~a %R~b ~b ~c %W~c
+ACL LIST
+ACL SETUSER acl:u resetkeys ~ %R
+ACL LIST
+ACL SETUSER acl:u resetkeys %RW~*
+ACL LIST
+ACL SETUSER acl:u ~after
+ACL LIST
+ACL SETUSER acl:u resetkeys
+ACL SETUSER acl:u %~x
+ACL SETUSER acl:u %X~x
+ACL SETUSER acl:u %Rx
+ACL SETUSER acl:u %RR~x
+ACL SETUSER acl:u "~a b"
+
+# Channel patterns.
+ACL SETUSER acl:u &ch &ch2 &ch
+ACL LIST
+ACL GETUSER acl:u
+ACL SETUSER acl:u allchannels
+ACL LIST
+ACL SETUSER acl:u &foo
+ACL SETUSER acl:u &*
+ACL SETUSER acl:u resetchannels &*
+ACL LIST
+ACL SETUSER acl:u resetchannels &
+ACL LIST
+ACL SETUSER acl:u resetchannels
+ACL SETUSER acl:u "&a b"
+
+# Selectors.
+ACL SETUSER acl:u (~sel* +set) (%R~q +@hash -hget)
+ACL LIST
+ACL GETUSER acl:u
+ACL SETUSER acl:u (~a +get
+ACL SETUSER acl:u ( ~a +get )
+ACL SETUSER acl:u (~a  +get) x
+ACL SETUSER acl:u ()
+ACL SETUSER acl:u (on)
+ACL SETUSER acl:u (>pw)
+ACL SETUSER acl:u (+nosuch)
+ACL SETUSER acl:u (~* ~a)
+ACL SETUSER acl:u (&c allchannels)
+ACL SETUSER acl:u ((~a))
+ACL SETUSER acl:u ~a)
+ACL LIST
+ACL SETUSER acl:u clearselectors
+ACL SETUSER acl:u (&c +publish) (allchannels +publish) (resetchannels &d &e)
+ACL LIST
+ACL SETUSER acl:u clearselectors resetkeys
+ACL LIST
+
+# Passwords.
+ACL SETUSER acl:u >pw2 >pw >a >pw
+ACL LIST
+ACL GETUSER acl:u
+ACL SETUSER acl:u <nosuch
+ACL SETUSER acl:u <pw
+ACL SETUSER acl:u #abc
+ACL SETUSER acl:u #5E884898DA28047151D0E56F8DC6292773603D0D6AABBDD62A11EF721D1542D8
+ACL SETUSER acl:u #5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8
+ACL LIST
+ACL SETUSER acl:u !5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8
+ACL SETUSER acl:u !5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8
+ACL SETUSER acl:u !zz
+ACL SETUSER acl:u nopass
+ACL LIST
+ACL SETUSER acl:u >x
+ACL LIST
+ACL SETUSER acl:u resetpass
+ACL LIST
+ACL SETUSER acl:u >
+ACL LIST
+ACL SETUSER acl:u <
+ACL SETUSER acl:u nopass off
+ACL SETUSER acl:u skip-sanitize-payload
+ACL LIST
+ACL GETUSER acl:u
+ACL SETUSER acl:u sanitize-payload
+ACL SETUSER acl:u reset
+ACL LIST
+
+# What is refused, and that a refused rule changes nothing.
+ACL SETUSER acl:u on +get +nosuch
+ACL LIST
+ACL SETUSER acl:u +@nosuch
+ACL SETUSER acl:u -@nosuch
+ACL SETUSER acl:u +get|x|y
+ACL SETUSER acl:u +client|nosuch
+ACL SETUSER acl:u -client|nosuch
+ACL SETUSER acl:u -select|0
+ACL SETUSER acl:u +client|id|x
+ACL SETUSER acl:u +get|
+ACL SETUSER acl:u +
+ACL SETUSER acl:u -
+ACL SETUSER acl:u bogus
+ACL SETUSER acl:u ""
+ACL SETUSER acl:u ON
+ACL SETUSER acl:u Off NOPASS AllKeys ALLCHANNELS AllCommands
+ACL LIST
+ACL SETUSER "a b" on
+ACL SETUSER "a\0b" on
+ACL SETUSER "a\nb" on
+ACL DELUSER
+ACL DELUSER default
+ACL DELUSER nosuch acl:u acl:u
+ACL DELUSER acl:u default
+ACL LIST
+
+# ------------------------------------------------------------------ dry runs
+ACL SETUSER acl:t on >pw ~k* %R~r* %W~w* &ch* +get +set +exists +rename +sort +mget +eval +subscribe +psubscribe +publish +blpop +client|id +select|0 +config|get +xread +zunionstore +georadius +bitfield
+ACL DRYRUN acl:t get k1
+ACL DRYRUN acl:t get zz
+ACL DRYRUN acl:t GET r1
+ACL DRYRUN acl:t set r1 v
+ACL DRYRUN acl:t set w1 v
+ACL DRYRUN acl:t set w1 v GET
+ACL DRYRUN acl:t get w1
+ACL DRYRUN acl:t exists w1 r1 k1
+ACL DRYRUN acl:t exists w1 zz
+ACL DRYRUN acl:t rename k1 k2
+ACL DRYRUN acl:t rename r1 w1
+ACL DRYRUN acl:t rename k1 zz
+ACL DRYRUN acl:t mget k1 r1
+ACL DRYRUN acl:t mget k1 w1
+ACL DRYRUN acl:t sort k1
+ACL DRYRUN acl:t sort k1 BY x LIMIT 0 1 GET y STORE k2
+ACL DRYRUN acl:t sort k1 BY x LIMIT 0 1 GET y STORE zz
+ACL DRYRUN acl:t sort r1 STORE r2
+ACL DRYRUN acl:t georadius k1 0 0 1 km STORE zz
+ACL DRYRUN acl:t georadius k1 0 0 1 km STOREDIST k2
+ACL DRYRUN acl:t bitfield r1 GET u8 0
+ACL DRYRUN acl:t bitfield r1 SET u8 0 1
+ACL DRYRUN acl:t xread STREAMS k1 zz 0 0
+ACL DRYRUN acl:t xread COUNT 1 STREAMS k1 k2 0 0
+ACL DRYRUN acl:t zunionstore k1 2 k2 zz
+ACL DRYRUN acl:t zunionstore k1 2 k2 k3
+ACL DRYRUN acl:t eval "x" 1 zz
+ACL DRYRUN acl:t eval "x" 1 k
+ACL DRYRUN acl:t eval "x" x k
+ACL DRYRUN acl:t del k1
+ACL DRYRUN acl:t publish zz m
+ACL DRYRUN acl:t publish ch1 m
+ACL DRYRUN acl:t subscribe ch1 zz
+ACL DRYRUN acl:t psubscribe ch*
+ACL DRYRUN acl:t psubscribe ch1
+ACL DRYRUN acl:t blpop k zz 0
+ACL DRYRUN acl:t client kill x
+ACL DRYRUN acl:t CLIENT ID
+ACL DRYRUN acl:t client id
+ACL DRYRUN acl:t config get x
+ACL DRYRUN acl:t config set x y
+ACL DRYRUN acl:t select 0
+ACL DRYRUN acl:t select 5
+ACL DRYRUN acl:t auth x
+ACL DRYRUN acl:t hello
+ACL DRYRUN acl:t json.get k1
+ACL DRYRUN nosuch get k
+ACL DRYRUN acl:t nosuch k
+ACL DRYRUN acl:t get
+ACL DRYRUN acl:t get a b
+ACL DRYRUN acl:t client nosuch
+ACL DRYRUN acl:t client
+ACL DRYRUN acl:t
+ACL DRYRUN default del k1
+# A category takes what a first argument gave; a selector gives it back.
+ACL SETUSER acl:t -@all +select|0 -@fast
+ACL DRYRUN acl:t select 0
+ACL SETUSER acl:t -@all +select|0 +@fast -@fast +select|1
+ACL DRYRUN acl:t select 0
+ACL DRYRUN acl:t select 1
+ACL SETUSER acl:t -@all +config|get +select|0 -@admin
+ACL DRYRUN acl:t config get x
+ACL SETUSER acl:t -@all +@admin -client|kill +@connection
+ACL DRYRUN acl:t client kill x
+ACL DRYRUN acl:t client list
+ACL SETUSER acl:t reset on nopass ~a +get (~b +set) (&c +publish)
+ACL DRYRUN acl:t get a
+ACL DRYRUN acl:t get b
+ACL DRYRUN acl:t set b v
+ACL DRYRUN acl:t set a v
+ACL DRYRUN acl:t publish c m
+ACL DRYRUN acl:t publish d m
+ACL DRYRUN acl:t del a
+ACL DELUSER acl:t
+
+# ----------------------------------------------------- AUTH and who one is
+ACL SETUSER acl:t on >pw ~k* %R~r* %W~w* &ch* +get +set +del +exists +rename +client|id +select|0 +multi +exec +discard +subscribe +psubscribe +unsubscribe +punsubscribe +publish +eval +evalsha +fcall +script|load +blpop +lpush +ping +acl|whoami +hello +reset
+ACL SETUSER acl:off off >pw +@all ~*
+@conn=2 AUTH
+@conn=2 AUTH x
+@conn=2 AUTH a b c
+@conn=2 AUTH nosuch pw
+@conn=2 AUTH acl:t bad
+@conn=2 AUTH acl:off pw
+@conn=2 ACL WHOAMI
+@conn=2 AUTH default anything
+@conn=2 AUTH acl:t pw
+@conn=2 ACL WHOAMI
+@conn=2 auth acl:t pw
+@conn=2 HELLO 2 AUTH acl:t bad
+@conn=2 ACL WHOAMI
+@conn=2 @type HELLO 2 AUTH default x SETNAME named
+@conn=2 ACL WHOAMI
+@conn=2 @type HELLO 2 AUTH acl:t pw
+@conn=2 ACL WHOAMI
+@conn=2 RESET
+@conn=2 ACL WHOAMI
+@conn=2 AUTH acl:t pw
+@type ACL LOG
+@type ACL LOG 1
+ACL LOG 0
+ACL LOG -1
+ACL LOG x
+ACL LOG 1 2
+ACL LOG reset
+ACL LOG
+
+# --------------------------------------------------- what the user may do
+SET k1 v
+SET r1 v
+SET zz v
+@conn=2 GET k1
+@conn=2 GET zz
+@conn=2 SET r1 v
+@conn=2 GET r1
+@conn=2 SET w1 v
+@conn=2 SET w1 v GET
+@conn=2 GET w1
+@conn=2 EXISTS w1 r1
+@conn=2 EXISTS zz
+@conn=2 RENAME r1 w1
+@conn=2 RENAME k1 zz
+@conn=2 DEL k1 zz
+@conn=2 TYPE k1
+@conn=2 CLIENT ID x
+@conn=2 CLIENT GETNAME
+@conn=2 CLIENT LIST
+@conn=2 CLIENT
+@conn=2 CLIENT NOSUCH
+@conn=2 NOSUCHCMD
+@conn=2 GET
+@conn=2 TYPE
+@conn=2 SELECT 0
+@conn=2 SELECT 1
+@conn=2 select 0
+@conn=2 ACL LIST
+@conn=2 ACL SETUSER acl:t +@all
+@conn=2 ACL NOSUCH
+@conn=2 FLUSHALL
+@conn=2 CONFIG GET requirepass
+@conn=2 PING
+@conn=2 PING x y
+
+# Queued in a transaction: refused at once, and the transaction is spoilt.
+@conn=2 MULTI
+@conn=2 GET k1
+@conn=2 GET zz
+@conn=2 EXEC
+@conn=2 MULTI
+@conn=2 GET k1
+@conn=2 TYPE k1
+@conn=2 EXEC
+@conn=2 MULTI
+@conn=2 PUBLISH zz m
+@conn=2 DISCARD
+@conn=2 MULTI
+@conn=2 GET k1
+@conn=2 SET k2 v
+@conn=2 EXEC
+# Refused when EXEC runs it, if the rules changed after it was queued.
+@conn=2 MULTI
+@conn=2 GET k1
+@conn=2 SET k2 v
+@conn=2 PUBLISH ch1 m
+ACL SETUSER acl:t -get resetchannels
+@conn=2 EXEC
+ACL SETUSER acl:t +get &ch*
+@conn=2 MULTI
+@conn=2 GET k1
+ACL SETUSER acl:t resetkeys
+@conn=2 EXEC
+ACL SETUSER acl:t ~k* %R~r* %W~w*
+# EXEC itself, to a user that may not.
+ACL SETUSER acl:t -exec
+@conn=2 MULTI
+@conn=2 GET k1
+@conn=2 EXEC
+@conn=2 DISCARD
+@conn=2 EXEC
+ACL SETUSER acl:t +exec
+
+# Scripts and functions run as their caller.
+FUNCTION LOAD "#!lua name=acllib\nredis.register_function('aclget',function(keys,args) return redis.call('get',args[1]) end)\nredis.register_function{function_name='aclro',callback=function(keys,args) return redis.pcall('get',args[1]) end,flags={'no-writes'}}"
+@conn=2 EVAL "return redis.call('get','k1')" 0
+@conn=2 EVAL "return redis.call('get','zz')" 0
+@conn=2 EVAL "return redis.pcall('get','zz')" 0
+@conn=2 EVAL "return redis.pcall('get','zz').err" 0
+@conn=2 EVAL "return redis.call('type','k1')" 0
+@conn=2 EVAL "return redis.pcall('type','k1')" 0
+@conn=2 EVAL "return redis.pcall('set','r1','v')" 0
+@conn=2 EVAL "return redis.pcall('publish','zz','m')" 0
+@conn=2 EVAL "return redis.call('publish','ch1','m')" 0
+@conn=2 EVAL "return redis.pcall('select',1)" 0
+@conn=2 EVAL "return redis.call('select',0)" 0
+@conn=2 EVAL "return redis.pcall('auth','x')" 0
+@conn=2 EVAL "return redis.call('get',KEYS[1])" 1 zz
+@conn=2 EVAL "return 1" 1 zz
+@conn=2 EVAL "return 1" 2 k1 zz
+@conn=2 EVAL "return 1" 1 k1
+@conn=2 EVAL "return {redis.acl_check_cmd('get','k1'), redis.acl_check_cmd('get','zz'), redis.acl_check_cmd('type','k1'), redis.acl_check_cmd('publish','zz','m'), redis.acl_check_cmd('set','w1','v')}" 0
+@conn=2 EVAL "return redis.acl_check_cmd('nosuch')" 0
+@conn=2 EVAL "return redis.acl_check_cmd('get')" 0
+@conn=2 EVAL "redis.call('set','k3','v') return redis.call('type','k3')" 0
+@conn=2 GET k3
+@conn=2 EVAL_RO "return 1" 0
+@conn=2 FCALL aclget 0 k1
+@conn=2 FCALL aclget 0 zz
+@conn=2 FCALL aclget 1 zz k1
+@conn=2 FCALL aclro 0 zz
+@conn=2 FCALL_RO aclro 0 k1
+@conn=2 MULTI
+@conn=2 EVAL "return redis.call('type','k1')" 0
+@conn=2 EVAL "return redis.call('get','k1')" 0
+@conn=2 EXEC
+EVAL "return {redis.acl_check_cmd('type','k1'), redis.call('type','k1')}" 0
+FUNCTION DELETE acllib
+
+# Pub/sub: a channel must be allowed, a pattern must be one of the rules.
+@conn=2 PUBLISH zz m
+@conn=2 PUBLISH ch1 m
+@conn=2 SPUBLISH ch1 m
+@conn=2 SSUBSCRIBE ch1
+@conn=2 SUBSCRIBE zz
+@conn=2 @replies=2 SUBSCRIBE ch1 ch2
+@conn=2 SUBSCRIBE ch3 zz
+@conn=2 PSUBSCRIBE ch1
+@conn=2 PSUBSCRIBE ch*
+@conn=2 PUNSUBSCRIBE ch*
+@conn=2 GET zz
+@conn=2 GET k1
+@conn=2 TYPE k1
+@conn=2 @replies=2 UNSUBSCRIBE ch1 ch2
+@conn=2 PUNSUBSCRIBE ch*
+@conn=2 UNSUBSCRIBE zz
+@conn=2 PING
+
+# ------------------------------------------- subscribers of a changed user
+@conn=3 AUTH acl:t pw
+@conn=3 SUBSCRIBE ch1
+@conn=4 AUTH acl:t pw
+@conn=4 PSUBSCRIBE ch*
+@conn=5 AUTH acl:t pw
+@conn=5 SUBSCRIBE ch2
+# More is allowed: nobody is closed.
+ACL SETUSER acl:t &more
+PUBLISH ch1 m
+@conn=3 @read 1
+@conn=4 @read 1
+# Less: who is subscribed to what is no longer allowed is closed.
+ACL SETUSER acl:t resetchannels &ch1 &ch*
+PUBLISH ch2 m
+@conn=4 @read 1
+@conn=5 @read 1
+ACL SETUSER acl:t resetchannels &c*
+PUBLISH ch1 m
+@conn=3 @read 1
+@conn=4 PING
+@conn=5 PING
+@conn=5 ACL WHOAMI
+ACL SETUSER acl:t resetchannels
+@conn=3 PING
+ACL SETUSER acl:t &ch*
+@conn=2 PING
+
+# ----------------------------------------------------------- blocked clients
+DEL acl:list k1
+@conn=2 @replies=0 BLPOP k1 0
+ACL SETUSER acl:t -blpop
+LPUSH k1 a
+@conn=2 @read 1
+LLEN k1
+@conn=2 PING
+ACL SETUSER acl:t +blpop resetkeys
+@conn=2 BLPOP k1 0
+ACL SETUSER acl:t ~k* %R~r* %W~w*
+DEL k1
+@conn=2 @replies=0 BLPOP k1 0
+ACL SETUSER acl:t resetkeys
+LPUSH k1 a
+@conn=2 @read 1
+LLEN k1
+ACL SETUSER acl:t ~k* %R~r* %W~w*
+DEL k1
+# A user switched off keeps its connections, blocked or not.
+@conn=2 @replies=0 BLPOP k1 0
+ACL SETUSER acl:t off
+LPUSH k1 a
+@conn=2 @read 1
+@conn=2 GET k1
+@conn=2 AUTH acl:t pw
+@conn=2 ACL WHOAMI
+ACL SETUSER acl:t on
+
+# ---------------------------------------------------- CLIENT and the users
+@conn=2 CLIENT SETNAME acl-two
+CLIENT KILL USER nosuch
+CLIENT KILL USER acl:off
+CLIENT KILL USER default SKIPME yes ID 999999999
+CLIENT KILL USER acl:t
+@conn=2 PING
+@conn=2 ACL WHOAMI
+@conn=2 AUTH acl:t pw
+
+# ------------------------------------------- a user that is deleted
+@conn=2 @replies=0 BLPOP k1 0
+ACL DELUSER acl:t
+LPUSH k1 a
+LLEN k1
+DEL k1
+@conn=2 PING
+@conn=2 ACL WHOAMI
+# In a transaction; and the one that deletes itself gets its reply first.
+ACL SETUSER acl:t on nopass ~* &* +@all
+@conn=2 AUTH acl:t x
+@conn=2 MULTI
+@conn=2 SET k9 v
+@conn=3 AUTH acl:t x
+@conn=3 ACL DELUSER acl:t acl:off
+@conn=3 PING
+@conn=2 EXEC
+@conn=2 PING
+EXISTS k9
+ACL USERS
+
+# ------------------------------------------------------------- requirepass
+# Connections 2 and 3 are opened (and, like 1, authenticated) while no
+# password is asked for; RESET then makes each a newcomer, in RESP2.
+@conn=2 PING
+@conn=3 PING
+@conn=2 ACL WHOAMI
+@conn=3 ACL WHOAMI
+CONFIG GET requirepass
+CONFIG SET requirepass acl-secret
+CONFIG GET requirepass
+ACL LIST
+PING
+@conn=2 PING
+@conn=2 RESET
+@conn=2 PING
+@conn=2 GET
+@conn=2 NOSUCHCMD
+@conn=2 CLIENT NOSUCH
+@conn=2 ACL WHOAMI
+@conn=2 MULTI
+@conn=2 EXEC
+@conn=2 HELLO
+@conn=2 HELLO 3
+@conn=2 HELLO 4
+@conn=2 HELLO 2 SETNAME x
+@conn=2 AUTH bad
+@conn=2 AUTH default bad
+@conn=2 HELLO 2 AUTH default bad
+@conn=2 PING
+@conn=2 AUTH acl-secret
+@conn=2 ACL WHOAMI
+@conn=2 PING
+@conn=2 RESET
+@conn=2 PING
+@conn=2 AUTH default acl-secret
+@conn=2 PING
+@conn=2 RESET
+@conn=2 @type HELLO 2 AUTH default acl-secret
+@conn=2 PING
+@conn=2 RESET
+# The password changed by ACL SETUSER: CONFIG GET keeps what it was told.
+ACL SETUSER default >acl-other
+CONFIG GET requirepass
+@conn=2 AUTH acl-other
+@conn=2 AUTH acl-secret
+@conn=2 RESET
+# No password again, and nobody is asked for one.
+ACL SETUSER default nopass
+CONFIG GET requirepass
+@conn=2 PING
+@conn=2 AUTH x
+ACL SETUSER default >acl-other
+@conn=2 PING
+@conn=3 RESET
+@conn=3 PING
+CONFIG SET requirepass ""
+CONFIG GET requirepass
+ACL LIST
+@conn=3 PING
+# The default user switched off: who was in stays in, a newcomer is not let in.
+ACL SETUSER default off
+PING
+@conn=2 PING
+@conn=3 RESET
+@conn=3 PING
+@conn=3 AUTH default x
+ACL SETUSER default on
+@conn=3 PING
+ACL LIST
+CONFIG SET requirepass
+CONFIG SET requirepass a b
+FLUSHALL

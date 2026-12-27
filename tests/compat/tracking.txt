@@ -1,0 +1,522 @@
+# CLIENT TRACKING: server-assisted client-side caching. Connection 1 tracks,
+# connection 2 writes, connection 3 is the one invalidations are redirected to.
+#
+# An invalidation is a push, which only a RESP3 connection can be sent, so the
+# connections say which protocol they speak themselves: both runs of this
+# script do the same.
+
+@type HELLO 3
+@conn=2 @type HELLO 2
+
+# ------------------------------------------------------------ before tracking
+CLIENT TRACKINGINFO
+CLIENT GETREDIR
+CLIENT CACHING yes
+CLIENT CACHING no
+CLIENT CACHING maybe
+CLIENT TRACKING off
+CLIENT TRACKING
+
+# ------------------------------------------------------------- the default mode
+CLIENT TRACKING on
+CLIENT TRACKINGINFO
+CLIENT GETREDIR
+CLIENT CACHING yes
+CLIENT CACHING no
+CLIENT CACHING maybe
+GET k
+@conn=2 SET k 1
+@read 1
+# Told once: the key is forgotten until it is read again.
+@conn=2 SET k 2
+PING
+GET k
+# Its own write is told after the reply.
+@replies=2 SET k 3
+GET k
+MGET k k2
+@conn=2 MSET k 1 k2 2
+@read 2
+GET k
+# A read that fails for the type is a read; one with the wrong arguments is not.
+@conn=2 RPUSH list a
+GET list
+GET
+@conn=2 RPUSH list b
+@read 1
+# What does not change the key tells nobody.
+GET k
+@conn=2 DEL nosuch
+@conn=2 SET k 9 NX
+@conn=2 TOUCH k
+@conn=2 EXPIRE nosuch 10
+@conn=2 HDEL k2 f
+PING
+# What does, does: in place, with another expiry, by taking it away.
+@conn=2 APPEND k ""
+@read 1
+GET k
+@conn=2 EXPIRE k 100
+@read 1
+GET k
+@conn=2 PERSIST k
+@read 1
+GET k
+@conn=2 RENAME k k3
+@read 1
+GET k
+GET k3
+@conn=2 DEL k k3
+@read 1
+PING
+# Keys are remembered by name, whatever the database.
+SELECT 3
+GET dbk
+SELECT 0
+@conn=2 SET dbk 1
+@read 1
+GET dbk
+@conn=2 SELECT 5
+@conn=2 SET dbk 1
+@read 1
+@conn=2 SELECT 0
+# SWAPDB tells nobody.
+GET dbk
+@conn=2 SWAPDB 0 1
+PING
+@conn=2 SWAPDB 0 1
+@conn=2 DEL dbk
+@read 1
+
+# ---------------------------------------------- which commands remember their keys
+EXISTS x1
+TYPE x2
+TTL x3
+STRLEN x4
+OBJECT ENCODING x5
+LRANGE x6 0 -1
+SCARD x7
+HGETALL x8
+ZRANGE x9 0 -1
+XLEN x10
+BITCOUNT x11
+PFCOUNT x12
+SUNION x13 x14
+SORT_RO x15
+DUMP x16
+LCS x17 x18
+EXPIRETIME x19
+SUBSTR x20 0 1
+XREAD STREAMS x21 0
+SINTERCARD 2 x22 x23
+@conn=2 SET x1 1
+@read 1
+@conn=2 SET x2 1
+@read 1
+@conn=2 SET x3 1
+@read 1
+@conn=2 SET x4 1
+@read 1
+@conn=2 SET x5 1
+@read 1
+@conn=2 SET x6 1
+@read 1
+@conn=2 SET x7 1
+@read 1
+@conn=2 SET x8 1
+@read 1
+@conn=2 SET x9 1
+@read 1
+@conn=2 SET x10 1
+@read 1
+@conn=2 SET x11 1
+@read 1
+@conn=2 SET x12 1
+@read 1
+@conn=2 SET x13 1
+@read 1
+@conn=2 SET x14 1
+@read 1
+@conn=2 SET x15 1
+@read 1
+@conn=2 SET x16 1
+@read 1
+@conn=2 SET x17 1
+@read 1
+@conn=2 SET x18 1
+@read 1
+@conn=2 SET x19 1
+@read 1
+@conn=2 SET x20 1
+@read 1
+@conn=2 SET x21 1
+@read 1
+@conn=2 SET x22 1
+@read 1
+@conn=2 SET x23 1
+@read 1
+# Commands that write do not, though they read; nor do those with no key.
+GETEX w1
+GETDEL w2
+SORT w3
+ZRANGESTORE w4 w5 0 -1
+DBSIZE
+KEYS w*
+@conn=2 MSET w1 1 w2 1 w3 1 w4 1 w5 1
+PING
+# A script: the keys it is given are not remembered, the keys it reads are.
+EVAL_RO "return 1" 1 s1
+EVAL "return 1" 1 s2
+EVAL "return redis.call('get','s3')" 0
+EVAL_RO "return redis.call('get',KEYS[1])" 1 s4
+@conn=2 MSET s1 1 s2 1
+PING
+@conn=2 SET s3 1
+@read 1
+@conn=2 SET s4 1
+@read 1
+# What a script writes is its connection's write.
+GET s5
+@replies=2 EVAL "return redis.call('set','s5','1')" 0
+GET s5
+@replies=2 EVAL "redis.call('set','s5','2') return redis.call('get','s5')" 0
+@conn=2 SET s5 3
+@read 1
+
+# ------------------------------------------------------------------ transactions
+MULTI
+GET m1
+SET m1 1
+GET m2
+@replies=2 EXEC
+@conn=2 MSET m1 1 m2 2
+@read 1
+GET m1
+@conn=2 MULTI
+@conn=2 SET m1 2
+@conn=2 SET m1 3
+@conn=2 EXEC
+@read 1
+PING
+
+# ----------------------------------------------------------- blocked connections
+GET bl
+@replies=0 BLPOP bl 0
+@conn=2 RPUSH bl x
+@read 2
+GET bl
+@replies=2 LPUSH bl y
+GET bl
+@replies=2 LPOP bl
+XREAD BLOCK 50 STREAMS st $
+@conn=2 XADD st 1-1 a 1
+@read 1
+
+# ----------------------------------------------------- FLUSHALL, FLUSHDB, expiry
+GET k
+@conn=2 FLUSHALL
+@read 1
+@conn=2 SET k 1
+PING
+GET k
+@conn=2 FLUSHDB
+@read 1
+@conn=2 SELECT 7
+@conn=2 FLUSHDB
+@read 1
+@conn=2 SELECT 0
+# Its own FLUSHALL is told before the reply; one in a transaction or a script
+# after it, as everything else is.
+@replies=2 FLUSHALL
+GET k
+MULTI
+SET k 1
+FLUSHALL
+SET k 2
+@replies=3 EXEC
+GET k
+@replies=3 EVAL "redis.call('set','k','1') redis.call('flushall') return 5" 0
+@conn=2 SET e 1 PX 100
+GET e
+@sleep 500
+@read 1
+GET e
+
+# -------------------------------------------------- off and on again, and NOLOOP
+@conn=2 SET k 1
+GET k
+CLIENT TRACKING off
+CLIENT TRACKINGINFO
+CLIENT GETREDIR
+GET j
+@conn=2 SET j 1
+PING
+# What was remembered before is told once tracking is on again.
+CLIENT TRACKING on
+CLIENT TRACKING on
+@conn=2 SET k 2
+@read 1
+CLIENT TRACKING on NOLOOP
+CLIENT TRACKINGINFO
+GET k
+SET k 3
+PING
+EVAL "return redis.call('set','k','4')" 0
+MULTI
+SET k 5
+EXEC
+PING
+# Its own writes were not told, and the key is forgotten all the same.
+@conn=2 SET k 6
+PING
+GET k
+@conn=2 SET k 6
+@read 1
+# ON again sets the options anew.
+CLIENT TRACKING on
+CLIENT TRACKINGINFO
+GET k
+@replies=2 SET k 7
+
+# ------------------------------------------------------------- OPTIN and OPTOUT
+CLIENT TRACKING on OPTIN
+CLIENT TRACKINGINFO
+CLIENT TRACKING on OPTOUT
+CLIENT TRACKING on OPTIN OPTOUT
+CLIENT TRACKING on BCAST
+CLIENT TRACKING on BCAST OPTIN
+GET k
+@conn=2 SET k 1
+PING
+CLIENT CACHING no
+CLIENT CACHING yes
+CLIENT TRACKINGINFO
+GET k
+CLIENT TRACKINGINFO
+GET k2
+@conn=2 SET k2 1
+PING
+@conn=2 SET k 1
+@read 1
+# CACHING is about the next command, whatever it is, unless it is a CLIENT.
+CLIENT CACHING yes
+PING
+GET k
+@conn=2 SET k 1
+PING
+CLIENT CACHING yes
+@type CLIENT ID
+CLIENT GETNAME
+GET k
+@conn=2 SET k 1
+@read 1
+# In a transaction it is about every command of it.
+CLIENT CACHING yes
+MULTI
+GET m1
+GET m2
+EXEC
+GET m3
+@conn=2 MSET m1 1 m2 2 m3 3
+@read 2
+MULTI
+CLIENT CACHING yes
+GET m1
+GET m2
+EXEC
+GET m3
+@conn=2 MSET m1 1 m2 2 m3 3
+@read 2
+PING
+# Plain ON forgets OPTIN.
+CLIENT TRACKING on
+CLIENT TRACKINGINFO
+CLIENT CACHING yes
+CLIENT TRACKING off
+CLIENT TRACKING on OPTOUT
+CLIENT TRACKINGINFO
+CLIENT TRACKING on OPTIN
+CLIENT CACHING yes
+CLIENT CACHING no
+CLIENT TRACKINGINFO
+GET k
+GET k2
+@conn=2 MSET k 1 k2 2
+@read 1
+PING
+CLIENT TRACKING off
+
+# ------------------------------------------------------------------------ BCAST
+CLIENT TRACKING on PREFIX a
+CLIENT TRACKING on BCAST PREFIX a PREFIX ab
+CLIENT TRACKING on BCAST PREFIX ab PREFIX a
+CLIENT TRACKING on BCAST PREFIX a PREFIX a
+CLIENT TRACKING on BCAST PREFIX b: PREFIX a:
+CLIENT TRACKINGINFO
+CLIENT TRACKING on
+CLIENT TRACKING on OPTIN
+CLIENT TRACKING on BCAST PREFIX a
+CLIENT TRACKING on BCAST PREFIX a:
+CLIENT TRACKING on BCAST PREFIX b:1 PREFIX c:
+CLIENT TRACKING on BCAST PREFIX c:
+CLIENT TRACKINGINFO
+CLIENT CACHING yes
+# Nothing has to be read first, and a key is told every time it is written.
+@conn=2 SET a:1 1
+@read 1
+@conn=2 SET a:1 2
+@read 1
+@conn=2 SET other 1
+@conn=2 SET a 1
+PING
+# One message for each prefix, the keys of one command in order.
+@conn=2 MSET c:2 1 a:3 1 zz 1 a:2 1 c:1 1 b:9 1
+@read 3
+@conn=2 MULTI
+@conn=2 SET a:9 1
+@conn=2 SET x 1
+@conn=2 SET a:8 1
+@conn=2 DEL a:9
+@conn=2 EXEC
+@read 1
+@replies=2 SET c:5 1
+@replies=2 EVAL "redis.call('set','c:6','1') redis.call('set','c:4','1') return 1" 0
+@conn=2 DEL a:nosuch
+PING
+@conn=2 SET a:e 1 PX 100
+@read 1
+@sleep 500
+@read 1
+@conn=2 FLUSHALL
+@read 1
+@replies=2 FLUSHDB
+MULTI
+SET c:1 1
+FLUSHALL
+SET a:1 1
+@replies=4 EXEC
+# BCAST with no prefix adds the empty one, which every key starts with.
+CLIENT TRACKING off
+CLIENT TRACKING on BCAST NOLOOP
+CLIENT TRACKINGINFO
+CLIENT TRACKING on BCAST PREFIX a
+@conn=2 SET anything 1
+@read 1
+SET mine 1
+MULTI
+SET mine 2
+EXEC
+PING
+CLIENT TRACKING on BCAST
+@replies=2 SET mine 3
+CLIENT TRACKING off
+
+# --------------------------------------------------------------------- REDIRECT
+# A RESP2 connection cannot be pushed to: with tracking on it hears nothing.
+@conn=4 @type HELLO 2
+@conn=4 CLIENT TRACKING on
+@conn=4 CLIENT TRACKINGINFO
+@conn=4 GET k
+@conn=2 SET k 1
+@conn=4 PING
+@conn=4 CLIENT TRACKING off
+# It redirects to one that is subscribed, which gets them as messages.
+@conn=3 @type HELLO 2
+@conn=4 CLIENT TRACKING on REDIRECT
+@conn=4 CLIENT TRACKING on REDIRECT abc
+@conn=4 CLIENT TRACKING on REDIRECT 999999999
+@conn=4 CLIENT TRACKING on REDIRECT @id=3 REDIRECT @id=3
+@conn=4 CLIENT TRACKING on REDIRECT @id=3
+@conn=4 @type CLIENT TRACKINGINFO
+@conn=4 @type CLIENT GETREDIR
+@conn=4 GET k
+# Not subscribed yet: the invalidation is lost.
+@conn=2 SET k 2
+@conn=3 PING
+@conn=3 SUBSCRIBE __redis__:invalidate
+@conn=4 GET k
+@conn=2 SET k 3
+@conn=3 @read 1
+@conn=4 GET k
+@conn=4 SET k 4
+@conn=3 @read 1
+@conn=4 PING
+@conn=2 FLUSHALL
+@conn=3 @read 1
+# Subscribed to anything will do.
+@conn=3 SUBSCRIBE other
+@conn=3 UNSUBSCRIBE __redis__:invalidate
+@conn=4 GET k
+@conn=2 SET k 5
+@conn=3 @read 1
+# NOLOOP is about the connection that tracks.
+@conn=4 CLIENT TRACKING on REDIRECT @id=3 NOLOOP
+@conn=4 GET k
+@conn=4 SET k 6
+@conn=4 GET k
+@conn=2 SET k 7
+@conn=3 @read 1
+# BCAST, redirected.
+@conn=4 CLIENT TRACKING off
+@conn=4 CLIENT GETREDIR
+@conn=4 CLIENT TRACKING on REDIRECT @id=3 BCAST PREFIX r:
+@conn=2 MSET r:2 1 r:1 1
+@conn=3 @read 1
+# ON without REDIRECT stops redirecting.
+@conn=4 CLIENT TRACKING on BCAST
+@conn=4 CLIENT GETREDIR
+@conn=2 SET r:3 1
+@conn=3 PING
+@conn=4 CLIENT TRACKING off
+# A RESP3 connection is pushed to, subscribed or not.
+@conn=5 @type HELLO 3
+@conn=4 CLIENT TRACKING on REDIRECT @id=5
+@conn=4 GET k
+@conn=2 SET k 8
+@conn=5 @read 1
+@conn=5 PING
+# A connection may redirect to itself.
+@conn=5 CLIENT TRACKING on REDIRECT @id=5
+@conn=5 GET k
+@conn=2 SET k 9
+@conn=5 @read 1
+@conn=5 CLIENT TRACKING off
+# The target goes away: the connection that tracks is told when the next
+# invalidation finds it gone, if it can be pushed to.
+@conn=1 CLIENT TRACKING on REDIRECT @id=5
+@conn=1 GET k
+@conn=5 QUIT
+@sleep 100
+@type CLIENT TRACKINGINFO
+@conn=2 SET k 10
+@type @read 1
+@type CLIENT TRACKINGINFO
+@type CLIENT GETREDIR
+GET k
+@conn=2 SET k 11
+@type @read 1
+CLIENT TRACKING off
+CLIENT TRACKINGINFO
+
+# -------------------------------------------------------------- HELLO and RESET
+CLIENT TRACKING on NOLOOP
+@type HELLO 3
+CLIENT TRACKINGINFO
+GET k
+@conn=2 SET k 12
+@read 1
+# HELLO 2 keeps tracking on, though nothing can be sent.
+@type HELLO 2
+CLIENT TRACKINGINFO
+GET k
+@conn=2 SET k 13
+PING
+@type HELLO 3
+PING
+RESET
+CLIENT TRACKINGINFO
+CLIENT GETREDIR
+@type HELLO 3
+GET k
+@conn=2 SET k 14
+PING
