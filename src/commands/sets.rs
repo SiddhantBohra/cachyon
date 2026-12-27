@@ -510,6 +510,7 @@ fn store_combine(store: &Store, name: &str, how: Combine, args: &[Bytes], now: u
         for (member, at) in expiries {
             set.set_expiry(&member, at);
         }
+        shard.settle_expired(dst, now);
         shard.set(dst, Value::Set(set), None);
     }
     Ok(Resp::Integer(len as i64))

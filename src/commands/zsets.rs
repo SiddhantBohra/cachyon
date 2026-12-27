@@ -460,6 +460,7 @@ fn replace_zset(shard: &mut Shard, key: &[u8], zset: ZSet, now: u64) -> i64 {
     if len == 0 {
         shard.remove(key, now);
     } else {
+        shard.settle_expired(key, now);
         shard.set(key, Value::ZSet(zset), None);
     }
     len as i64

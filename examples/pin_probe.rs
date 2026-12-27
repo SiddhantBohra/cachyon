@@ -106,6 +106,10 @@ fn list(n: usize) -> Vec<u8> {
     format!("list:{n}").into_bytes()
 }
 
+fn vset(n: usize) -> Vec<u8> {
+    format!("vset:{n}").into_bytes()
+}
+
 fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
@@ -178,6 +182,53 @@ fn scenarios() -> Vec<Scenario> {
                 (0..n)
                     .filter(|i| i % KEEP_EVERY != 0)
                     .map(|i| vec![b"DEL".to_vec(), element(i)])
+                    .collect()
+            },
+            survivors: |n| n.div_ceil(KEEP_EVERY),
+        },
+        Scenario {
+            name: "ARSET, then ARDEL all but 1 in 400",
+            write: |i| {
+                vec![
+                    b"ARSET".to_vec(),
+                    b"array".to_vec(),
+                    (i * 16).to_string().into_bytes(),
+                    element(i),
+                ]
+            },
+            trim: |n| {
+                (0..n)
+                    .filter(|i| i % KEEP_EVERY != 0)
+                    .map(|i| {
+                        vec![
+                            b"ARDEL".to_vec(),
+                            b"array".to_vec(),
+                            (i * 16).to_string().into_bytes(),
+                        ]
+                    })
+                    .collect()
+            },
+            survivors: |n| n.div_ceil(KEEP_EVERY),
+        },
+        Scenario {
+            name: "VADD 4 each to vsets, VREM all but 1 in 400",
+            write: |i| {
+                vec![
+                    b"VADD".to_vec(),
+                    vset(i / 4),
+                    b"VALUES".to_vec(),
+                    b"2".to_vec(),
+                    b"1".to_vec(),
+                    (i % 4).to_string().into_bytes(),
+                    element(i),
+                    b"SETATTR".to_vec(),
+                    element(i),
+                ]
+            },
+            trim: |n| {
+                (0..n)
+                    .filter(|i| i % KEEP_EVERY != 0)
+                    .map(|i| vec![b"VREM".to_vec(), vset(i / 4), element(i)])
                     .collect()
             },
             survivors: |n| n.div_ceil(KEEP_EVERY),

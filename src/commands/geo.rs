@@ -902,6 +902,7 @@ fn search(store: &Store, args: &[Bytes], now: u64, variant: &Variant) -> Reply {
             // Members come from the source set, which owns them.
             result.insert(point.member, score);
         }
+        shard.settle_expired(store_key, now);
         shard.set(store_key, Value::ZSet(result), None);
     }
     Ok(Resp::Integer(stored))

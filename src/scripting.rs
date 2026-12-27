@@ -392,6 +392,9 @@ pub(crate) struct Scripting {
     /// The function that is running: its name and the command that called
     /// it, for `FUNCTION STATS`.
     calling: Mutex<Option<(Bytes, Vec<Bytes>)>>,
+    /// Prepared `HIMPORT` fieldsets for `EVAL` scripts and `FCALL` functions.
+    eval_fieldsets: crate::commands::hashes::Fieldsets,
+    func_fieldsets: crate::commands::hashes::Fieldsets,
 }
 
 impl Scripting {
@@ -406,6 +409,8 @@ impl Scripting {
             libraries: AtomicUsize::new(0),
             registered: AtomicUsize::new(0),
             calling: Mutex::new(None),
+            eval_fieldsets: crate::commands::hashes::Fieldsets::default(),
+            func_fieldsets: crate::commands::hashes::Fieldsets::default(),
             env: Mutex::new(env),
             state: AtomicU64::new(0),
             epoch: Instant::now(),
@@ -656,6 +661,7 @@ pub(crate) fn on_script_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     }
     let resp3 = crate::resp::for_resp3();
     let caller = crate::acl::caller();
+    let fieldsets = crate::commands::hashes::current_fieldsets();
     // Whose command this is, for `crate::tracking`.
     let tracking = crate::tracking::context();
     // The runtime of the calling thread, for `wake_the_runtime`.
@@ -671,6 +677,7 @@ pub(crate) fn on_script_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
                 let _protocol = ProtocolScope::set(resp3);
                 // And the user the script runs for.
                 let _user = crate::acl::Scope::enter(caller);
+                let _fieldsets = crate::commands::hashes::FieldsetScope::enter(fieldsets);
                 let (done, written) = crate::tracking::adopted(tracking, work);
                 (done, written, crate::store::hold_stats())
             })
@@ -883,6 +890,8 @@ impl Engine {
             read_only: runner.read_only || flags.no_writes,
             wrote: false,
         };
+        let _fieldsets =
+            crate::commands::hashes::FieldsetScope::enter(Some(scripting.eval_fieldsets.clone()));
         let _began = scripting.begin(false);
         env.run_sha(&sha, request.keys, request.args, resp3, &mut host)
             .unwrap_or_else(|| Resp::error(NO_SCRIPT))
@@ -935,6 +944,8 @@ impl Engine {
             wrote: false,
         };
         *scripting.calling.lock() = Some((spelling, args.to_vec()));
+        let _fieldsets =
+            crate::commands::hashes::FieldsetScope::enter(Some(scripting.func_fieldsets.clone()));
         let began = scripting.begin(true);
         let reply = env.call(name, keys, arguments, resp3, &mut host);
         drop(began);
@@ -1030,6 +1041,7 @@ impl Engine {
                 }
                 let mut libraries = self.store().lock_shard(0);
                 let mut env = patiently(&scripting.functions);
+                scripting.func_fieldsets.clear();
                 if env.counts().0 != 0 {
                     env.flush();
                     scripting.count(&env);
@@ -1193,6 +1205,7 @@ impl Engine {
                     _ => return Err(Resp::error("ERR SCRIPT FLUSH only support SYNC|ASYNC option")),
                 }
                 patiently(&scripting.env).flush();
+                scripting.eval_fieldsets.clear();
                 Ok(Resp::ok())
             }
             "SCRIPT|KILL" => Ok(scripting.kill(false)),

@@ -1,0 +1,414 @@
+# BLESS: key eviction protection (BLESS SET, BLESS GET, BLESS CLEAR, BLESS SCAN)
+# and NO-EVICT flag lifecycle across overwrites, deletions, collection auto-delete,
+# expiry, RENAME, RENAMENX, COPY, MOVE, SWAPDB, RESTORE, MULTI/EXEC, EVAL, and RESP2/RESP3.
+
+# ------------------------------------------------------- container & arity ---
+BLESS
+bless
+BLESS HELP
+BLESS help
+BLESS BOGUS
+BLESS bogus a b
+BLESS "BOGUS\0x" k NO-EVICT
+BLESS SET
+BLESS SET k
+BLESS SET k NO-EVICT NO-EVICT
+BLESS CLEAR
+BLESS CLEAR k
+BLESS CLEAR k NO-EVICT NO-EVICT
+BLESS GET
+BLESS GET k1 k2
+BLESS SCAN
+BLESS SCAN 0
+
+# ----------------------------------------- argument checks vs key lookup ---
+BLESS SET missing BOGUS
+BLESS CLEAR missing BOGUS
+BLESS SET missing ""
+BLESS CLEAR missing ""
+BLESS SET missing NO-EVICT
+BLESS CLEAR missing NO-EVICT
+BLESS GET missing
+SET bl:k1 v1
+BLESS SET bl:k1 BOGUS
+BLESS CLEAR bl:k1 BOGUS
+BLESS SET bl:k1 NO-TOUCH
+FLUSHALL
+
+# ---------------------------------------- SET, GET, CLEAR & case folding ---
+SET bl:s hello
+BLESS GET bl:s
+BLESS CLEAR bl:s NO-EVICT
+BLESS SET bl:s NO-EVICT
+BLESS SET bl:s NO-EVICT
+BLESS SET bl:s no-evict
+BLESS SET bl:s No-Evict
+BLESS GET bl:s
+bless get bl:s
+BLESS CLEAR bl:s no-evict
+BLESS CLEAR bl:s NO-EVICT
+BLESS GET bl:s
+# C-string flag matching up to NUL.
+BLESS SET bl:s "NO-EVICT\0ignored"
+BLESS GET bl:s
+BLESS CLEAR bl:s "no-evict\0ignored"
+BLESS GET bl:s
+FLUSHALL
+
+# ---------------------------------------------------- every value type ---
+SET bl:str val
+RPUSH bl:list a b
+HSET bl:hash f1 v1
+SADD bl:set m1
+ZADD bl:zset 1.5 m1
+XADD bl:stream 1-1 f v
+ARSET bl:arr 0 x
+VADD bl:vset VALUES 2 1 0 e1
+
+BLESS SET bl:str NO-EVICT
+BLESS SET bl:list NO-EVICT
+BLESS SET bl:hash NO-EVICT
+BLESS SET bl:set NO-EVICT
+BLESS SET bl:zset NO-EVICT
+BLESS SET bl:stream NO-EVICT
+BLESS SET bl:arr NO-EVICT
+BLESS SET bl:vset NO-EVICT
+
+BLESS GET bl:str
+BLESS GET bl:list
+BLESS GET bl:hash
+BLESS GET bl:set
+BLESS GET bl:zset
+BLESS GET bl:stream
+BLESS GET bl:arr
+BLESS GET bl:vset
+@unordered BLESS SCAN 0 NO-EVICT COUNT 100
+FLUSHALL
+
+# ----------------------------- overwrites & in-place mutations preserve ---
+SET bl:ow 1
+BLESS SET bl:ow NO-EVICT
+SET bl:ow 2
+BLESS GET bl:ow
+INCR bl:ow
+BLESS GET bl:ow
+APPEND bl:ow 0
+BLESS GET bl:ow
+GETSET bl:ow 99
+BLESS GET bl:ow
+MSET bl:ow 100 bl:other 200
+BLESS GET bl:ow
+BLESS GET bl:other
+SETEX bl:ow 60 300
+BLESS GET bl:ow
+PSETEX bl:ow 60000 400
+BLESS GET bl:ow
+PERSIST bl:ow
+BLESS GET bl:ow
+# Type-changing SET overwrite on a blessed collection preserves NO-EVICT.
+RPUSH bl:col a b
+BLESS SET bl:col NO-EVICT
+SET bl:col now_string
+BLESS GET bl:col
+FLUSHALL
+
+# -------------------------- deletions & empty-collection auto-delete clear ---
+SET bl:d1 v
+BLESS SET bl:d1 NO-EVICT
+DEL bl:d1
+BLESS GET bl:d1
+SET bl:d1 fresh
+BLESS GET bl:d1
+
+SET bl:d2 v
+BLESS SET bl:d2 NO-EVICT
+UNLINK bl:d2
+BLESS GET bl:d2
+SET bl:d2 fresh
+BLESS GET bl:d2
+
+SET bl:d3 v
+BLESS SET bl:d3 NO-EVICT
+GETDEL bl:d3
+BLESS GET bl:d3
+SET bl:d3 fresh
+BLESS GET bl:d3
+
+# Empty collection auto-deletion clears NO-EVICT.
+RPUSH bl:el a b
+BLESS SET bl:el NO-EVICT
+LPOP bl:el
+BLESS GET bl:el
+LPOP bl:el
+BLESS GET bl:el
+RPUSH bl:el c
+BLESS GET bl:el
+
+HSET bl:eh f1 v1
+BLESS SET bl:eh NO-EVICT
+HDEL bl:eh f1
+BLESS GET bl:eh
+HSET bl:eh f1 v2
+BLESS GET bl:eh
+
+SADD bl:es m1
+BLESS SET bl:es NO-EVICT
+SREM bl:es m1
+BLESS GET bl:es
+SADD bl:es m2
+BLESS GET bl:es
+
+ZADD bl:ez 1 m1
+BLESS SET bl:ez NO-EVICT
+ZREM bl:ez m1
+BLESS GET bl:ez
+ZADD bl:ez 1 m2
+BLESS GET bl:ez
+
+ARSET bl:ea 0 x
+BLESS SET bl:ea NO-EVICT
+ARDEL bl:ea 0
+BLESS GET bl:ea
+ARSET bl:ea 0 y
+BLESS GET bl:ea
+
+VADD bl:ev VALUES 2 1 0 e1
+BLESS SET bl:ev NO-EVICT
+VREM bl:ev e1
+BLESS GET bl:ev
+VADD bl:ev VALUES 2 1 0 e2
+BLESS GET bl:ev
+
+# FLUSHDB and FLUSHALL clear NO-EVICT.
+SET bl:fl 1
+BLESS SET bl:fl NO-EVICT
+SELECT 1
+SET bl:fl1 1
+BLESS SET bl:fl1 NO-EVICT
+SELECT 0
+FLUSHDB
+SET bl:fl 2
+BLESS GET bl:fl
+SELECT 1
+BLESS GET bl:fl1
+FLUSHALL
+SET bl:fl1 2
+BLESS GET bl:fl1
+SELECT 0
+FLUSHALL
+
+# ---------------------------------------------------- key & subkey expiry ---
+SET bl:exp1 val PX 80
+BLESS SET bl:exp1 NO-EVICT
+SET bl:exp2 val PX 80
+BLESS SET bl:exp2 NO-EVICT
+SET bl:exp3 val PX 80
+BLESS SET bl:exp3 NO-EVICT
+HSET bl:hexp f1 v1
+BLESS SET bl:hexp NO-EVICT
+HPEXPIRE bl:hexp 80 FIELDS 1 f1
+BLESS GET bl:exp1
+BLESS GET bl:hexp
+@sleep 160
+# Trigger lazy reap of the expired hash field on Redis before scanning,
+# since Redis's background active-expiry cycle can lag behind 160 ms.
+HGET bl:hexp f1
+BLESS SCAN 0 NO-EVICT
+BLESS GET bl:exp1
+BLESS SET bl:exp2 NO-EVICT
+# Overwriting an already-expired blessed key starts fresh without NO-EVICT.
+SET bl:exp3 after_expiry
+BLESS GET bl:exp3
+SET bl:exp1 recreated
+BLESS GET bl:exp1
+BLESS GET bl:hexp
+HSET bl:hexp f1 v2
+BLESS GET bl:hexp
+FLUSHALL
+
+# -------------------------------------------------- RENAME and RENAMENX ---
+SET bl:r1 a
+BLESS SET bl:r1 NO-EVICT
+RENAME bl:r1 bl:r1
+BLESS GET bl:r1
+RENAME bl:r1 bl:r2
+BLESS GET bl:r1
+BLESS GET bl:r2
+
+# RENAME blessed onto existing unblessed transfers NO-EVICT.
+SET bl:r3 plain
+RENAME bl:r2 bl:r3
+BLESS GET bl:r3
+
+# RENAME unblessed onto existing blessed replaces dst (clears NO-EVICT).
+SET bl:plain p
+RENAME bl:plain bl:r3
+BLESS GET bl:r3
+
+# RENAMENX when dst exists vs when dst is free.
+SET bl:nx1 v1
+BLESS SET bl:nx1 NO-EVICT
+SET bl:nx2 v2
+RENAMENX bl:nx1 bl:nx2
+BLESS GET bl:nx1
+BLESS GET bl:nx2
+RENAMENX bl:nx1 bl:nx3
+BLESS GET bl:nx1
+BLESS GET bl:nx3
+FLUSHALL
+
+# ----------------------------------------------- COPY, MOVE, and SWAPDB ---
+SET bl:c1 hello
+BLESS SET bl:c1 NO-EVICT
+COPY bl:c1 bl:c2
+BLESS GET bl:c1
+BLESS GET bl:c2
+
+# COPY without REPLACE when destination exists leaves destination's blessing untouched.
+SET bl:unb plain
+COPY bl:unb bl:c2
+BLESS GET bl:c2
+# COPY with REPLACE from unblessed source onto blessed destination clears NO-EVICT.
+COPY bl:unb bl:c2 REPLACE
+BLESS GET bl:c2
+# COPY with REPLACE from blessed source onto unblessed destination sets NO-EVICT.
+COPY bl:c1 bl:c2 REPLACE
+BLESS GET bl:c2
+
+# Cross-database COPY.
+COPY bl:c1 bl:cdb1 DB 1
+SELECT 1
+BLESS GET bl:cdb1
+SET bl:target old
+COPY bl:cdb1 bl:target
+BLESS GET bl:target
+SELECT 0
+COPY bl:c1 bl:target DB 1 REPLACE
+SELECT 1
+BLESS GET bl:target
+SELECT 0
+COPY bl:unb bl:target DB 1 REPLACE
+SELECT 1
+BLESS GET bl:target
+SELECT 0
+FLUSHALL
+
+# MOVE transfers NO-EVICT to the destination database.
+SET bl:mv val
+BLESS SET bl:mv NO-EVICT
+MOVE bl:mv 1
+BLESS GET bl:mv
+SET bl:mv fresh0
+BLESS GET bl:mv
+SELECT 1
+BLESS GET bl:mv
+SELECT 0
+
+# SWAPDB swaps blessings along with their databases.
+@unordered BLESS SCAN 0 NO-EVICT
+SWAPDB 0 1
+BLESS GET bl:mv
+@unordered BLESS SCAN 0 NO-EVICT
+SELECT 1
+BLESS GET bl:mv
+@unordered BLESS SCAN 0 NO-EVICT
+SELECT 0
+FLUSHALL
+
+# ------------------------------------------------------- DUMP & RESTORE ---
+SET bl:dump_src hello
+BLESS SET bl:dump_src NO-EVICT
+DUMP bl:dump_src
+# RESTORE into a new key does NOT carry NO-EVICT.
+RESTORE bl:rest_new 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6"
+BLESS GET bl:rest_new
+# RESTORE ... REPLACE onto an existing blessed key preserves NO-EVICT.
+SET bl:rest_blessed before
+BLESS SET bl:rest_blessed NO-EVICT
+RESTORE bl:rest_blessed 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE
+GET bl:rest_blessed
+BLESS GET bl:rest_blessed
+# RESTORE ... REPLACE onto an existing unblessed key leaves it unblessed.
+SET bl:rest_plain before
+RESTORE bl:rest_plain 0 "\x00\x05hello\x11\x00\xf4\xc8\xc8\xe2\x89?b\xb6" REPLACE
+BLESS GET bl:rest_plain
+FLUSHALL
+
+# ----------------------------------------------------------- BLESS SCAN ---
+BLESS SCAN 0 NO-EVICT
+BLESS SCAN 0 no-evict COUNT 10
+BLESS SCAN +0 NO-EVICT
+BLESS SCAN 00 NO-EVICT
+BLESS SCAN abc NO-EVICT
+BLESS SCAN -1 NO-EVICT
+BLESS SCAN "" NO-EVICT
+BLESS SCAN 18446744073709551616 NO-EVICT
+BLESS SCAN abc BOGUS
+BLESS SCAN 0 BOGUS
+BLESS SCAN 0 BOGUS COUNT 0
+BLESS SCAN 0 NO-EVICT COUNT
+BLESS SCAN 0 NO-EVICT BOGUS
+BLESS SCAN 0 NO-EVICT BOGUS 1
+BLESS SCAN 0 NO-EVICT MATCH *
+BLESS SCAN 0 NO-EVICT TYPE string
+BLESS SCAN 0 NO-EVICT COUNT 5 EXTRA
+BLESS SCAN 0 NO-EVICT COUNT abc
+BLESS SCAN 0 NO-EVICT COUNT ""
+BLESS SCAN 0 NO-EVICT COUNT 9223372036854775808
+BLESS SCAN 0 NO-EVICT COUNT 0
+BLESS SCAN 0 NO-EVICT COUNT -1
+BLESS SCAN 0 NO-EVICT COUNT -9223372036854775808
+
+MSET bl:s1 1 bl:s2 2 bl:s3 3 bl:u1 4 bl:u2 5
+BLESS SET bl:s1 NO-EVICT
+BLESS SET bl:s2 NO-EVICT
+BLESS SET bl:s3 NO-EVICT
+@unordered BLESS SCAN 0 NO-EVICT
+@unordered BLESS SCAN 0 no-evict count 100
+@unordered BLESS SCAN 0 NO-EVICT COUNT 9223372036854775807
+BLESS CLEAR bl:s2 NO-EVICT
+@unordered BLESS SCAN 0 NO-EVICT
+
+# Full pagination across cursors with small COUNT via Lua.
+EVAL "for i = 1, 20 do local k = 'bl:p:' .. i redis.call('SET', k, i) if i % 2 == 0 then redis.call('BLESS', 'SET', k, 'NO-EVICT') end end return 'OK'" 0
+EVAL "local seen = {} local c = '0' repeat local r = redis.call('BLESS', 'SCAN', c, 'NO-EVICT', 'COUNT', 2) c = r[1] for _, k in ipairs(r[2]) do seen[#seen + 1] = k end until c == '0' table.sort(seen) return seen" 0
+FLUSHALL
+
+# ---------------------------------------------- MULTI/EXEC, EVAL & COMMAND ---
+COMMAND GETKEYS BLESS SET mykey NO-EVICT
+COMMAND GETKEYS BLESS CLEAR mykey NO-EVICT
+COMMAND GETKEYS BLESS GET mykey
+COMMAND GETKEYS BLESS SCAN 0 NO-EVICT
+
+MULTI
+SET bl:tx 1
+BLESS GET bl:tx
+BLESS SET bl:tx NO-EVICT
+BLESS SET bl:tx NO-EVICT
+BLESS GET bl:tx
+BLESS SCAN 0 NO-EVICT
+BLESS CLEAR bl:tx NO-EVICT
+BLESS GET bl:tx
+EXEC
+
+# Queue-time refusals abort the transaction.
+MULTI
+BLESS BOGUS
+EXEC
+MULTI
+BLESS SET only_one_arg
+EXEC
+
+# Scripting: EVAL and read-only EVAL_RO.
+SET bl:ev 1
+EVAL "return {redis.call('BLESS', 'SET', KEYS[1], 'NO-EVICT'), redis.call('BLESS', 'GET', KEYS[1])}" 1 bl:ev
+EVAL_RO "return {redis.call('BLESS', 'GET', KEYS[1]), redis.call('BLESS', 'SCAN', '0', 'NO-EVICT')}" 1 bl:ev
+EVAL_RO "return redis.pcall('BLESS', 'SET', KEYS[1], 'NO-EVICT')" 1 bl:ev
+EVAL_RO "return redis.pcall('BLESS', 'CLEAR', KEYS[1], 'NO-EVICT')" 1 bl:ev
+
+# Explicit RESP3 check on a dedicated connection: BLESS GET returns an Array (*), not a Set (~).
+@conn=3 @type HELLO 3
+@conn=3 BLESS GET bl:ev
+@conn=3 BLESS CLEAR bl:ev NO-EVICT
+@conn=3 BLESS GET bl:ev
+FLUSHALL

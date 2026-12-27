@@ -107,7 +107,7 @@ fn contents_of(engine: &Engine, db: u32, all: &mut Contents) {
     for index in 0..store.shard_count() {
         let shard = store.lock_shard(index);
         for (key, value, expiry) in shard.iter_all() {
-            let text = match value {
+            let mut text = match value {
                 ValueRef::String(text) => format!("string {text:?}"),
                 ValueRef::List(list) => format!("list {list:?}"),
                 ValueRef::Hash(hash) => {
@@ -133,6 +133,9 @@ fn contents_of(engine: &Engine, db: u32, all: &mut Contents) {
                 ValueRef::Array(array) => format!("array {array:?}"),
                 ValueRef::VectorSet(set) => format!("vectorset {set:?}"),
             };
+            if shard.is_blessed(key) {
+                text.push_str(" [NO-EVICT]");
+            }
             all.insert((db, key.to_vec()), (text, expiry));
         }
     }
@@ -2489,4 +2492,154 @@ fn a_directory_from_before_databases_loads_into_database_0() {
     let recovered = reopen_matches(dir.path(), engine, journal);
     assert_eq!(run_in(&recovered, 4, T, "LRANGE snap:list 0 -1"), Resp::bulk_array(["b", "c", "d", "e"]));
     assert_eq!(run_in(&recovered, 0, T, "DBSIZE"), Resp::Integer(24));
+}
+
+#[test]
+fn bless_survives_wal_and_snapshots() {
+    for snapshot in [false, true] {
+        let dir = TempDir::new("bless");
+        let (engine, journal) = open(dir.path(), 0);
+        let records = || journal.dir().wal().stats().records;
+
+        // Failed or idempotent (:0) BLESS commands write nothing to the WAL.
+        let before = records();
+        assert_eq!(run(&engine, T, "BLESS SET missing NO-EVICT"), Resp::error("ERR no such key"));
+        assert_eq!(run(&engine, T, "BLESS CLEAR missing NO-EVICT"), Resp::error("ERR no such key"));
+        assert_eq!(records(), before);
+
+        run(&engine, T, "SET s1 v1");
+        let before = records();
+        assert_eq!(run(&engine, T, "BLESS CLEAR s1 NO-EVICT"), Resp::Integer(0));
+        assert_eq!(records(), before);
+        assert_eq!(run(&engine, T, "BLESS SET s1 NO-EVICT"), Resp::Integer(1));
+        assert_eq!(records(), before + 1);
+        assert_eq!(run(&engine, T, "BLESS SET s1 no-evict"), Resp::Integer(0));
+        assert_eq!(records(), before + 1);
+
+        // Overwrite preserves; CLEAR, DEL, empty-collection removal, and expiry clear.
+        run(&engine, T, "SET s1 v2 EX 100");
+        run(&engine, T, "SET cleared c");
+        run(&engine, T, "BLESS SET cleared NO-EVICT");
+        let before = records();
+        assert_eq!(run(&engine, T, "BLESS CLEAR cleared NO-EVICT"), Resp::Integer(1));
+        assert_eq!(records(), before + 1);
+        assert_eq!(run(&engine, T, "BLESS CLEAR cleared NO-EVICT"), Resp::Integer(0));
+        assert_eq!(records(), before + 1);
+
+        run(&engine, T, "SET deleted d");
+        run(&engine, T, "BLESS SET deleted NO-EVICT");
+        run(&engine, T, "DEL deleted");
+        run(&engine, T, "SET deleted d2");
+
+        run(&engine, T, "RPUSH list a");
+        run(&engine, T, "BLESS SET list NO-EVICT");
+        run(&engine, T, "LPOP list");
+        run(&engine, T, "RPUSH list b");
+
+        // Every collection type blessed, plus multi-DB RENAME, COPY, MOVE, SWAPDB, RESTORE, EXEC.
+        run(&engine, T, "HSET hash f1 v1 f2 v2");
+        run(&engine, T, "BLESS SET hash NO-EVICT");
+        run(&engine, T, "SADD set m1 m2");
+        run(&engine, T, "BLESS SET set NO-EVICT");
+        run(&engine, T, "ZADD zset 1.5 m1");
+        run(&engine, T, "BLESS SET zset NO-EVICT");
+        run(&engine, T, "XADD stream 1-1 f v");
+        run(&engine, T, "BLESS SET stream NO-EVICT");
+        run(&engine, T, "ARSET arr 0 x 5 y");
+        run(&engine, T, "BLESS SET arr NO-EVICT");
+
+        run(&engine, T, "SET ren_src rs");
+        run(&engine, T, "BLESS SET ren_src NO-EVICT");
+        run(&engine, T, "RENAME ren_src ren_dst");
+        run(&engine, T, "COPY ren_dst copy_same");
+        run(&engine, T, "COPY ren_dst copy_db2 DB 2");
+        run(&engine, T, "SET mv_key mv");
+        run(&engine, T, "BLESS SET mv_key NO-EVICT");
+        run(&engine, T, "MOVE mv_key 3");
+        run(&engine, T, "SWAPDB 2 4");
+
+        // RESTORE new (unblessed) vs RESTORE REPLACE on existing blessed key.
+        let Resp::Bulk(payload) = run(&engine, T, "DUMP s1") else { panic!("expected dump") };
+        engine.execute_at(
+            &[Bytes::from("RESTORE"), Bytes::from("rest_new"), Bytes::from("0"), payload.clone()],
+            T,
+        );
+        run(&engine, T, "SET rest_keep old");
+        run(&engine, T, "BLESS SET rest_keep NO-EVICT");
+        engine.execute_at(
+            &[
+                Bytes::from("RESTORE"),
+                Bytes::from("rest_keep"),
+                Bytes::from("0"),
+                payload,
+                Bytes::from("REPLACE"),
+            ],
+            T,
+        );
+
+        // Expired blessed key overwritten by MSET after expiry loses its blessing on both live & replay.
+        run(&engine, T, "SET exp_over old PX 50");
+        run(&engine, T, "BLESS SET exp_over NO-EVICT");
+        run(&engine, T + 100, "MSET exp_over fresh");
+
+        // Transaction with BLESS SET and BLESS CLEAR.
+        exec(
+            &engine,
+            T + 100,
+            &[
+                "SET tx_keep 1",
+                "BLESS SET tx_keep NO-EVICT",
+                "SET tx_clear 1",
+                "BLESS SET tx_clear NO-EVICT",
+                "BLESS CLEAR tx_clear NO-EVICT",
+            ],
+        );
+
+        if snapshot {
+            journal.snapshot(engine.store()).unwrap();
+            // Post-snapshot WAL changes on top of snapshot.
+            run(&engine, T + 100, "BLESS CLEAR hash NO-EVICT");
+            run_in(&engine, 3, T + 100, "SET db3_extra x");
+            run_in(&engine, 3, T + 100, "BLESS SET db3_extra NO-EVICT");
+        }
+
+        let recovered = reopen_matches(dir.path(), engine, journal);
+        let blessed = Resp::bulk_array(["NO-EVICT"]);
+        let unblessed = Resp::Array(Vec::new());
+        let check = |db: u32, key: &str| run_in(&recovered, db, T + 100, &format!("BLESS GET {key}"));
+
+        for key in ["s1", "set", "zset", "stream", "arr", "ren_dst", "copy_same", "rest_keep", "tx_keep"] {
+            assert_eq!(check(0, key), blessed, "{key} (snapshot={snapshot})");
+        }
+        assert_eq!(
+            check(0, "hash"),
+            if snapshot { unblessed.clone() } else { blessed.clone() }
+        );
+        for key in ["cleared", "deleted", "list", "rest_new", "exp_over", "tx_clear"] {
+            assert_eq!(check(0, key), unblessed, "{key} (snapshot={snapshot})");
+        }
+        assert_eq!(check(4, "copy_db2"), blessed);
+        assert_eq!(check(3, "mv_key"), blessed);
+        if snapshot {
+            assert_eq!(check(3, "db3_extra"), blessed);
+        }
+    }
+
+    // WAL and snapshot recovery of a blessed VectorSet key (`VectorSet` carries
+    // a process-global `vset-uid`, so it is checked through commands rather than `Debug`).
+    for snapshot in [false, true] {
+        let dir = TempDir::new("bless-vset");
+        let (engine, journal) = open(dir.path(), 0);
+        run(&engine, T, "VADD vset VALUES 2 1 0 e1");
+        assert_eq!(run(&engine, T, "BLESS SET vset NO-EVICT"), Resp::Integer(1));
+        if snapshot {
+            journal.snapshot(engine.store()).unwrap();
+        }
+        journal.close().unwrap();
+        drop((engine, journal));
+        let (recovered, journal) = open(dir.path(), 0);
+        journal.close().unwrap();
+        assert_eq!(run(&recovered, T, "VCARD vset"), Resp::Integer(1));
+        assert_eq!(run(&recovered, T, "BLESS GET vset"), Resp::bulk_array(["NO-EVICT"]));
+    }
 }

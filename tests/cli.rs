@@ -19,6 +19,10 @@ const CLI: &str = env!("CARGO_BIN_EXE_cachyon-cli");
 /// Start a server on its own thread; returns its port. `prepare` runs on the
 /// engine before the server accepts anyone.
 fn start_server(prepare: impl FnOnce(&Engine)) -> u16 {
+    start_server_with_options(server::Options::default(), prepare)
+}
+
+fn start_server_with_options(options: server::Options, prepare: impl FnOnce(&Engine)) -> u16 {
     let engine = Arc::new(Engine::new(Store::new(4)));
     prepare(&engine);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -32,7 +36,9 @@ fn start_server(prepare: impl FnOnce(&Engine)) -> u16 {
             .unwrap();
         runtime.block_on(async move {
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            server::serve(listener, engine).await.unwrap();
+            server::serve_until(listener, engine, options, std::future::pending())
+                .await
+                .unwrap();
         });
     });
     port
@@ -236,20 +242,57 @@ fn a_closed_stdout_ends_quietly() {
     assert!(out.status.success() || out.status.code().is_none(), "{:?}", out.status);
 }
 
-/// Every command in the CLI's help table is one the server knows.
+/// Every command in the CLI's help table is recognized by the server, and
+/// every top-level command in the server's `COMMAND LIST` is in the CLI's
+/// help table.
 #[test]
 fn the_command_table_matches_the_server() {
+    use std::collections::BTreeSet;
+
     let engine = Engine::new(Store::new(1));
+    let Resp::Array(listed) = engine.execute(&[
+        Bytes::from_static(b"COMMAND"),
+        Bytes::from_static(b"LIST"),
+    ]) else {
+        panic!("COMMAND LIST did not return an array");
+    };
+    let server_commands: BTreeSet<String> = listed
+        .into_iter()
+        .filter_map(|item| match item {
+            Resp::Bulk(name) => Some(String::from_utf8(name.to_vec()).unwrap()),
+            _ => None,
+        })
+        .filter(|name| !name.contains('|'))
+        .map(|name| name.to_ascii_uppercase())
+        .collect();
+
     for cmd in commands::COMMANDS {
-        let reply = engine.execute(&[Bytes::from_static(cmd.name.as_bytes())]);
-        if let Resp::Error(message) = &reply {
-            assert!(
-                !message.starts_with(b"ERR unknown command"),
-                "{} is in the CLI's table but the server does not know it",
-                cmd.name
-            );
-        }
+        assert!(
+            server_commands.contains(cmd.name),
+            "{} is in the CLI's table but not in the server's COMMAND LIST",
+            cmd.name
+        );
+        let info = engine.execute(&[
+            Bytes::from_static(b"COMMAND"),
+            Bytes::from_static(b"INFO"),
+            Bytes::from_static(cmd.name.as_bytes()),
+        ]);
+        assert!(
+            !matches!(&info, Resp::Array(entries) if entries.first() == Some(&Resp::Null)),
+            "{} is in the CLI's table but COMMAND INFO does not recognize it",
+            cmd.name
+        );
     }
+
+    let cli_commands: BTreeSet<&str> = commands::COMMANDS.iter().map(|cmd| cmd.name).collect();
+    let missing: Vec<&String> = server_commands
+        .iter()
+        .filter(|name| !cli_commands.contains(name.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "top-level commands in COMMAND LIST missing from src/bin/cli/commands.rs: {missing:?}"
+    );
 }
 
 /// A producer that waits for each reply before writing the next command
@@ -575,4 +618,130 @@ fn url_selects_database_and_reports_invalid_db() {
         assert_eq!(out.status.code(), Some(2), "{invalid}: {}", stderr(&out));
         assert!(stderr(&out).contains("invalid database"), "{invalid}: {}", stderr(&out));
     }
+}
+
+#[test]
+fn authentication_and_db_flags_and_urls() {
+    let options = server::Options {
+        requirepass: Some("rootpass".to_string()),
+        ..server::Options::default()
+    };
+    let port = start_server_with_options(options, |_| {});
+
+    // Unauthenticated commands are rejected with NOAUTH (exit 1).
+    let out = cli(port, &["PING"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("NOAUTH"), "{}", stderr(&out));
+
+    // Wrong password fails cleanly during connect AUTH with exit 1.
+    let out = cli(port, &["-a", "wrongpass", "PING"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("Could not authenticate"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("WRONGPASS"), "{}", stderr(&out));
+
+    // Default user authenticates with -a and --pass (sending 1-arg AUTH <pw>).
+    let out = cli(port, &["-a", "rootpass", "PING"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "PONG\n");
+
+    let out = cli(port, &["--pass", "rootpass", "ACL", "WHOAMI"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "default\n");
+
+    // Configure an ACL user `alice` and test --user + -a + -n.
+    let out = cli(
+        port,
+        &["-a", "rootpass", "ACL", "SETUSER", "alice", "on", ">s3cret", "~*", "&*", "+@all"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "OK\n");
+
+    let out = cli(port, &["--user", "alice", "-a", "s3cret", "ACL", "WHOAMI"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "alice\n");
+
+    // Wrong password for alice exits 1.
+    let out = cli(port, &["--user", "alice", "-a", "wrong", "PING"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("WRONGPASS"), "{}", stderr(&out));
+
+    // -n DB selects database 3 after authenticating.
+    let out = cli(
+        port,
+        &["--user", "alice", "-a", "s3cret", "-n", "3", "SET", "k", "in-db-3"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "OK\n");
+    assert_eq!(stdout(&cli(port, &["-a", "rootpass", "GET", "k"])), "\n");
+    assert_eq!(
+        stdout(&cli(port, &["-a", "rootpass", "-n", "3", "GET", "k"])),
+        "in-db-3\n"
+    );
+
+    // URLs with user:pass@, :pass@, and pass@ + /db.
+    let alice_url = format!("cachyon://alice:s3cret@127.0.0.1:{port}/3");
+    let out = Command::new(CLI)
+        .args(["-u", &alice_url, "GET", "k"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "in-db-3\n");
+
+    let out = Command::new(CLI)
+        .args(["-u", &alice_url, "ACL", "WHOAMI"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "alice\n");
+
+    for default_url in [
+        format!("cachyon://:rootpass@127.0.0.1:{port}/3"),
+        format!("redis://rootpass@127.0.0.1:{port}/3"),
+    ] {
+        let out = Command::new(CLI)
+            .args(["-u", &default_url, "GET", "k"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{default_url}: {}", stderr(&out));
+        assert_eq!(stdout(&out), "in-db-3\n");
+    }
+
+    // Explicit -a and -n after -u override URL credentials and database.
+    let bad_url = format!("cachyon://alice:badpass@127.0.0.1:{port}/0");
+    let out = Command::new(CLI)
+        .args(["-u", &bad_url, "-a", "s3cret", "-n", "3", "GET", "k"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "in-db-3\n");
+
+    // Piped, bench, and latency modes all support --user / -a / -n.
+    let out = cli_stdin(
+        port,
+        &["--user", "alice", "-a", "s3cret", "-n", "3"],
+        b"ACL WHOAMI\nGET k\n",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "alice\nin-db-3\n");
+
+    let out = cli(
+        port,
+        &[
+            "--user", "alice", "-a", "s3cret", "-n", "3", "bench", "-t", "ping", "-c", "2", "-T",
+            "1", "-n", "20", "--json",
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(json_number(&stdout(&out), "\"PING\"", "requests"), 20.0);
+
+    let out = cli(
+        port,
+        &["--user", "alice", "-a", "s3cret", "-n", "3", "latency", "-n", "3", "-i", "0"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).ends_with(" (3 samples) ms\n"));
 }

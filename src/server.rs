@@ -1048,6 +1048,11 @@ fn run_unobserved(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp
                     None => engine.execute_deferred_in(client.db, args),
                 }
             }
+            Some(name) if name.len() == 7 && name.eq_ignore_ascii_case(b"HIMPORT") => {
+                let _fieldsets =
+                    crate::commands::hashes::FieldsetScope::enter(Some(client.ensure_fieldsets()));
+                engine.execute_deferred_in(client.db, args)
+            }
             _ => engine.execute_deferred_in(client.db, args),
         },
     }
@@ -1308,6 +1313,15 @@ fn transaction_step(
             let db = client.db;
             let shared = Arc::clone(&client.shared);
             let _user = access::script_scope(client);
+            let uses_fieldsets = client.fieldsets.is_some()
+                || multi.queue.iter().any(|queued| {
+                    queued
+                        .first()
+                        .is_some_and(|name| name.len() == 7 && name.eq_ignore_ascii_case(b"HIMPORT"))
+                });
+            let _fieldsets = uses_fieldsets.then(|| {
+                crate::commands::hashes::FieldsetScope::enter(Some(client.ensure_fieldsets()))
+            });
             // When the command now running was started on. It is observed
             // (see `crate::diagnostics`) once it has run: when the next
             // one is asked about, or when the transaction is over.
@@ -1809,6 +1823,8 @@ struct Client {
     monitoring: Option<Arc<Monitors>>,
     /// The command it sent last, for [`crate::diagnostics`].
     seen: DiagSeen,
+    /// Prepared `HIMPORT` fieldsets, kept per connection until `RESET` or close.
+    fieldsets: Option<crate::commands::hashes::Fieldsets>,
 }
 
 /// A connection's place in the queues of the keys it waits for, and when it
@@ -1890,7 +1906,12 @@ impl Client {
             access: access::Session::new(&shared.acl),
             monitoring: None,
             seen: DiagSeen::default(),
+            fieldsets: None,
         }
+    }
+
+    fn ensure_fieldsets(&mut self) -> crate::commands::hashes::Fieldsets {
+        self.fieldsets.get_or_insert_with(Default::default).clone()
     }
 
     /// Who this connection is, for the slow log and the monitors.
@@ -2399,6 +2420,7 @@ fn reset(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     client.no_evict = false;
     client.no_touch = false;
     client.db = 0;
+    client.fieldsets = None;
     // (A RESET that comes after CLIENT REPLY SKIP is itself the command
     // that is skipped.)
     if client.replies == Replies::Off {
@@ -4222,6 +4244,10 @@ mod tests {
         ("ARSEEK", &["ARSET A 0 x y"], "ARSEEK A 7"),
         ("ARSET", &[], "ARSET A 0 x y"),
         ("AUTH", &[], "AUTH default pw"),
+        ("BLESS|CLEAR", &["SET A 1", "BLESS SET A NO-EVICT"], "BLESS CLEAR A NO-EVICT"),
+        ("BLESS|GET", &["SET A 1", "BLESS SET A NO-EVICT"], "BLESS GET A"),
+        ("BLESS|SCAN", &["SET A 1", "BLESS SET A NO-EVICT", "SET B 1", "BLESS SET B NO-EVICT"], "BLESS SCAN 0 NO-EVICT COUNT 1000"),
+        ("BLESS|SET", &["SET A 1"], "BLESS SET A NO-EVICT"),
         ("CLIENT|GETNAME", &[], "CLIENT GETNAME"),
         ("CLIENT|ID", &[], "CLIENT ID"),
         ("CLIENT|SETINFO", &[], "CLIENT SETINFO lib-name x"),
@@ -4280,6 +4306,10 @@ mod tests {
         ("HGETALL", &["HSET A f v"], "HGETALL A"),
         ("HGETDEL", &["HSET A f v"], "HGETDEL A FIELDS 1 f"),
         ("HGETEX", &["HSET A f v"], "HGETEX A EX 100 FIELDS 1 f"),
+        ("HIMPORT|DISCARD", &["HIMPORT PREPARE fs f"], "HIMPORT DISCARD fs"),
+        ("HIMPORT|DISCARDALL", &["HIMPORT PREPARE fs f"], "HIMPORT DISCARDALL"),
+        ("HIMPORT|PREPARE", &[], "HIMPORT PREPARE fs f g"),
+        ("HIMPORT|SET", &["HIMPORT PREPARE fs f g"], "HIMPORT SET A fs 1 2"),
         ("HINCRBY", &["HSET A f 1"], "HINCRBY A f 2"),
         ("HINCRBYFLOAT", &["HSET A f 1"], "HINCRBYFLOAT A f 1.5"),
         ("HKEYS", &["HSET A f v"], "HKEYS A"),
@@ -4585,8 +4615,9 @@ mod tests {
     /// Implemented commands with no sample: a container is run through its
     /// subcommands, and these a transaction never queues.
     const NEVER_QUEUED: &[&str] = &[
-        "ACL", "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HOTKEYS", "LATENCY", "MEMORY", "MULTI",
-        "OBJECT", "PUBSUB", "QUIT", "RESET", "SCRIPT", "SLOWLOG", "WATCH", "XGROUP", "XINFO",
+        "ACL", "BLESS", "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HIMPORT", "HOTKEYS",
+        "LATENCY", "MEMORY", "MULTI", "OBJECT", "PUBSUB", "QUIT", "RESET", "SCRIPT", "SLOWLOG",
+        "WATCH", "XGROUP", "XINFO",
         // Refused inside a transaction, as on the reference.
         "SAVE", "SHUTDOWN",
     ];
@@ -5140,5 +5171,294 @@ mod tests {
         for line in ["GET k", "SET k v", "UNLINK k", "PING", "INFO", "QUIT", "CONF"] {
             assert_eq!(connection(&mut client, line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn stored_state_does_not_pin_read_buffer() {
+        fn assert_outside(reply: &Resp, range: &std::ops::Range<usize>, label: &str) {
+            match reply {
+                Resp::Simple(b)
+                | Resp::Error(b)
+                | Resp::Bulk(b)
+                | Resp::Double(b)
+                | Resp::Verbatim(b)
+                | Resp::BigNumber(b)
+                | Resp::Wire(b) => {
+                    if !b.is_empty() {
+                        let ptr = b.as_ptr() as usize;
+                        assert!(
+                            !range.contains(&ptr),
+                            "{label} retained a slice inside the 64 KiB read buffer: {:?}",
+                            String::from_utf8_lossy(b)
+                        );
+                    }
+                }
+                Resp::Array(items)
+                | Resp::Map(items)
+                | Resp::Set(items)
+                | Resp::Pairs(items)
+                | Resp::Keyed(items)
+                | Resp::Push(items)
+                | Resp::Several(items) => {
+                    for item in items {
+                        assert_outside(item, range, label);
+                    }
+                }
+                Resp::Either(forms) => {
+                    assert_outside(&forms.0, range, label);
+                    assert_outside(&forms.1, range, label);
+                }
+                Resp::Integer(_) | Resp::Boolean(_) | Resp::Null | Resp::NullArray => {}
+            }
+        }
+
+        let engine = Engine::new(Store::new(4));
+        // Log every command into SLOWLOG so SLOWLOG argument/name retention is tested too.
+        engine.diagnostics().set(diagnostics::Setting::slower_than(0));
+
+        let mut admin = Client::new();
+        let mut restricted = peer_of(&admin);
+
+        // Build one 64 KiB BytesMut read buffer holding all commands, plus a 1-byte
+        // sentinel sharing the same backing allocation so `try_into_mut()` afterwards
+        // proves zero references to the 64 KiB buffer remain anywhere.
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        let base = buf.as_ptr() as usize;
+        let range = base..base + buf.capacity();
+        buf.put_u8(b'!');
+        let sentinel = buf.split_to(1).freeze();
+        assert!(range.contains(&(sentinel.as_ptr() as usize)));
+
+        let admin_commands: &[&[&str]] = &[
+            &["CLIENT", "SETNAME", "admin_conn"],
+            &["ARSET", "arr_key", "0", "short", "longer_array_element_value"],
+            &["VADD", "vec_key", "VALUES", "3", "1", "2", "3", "elem_one", "SETATTR", "{\"tag\":\"initial\"}"],
+            &["VSETATTR", "vec_key", "elem_one", "{\"tag\":\"updated\"}"],
+            &[
+                "ACL",
+                "SETUSER",
+                "limited",
+                "on",
+                ">pw",
+                "~allowed:*",
+                "&chan_ok:*",
+                "+get",
+                "+subscribe",
+                "+psubscribe",
+            ],
+            &["CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "tracked_prefix:"],
+        ];
+        for cmd in admin_commands {
+            buf.extend_from_slice(&command(cmd));
+        }
+
+        let mut restricted_offset = buf.len();
+        let restricted_commands: &[&[&str]] = &[
+            &["AUTH", "limited", "pw"],
+            // Denied on key -> recorded in ACL LOG with Reason::Key
+            &["GET", "forbidden_key"],
+            // Denied on channel -> recorded in ACL LOG with Reason::Channel
+            &["SUBSCRIBE", "forbidden_channel"],
+        ];
+        for cmd in restricted_commands {
+            buf.extend_from_slice(&command(cmd));
+        }
+
+        let mut admin_input = buf.split_to(restricted_offset);
+        restricted_offset = buf.len();
+        let mut restricted_input = buf.split_to(restricted_offset);
+        drop(buf);
+
+        let mut parser = CommandParser::new();
+        let mut output = BytesMut::new();
+        while let Some(args) = parser.next(&mut admin_input).unwrap() {
+            for arg in args {
+                assert!(range.contains(&(arg.as_ptr() as usize)));
+            }
+            answer(&engine, &mut admin, args, &mut output);
+            output.clear();
+        }
+        drop(parser);
+        drop(admin_input);
+
+        let mut parser = CommandParser::new();
+        while let Some(args) = parser.next(&mut restricted_input).unwrap() {
+            for arg in args {
+                assert!(range.contains(&(arg.as_ptr() as usize)));
+            }
+            answer(&engine, &mut restricted, args, &mut output);
+            output.clear();
+        }
+        drop(parser);
+        drop(restricted_input);
+        drop(output);
+
+        // Inspect stored state across ARSET, VADD/VSETATTR, ACL SETUSER, ACL LOG,
+        // SLOWLOG, and CLIENT TRACKING PREFIX while `sentinel` still holds the
+        // 64 KiB buffer's address range open (preventing address reuse).
+        let ar_reply = engine.execute(&[
+            Bytes::from_static(b"ARGETRANGE"),
+            Bytes::from_static(b"arr_key"),
+            Bytes::from_static(b"0"),
+            Bytes::from_static(b"1"),
+        ]);
+        assert_outside(&ar_reply, &range, "ARSET");
+
+        let vrange_reply = engine.execute(&[
+            Bytes::from_static(b"VRANGE"),
+            Bytes::from_static(b"vec_key"),
+            Bytes::from_static(b"-"),
+            Bytes::from_static(b"+"),
+        ]);
+        assert_outside(&vrange_reply, &range, "VADD element");
+        let vattr_reply = engine.execute(&[
+            Bytes::from_static(b"VGETATTR"),
+            Bytes::from_static(b"vec_key"),
+            Bytes::from_static(b"elem_one"),
+        ]);
+        assert_eq!(vattr_reply, Resp::Bulk(Bytes::from_static(b"{\"tag\":\"updated\"}")));
+        assert_outside(&vattr_reply, &range, "VSETATTR");
+
+        let acl_user = connection_command(
+            &engine,
+            &mut admin,
+            &[
+                Bytes::from_static(b"ACL"),
+                Bytes::from_static(b"GETUSER"),
+                Bytes::from_static(b"limited"),
+            ],
+        )
+        .unwrap();
+        assert_outside(&acl_user, &range, "ACL SETUSER");
+
+        let acl_log = connection_command(
+            &engine,
+            &mut admin,
+            &[Bytes::from_static(b"ACL"), Bytes::from_static(b"LOG")],
+        )
+        .unwrap();
+        assert!(matches!(&acl_log, Resp::Array(entries) if entries.len() >= 2));
+        assert_outside(&acl_log, &range, "ACL LOG");
+
+        let slowlog = connection_command(
+            &engine,
+            &mut admin,
+            &[Bytes::from_static(b"SLOWLOG"), Bytes::from_static(b"GET")],
+        )
+        .unwrap();
+        assert!(matches!(&slowlog, Resp::Array(entries) if !entries.is_empty()));
+        assert_outside(&slowlog, &range, "SLOWLOG");
+
+        let tracking_info = connection_command(
+            &engine,
+            &mut admin,
+            &[Bytes::from_static(b"CLIENT"), Bytes::from_static(b"TRACKINGINFO")],
+        )
+        .unwrap();
+        assert_outside(&tracking_info, &range, "CLIENT TRACKING PREFIX");
+
+        // Now verify sole ownership of the 64 KiB backing buffer: if any Bytes
+        // slice from `args` had been `.clone()`d into long-lived state without
+        // copying, `ref_cnt` would be > 1 and `try_into_mut()` would fail!
+        assert!(
+            sentinel.try_into_mut().is_ok(),
+            "64 KiB read buffer is still pinned by long-lived server or store state"
+        );
+    }
+
+    #[test]
+    fn himport_fieldsets_are_isolated_per_connection_reset_transacted_and_scripted() {
+        let engine = Engine::new(Store::new(4));
+        let mut c1 = Client::new();
+        let mut c2 = peer_of(&c1);
+
+        // Connection 1 prepares a fieldset; connection 2 cannot see or discard it.
+        assert_eq!(send(&engine, &mut c1, "HIMPORT PREPARE fs b a c"), Resp::ok());
+        assert_eq!(
+            send(&engine, &mut c2, "HIMPORT SET h fs 1 2 3"),
+            Resp::error("ERR no such fieldset")
+        );
+        assert_eq!(send(&engine, &mut c2, "HIMPORT DISCARD fs"), Resp::Integer(0));
+        assert_eq!(send(&engine, &mut c2, "HIMPORT DISCARDALL"), Resp::Integer(0));
+
+        // Connection 2 prepares its own fieldset of the same name with different fields.
+        assert_eq!(send(&engine, &mut c2, "HIMPORT PREPARE fs x y"), Resp::ok());
+        assert_eq!(send(&engine, &mut c1, "HIMPORT SET h1 fs 10 20 30"), Resp::ok());
+        assert_eq!(send(&engine, &mut c2, "HIMPORT SET h2 fs 7 8"), Resp::ok());
+        assert_eq!(
+            send(&engine, &mut c1, "HMGET h1 b a c"),
+            Resp::Array(vec![Resp::bulk("10"), Resp::bulk("20"), Resp::bulk("30")])
+        );
+        assert_eq!(
+            send(&engine, &mut c2, "HMGET h2 x y"),
+            Resp::Array(vec![Resp::bulk("7"), Resp::bulk("8")])
+        );
+
+        // RESET clears the connection's fieldsets without touching peers.
+        assert_eq!(send(&engine, &mut c2, "RESET"), Resp::simple("RESET"));
+        assert_eq!(
+            send(&engine, &mut c2, "HIMPORT SET h2 fs 1 2"),
+            Resp::error("ERR no such fieldset")
+        );
+        assert_eq!(send(&engine, &mut c2, "HIMPORT DISCARDALL"), Resp::Integer(0));
+        assert_eq!(send(&engine, &mut c1, "HIMPORT SET h1_ok fs 1 2 3"), Resp::ok());
+
+        // MULTI / EXEC queues and executes all four HIMPORT subcommands.
+        assert_eq!(send(&engine, &mut c2, "MULTI"), Resp::ok());
+        assert_eq!(send(&engine, &mut c2, "HIMPORT PREPARE txfs f1 f2"), queued());
+        assert_eq!(send(&engine, &mut c2, "HIMPORT SET txh txfs a b"), queued());
+        assert_eq!(send(&engine, &mut c2, "HIMPORT DISCARD txfs"), queued());
+        assert_eq!(
+            send(&engine, &mut c2, "EXEC"),
+            Resp::Array(vec![Resp::ok(), Resp::ok(), Resp::Integer(1)])
+        );
+        assert_eq!(
+            send(&engine, &mut c2, "HMGET txh f1 f2"),
+            Resp::Array(vec![Resp::bulk("a"), Resp::bulk("b")])
+        );
+
+        // WATCH and CLIENT TRACKING both hear of HIMPORT SET writes.
+        let mut tracker = peer_of(&c1);
+        wire(&engine, &mut tracker, "HELLO 3");
+        wire(&engine, &mut tracker, "CLIENT TRACKING on");
+        assert_eq!(wire(&engine, &mut tracker, "HGET txh f1"), "$1 a ");
+        assert_eq!(send(&engine, &mut c2, "WATCH txh"), Resp::ok());
+        assert_eq!(send(&engine, &mut c1, "HIMPORT SET txh fs 9 8 7"), Resp::ok());
+        assert_eq!(
+            wire(&engine, &mut tracker, "PING"),
+            ">2 $10 invalidate *1 $3 txh +PONG "
+        );
+        assert_eq!(send(&engine, &mut c2, "MULTI"), Resp::ok());
+        assert_eq!(send(&engine, &mut c2, "PING"), queued());
+        assert_eq!(send(&engine, &mut c2, "EXEC"), Resp::NullArray);
+
+        // Lua EVAL supports HIMPORT and EVAL_RO rejects HIMPORT SET.
+        let eval_args = [
+            Bytes::from_static(b"EVAL"),
+            Bytes::from_static(
+                b"redis.call('HIMPORT','PREPARE','lfs','k2','k1'); \
+                  redis.call('HIMPORT','SET',KEYS[1],'lfs',ARGV[1],ARGV[2]); \
+                  return redis.call('HIMPORT','DISCARD','lfs')",
+            ),
+            Bytes::from_static(b"1"),
+            Bytes::from_static(b"luah"),
+            Bytes::from_static(b"v2"),
+            Bytes::from_static(b"v1"),
+        ];
+        assert_eq!(run_command(&engine, &mut c1, &eval_args).0, Resp::Integer(1));
+        assert_eq!(
+            send(&engine, &mut c1, "HMGET luah k2 k1"),
+            Resp::Array(vec![Resp::bulk("v2"), Resp::bulk("v1")])
+        );
+        let eval_ro_args = [
+            Bytes::from_static(b"EVAL_RO"),
+            Bytes::from_static(b"return redis.pcall('HIMPORT','SET',KEYS[1],'lfs','1')"),
+            Bytes::from_static(b"1"),
+            Bytes::from_static(b"luah"),
+        ];
+        assert_eq!(
+            run_command(&engine, &mut c1, &eval_ro_args).0,
+            Resp::error("ERR Write commands are not allowed from read-only scripts.")
+        );
     }
 }

@@ -13,7 +13,3 @@
 fuzz_regressions.txt:24 ZSCORE fz:z LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL
 fuzz_regressions.txt:25 ZRANGE fz:z 0 -1 WITHSCORES
 fuzz_regressions.txt:27 ZRANGE fz:z 0 -1 WITHSCORES
-
-# Not built yet: DUMP of a vector set answers an error instead of Redis's
-# serialized module payload.
-vectors.txt:299 DUMP q8

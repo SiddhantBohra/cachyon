@@ -54,7 +54,7 @@ use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
@@ -409,6 +409,10 @@ pub struct Shard {
     /// such expiry, so every lookup pays for one `is_empty` here and
     /// nothing else.
     fields: FieldExpiries,
+    /// Keys of the open database protected by `BLESS SET ... NO-EVICT`.
+    /// Empty unless some key of this shard's database is blessed, so
+    /// removals and scans pay for one `is_empty` here and nothing else.
+    blessed: HashSet<Bytes>,
     /// The store's hasher (a copy: same keys, same hashes).
     hasher: RandomState,
     /// The key [`Store::lock`] last hashed to pick this shard, and its hash.
@@ -531,6 +535,7 @@ struct Parked {
     table: Table,
     expiries: Expiries,
     fields: FieldExpiries,
+    blessed: HashSet<Bytes>,
     watched: HashMap<Box<[u8]>, Watched>,
     waiting: HashMap<Box<[u8]>, Queue>,
 }
@@ -642,6 +647,7 @@ impl Shard {
         std::mem::swap(&mut self.table, &mut parked.table);
         std::mem::swap(&mut self.expiries, &mut parked.expiries);
         std::mem::swap(&mut self.fields, &mut parked.fields);
+        std::mem::swap(&mut self.blessed, &mut parked.blessed);
         std::mem::swap(&mut self.watched, &mut parked.watched);
         std::mem::swap(&mut self.waiting, &mut parked.waiting);
     }
@@ -720,11 +726,13 @@ impl Shard {
             std::mem::take(&mut self.table),
             std::mem::take(&mut self.expiries),
             std::mem::take(&mut self.fields),
+            std::mem::take(&mut self.blessed),
         );
         self.open(b);
         std::mem::swap(&mut self.table, &mut data.0);
         std::mem::swap(&mut self.expiries, &mut data.1);
         std::mem::swap(&mut self.fields, &mut data.2);
+        std::mem::swap(&mut self.blessed, &mut data.3);
         if !self.waiting.is_empty() {
             self.signal_all();
         }
@@ -732,6 +740,7 @@ impl Shard {
         self.table = data.0;
         self.expiries = data.1;
         self.fields = data.2;
+        self.blessed = data.3;
         if !self.waiting.is_empty() {
             self.signal_all();
         }
@@ -918,6 +927,9 @@ impl Shard {
         self.expiries.replace(expiry_entry(&block), None);
         if !self.fields.is_empty() {
             self.fields.file(block.key(), None);
+        }
+        if !self.blessed.is_empty() {
+            self.blessed.remove(block.key());
         }
         block
     }
@@ -1235,6 +1247,72 @@ impl Shard {
         self.table.clear();
         self.expiries.clear();
         self.fields.clear();
+        self.blessed.clear();
+    }
+
+    /// Reap `key` if it has expired (or lost every expiring subkey) by `now`,
+    /// before overwriting it with [`Shard::set`] or [`Shard::set_string`].
+    pub fn settle_expired(&mut self, key: &[u8], now: u64) {
+        let _ = self.find_live(key, now);
+    }
+
+    /// Whether `key` in the open database carries `NO-EVICT` (without
+    /// checking expiry: for snapshots, and for callers that just checked).
+    pub fn is_blessed(&self, key: &[u8]) -> bool {
+        !self.blessed.is_empty() && self.blessed.contains(key)
+    }
+
+    /// Whether a live `key` carries `NO-EVICT`, or `None` if it is missing
+    /// (having been reaped first if expired).
+    pub fn is_live_blessed(&mut self, key: &[u8], now: u64) -> Option<bool> {
+        self.find_live(key, now)?;
+        Some(self.is_blessed(key))
+    }
+
+    /// Set or clear `NO-EVICT` on a live `key` (`BLESS SET` / `BLESS CLEAR`).
+    /// Returns `None` if `key` is missing or expired, or `Some(changed)`
+    /// (`true` when the flag changed, marking the shard changed for the
+    /// journal).
+    pub fn set_blessed(&mut self, key: &[u8], blessed: bool, now: u64) -> Option<bool> {
+        self.find_live(key, now)?;
+        let changed = if blessed {
+            if self.blessed.contains(key) {
+                false
+            } else {
+                self.blessed.insert(Bytes::copy_from_slice(key))
+            }
+        } else {
+            !self.blessed.is_empty() && self.blessed.remove(key)
+        };
+        if changed {
+            self.changed = true;
+        }
+        Some(changed)
+    }
+
+    /// Set `key`'s `NO-EVICT` flag to `blessed` on an entry just stored
+    /// (`RENAME`, `RENAMENX`, `COPY`, `MOVE`).
+    pub fn set_blessed_raw(&mut self, key: &[u8], blessed: bool) {
+        if blessed {
+            debug_assert!(self.locate(key).1.is_some());
+            if !self.blessed.contains(key) {
+                self.blessed.insert(Bytes::copy_from_slice(key));
+            }
+        } else if !self.blessed.is_empty() {
+            self.blessed.remove(key);
+        }
+    }
+
+    /// Mark an existing key (expired or not) as carrying `NO-EVICT` when
+    /// loading a snapshot. Returns false if `key` is not in the table.
+    pub fn bless_loaded(&mut self, key: &[u8]) -> bool {
+        if self.locate(key).1.is_none() {
+            return false;
+        }
+        if !self.blessed.contains(key) {
+            self.blessed.insert(Bytes::copy_from_slice(key));
+        }
+        true
     }
 
     /// Reclaim up to `limit` expired keys and expired fields of hashes, of
@@ -1276,6 +1354,9 @@ impl Shard {
                 let block = self.table.remove(at);
                 if !self.fields.is_empty() {
                     self.fields.file(block.key(), None);
+                }
+                if !self.blessed.is_empty() {
+                    self.blessed.remove(block.key());
                 }
                 self.note_expired(block.key());
                 garbage.push(block);
@@ -2427,6 +2508,78 @@ impl Store {
         }
         if index < self.shards.len() as u64 {
             // `index` is at least 1 here, so this cursor is never 0.
+            (encode(index as usize, 0), found)
+        } else {
+            (0, found)
+        }
+    }
+
+    /// One step of an incremental walk over the live blessed keys of this
+    /// database (`BLESS SCAN`).
+    ///
+    /// Uses the same `(shard, position)` cursor order as [`Store::scan`],
+    /// examining only each shard's `blessed` set so a shard with no blessed
+    /// keys is skipped in O(1) and a full walk costs O(shards + blessed keys).
+    pub fn scan_blessed(&self, cursor: u64, budget: usize, now: u64) -> (u64, Vec<Bytes>) {
+        let position_bits = self.scan_position_bits();
+        let max_position = u64::MAX.checked_shr(u64::BITS - position_bits).unwrap_or(0);
+        let position_of = |hash: u32| match position_bits.checked_sub(u32::BITS) {
+            Some(shift) => u64::from(hash) << shift,
+            None => u64::from(hash >> (u32::BITS - position_bits)),
+        };
+        let encode = |shard: usize, position: u64| {
+            (shard as u64).checked_shl(position_bits).unwrap_or(0) | position
+        };
+
+        let mut index = cursor.checked_shr(position_bits).unwrap_or(0);
+        let mut from = cursor & max_position;
+        let mut budget = budget.max(1);
+        let mut found = Vec::new();
+        while index < self.shards.len() as u64 {
+            let shard = self.read_shard(index as usize);
+            if shard.blessed.is_empty() {
+                index += 1;
+                from = 0;
+                continue;
+            }
+            if budget == 0 {
+                break;
+            }
+            let mut candidates: Vec<(u64, &Bytes)> = shard
+                .blessed
+                .iter()
+                .filter_map(|key| {
+                    let (hash, at) = shard.locate(key);
+                    let at = at?;
+                    let position = position_of(hash);
+                    let block = shard.table.block(at);
+                    (position >= from && !block.expired(now) && !shard.all_fields_expired(block, now))
+                        .then_some((position, key))
+                })
+                .collect();
+            let stop_after = if candidates.len() > budget {
+                let (_, nth, _) = candidates.select_nth_unstable_by_key(budget - 1, |c| c.0);
+                Some(nth.0)
+            } else {
+                None
+            };
+            budget = budget.saturating_sub(candidates.len());
+            for (position, key) in candidates {
+                if stop_after.is_none_or(|last| position <= last) {
+                    found.push(key.clone());
+                }
+            }
+            match stop_after {
+                Some(last) if last < max_position => {
+                    return (encode(index as usize, last + 1), found);
+                }
+                _ => {
+                    index += 1;
+                    from = 0;
+                }
+            }
+        }
+        if index < self.shards.len() as u64 {
             (encode(index as usize, 0), found)
         } else {
             (0, found)
@@ -4230,5 +4383,96 @@ mod tests {
         other.lock(b"k").set(b"k", s("else"), None);
         drop(hold);
         assert_eq!((store.len(), one.len(), other.len()), (1, 1, 1));
+    }
+
+    #[test]
+    fn blessed_keys_track_lifecycle_and_scan_in_blessed_time() {
+        let store = Store::new(8);
+        // Missing key cannot be blessed or queried.
+        assert_eq!(store.lock(b"missing").set_blessed(b"missing", true, 10), None);
+        assert_eq!(store.lock(b"missing").is_live_blessed(b"missing", 10), None);
+
+        // Set, overwrite, clear, and delete.
+        {
+            let mut shard = store.lock(b"a");
+            shard.set_string(b"a", b"1", None);
+            let _ = shard.take_changed();
+            assert_eq!(shard.set_blessed(b"a", true, 10), Some(true));
+            assert!(shard.take_changed());
+            assert_eq!(shard.set_blessed(b"a", true, 10), Some(false));
+            assert!(!shard.take_changed());
+            assert_eq!(shard.is_live_blessed(b"a", 10), Some(true));
+
+            // Overwriting a live key preserves its blessing.
+            shard.set_string(b"a", b"2", Some(50));
+            assert_eq!(shard.is_live_blessed(b"a", 10), Some(true));
+
+            // Lazy expiry clears the blessing; recreating the key starts unblessed.
+            assert_eq!(shard.is_live_blessed(b"a", 50), None);
+            assert!(!shard.is_blessed(b"a"));
+            shard.set_string(b"a", b"3", None);
+            assert_eq!(shard.is_live_blessed(b"a", 60), Some(false));
+        }
+
+        // Sweep clears expired blessed keys; empty-collection removal clears too.
+        {
+            let mut shard = store.lock(b"swept");
+            shard.set_string(b"swept", b"v", Some(100));
+            assert_eq!(shard.set_blessed(b"swept", true, 10), Some(true));
+        }
+        assert_eq!(store.sweep(100, 10), 1);
+        assert!(!store.lock(b"swept").is_blessed(b"swept"));
+
+        {
+            let mut shard = store.lock(b"list");
+            shard.set(b"list", Value::List(Default::default()), None);
+            assert_eq!(shard.set_blessed(b"list", true, 10), Some(true));
+            assert!(shard.remove_if_empty(b"list"));
+            assert!(!shard.is_blessed(b"list"));
+        }
+
+        // `scan_blessed` paginates across shards and skips thousands of unblessed keys.
+        for i in 0..500 {
+            let key = format!("plain:{i}");
+            store.lock(key.as_bytes()).set_string(key.as_bytes(), b"v", None);
+        }
+        let mut expected = BTreeSet::new();
+        for i in 0..25 {
+            let key = format!("keep:{i}");
+            let mut shard = store.lock(key.as_bytes());
+            shard.set_string(key.as_bytes(), b"v", None);
+            assert_eq!(shard.set_blessed(key.as_bytes(), true, 10), Some(true));
+            expected.insert(Bytes::from(key));
+        }
+        // An expired blessed key that has not been reaped yet is omitted by scan_blessed.
+        {
+            let mut shard = store.lock(b"stale");
+            shard.set_string(b"stale", b"v", Some(20));
+            assert_eq!(shard.set_blessed(b"stale", true, 10), Some(true));
+        }
+
+        for count in [1, 2, 4, 10, 100] {
+            let mut cursor = 0;
+            let mut seen = Vec::new();
+            loop {
+                let (next, batch) = store.scan_blessed(cursor, count, 25);
+                seen.extend(batch);
+                cursor = next;
+                if cursor == 0 {
+                    break;
+                }
+            }
+            assert_eq!(seen.len(), expected.len(), "count={count}");
+            assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), expected, "count={count}");
+        }
+
+        // Database isolation and SWAPDB.
+        let db1 = store.database(1);
+        assert_eq!(db1.scan_blessed(0, 10, 25), (0, Vec::new()));
+        store.swap_databases(0, 1, 25);
+        assert_eq!(store.scan_blessed(0, 10, 25), (0, Vec::new()));
+        let (next, batch) = db1.scan_blessed(0, 100, 25);
+        assert_eq!(next, 0);
+        assert_eq!(batch.into_iter().collect::<BTreeSet<_>>(), expected);
     }
 }

@@ -673,9 +673,9 @@ impl Engine {
         let expires_at = deadline(millis, 1, now)
             .filter(|_| millis > 0)
             .ok_or_else(|| invalid_expire("psetex"))?;
-        store
-            .lock(key)
-            .set_string(key, value, Some(expires_at));
+        let mut shard = store.lock(key);
+        shard.settle_expired(key, now);
+        shard.set_string(key, value, Some(expires_at));
         Ok(Resp::ok())
     }
 
@@ -865,6 +865,7 @@ impl Engine {
                     let expires_at = if keep_ttl {
                         shard.expiry(key, now).flatten()
                     } else {
+                        shard.settle_expired(key, now);
                         expires_at
                     };
                     shard.set_string(key, value, expires_at);
