@@ -72,18 +72,25 @@
 //! it. That generation number is the marker; [`DataDir`] manages it and the
 //! caller never sees it.
 //!
-//! Taking a snapshot ([`DataDir::begin_snapshot`], [`Snapshot::write`],
-//! [`Snapshot::commit`]); `G` is the generation being appended to beforehand:
+//! Taking a snapshot ([`DataDir::begin_snapshot`] or the two-phase
+//! `prepare_snapshot` -> `enqueue_cut` -> `finish`, then [`Snapshot::write`] /
+//! [`Snapshot::write_chunk`], then [`Snapshot::commit`]); `G` is the
+//! generation being appended to beforehand:
 //!
-//! 1. **Cut.** The log writer fsyncs `wal-G`, creates the empty `wal-(G+1)`,
-//!    fsyncs the directory, and from then on appends to `wal-(G+1)`. The cut is
-//!    queued like a record, so every record accepted before it is in a
-//!    generation `<= G` and every record accepted after is in `G+1`; none is
-//!    lost or duplicated. **The caller must make the snapshot contain exactly
-//!    the effects of the records accepted before the cut**: call
-//!    `begin_snapshot` while holding a lock that excludes all `submit` calls
-//!    (all shard locks), and capture or pin the state to dump before releasing
-//!    it. This module cannot check that.
+//! 1. **Prepare & Cut.** Under the two-phase path used by background
+//!    compaction, `prepare_snapshot` reserves generation `G+1`, creates the
+//!    empty `wal-(G+1)` and directory-syncs it, and creates `snapshot.resp.tmp`
+//!    with its header — all outside every shard lock while `wal-G` continues
+//!    taking appends. `enqueue_cut` then runs under all shard locks with zero
+//!    disk I/O, queuing the rotation in memory so every pre-cut record stays in
+//!    `<= G` and every post-cut record goes to `G+1`; `finish` waits outside
+//!    the shard locks for the WAL writer to fsync `wal-G` and switch to the
+//!    pre-opened `wal-(G+1)`. ([`DataDir::begin_snapshot`] performs those
+//!    steps synchronously in one call.) **The caller must make the snapshot
+//!    contain exactly the effects of the records accepted before the cut**:
+//!    call `enqueue_cut` (or `begin_snapshot`) while holding a lock that
+//!    excludes all `submit` calls (all shard locks), and capture or pin the
+//!    state to dump before releasing it. This module cannot check that.
 //! 2. **Write** the records to `snapshot.resp.tmp` with a header naming
 //!    generation `G+1` and a footer holding the record count (data records
 //!    that would look like the footer are escaped), then fsync it.
@@ -99,18 +106,20 @@
 //! * delete every `wal-g` with `g < S`;
 //! * replay every `wal-g` with `g >= S` in ascending order. A torn final record
 //!   is accepted, and truncated away, only where a crash can leave one: in a
-//!   file that no later non-empty generation follows. Anything else is an error;
+//!   file that no later non-empty generation follows (including `wal-G` when
+//!   `wal-(G+1)` was already pre-created by `prepare_snapshot` and is still
+//!   empty). Anything else is an error;
 //! * append to the highest generation present (or a new `wal-S`).
 //!
 //! What a crash at each point leaves, and why startup recovers it:
 //!
-//! | Crash                              | On disk                                 | Startup                                   |
-//! |------------------------------------|-----------------------------------------|-------------------------------------------|
-//! | before or during step 1            | old snapshot `S`, `wal-S..=G` (`G+1` may exist, empty) | old snapshot + all logs: full state |
-//! | during step 2                      | as above, plus a partial `.tmp`          | `.tmp` deleted; old snapshot + all logs   |
-//! | in step 3, rename not yet durable  | either the row above or the row below    | either is complete and correct            |
-//! | after step 3, before/during step 4 | new snapshot `G+1`, some `wal-g <= G`    | those logs deleted unread; new snapshot + `wal-(G+1)` |
-//! | after step 4                       | new snapshot `G+1`, `wal-(G+1)`          | new snapshot + `wal-(G+1)`                |
+//! | Crash                              | On disk                                                   | Startup                                               |
+//! |------------------------------------|-----------------------------------------------------------|-------------------------------------------------------|
+//! | after `prepare_snapshot`, pre-cut  | old snapshot `S`, `wal-S..=G` (may have torn tail), empty `wal-(G+1)`, `.tmp` | `.tmp` deleted; torn tail on `wal-G` cut; full state  |
+//! | during cut or step 2               | old snapshot `S`, `wal-S..=G`, `wal-(G+1)`, partial `.tmp`| `.tmp` deleted; old snapshot + all logs: full state   |
+//! | in step 3, rename not yet durable  | either the row above or the row below                     | either is complete and correct                        |
+//! | after step 3, before/during step 4 | new snapshot `G+1`, some `wal-g <= G`                     | those logs deleted unread; new snapshot + `wal-(G+1)` |
+//! | after step 4                       | new snapshot `G+1`, `wal-(G+1)`                           | new snapshot + `wal-(G+1)`                            |
 //!
 //! A snapshot that fails or is dropped after step 1 leaves the log cut in two
 //! files; that is the first row, and the next snapshot simply covers both.
@@ -1770,7 +1779,12 @@ impl SnapshotChunk {
 /// does not saturate the NVMe queue or stall WAL writes.
 const SNAPSHOT_SYNC_WINDOW: u64 = 4 * 1024 * 1024;
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+// `POSIX_FADV_DONTNEED` is 4 on all Linux architectures except s390x (where it
+// is 6), so restrict this best-effort hint to 64-bit targets where 4 is exact.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+))]
 fn sync_range_and_evict(file: &File, prev_start: u64, prev_end: u64, cur_end: u64) {
     use std::os::unix::io::AsRawFd;
     const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1;
@@ -1858,7 +1872,10 @@ impl SnapshotWriter {
             return Ok(());
         };
         out.flush()?;
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        ))]
         sync_range_and_evict(out.get_ref(), self.synced_offset, self.flushed_offset, self.bytes);
         self.synced_offset = self.flushed_offset;
         self.flushed_offset = self.bytes;
@@ -3385,5 +3402,158 @@ mod tests {
         assert!(!next_wal.exists(), "empty pre-created WAL file leaked on failed cut");
         assert!(!tmp_snap.exists(), "snapshot.resp.tmp leaked on failed cut");
         assert!(!dir.inner.state.lock().snapshotting);
+    }
+
+    /// Crash-recovery verification at every stage of the two-phase
+    /// `prepare_snapshot` -> `enqueue_cut` -> `finish` -> `write`/`write_chunk`
+    /// -> `commit` path, asserting exact record sequence with no loss or
+    /// duplication at every crash point.
+    #[test]
+    fn prepared_snapshot_crash_at_every_stage() {
+        let tmp = TempDir::new("prep-crash");
+        let live = tmp.0.join("live");
+        let copy_dir = |from: &Path, to: &Path| {
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() == LOCK_FILE {
+                    continue;
+                }
+                fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        };
+        let recover = |path: &Path| -> (Recovery, Vec<Vec<Bytes>>, Vec<Vec<Bytes>>) {
+            let mut snap_recs = Vec::new();
+            let mut wal_recs = Vec::new();
+            let (d, rec_info) = DataDir::open(path, FsyncPolicy::Always, |src, r| {
+                match src {
+                    Source::Snapshot => snap_recs.push(r),
+                    Source::Wal => wal_recs.push(r),
+                }
+                Ok(())
+            })
+            .unwrap();
+            drop(d);
+            (rec_info, snap_recs, wal_recs)
+        };
+
+        let before: Vec<Vec<Bytes>> = (0..12).map(|i| rec(&["before", &i.to_string()])).collect();
+        let pre_cut: Vec<Vec<Bytes>> = (0..5).map(|i| rec(&["precut", &i.to_string()])).collect();
+        let post_cut: Vec<Vec<Bytes>> = (0..6).map(|i| rec(&["postcut", &i.to_string()])).collect();
+        let after: Vec<Vec<Bytes>> = (0..4).map(|i| rec(&["after", &i.to_string()])).collect();
+
+        let (dir, _) = DataDir::open(&live, FsyncPolicy::EverySec, |_, _| Ok(())).unwrap();
+        for r in &before {
+            dir.wal().append(r).unwrap();
+        }
+
+        // Stage 1: `prepare_snapshot` creates empty `wal-1` + `snapshot.resp.tmp`,
+        // while `wal-0` is still taking appends.
+        let prepared = dir.prepare_snapshot().unwrap();
+        assert!(wal_path(&live, 1).exists());
+        assert_eq!(fs::metadata(wal_path(&live, 1)).unwrap().len(), 0);
+        assert!(snapshot_tmp_path(&snapshot_path(&live)).exists());
+        for r in &pre_cut {
+            dir.wal().append(r).unwrap();
+        }
+        dir.wal().sync().unwrap();
+        // `wal-1` must still be empty because the cut has not been enqueued yet.
+        assert_eq!(fs::metadata(wal_path(&live, 1)).unwrap().len(), 0);
+
+        let all_pre_cut = [before.clone(), pre_cut.clone()].concat();
+
+        // Crash copy 1a: clean `wal-0` + empty `wal-1` + `.tmp`.
+        let c1a = tmp.0.join("c1a");
+        copy_dir(&live, &c1a);
+        let (rec1a, s1a, w1a) = recover(&c1a);
+        assert!(s1a.is_empty());
+        assert_eq!(w1a, all_pre_cut);
+        assert_eq!(rec1a.truncated_bytes, 0);
+        assert!(!snapshot_tmp_path(&snapshot_path(&c1a)).exists());
+
+        // Crash copy 1b: `wal-0` has a torn final record alongside empty `wal-1` + `.tmp`.
+        let c1b = tmp.0.join("c1b");
+        copy_dir(&live, &c1b);
+        {
+            let f = OpenOptions::new().append(true).open(wal_path(&c1b, 0)).unwrap();
+            f.write_all(b"*2\r\n$3\r\nSET\r\n$").unwrap();
+        }
+        let (rec1b, s1b, w1b) = recover(&c1b);
+        assert!(s1b.is_empty());
+        assert_eq!(w1b, all_pre_cut);
+        assert_eq!(rec1b.truncated_bytes, 14);
+
+        // Stage 2: `enqueue_cut` + `finish`, followed by post-cut appends to `wal-1`.
+        let cut = prepared.enqueue_cut().unwrap();
+        // Appends submitted after `enqueue_cut` must land in `wal-1`, not `wal-0`.
+        let first_post = dir.wal().submit(&post_cut[0]).unwrap();
+        let mut snapshot = cut.finish().unwrap();
+        dir.wal().wait(first_post).unwrap();
+        for r in &post_cut[1..3] {
+            dir.wal().append(r).unwrap();
+        }
+        dir.wal().sync().unwrap();
+        assert!(fs::metadata(wal_path(&live, 1)).unwrap().len() > 0);
+
+        let c2 = tmp.0.join("c2");
+        copy_dir(&live, &c2);
+        let (_, s2, w2) = recover(&c2);
+        assert!(s2.is_empty());
+        assert_eq!(w2, [all_pre_cut.clone(), post_cut[..3].to_vec()].concat());
+
+        // Stage 3: partial snapshot writes (`write_chunk` + `write`) racing more
+        // post-cut appends to `wal-1`.
+        let mut chunk = SnapshotChunk::new();
+        for r in &all_pre_cut[..8] {
+            chunk.push(r).unwrap();
+        }
+        snapshot.write_chunk(&chunk).unwrap();
+        for r in &post_cut[3..] {
+            dir.wal().append(r).unwrap();
+        }
+        dir.wal().sync().unwrap();
+
+        let c3 = tmp.0.join("c3");
+        copy_dir(&live, &c3);
+        let (_, s3, w3) = recover(&c3);
+        assert!(s3.is_empty());
+        assert_eq!(w3, [all_pre_cut.clone(), post_cut.clone()].concat());
+
+        // Finish writing the remaining snapshot records.
+        for r in &all_pre_cut[8..] {
+            snapshot.write(r).unwrap();
+        }
+
+        // Snapshot copy right before `commit` so we can simulate Stage 4 (rename
+        // succeeded, crash before old `wal-0` was deleted).
+        let c4 = tmp.0.join("c4");
+        copy_dir(&live, &c4);
+
+        snapshot.commit().unwrap();
+        assert!(snapshot_path(&live).exists());
+        assert!(!wal_path(&live, 0).exists());
+        assert!(wal_path(&live, 1).exists());
+
+        // Stage 4: committed `snapshot.resp` alongside still-present `wal-0` and `wal-1`.
+        fs::remove_file(snapshot_tmp_path(&snapshot_path(&c4))).unwrap();
+        fs::copy(snapshot_path(&live), snapshot_path(&c4)).unwrap();
+        assert!(wal_path(&c4, 0).exists());
+        assert!(wal_path(&c4, 1).exists());
+        let (rec4, s4, w4) = recover(&c4);
+        assert_eq!(s4, all_pre_cut);
+        assert_eq!(w4, post_cut);
+        assert_eq!(rec4.wal_generation, 1);
+        assert!(!wal_path(&c4, 0).exists(), "covered wal-0 must be deleted on recovery");
+
+        // Post-commit appends + clean close + reopen.
+        for r in &after {
+            dir.wal().append(r).unwrap();
+        }
+        dir.close().unwrap();
+        drop(dir);
+        let (rec5, s5, w5) = recover(&live);
+        assert_eq!(s5, all_pre_cut);
+        assert_eq!(w5, [post_cut, after].concat());
+        assert_eq!(rec5.wal_generation, 1);
     }
 }

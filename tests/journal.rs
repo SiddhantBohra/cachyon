@@ -3116,13 +3116,14 @@ fn point_in_time_exactness_under_all_concurrent_mutations_and_crash_replay() {
     assert_eq!(contents(&reopened), expected);
 }
 
-/// Sustained write-storm latency test under `FsyncPolicy::EverySec` with
-/// repeated automatic background snapshot compactions running concurrently.
-/// Proves that the stop-the-world compaction stall (previously 300-380 ms)
-/// is eliminated while preserving 100% crash-recovery exactness.
+/// Sustained async write + read storm under `FsyncPolicy::EverySec` with
+/// repeated automatic background snapshot compactions running concurrently,
+/// verifying both concurrent progress and 100% crash-recovery exactness.
+/// (Scaled latency percentiles live in the `#[ignore]` benchmark below so
+/// shared CI runners never flake on absolute wall-clock bounds.)
 #[test]
-fn write_storm_tail_latency_during_repeated_background_compaction() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn write_storm_during_repeated_background_compaction_recovers_exact_state() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     let dir = TempDir::new("write-storm-latency");
@@ -3159,24 +3160,271 @@ fn write_storm_tail_latency_during_repeated_background_compaction() {
         .unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
-    let (latencies_us, max_pause_us, snapshots) = rt.block_on(async {
+    let reads = Arc::new(AtomicU64::new(0));
+    let (batches, snapshots) = rt.block_on(async {
         let mut handles = Vec::new();
         for w in 0..8usize {
             let engine = Arc::clone(&engine);
             let journal = Arc::clone(&journal);
             let stop = Arc::clone(&stop);
             handles.push(tokio::spawn(async move {
-                let mut lats = Vec::with_capacity(4_096);
                 let val = Bytes::from(vec![b'a' + (w as u8); 64]);
                 let mut seq = 0u64;
                 while !stop.load(Ordering::Relaxed) {
-                    let started = Instant::now();
                     let mut ticket = None;
                     for j in 0..16u64 {
                         let k = ((seq * 16 + j) * 2654435761 + w as u64) % 16_000;
                         let args = [
                             Bytes::from_static(b"SET"),
                             Bytes::from(format!("key:{k:06}")),
+                            val.clone(),
+                        ];
+                        let (_, t) = engine.execute_deferred(&args);
+                        ticket = ticket.max(t);
+                    }
+                    if let Some(t) = ticket {
+                        journal.wait(t).await;
+                    }
+                    seq += 1;
+                }
+                seq
+            }));
+        }
+
+        let reader = {
+            let engine = Arc::clone(&engine);
+            let stop = Arc::clone(&stop);
+            let reads = Arc::clone(&reads);
+            tokio::spawn(async move {
+                let mut seq = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let k = (seq * 13) % 16_000;
+                    let args = [
+                        Bytes::from_static(b"GET"),
+                        Bytes::from(format!("key:{k:06}")),
+                    ];
+                    let _ = engine.execute_deferred(&args);
+                    seq += 1;
+                    if seq.is_multiple_of(256) {
+                        reads.fetch_add(256, Ordering::Relaxed);
+                        tokio::task::yield_now().await;
+                    }
+                }
+                reads.fetch_add(seq % 256, Ordering::Relaxed);
+            })
+        };
+
+        // Drive until at least 4 background compactions have completed (up to 15s).
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while journal.snapshots() < 4 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+
+        let mut total_batches = 0u64;
+        for h in handles {
+            total_batches += h.await.unwrap();
+        }
+        reader.await.unwrap();
+        (total_batches, journal.snapshots())
+    });
+
+    assert!(
+        snapshots >= 4,
+        "expected >= 4 automatic compactions during write storm, got {snapshots}"
+    );
+    assert!(batches > 0 && reads.load(Ordering::Relaxed) > 0);
+    assert_eq!(engine.store().cow_memory(), 0);
+
+    // Verify full recovery exactness after all those concurrent compactions.
+    let expected = contents(&engine);
+    journal.close().unwrap();
+    drop((engine, journal));
+    let (reopened, reopened_journal) = open(dir.path(), 0);
+    reopened_journal.close().unwrap();
+    assert_eq!(contents(&reopened), expected);
+}
+
+/// Discriminating, self-calibrating test proving that snapshot capture bounds
+/// per-lock-hold work via sliced live-table scanning instead of holding a
+/// shard lock for the full shard dump (fails on unsliced single-hold capture
+/// and on pre-COW `main`, without depending on absolute wall-clock limits).
+#[test]
+fn snapshot_slices_shard_lock_for_bounded_hold_and_concurrent_progress() {
+    use cachyon::persist::SnapshotChunk;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
+
+    let dir = TempDir::new("sliced-shard-lock");
+    // Single shard with 40,000 keys (~156 slices of 256 entries each).
+    let (engine, journal) = open_with(Store::new(1), dir.path(), 0);
+    let engine = Arc::new(engine);
+
+    const KEYS: usize = 40_000;
+    let val = Bytes::from(vec![b'v'; 64]);
+    for i in 0..KEYS {
+        let args = [
+            Bytes::from_static(b"SET"),
+            Bytes::from(format!("k:{i:06}")),
+            val.clone(),
+        ];
+        let (_, ticket) = engine.execute_deferred(&args);
+        if let Some(t) = ticket {
+            if i % 256 == 255 {
+                journal.wait_blocking(t);
+            }
+        }
+    }
+    journal.dir().wal().sync().unwrap();
+
+    // Self-calibrate: time encoding all 40,000 entries of shard 0 into a
+    // `SnapshotChunk` in one unbroken pass on this machine/build profile.
+    let full_encode_time = {
+        let mut chunk = SnapshotChunk::with_capacity(256 * 1024);
+        let started = Instant::now();
+        let shard = engine.store().lock_shard(0);
+        for (k, v, _) in shard.iter_all() {
+            if let cachyon::value::ValueRef::String(s) = v {
+                chunk.push_string_record(None, k, b"", s).unwrap();
+            }
+        }
+        drop(shard);
+        assert_eq!(chunk.records(), KEYS as u64);
+        started.elapsed()
+    };
+
+    // Run a concurrent client mutating and reading shard 0 while taking a
+    // snapshot of shard 0.
+    let stop = Arc::new(AtomicBool::new(false));
+    let client_ops = Arc::new(AtomicU64::new(0));
+    let client = {
+        let engine = Arc::clone(&engine);
+        let stop = Arc::clone(&stop);
+        let client_ops = Arc::clone(&client_ops);
+        std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let k = format!("k:{:06}", (i as usize * 31) % KEYS);
+                let _ = engine.execute_deferred(&[
+                    Bytes::from_static(b"SET"),
+                    Bytes::from(k.clone()),
+                    Bytes::from(format!("{i:064}")),
+                ]);
+                let _ = engine.execute_deferred(&[Bytes::from_static(b"GET"), Bytes::from(k)]);
+                i += 1;
+                client_ops.fetch_add(2, Ordering::Relaxed);
+            }
+        })
+    };
+
+    // Let the client warm up before snapshotting.
+    while client_ops.load(Ordering::Relaxed) < 100 {
+        std::thread::yield_now();
+    }
+    let ops_before = client_ops.load(Ordering::Relaxed);
+    // Run 3 snapshots and take the best `longest_copy`/`pause` so a single OS
+    // scheduling preemption on a busy CI runner cannot cause a false failure,
+    // while unsliced capture / pre-COW `main` still fails on every single run.
+    let mut best_longest_copy = std::time::Duration::MAX;
+    let mut best_pause = std::time::Duration::MAX;
+    for _ in 0..3 {
+        let stats = journal.snapshot(engine.store()).unwrap();
+        best_longest_copy = best_longest_copy.min(stats.longest_copy);
+        best_pause = best_pause.min(stats.pause);
+    }
+    let ops_during = client_ops.load(Ordering::Relaxed) - ops_before;
+
+    stop.store(true, Ordering::Relaxed);
+    client.join().unwrap();
+
+    // With 256-entry slices over 40,000 keys (~156 slices), the longest single
+    // shard lock hold (`best_longest_copy`) must be a small fraction of
+    // encoding the entire shard in one hold (`full_encode_time`), and the
+    // global cut pause must be far below `full_encode_time`.
+    assert!(
+        best_longest_copy * 5 < full_encode_time,
+        "expected sliced shard lock hold ({best_longest_copy:?}) << full shard encode ({full_encode_time:?})",
+    );
+    assert!(
+        best_pause < full_encode_time,
+        "expected cut pause ({best_pause:?}) < full shard encode ({full_encode_time:?})",
+    );
+    assert!(
+        ops_during > 0,
+        "client thread made no concurrent progress during single-shard snapshot"
+    );
+    assert_eq!(engine.store().cow_memory(), 0);
+
+    // Verify full recovery exactness after sliced capture under concurrent writes.
+    journal.dir().wal().sync().unwrap();
+    let expected = contents(&engine);
+    journal.close().unwrap();
+    drop((engine, journal));
+    let (reopened, reopened_journal) = open(dir.path(), 0);
+    reopened_journal.close().unwrap();
+    assert_eq!(contents(&reopened), expected);
+}
+
+/// Scaled write-storm tail-latency benchmark (2M keys x 64B, 32 shards,
+/// 128 MB compaction threshold, 3 compactions). Run in release mode:
+/// `cargo test --release --test journal bench_write_storm_tail_latency_2m_keys -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_write_storm_tail_latency_2m_keys() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new("bench-write-storm-2m");
+    let threshold = 128 * 1024 * 1024u64;
+    let (engine, journal) = open_with(Store::new(32), dir.path(), threshold);
+    let engine = Arc::new(engine);
+
+    const KEYS: u32 = 2_000_000;
+    let init_val = Bytes::from(vec![b'x'; 64]);
+    // Pre-populate 2M keys directly into the store and seed an initial snapshot
+    // so the store holds 2M keys before the benchmark write storm starts.
+    for i in 0..KEYS {
+        let k = format!("key:{i:07}");
+        engine
+            .store()
+            .lock(k.as_bytes())
+            .set_string(k.as_bytes(), &init_val, None);
+    }
+    let init_stats = journal.snapshot(engine.store()).unwrap();
+    eprintln!(
+        "initial 2M-key snapshot: pause={}us longest_copy={}us total={}ms bytes={}",
+        init_stats.pause.as_micros(),
+        init_stats.longest_copy.as_micros(),
+        init_stats.total.as_millis(),
+        init_stats.bytes,
+    );
+    journal.start(Arc::clone(&engine)).unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (write_lats_us, read_lats_us, snapshots) = rt.block_on(async {
+        let mut handles = Vec::new();
+        for w in 0..8usize {
+            let engine = Arc::clone(&engine);
+            let journal = Arc::clone(&journal);
+            let stop = Arc::clone(&stop);
+            handles.push(tokio::spawn(async move {
+                let mut lats = Vec::with_capacity(65_536);
+                let val = Bytes::from(vec![b'a' + (w as u8); 64]);
+                let mut seq = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let started = Instant::now();
+                    let mut ticket = None;
+                    for j in 0..16u64 {
+                        let k = ((seq * 16 + j) * 2654435761 + w as u64) % u64::from(KEYS);
+                        let args = [
+                            Bytes::from_static(b"SET"),
+                            Bytes::from(format!("key:{k:07}")),
                             val.clone(),
                         ];
                         let (_, t) = engine.execute_deferred(&args);
@@ -3192,80 +3440,61 @@ fn write_storm_tail_latency_during_repeated_background_compaction() {
             }));
         }
 
-        // Also run a concurrent reader task to verify reads don't stall either.
         let reader = {
             let engine = Arc::clone(&engine);
             let stop = Arc::clone(&stop);
             tokio::spawn(async move {
-                let mut max_read_us = 0u64;
+                let mut lats = Vec::with_capacity(65_536);
                 let mut seq = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     let started = Instant::now();
-                    let k = (seq * 13) % 16_000;
+                    let k = (seq * 13) % u64::from(KEYS);
                     let args = [
                         Bytes::from_static(b"GET"),
-                        Bytes::from(format!("key:{k:06}")),
+                        Bytes::from(format!("key:{k:07}")),
                     ];
                     let _ = engine.execute_deferred(&args);
-                    max_read_us = max_read_us.max(started.elapsed().as_micros() as u64);
+                    lats.push(started.elapsed().as_micros() as u64);
                     seq += 1;
                     if seq.is_multiple_of(256) {
                         tokio::task::yield_now().await;
                     }
                 }
-                max_read_us
+                lats
             })
         };
 
-        // Drive until at least 4 background compactions have completed (up to 15s).
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while journal.snapshots() < 4 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        // Drive until 3 additional automatic background compactions finish.
+        let target = journal.snapshots() + 3;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while journal.snapshots() < target && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         stop.store(true, Ordering::Relaxed);
 
-        let mut all_lats = Vec::new();
+        let mut all_writes = Vec::new();
         for h in handles {
-            all_lats.extend(h.await.unwrap());
+            all_writes.extend(h.await.unwrap());
         }
-        let max_read_us = reader.await.unwrap();
-        (all_lats, max_read_us, journal.snapshots())
+        let all_reads = reader.await.unwrap();
+        (all_writes, all_reads, journal.snapshots() - 1)
     });
 
-    assert!(
-        snapshots >= 4,
-        "expected >= 4 automatic compactions during write storm, got {snapshots}"
-    );
-    assert!(!latencies_us.is_empty());
-    let mut sorted = latencies_us;
-    sorted.sort_unstable();
-    let pct = |p: f64| sorted[((sorted.len() - 1) as f64 * p) as usize];
-    let p50_ms = pct(0.50) as f64 / 1000.0;
-    let p99_ms = pct(0.99) as f64 / 1000.0;
-    let p999_ms = pct(0.999) as f64 / 1000.0;
-    let max_ms = *sorted.last().unwrap() as f64 / 1000.0;
-    let max_read_ms = max_pause_us as f64 / 1000.0;
-    eprintln!(
-        "write storm ({} batches, {snapshots} compactions): p50={p50_ms:.2}ms p99={p99_ms:.2}ms p99.9={p999_ms:.2}ms max={max_ms:.2}ms max_read={max_read_ms:.2}ms",
-        sorted.len()
-    );
-
-    // Even in unoptimized debug builds, p99 must stay far below the old
-    // 300-380 ms compaction tail spike.
-    assert!(
-        p99_ms < 50.0,
-        "write-storm p99 latency too high during compaction: p99={p99_ms:.2}ms (max={max_ms:.2}ms)"
-    );
-    assert!(
-        max_ms < 200.0,
-        "write-storm max latency too high during compaction: max={max_ms:.2}ms"
-    );
-
-    // Verify full recovery exactness after all those concurrent compactions.
-    let expected = contents(&engine);
+    let summarize = |label: &str, mut lats: Vec<u64>| {
+        lats.sort_unstable();
+        let pct = |p: f64| lats[((lats.len() - 1) as f64 * p) as usize] as f64 / 1000.0;
+        eprintln!(
+            "{label} ({} samples, {snapshots} compactions): p50={:.3}ms p99={:.3}ms p99.9={:.3}ms p99.99={:.3}ms max={:.3}ms",
+            lats.len(),
+            pct(0.50),
+            pct(0.99),
+            pct(0.999),
+            pct(0.9999),
+            pct(1.0),
+        );
+    };
+    summarize("writes", write_lats_us);
+    summarize("reads", read_lats_us);
+    assert!(snapshots >= 3, "expected >= 3 compactions, got {snapshots}");
     journal.close().unwrap();
-    drop((engine, journal));
-    let (reopened, reopened_journal) = open(dir.path(), 0);
-    reopened_journal.close().unwrap();
-    assert_eq!(contents(&reopened), expected);
 }

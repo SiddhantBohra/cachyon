@@ -165,15 +165,24 @@
 //! `threshold` bytes.
 //!
 //! To compact, the background thread creates the next log file and pre-fsyncs
-//! the current log outside every shard lock, then briefly locks every shard
-//! purely in memory (zero disk I/O) to queue the log cut and arm per-shard
-//! copy-on-write (COW) preservation. After releasing all shard locks, readers
-//! pay zero overhead and post-cut writers preserve only the individual key
-//! they are about to mutate (O(1) per key, moving replaced/removed blocks
-//! without cloning when possible). Meanwhile the snapshot thread captures one
-//! shard at a time (releasing each shard lock fairly before encoding its COW
-//! overlay and writing chunks to disk with paced writeback). The global cut
-//! pause is sub-millisecond and client threads never serialize whole shards.
+//! the current log outside every shard lock (repeating until the unsynced tail
+//! is small), then briefly locks every shard purely in memory (zero disk I/O)
+//! to queue the log cut and arm per-shard copy-on-write (COW) preservation.
+//! Outside the shard locks, the WAL writer performs a brief rotation fsync of
+//! the tiny remaining pre-cut tail under the WAL `io` lock before switching to
+//! the new log generation (under `EverySec`, that single short rotation fsync
+//! can briefly delay writers once per snapshot). After the cut, readers pay
+//! zero overhead and post-cut writers preserve only the individual key they
+//! are about to mutate (O(1) per key, moving replaced/removed blocks without
+//! cloning when possible; note that the first post-cut in-place mutation of a
+//! large collection via `get_mut`/`get_or_insert_with` deep-clones that key
+//! under its shard lock — inherent to key-level COW). `SWAPDB` is O(1) via a
+//! database permutation map, and retained overlay memory is reported as
+//! `used_memory_cow` in `INFO memory` (the in-process equivalent of Linux
+//! fork-COW pages). Meanwhile the snapshot thread captures each shard in
+//! bounded slices (yielding the shard lock fairly between slices while COW
+//! stays armed) and encodes each shard's COW overlay and writes chunks to disk
+//! with paced writeback outside the shard lock.
 //!
 //! The snapshot holds the physical contents, expired-but-unswept keys
 //! included, each with its absolute expiry, and is loaded as-is.
@@ -203,7 +212,9 @@ use crate::commands::owned;
 use crate::engine::Engine;
 use crate::persist::{DataDir, FsyncPolicy, Recovery, SnapshotChunk, Source, Ticket};
 use crate::resp::Resp;
-use crate::store::{CowDb, CowOverlay, Hold, Hooks, Reaped, Shard, Store, DATABASES};
+use crate::store::{
+    CaptureSlice, CowOverlay, Hold, Hooks, Reaped, Shard, ShardCapture, Store, DATABASES,
+};
 use crate::value::{Hash, Set, Value, ValueRef, ZSet};
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -733,13 +744,16 @@ impl Journal {
         // Pre-create and directory-sync the next WAL generation and the
         // temporary snapshot file outside every shard lock.
         let prepared = self.dir.prepare_snapshot()?;
-        // Fsync most of the current WAL outside every shard lock (and without
-        // blocking `EverySec` writers). If heavy writes accumulated > 2 MB
-        // during the first sync, one quick follow-up sync shrinks the pre-cut
-        // delta so the post-cut rotation fsync is tiny.
-        self.dir.wal().sync()?;
-        if self.dir.wal().unsynced_bytes() > 2 * 1024 * 1024 {
+        // Fsync the current WAL outside every shard lock (and without blocking
+        // `EverySec` writers) until the unsynced tail is small (<= 256 KB,
+        // capped at 4 rounds) so the post-cut rotation fsync is minimal.
+        const PRE_SYNC_TARGET: u64 = 256 * 1024;
+        const MAX_PRE_SYNCS: usize = 4;
+        for _ in 0..MAX_PRE_SYNCS {
             self.dir.wal().sync()?;
+            if self.dir.wal().unsynced_bytes() <= PRE_SYNC_TARGET {
+                break;
+            }
         }
 
         let cut = Instant::now();
@@ -767,29 +781,55 @@ impl Journal {
             snapshot.write(&[Bytes::from_static(LIBRARY), code])?;
             records += 1;
         }
+        // Bound work per shard lock hold so large shards never stall writers
+        // for milliseconds at a time.
+        const SLICE_ENTRIES: usize = 256;
+        const SLICE_BYTES: usize = 64 * 1024;
         let mut chunk = SnapshotChunk::with_capacity(256 * 1024);
         for index in 0..store.shard_count() {
-            let copy = Instant::now();
-            let (cow, live_res) = store.with_shard_for_snapshot(index, |shard| {
-                let cow = shard.take_cow_overlay();
-                let mut res = Ok(());
-                shard.each_database(|db, shard| {
-                    if res.is_ok() {
-                        let cow_db = cow.as_ref().and_then(|c| c.db(db));
-                        res = dump_live_database(shard, db, cow_db, &mut chunk);
-                    }
+            let mut capture = ShardCapture::new();
+            let cow = loop {
+                let (slice_res, hold) = store.with_shard_for_snapshot(index, |shard| {
+                    let copy = Instant::now();
+                    let mut db_cache: Option<(u32, Decimal)> = None;
+                    let res = shard.capture_snapshot_slice(
+                        &mut capture,
+                        SLICE_ENTRIES,
+                        |pre_cut_db, key, value, expiry, blessed| {
+                            let db_bytes = if pre_cut_db == 0 {
+                                None
+                            } else {
+                                if db_cache.as_ref().is_none_or(|(d, _)| *d != pre_cut_db) {
+                                    db_cache = Some((pre_cut_db, Decimal::from_u64(u64::from(pre_cut_db))));
+                                }
+                                db_cache.as_ref().map(|(_, dec)| dec.as_bytes())
+                            };
+                            dump_entry(db_bytes, key, value, expiry, blessed, &mut chunk)?;
+                            Ok(chunk.bytes_len() < SLICE_BYTES)
+                        },
+                    );
+                    (res, copy.elapsed())
                 });
-                (cow, res)
-            });
-            stop_cow.next = index + 1;
-            longest_copy = longest_copy.max(copy.elapsed());
-            live_res?;
+                longest_copy = longest_copy.max(hold);
+                let slice = slice_res?;
+                if !chunk.is_empty() {
+                    snapshot.write_chunk(&chunk)?;
+                    records += chunk.records();
+                    chunk.clear();
+                }
+                if let CaptureSlice::Done(cow) = slice {
+                    stop_cow.next = index + 1;
+                    break cow;
+                }
+            };
             if let Some(cow) = cow {
                 dump_cow_overlay(*cow, &mut chunk)?;
+                if !chunk.is_empty() {
+                    snapshot.write_chunk(&chunk)?;
+                    records += chunk.records();
+                    chunk.clear();
+                }
             }
-            snapshot.write_chunk(&chunk)?;
-            records += chunk.records();
-            chunk.clear();
         }
         snapshot.commit()?;
         let bytes = self.dir.snapshot_bytes();
@@ -847,8 +887,6 @@ impl std::fmt::Debug for Journal {
 }
 
 impl Hooks for Journal {
-    fn locked(&self, _index: usize, _shard: &mut Shard) {}
-
     fn unlocking(&self, indexes: &[usize], shards: &mut [&mut Shard]) {
         let lane = match indexes {
             [index] => Some(*index),
@@ -1420,34 +1458,11 @@ impl Decimal {
     }
 }
 
-/// Encode into `chunk` the live records of database `db` in `shard` whose
-/// pre-cut state is not already captured in `cow_db`.
-fn dump_live_database(
-    shard: &Shard,
-    db: u32,
-    cow_db: Option<&CowDb>,
-    chunk: &mut SnapshotChunk,
-) -> io::Result<()> {
-    if cow_db.is_some_and(CowDb::is_frozen) {
-        return Ok(());
-    }
-    let db_num = (db != 0).then(|| Decimal::from_u64(u64::from(db)));
-    let db_bytes: Option<&[u8]> = db_num.as_ref().map(Decimal::as_bytes);
-    let filter = cow_db.filter(|c| !c.keys.is_empty());
-
-    for (key, value, expiry) in shard.iter_all() {
-        if filter.is_some_and(|c| c.contains_key(key)) {
-            continue;
-        }
-        dump_entry(db_bytes, key, value, expiry, shard.is_blessed(key), chunk)?;
-    }
-    Ok(())
-}
-
 /// Encode into `chunk` every pre-cut entry preserved in `cow` (called outside
-/// the shard lock).
+/// the shard lock). `cow` is dropped when this returns, releasing the overlay
+/// blocks and decrementing `used_memory_cow`.
 fn dump_cow_overlay(cow: CowOverlay, chunk: &mut SnapshotChunk) -> io::Result<()> {
-    for (db, cow_db) in cow.into_dbs() {
+    for (db, cow_db) in cow.iter_dbs() {
         let db_num = (db != 0).then(|| Decimal::from_u64(u64::from(db)));
         let db_bytes: Option<&[u8]> = db_num.as_ref().map(Decimal::as_bytes);
         if let Some(frozen) = &cow_db.frozen {
