@@ -2,10 +2,9 @@
 //!
 //! The sections and their order are Redis's. A line is here only if what
 //! it says is true of Cachyon: a number Cachyon counts, a fact about how it
-//! runs, or a constant of what it is (it never evicts, it is never a
-//! replica). What Redis reports and Cachyon has no way to know is left out,
-//! so a section is shorter here than there, and a few are missing: see
-//! [`SECTIONS`].
+//! runs, or a constant of what it is (it is never a replica). What Redis
+//! reports and Cachyon has no way to know is left out, so a section is
+//! shorter here than there, and a few are missing: see [`SECTIONS`].
 //!
 //! Three sections need the operating system: `# Memory` (the resident set
 //! size and the machine's memory) and `# CPU` are read from `/proc`, which
@@ -115,6 +114,9 @@ fn print(engine: &Engine, section: Section, now: u64) -> String {
         }
         Section::Memory => {
             line!("# Memory");
+            let used = engine.store().used_memory();
+            line!("used_memory:{used}");
+            line!("used_memory_human:{}", human(used));
             if let Some(resident) = resident_memory() {
                 line!("used_memory_rss:{resident}");
                 line!("used_memory_rss_human:{}", human(resident));
@@ -123,10 +125,10 @@ fn print(engine: &Engine, section: Section, now: u64) -> String {
                 line!("total_system_memory:{total}");
                 line!("total_system_memory_human:{}", human(total));
             }
-            // Cachyon has no memory limit and never evicts.
-            line!("maxmemory:0");
-            line!("maxmemory_human:0B");
-            line!("maxmemory_policy:noeviction");
+            let maxmemory = engine.store().maxmemory();
+            line!("maxmemory:{maxmemory}");
+            line!("maxmemory_human:{}", human(maxmemory));
+            line!("maxmemory_policy:{}", engine.store().maxmemory_policy().as_str());
             line!("mem_allocator:libc");
         }
         Section::Persistence => {
@@ -151,7 +153,7 @@ fn print(engine: &Engine, section: Section, now: u64) -> String {
             line!("rejected_connections:{rejected}");
             line!("expired_subkeys:{}", tally.expired_subkeys);
             line!("expired_keys:{}", tally.expired_keys);
-            line!("evicted_keys:0");
+            line!("evicted_keys:{}", tally.evicted_keys);
             line!("keyspace_hits:{}", tally.hits);
             line!("keyspace_misses:{}", tally.misses);
             line!("total_error_replies:{error_replies}");

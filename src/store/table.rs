@@ -27,6 +27,21 @@ use std::ptr::NonNull;
 /// memory a refcounted buffer costs.
 pub const INLINE_MAX: usize = 512;
 
+/// Fixed per-key memory accounting overhead (table slot + block header),
+/// matching `commands::memory::KEY_OVERHEAD`.
+pub const KEY_OVERHEAD: usize = 24;
+/// Additional memory accounting overhead for a key with an expiry, matching
+/// `commands::memory::EXPIRY_OVERHEAD`.
+pub const EXPIRY_OVERHEAD: usize = 24;
+
+/// Byte offset of the 32-bit LRU clock inside a [`Block`].
+const LRU_OFFSET: usize = 1;
+/// Byte offset of the key/value lengths inside a [`Block`] (after 1-byte
+/// header + 4-byte LRU clock).
+const LEN_OFFSET: usize = LRU_OFFSET + size_of::<u32>();
+/// Payload bytes for a BOXED block: `*mut Value` + cached `tracked_bytes: usize`.
+const BOXED_PAYLOAD_LEN: usize = size_of::<*mut Value>() + size_of::<usize>();
+
 // The header byte.
 /// The payload is a `*mut Value` from `Box::into_raw`; otherwise it is the
 /// bytes of an inline string.
@@ -73,18 +88,14 @@ impl Shape {
         let width = if header & WIDE != 0 { 4 } else { 1 };
         let lengths = if boxed { width } else { 2 * width };
         let expiry_code = (header >> EXPIRY_SHIFT) & 3;
-        let key_at = 1 + lengths + EXPIRY_BYTES[expiry_code as usize];
+        let key_at = LEN_OFFSET + lengths + EXPIRY_BYTES[expiry_code as usize];
         Shape {
             boxed,
             expiry_code,
             key_at,
             key_len,
             payload_at: key_at + key_len,
-            payload_len: if boxed {
-                size_of::<*mut Value>()
-            } else {
-                value_len
-            },
+            payload_len: if boxed { BOXED_PAYLOAD_LEN } else { value_len },
         }
     }
 
@@ -100,21 +111,27 @@ impl Shape {
 /// What a new block holds.
 pub enum Payload<'a> {
     Inline(&'a [u8]),
-    Boxed(Box<Value>),
+    /// A boxed value along with its initial estimated memory footprint in
+    /// bytes (updated incrementally when the value is mutated in place).
+    Boxed(Box<Value>, usize),
 }
 
-/// One key with its value and expiry, in a single allocation:
+/// One key with its value, coarse LRU clock and expiry, in a single
+/// allocation:
 ///
 /// ```text
-/// header (1 byte) | key length, [value length]: u8 each, or u32 if WIDE
+/// header (1 byte) | lru: u32 (4 bytes, unaligned)
+///                 | key length, [value length]: u8 each, or u32 if WIDE
 ///                 | expiry: 0, 6 or 8 bytes, little-endian
-///                 | key bytes | value bytes, or a `*mut Value` (unaligned)
+///                 | key bytes
+///                 | value bytes, or (`*mut Value` + `tracked_bytes: usize`)
 /// ```
 ///
 /// Invariant: `self.0` points to a live allocation made by [`Block::new`]
 /// with the layout its header describes, owned by this `Block` alone; if the
 /// header says BOXED, the payload is a pointer from `Box::into_raw` that this
-/// block owns too. Nothing else ever writes to the allocation.
+/// block owns too, followed by its tracked memory size. Nothing else ever
+/// writes to the allocation.
 pub struct Block(NonNull<u8>);
 
 // SAFETY: a `Block` owns its allocation and its boxed `Value` outright (no
@@ -154,10 +171,10 @@ impl BlockAddr {
 }
 
 impl Block {
-    pub fn new(key: &[u8], payload: Payload<'_>, expiry: Option<u64>) -> Block {
+    pub fn new(key: &[u8], payload: Payload<'_>, expiry: Option<u64>, lru: u32) -> Block {
         let (boxed, value_len) = match &payload {
             Payload::Inline(bytes) => (false, bytes.len()),
-            Payload::Boxed(_) => (true, 0),
+            Payload::Boxed(_, _) => (true, 0),
         };
         assert!(key.len() <= u32::MAX as usize && value_len <= u32::MAX as usize);
         let (shape, header) = Shape::new(boxed, expiry, key.len(), value_len);
@@ -172,15 +189,18 @@ impl Block {
         unsafe {
             let p = ptr.as_ptr();
             p.write(header);
+            p.add(LRU_OFFSET).cast::<u32>().write_unaligned(lru);
             if header & WIDE != 0 {
-                p.add(1).cast::<u32>().write_unaligned(key.len() as u32);
+                p.add(LEN_OFFSET).cast::<u32>().write_unaligned(key.len() as u32);
                 if !boxed {
-                    p.add(5).cast::<u32>().write_unaligned(value_len as u32);
+                    p.add(LEN_OFFSET + 4)
+                        .cast::<u32>()
+                        .write_unaligned(value_len as u32);
                 }
             } else {
-                p.add(1).write(key.len() as u8);
+                p.add(LEN_OFFSET).write(key.len() as u8);
                 if !boxed {
-                    p.add(2).write(value_len as u8);
+                    p.add(LEN_OFFSET + 1).write(value_len as u8);
                 }
             }
             let expiry_len = EXPIRY_BYTES[shape.expiry_code as usize];
@@ -199,10 +219,13 @@ impl Block {
                         bytes.len(),
                     );
                 }
-                Payload::Boxed(value) => {
+                Payload::Boxed(value, tracked_bytes) => {
                     p.add(shape.payload_at)
                         .cast::<*mut Value>()
                         .write_unaligned(Box::into_raw(value));
+                    p.add(shape.payload_at + size_of::<*mut Value>())
+                        .cast::<usize>()
+                        .write_unaligned(tracked_bytes);
                 }
             }
         }
@@ -216,19 +239,73 @@ impl Block {
             let header = p.read();
             let boxed = header & BOXED != 0;
             let (key_len, value_len) = if header & WIDE != 0 {
-                let key_len = p.add(1).cast::<u32>().read_unaligned() as usize;
+                let key_len = p.add(LEN_OFFSET).cast::<u32>().read_unaligned() as usize;
                 let value_len = if boxed {
                     0
                 } else {
-                    p.add(5).cast::<u32>().read_unaligned() as usize
+                    p.add(LEN_OFFSET + 4).cast::<u32>().read_unaligned() as usize
                 };
                 (key_len, value_len)
             } else {
-                let key_len = p.add(1).read() as usize;
-                let value_len = if boxed { 0 } else { p.add(2).read() as usize };
+                let key_len = p.add(LEN_OFFSET).read() as usize;
+                let value_len = if boxed {
+                    0
+                } else {
+                    p.add(LEN_OFFSET + 1).read() as usize
+                };
                 (key_len, value_len)
             };
             Shape::from_parts(header, key_len, value_len)
+        }
+    }
+
+    /// The block's coarse 32-bit LRU clock value.
+    #[inline]
+    pub fn lru(&self) -> u32 {
+        // SAFETY: `LRU_OFFSET..LEN_OFFSET` is always within the block.
+        unsafe { self.0.as_ptr().add(LRU_OFFSET).cast::<u32>().read_unaligned() }
+    }
+
+    /// Update the block's coarse 32-bit LRU clock value in place.
+    #[inline]
+    pub fn set_lru(&mut self, lru: u32) {
+        // SAFETY: `LRU_OFFSET..LEN_OFFSET` is always within the block, and
+        // `&mut self` makes this the only access to it.
+        unsafe { self.0.as_ptr().add(LRU_OFFSET).cast::<u32>().write_unaligned(lru) }
+    }
+
+    /// Accounted memory footprint of this block in bytes (matching
+    /// `commands::memory::usage`).
+    pub fn mem_bytes(&self) -> usize {
+        let shape = self.shape();
+        if shape.boxed {
+            // SAFETY: BOXED blocks store `tracked_bytes: usize` right after `*mut Value`.
+            unsafe {
+                self.0
+                    .as_ptr()
+                    .add(shape.payload_at + size_of::<*mut Value>())
+                    .cast::<usize>()
+                    .read_unaligned()
+            }
+        } else {
+            KEY_OVERHEAD
+                + shape.key_len
+                + if shape.expiry_code != 0 { EXPIRY_OVERHEAD } else { 0 }
+                + shape.payload_len
+        }
+    }
+
+    /// Update the cached memory footprint of a BOXED block in place.
+    pub fn set_boxed_mem_bytes(&mut self, bytes: usize) {
+        let shape = self.shape();
+        debug_assert!(shape.boxed);
+        // SAFETY: BOXED blocks store `tracked_bytes: usize` right after `*mut Value`.
+        unsafe {
+            self.0
+                .as_ptr()
+                .add(shape.payload_at + size_of::<*mut Value>())
+                .cast::<usize>()
+                .write_unaligned(bytes);
         }
     }
 
@@ -339,37 +416,51 @@ impl Block {
         true
     }
 
-    /// The same key and value with a different expiry, in a new block.
+    /// The same key, value and LRU clock with a different expiry, in a new block.
     pub fn with_expiry(self, expiry: Option<u64>) -> Block {
         let shape = self.shape();
+        let lru = self.lru();
         if shape.boxed {
+            let old_mem = self.mem_bytes();
+            let new_mem = match (shape.expiry_code != 0, expiry.is_some()) {
+                (false, true) => old_mem.saturating_add(EXPIRY_OVERHEAD),
+                (true, false) => old_mem.saturating_sub(EXPIRY_OVERHEAD),
+                _ => old_mem,
+            };
             // Not dropped from here on, so the box is never freed twice
             // (were `Block::new` to panic, it would leak instead).
             let this = std::mem::ManuallyDrop::new(self);
             // SAFETY: the pointer came from `Box::into_raw` and this block
             // owns it; `free_shell` below frees the block without it.
             let value = unsafe { Box::from_raw(this.boxed_ptr(shape)) };
-            let block = Block::new(this.key(), Payload::Boxed(value), expiry);
+            let block = Block::new(this.key(), Payload::Boxed(value, new_mem), expiry, lru);
             free_shell(this);
             block
         } else {
             let value = self.bytes(shape.payload_at, shape.payload_len);
-            Block::new(self.key(), Payload::Inline(value), expiry)
+            Block::new(self.key(), Payload::Inline(value), expiry, lru)
         }
     }
 
-    /// The same key and expiry with the inline string moved into a boxed
-    /// `Value`, so it can be lent as `&mut Value`. A boxed block is returned
-    /// as it is.
+    /// The same key, expiry and LRU clock with the inline string moved into a
+    /// boxed `Value`, so it can be lent as `&mut Value`. A boxed block is
+    /// returned as it is.
     pub fn into_boxed(self) -> Block {
         let shape = self.shape();
         if shape.boxed {
             return self;
         }
+        let lru = self.lru();
+        let mem = self.mem_bytes();
         let value = Value::String(Bytes::copy_from_slice(
             self.bytes(shape.payload_at, shape.payload_len),
         ));
-        Block::new(self.key(), Payload::Boxed(Box::new(value)), self.expiry())
+        Block::new(
+            self.key(),
+            Payload::Boxed(Box::new(value), mem),
+            self.expiry(),
+            lru,
+        )
     }
 
     pub fn into_value(self) -> Value {
@@ -438,6 +529,16 @@ const MIN_CAPACITY: usize = 8;
 impl Table {
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Number of slots in the backing array (0 when empty).
+    pub fn slots(&self) -> usize {
+        self.hashes.len()
+    }
+
+    /// The block in slot `at`, if occupied.
+    pub fn slot(&self, at: usize) -> Option<&Block> {
+        self.blocks.get(at)?.as_ref()
     }
 
     #[cfg(test)]
@@ -610,7 +711,7 @@ mod tests {
     use std::collections::{HashMap, VecDeque};
 
     fn inline(key: &[u8], value: &[u8], expiry: Option<u64>) -> Block {
-        Block::new(key, Payload::Inline(value), expiry)
+        Block::new(key, Payload::Inline(value), expiry, 42)
     }
 
     #[test]
@@ -629,9 +730,16 @@ mod tests {
         for key in keys {
             for expiry in expiries {
                 for value in values {
-                    let block = inline(key, value, expiry);
+                    let mut block = inline(key, value, expiry);
                     assert_eq!(block.key(), key);
                     assert_eq!(block.expiry(), expiry);
+                    assert_eq!(block.lru(), 42);
+                    block.set_lru(12345);
+                    assert_eq!(block.lru(), 12345);
+                    assert_eq!(
+                        block.mem_bytes(),
+                        KEY_OVERHEAD + key.len() + if expiry.is_some() { EXPIRY_OVERHEAD } else { 0 } + value.len()
+                    );
                     assert_eq!(block.value(), ValueRef::String(value));
                     assert!(!block.is_boxed());
                     assert_eq!(
@@ -640,14 +748,19 @@ mod tests {
                     );
                 }
                 let list = Value::List(VecDeque::from([Bytes::from("a")]));
-                let mut block = Block::new(key, Payload::Boxed(Box::new(list.clone())), expiry);
-                assert_eq!((block.key(), block.expiry()), (key, expiry));
+                let mut block = Block::new(key, Payload::Boxed(Box::new(list.clone()), 100), expiry, 99);
+                assert_eq!((block.key(), block.expiry(), block.lru()), (key, expiry, 99));
+                assert_eq!(block.mem_bytes(), 100);
+                block.set_boxed_mem_bytes(150);
+                assert_eq!(block.mem_bytes(), 150);
                 assert_eq!(block.value(), list.view());
                 if let Some(Value::List(items)) = block.value_mut() {
                     items.push_back(Bytes::from("b"));
                 }
                 let block = block.with_expiry(Some(5));
-                assert_eq!((block.key(), block.expiry()), (key, Some(5)));
+                assert_eq!((block.key(), block.expiry(), block.lru()), (key, Some(5), 99));
+                let expected_mem = if expiry.is_some() { 150 } else { 150 + EXPIRY_OVERHEAD };
+                assert_eq!(block.mem_bytes(), expected_mem);
                 let Value::List(items) = block.into_value() else {
                     panic!()
                 };
