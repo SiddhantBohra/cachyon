@@ -17,17 +17,17 @@ a time; colocated 16 vCPU client VM (30.9 Gbit/s measured via `iperf3`, ~0.07 ms
 RTT); median of 3 rounds in alternating order. Thousands of operations per
 second:
 
-| Workload | Cachyon 16 thr | Redis 1 thr | Redis 8 I/O thr | Valkey 8 I/O thr | Dragonfly 16 thr (`io_uring`) |
-|---|---:|---:|---:|---:|---:|
-| SET, batches of 64 (`redis-benchmark`) | **5,677** | 1,140 | 1,342 | 1,377 | 3,195 |
-| GET, batches of 64 (`redis-benchmark`) | **5,481** | 1,438 | 1,582 | 1,996 | 3,631 |
-| 1:10 SET:GET, batches of 16 (`memtier`) | **4,941** | 877 | 1,589 | 1,571 | 2,794 |
-| Same, Gaussian hot keys (`memtier`) | **5,037** | 913 | 1,648 | 1,543 | 2,904 |
-| 1:10 SET:GET, 1 KB values (`memtier`) | **2,129** | 502 | 1,126 | 1,105 | 1,443 |
-| 1:10 SET:GET, 16 KB values (`memtier`) | 243 | 114 | **262** | 252 | 251 |
-| SET, unbatched (`redis-benchmark`) | **380** | 113 | 347 | 308 | 363 |
-| GET, unbatched (`redis-benchmark`) | **420** | 118 | 363 | 399 | **420** |
-| 1:10 SET:GET, unbatched (`memtier`) | **466** | 98 | 390 | 407 | 445 |
+| Workload | Cachyon 16 thr | Cachyon 8 thr | Redis 1 thr | Redis 8 I/O thr | Valkey 8 I/O thr | Dragonfly 16 thr (`io_uring`) |
+|---|---:|---:|---:|---:|---:|---:|
+| SET, batches of 64 (`redis-benchmark`) | **5,677** | 5,127 | 1,140 | 1,342 | 1,377 | 3,195 |
+| GET, batches of 64 (`redis-benchmark`) | **5,481** | 5,127 | 1,438 | 1,582 | 1,996 | 3,631 |
+| 1:10 SET:GET, batches of 16 (`memtier`) | **4,941** | 4,443 | 877 | 1,589 | 1,571 | 2,794 |
+| Same, Gaussian hot keys (`memtier`) | **5,037** | – | 913 | 1,648 | 1,543 | 2,904 |
+| 1:10 SET:GET, 1 KB values (`memtier`) | **2,129** | – | 502 | 1,126 | 1,105 | 1,443 |
+| 1:10 SET:GET, 16 KB values (`memtier`) | 243 | – | 114 | **262** | 252 | 251 |
+| SET, unbatched (`redis-benchmark`) | **380** | – | 113 | 347 | 308 | 363 |
+| GET, unbatched (`redis-benchmark`) | **420** | – | 118 | 363 | 399 | **420** |
+| 1:10 SET:GET, unbatched (`memtier`) | **466** | – | 98 | 390 | 407 | 445 |
 
 - Cachyon leads **8 of 9 throughput workloads**, beating Dragonfly (with native
   `io_uring` active), Valkey 9.2, and Redis 8.12 while using 2–4 fewer server
