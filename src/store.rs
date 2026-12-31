@@ -57,7 +57,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use packed::Packed;
@@ -137,6 +137,14 @@ impl EvictionPolicy {
         matches!(
             self,
             EvictionPolicy::AllKeysRandom | EvictionPolicy::VolatileRandom
+        )
+    }
+
+    #[inline]
+    pub fn is_lru(self) -> bool {
+        matches!(
+            self,
+            EvictionPolicy::AllKeysLru | EvictionPolicy::VolatileLru
         )
     }
 }
@@ -746,8 +754,8 @@ impl Shard {
         if bytes != 0 {
             self.memory_bytes += bytes;
             self.counters
-                .mem_counters
                 .used_memory
+                .bytes
                 .fetch_add(bytes as i64, Ordering::Relaxed);
         }
     }
@@ -757,8 +765,8 @@ impl Shard {
         if bytes != 0 {
             self.memory_bytes = self.memory_bytes.saturating_sub(bytes);
             self.counters
-                .mem_counters
                 .used_memory
+                .bytes
                 .fetch_sub(bytes as i64, Ordering::Relaxed);
         }
     }
@@ -794,12 +802,13 @@ impl Shard {
         }
     }
 
-    /// Refresh the block's coarse LRU clock when `maxmemory > 0`.
-    /// When `maxmemory == 0` (the default), this is a single relaxed load on a
+    /// Refresh the block's coarse LRU clock when an LRU eviction policy is
+    /// active (`allkeys-lru` or `volatile-lru`). Under the default `noeviction`
+    /// policy and non-LRU policies, this is a single relaxed load on a
     /// read-only cache line, costing zero extra writes or atomic RMWs.
     #[inline]
     fn touch_lru(&mut self, at: usize) {
-        if self.counters.mem_config.maxmemory.load(Ordering::Relaxed) != 0 {
+        if self.counters.mem_config.lru_active.load(Ordering::Relaxed) {
             self.touch_lru_cold(at);
         }
     }
@@ -809,6 +818,18 @@ impl Shard {
     fn touch_lru_cold(&mut self, at: usize) {
         let tick = self.counters.next_lru_tick();
         self.table.block_mut(at).set_lru(tick);
+    }
+
+    /// Return the next LRU tick when an LRU eviction policy is active, or `0`
+    /// otherwise so non-LRU policies (including the default `noeviction`) do
+    /// zero global atomic RMWs on `SET` / `get_or_insert_with`.
+    #[inline]
+    fn next_lru_if_active(&self) -> u32 {
+        if self.counters.mem_config.lru_active.load(Ordering::Relaxed) {
+            self.counters.next_lru_tick()
+        } else {
+            0
+        }
     }
 
     // ---- databases ---------------------------------------------------------
@@ -1315,7 +1336,7 @@ impl Shard {
                         return;
                     }
                 }
-                let lru = self.counters.next_lru_tick();
+                let lru = self.next_lru_if_active();
                 let block = Block::new(key, payload, expires_at, lru);
                 // The old block is freed here, under the lock, as before.
                 self.rebuild(at, |_| block);
@@ -1324,7 +1345,7 @@ impl Shard {
                 }
             }
             (hash, None) => {
-                let lru = self.counters.next_lru_tick();
+                let lru = self.next_lru_if_active();
                 let block = Block::new(key, payload, expires_at, lru);
                 let mem = block.mem_bytes();
                 self.expiries.replace(None, expiry_entry(&block));
@@ -1367,7 +1388,7 @@ impl Shard {
             None => {
                 let value = Box::new(make());
                 let tracked = estimate_usage(key, value.view(), false);
-                let lru = self.counters.next_lru_tick();
+                let lru = self.next_lru_if_active();
                 let block = Block::new(key, Payload::Boxed(value, tracked), None, lru);
                 self.add_memory(tracked);
                 self.changed = true;
@@ -2397,8 +2418,8 @@ pub struct Store {
 }
 
 /// Read-mostly `maxmemory` configuration, isolated on its own cache line so
-/// hot-path checks when `maxmemory == 0` never suffer false sharing from
-/// writes to `used_memory` or `lru_clock`.
+/// hot-path checks when `maxmemory == 0` or under non-LRU policies never
+/// suffer false sharing from writes to `used_memory` or `lru_clock`.
 #[repr(align(128))]
 #[derive(Default)]
 struct MemoryConfig {
@@ -2406,23 +2427,32 @@ struct MemoryConfig {
     maxmemory: AtomicU64,
     /// Configured `maxmemory-policy` (`EvictionPolicy as u8`).
     policy: AtomicU8,
+    /// Whether the active `maxmemory-policy` uses LRU timestamps
+    /// (`allkeys-lru` or `volatile-lru`). False under `noeviction` and
+    /// non-LRU policies so `GET` and `SET` perform zero LRU clock updates.
+    lru_active: AtomicBool,
 }
 
-/// Mutable memory accounting and coarse LRU clock, isolated on its own cache
-/// line from `MemoryConfig`.
+/// Approximate keyspace memory bytes across all shards and databases, isolated
+/// on its own cache line so LRU clock ticks never false-share with
+/// `used_memory` loads in `Engine::dispatch`.
 #[repr(align(128))]
-struct MemoryCounters {
-    /// Approximate keyspace memory bytes across all shards and databases.
-    used_memory: AtomicI64,
-    /// Monotonic logical 32-bit LRU clock (wrapping).
-    lru_clock: AtomicU32,
+#[derive(Default)]
+struct UsedMemory {
+    bytes: AtomicI64,
 }
 
-impl Default for MemoryCounters {
-    fn default() -> MemoryCounters {
-        MemoryCounters {
-            used_memory: AtomicI64::new(0),
-            lru_clock: AtomicU32::new(1),
+/// Monotonic logical 32-bit LRU clock, isolated on its own cache line from
+/// both `MemoryConfig` and `UsedMemory`.
+#[repr(align(128))]
+struct LruClock {
+    tick: AtomicU32,
+}
+
+impl Default for LruClock {
+    fn default() -> LruClock {
+        LruClock {
+            tick: AtomicU32::new(1),
         }
     }
 }
@@ -2447,21 +2477,22 @@ struct Counters {
     /// The connections that track keys: see [`crate::tracking`].
     tracking: crate::tracking::Table,
     mem_config: MemoryConfig,
-    mem_counters: MemoryCounters,
+    used_memory: UsedMemory,
+    lru_clock: LruClock,
 }
 
 impl Counters {
     #[inline]
     fn next_lru_tick(&self) -> u32 {
-        self.mem_counters
-            .lru_clock
+        self.lru_clock
+            .tick
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1)
     }
 
     #[inline]
     fn lru_clock(&self) -> u32 {
-        self.mem_counters.lru_clock.load(Ordering::Relaxed)
+        self.lru_clock.tick.load(Ordering::Relaxed)
     }
 }
 
@@ -2670,8 +2701,8 @@ impl Store {
     #[inline]
     pub fn used_memory(&self) -> u64 {
         self.counters
-            .mem_counters
             .used_memory
+            .bytes
             .load(Ordering::Relaxed)
             .max(0) as u64
     }
@@ -2702,6 +2733,10 @@ impl Store {
             .mem_config
             .policy
             .store(policy as u8, Ordering::Relaxed);
+        self.counters
+            .mem_config
+            .lru_active
+            .store(policy.is_lru(), Ordering::Relaxed);
     }
 
     /// Whether `maxmemory` is enabled and current keyspace memory exceeds it.
