@@ -153,16 +153,27 @@
 //!
 //! # Snapshots
 //!
-//! When the current log file passes the threshold, a background thread
-//! compacts. It fsyncs the log, then locks every shard just long enough to
-//! cut the log ([`DataDir::begin_snapshot`]) and mark every shard as "to be
-//! dumped". From then on, the first lock taken on a marked shard (by any
-//! client, the sweeper, or the snapshot thread walking the shards) first
-//! copies that shard's contents out as snapshot records, then unmarks it: a
-//! shard is always copied before anything after the cut changes it, so the
-//! snapshot holds exactly the state at the cut. Records are written to disk
-//! by the snapshot thread, outside every shard lock. The pause all writers
-//! see is the cut; each shard additionally pauses once for its own copy.
+//! When the write-ahead log passes the growth-based trigger, a background
+//! thread compacts. The trigger is `max(threshold, base_snapshot_size)`, where
+//! `threshold` is the configured minimum size (`0` disables automatic
+//! compaction) and `base_snapshot_size` is the byte size of the last published
+//! snapshot (`0` before the first snapshot). Because cutting the log starts a
+//! fresh 0-byte log file, this mirrors Redis's `auto-aof-rewrite-min-size`
+//! plus `auto-aof-rewrite-percentage 100`: once a dataset grows past
+//! `threshold`, automatic compaction waits until the log grows by at least
+//! 100% of the snapshot's size rather than re-snapshotting on every
+//! `threshold` bytes.
+//!
+//! To compact, the background thread fsyncs the log, then locks every shard
+//! just long enough to cut the log ([`DataDir::begin_snapshot`]) and mark
+//! every shard as "to be dumped". From then on, the first lock taken on a
+//! marked shard (by any client, the sweeper, or the snapshot thread walking
+//! the shards) first encodes that shard's contents into a contiguous
+//! [`SnapshotChunk`] buffer, then unmarks it: a shard is always copied before
+//! anything after the cut changes it, so the snapshot holds exactly the state
+//! at the cut. Chunks are written to disk by the snapshot thread, outside
+//! every shard lock. The pause all writers see is the cut; each shard
+//! additionally pauses once for its own copy.
 //!
 //! The snapshot holds the physical contents, expired-but-unswept keys
 //! included, each with its absolute expiry, and is loaded as-is.
@@ -190,7 +201,7 @@
 
 use crate::commands::owned;
 use crate::engine::Engine;
-use crate::persist::{DataDir, FsyncPolicy, Recovery, Snapshot, Source, Ticket};
+use crate::persist::{DataDir, FsyncPolicy, Recovery, SnapshotChunk, Source, Ticket};
 use crate::resp::Resp;
 use crate::store::{Hold, Hooks, Reaped, Shard, Store, DATABASES};
 use crate::value::{Hash, Set, Value, ValueRef, ZSet};
@@ -311,8 +322,14 @@ impl Drop for ClearCurrent {
 pub struct Journal {
     dir: DataDir,
     policy: FsyncPolicy,
-    /// Log size that triggers a snapshot; 0 means never.
+    /// Minimum log size that triggers an automatic snapshot; 0 means never.
     threshold: u64,
+    /// Size in bytes of the most recently published snapshot (`snapshot.resp`),
+    /// or 0 before any snapshot exists. Automatic compaction triggers once the
+    /// log reaches `max(threshold, base_snapshot_size)`.
+    base_snapshot_size: AtomicU64,
+    /// Number of snapshots completed since this journal was opened.
+    snapshots: AtomicU64,
     /// Set at shutdown: later changes (a sweep still finishing) are not
     /// logged.
     closed: AtomicBool,
@@ -329,7 +346,7 @@ pub struct Journal {
     /// Per shard: still to be copied into the snapshot in progress.
     pending: Box<[AtomicBool]>,
     /// Where copied shards go, while a snapshot is in progress.
-    dumps: Mutex<Option<mpsc::Sender<Vec<Vec<Bytes>>>>>,
+    dumps: Mutex<Option<mpsc::Sender<io::Result<SnapshotChunk>>>>,
     stop: Mutex<bool>,
     wake: Condvar,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -355,6 +372,8 @@ pub struct SnapshotStats {
     pub total: Duration,
     /// Records written.
     pub records: u64,
+    /// Size of the published snapshot file, in bytes.
+    pub bytes: u64,
 }
 
 impl Journal {
@@ -383,10 +402,13 @@ impl Journal {
                 }
             }
         })?;
+        let base_snapshot_size = dir.snapshot_bytes();
         let journal = Journal {
             dir,
             policy,
             threshold: snapshot_threshold,
+            base_snapshot_size: AtomicU64::new(base_snapshot_size),
+            snapshots: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             snapshotting: Mutex::new(()),
             requested: AtomicBool::new(false),
@@ -644,6 +666,36 @@ impl Journal {
         self.last_save.load(Ordering::Relaxed)
     }
 
+    /// Configured minimum log size before automatic compaction; `0` disables
+    /// automatic snapshots.
+    pub fn snapshot_threshold(&self) -> u64 {
+        self.threshold
+    }
+
+    /// Size in bytes of the most recently published snapshot (`0` if none).
+    pub fn base_snapshot_size(&self) -> u64 {
+        self.base_snapshot_size.load(Ordering::Acquire)
+    }
+
+    /// The log size (in bytes) at which the next automatic snapshot triggers,
+    /// or `0` if automatic compaction is disabled.
+    ///
+    /// After a snapshot of size `S` completes, the new log starts at 0 bytes
+    /// and the next automatic snapshot waits until the log grows to
+    /// `max(threshold, S)`.
+    pub fn effective_snapshot_threshold(&self) -> u64 {
+        if self.threshold == 0 {
+            0
+        } else {
+            self.threshold.max(self.base_snapshot_size.load(Ordering::Acquire))
+        }
+    }
+
+    /// Number of snapshots completed since this journal was opened.
+    pub fn snapshots(&self) -> u64 {
+        self.snapshots.load(Ordering::Acquire)
+    }
+
     fn run_snapshots(&self, engine: &Engine) {
         loop {
             {
@@ -656,9 +708,10 @@ impl Journal {
                     return;
                 }
             }
-            let size = std::fs::metadata(self.dir.wal().path()).map_or(0, |m| m.len());
+            let size = self.dir.wal_bytes();
             let asked = self.requested.load(Ordering::Acquire);
-            if !asked && (self.threshold == 0 || size < self.threshold) {
+            let trigger = self.effective_snapshot_threshold();
+            if !asked && (trigger == 0 || size < trigger) {
                 continue;
             }
             let taken = self.snapshot(engine.store());
@@ -669,6 +722,8 @@ impl Journal {
             match taken {
                 Ok(stats) => tracing::info!(
                     log_bytes = size,
+                    snapshot_bytes = stats.bytes,
+                    next_threshold = self.effective_snapshot_threshold(),
                     records = stats.records,
                     pause_us = stats.pause.as_micros() as u64,
                     longest_shard_copy_us = stats.longest_copy.as_micros() as u64,
@@ -689,7 +744,7 @@ impl Journal {
         // below then only has to fsync what arrived since.
         self.dir.wal().sync()?;
 
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::channel::<io::Result<SnapshotChunk>>();
         let cut = Instant::now();
         let (mut snapshot, libraries) = {
             let _all = store.lock_all();
@@ -708,38 +763,41 @@ impl Journal {
 
         let mut records = 0u64;
         let mut longest_copy = Duration::ZERO;
-        let mut write = |snapshot: &mut Snapshot, batch: Vec<Vec<Bytes>>| -> io::Result<()> {
-            for record in batch {
-                snapshot.write(&record)?;
-                records += 1;
-            }
-            Ok(())
-        };
-        let libraries = libraries.into_iter().map(|code| vec![Bytes::from_static(LIBRARY), code]).collect();
-        write(&mut snapshot, libraries)?;
+        for code in libraries {
+            snapshot.write(&[Bytes::from_static(LIBRARY), code])?;
+            records += 1;
+        }
         for index in 0..store.shard_count() {
             // Copies the shard unless someone else already has.
             let copy = Instant::now();
             drop(store.lock_shard(index));
             longest_copy = longest_copy.max(copy.elapsed());
-            for batch in receiver.try_iter() {
-                write(&mut snapshot, batch)?;
+            for chunk in receiver.try_iter() {
+                let chunk = chunk?;
+                snapshot.write_chunk(&chunk)?;
+                records += chunk.records();
             }
         }
         // Every shard has been copied, and each copy sent while its lock was
         // held, so everything is in the channel now.
         self.dumping.store(false, Ordering::Release);
         *self.dumps.lock() = None;
-        for batch in receiver.try_iter() {
-            write(&mut snapshot, batch)?;
+        for chunk in receiver.try_iter() {
+            let chunk = chunk?;
+            snapshot.write_chunk(&chunk)?;
+            records += chunk.records();
         }
         snapshot.commit()?;
+        let bytes = self.dir.snapshot_bytes();
+        self.base_snapshot_size.store(bytes, Ordering::Release);
+        self.snapshots.fetch_add(1, Ordering::Release);
         self.last_save.store(unix_seconds(), Ordering::Relaxed);
         Ok(SnapshotStats {
             pause,
             longest_copy,
             total: started.elapsed(),
             records,
+            bytes,
         })
     }
 
@@ -774,6 +832,7 @@ impl std::fmt::Debug for Journal {
             .field("dir", &self.dir)
             .field("policy", &self.policy)
             .field("threshold", &self.threshold)
+            .field("base_snapshot_size", &self.base_snapshot_size())
             .finish()
     }
 }
@@ -787,10 +846,20 @@ impl Hooks for Journal {
         if !self.pending[index].swap(false, Ordering::AcqRel) {
             return;
         }
-        let mut records = Vec::new();
-        shard.each_database(|db, shard| dump_database(shard, db, &mut records));
+        let mut chunk = SnapshotChunk::new();
+        let mut result = Ok(());
+        shard.each_database(|db, shard| {
+            if result.is_ok() {
+                result = dump_database(shard, db, &mut chunk);
+            }
+        });
+        let item = match result {
+            Ok(()) if chunk.is_empty() => return,
+            Ok(()) => Ok(chunk),
+            Err(error) => Err(error),
+        };
         if let Some(dumps) = &*self.dumps.lock() {
-            let _ = dumps.send(records);
+            let _ = dumps.send(item);
         }
     }
 
@@ -1335,117 +1404,238 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
 /// functions; the second is the library's text.
 const LIBRARY: &[u8] = b"LIBRARY";
 
-/// Add to `records` those that rebuild everything `shard` holds of database
-/// `db`, which is open, expired keys included.
-fn dump_database(shard: &Shard, db: u32, records: &mut Vec<Vec<Bytes>>) {
-    // Where a record's data starts.
-    let data = if db == 0 { 3 } else { 3 + DATABASE_TAG };
+/// Stack-formatted decimal `u64` (or empty when `start == 20`).
+struct Decimal {
+    bytes: [u8; 20],
+    start: usize,
+}
+
+impl Decimal {
+    fn empty() -> Decimal {
+        Decimal { bytes: [0; 20], start: 20 }
+    }
+
+    fn from_u64(mut n: u64) -> Decimal {
+        let mut bytes = [0u8; 20];
+        let mut at = bytes.len();
+        loop {
+            at -= 1;
+            bytes[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        Decimal { bytes, start: at }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[self.start..]
+    }
+}
+
+/// Encode into `chunk` the records that rebuild everything `shard` holds of
+/// database `db`, which is open, expired keys included.
+fn dump_database(shard: &Shard, db: u32, chunk: &mut SnapshotChunk) -> io::Result<()> {
+    let db_num = (db != 0).then(|| Decimal::from_u64(u64::from(db)));
+    let db_bytes: Option<&[u8]> = db_num.as_ref().map(Decimal::as_bytes);
+
     for (key, value, expiry) in shard.iter_all() {
         let blessed = shard.is_blessed(key);
-        let key = Bytes::copy_from_slice(key);
-        let expiry = expiry.map_or_else(Bytes::new, |at| bytes(&at.to_string()));
-        let head = |kind: &'static [u8]| {
-            let mut record = Vec::with_capacity(CHUNK + data);
-            if db != 0 {
-                record.push(Bytes::from_static(DATABASE));
-                record.push(bytes(&db.to_string()));
-            }
-            record.push(Bytes::from_static(kind));
-            record.push(key.clone());
-            record.push(expiry.clone());
-            record
-        };
-        // Splits `elements` into records of at most CHUNK elements each.
-        let mut chunked = |kind: &'static [u8], elements: &mut dyn Iterator<Item = Bytes>| {
-            let mut record = head(kind);
-            for element in elements {
-                record.push(element);
-                if record.len() >= CHUNK + data {
-                    records.push(std::mem::replace(&mut record, head(kind)));
-                }
-            }
-            if record.len() > data {
-                records.push(record);
+        let exp_num = expiry.map_or_else(Decimal::empty, Decimal::from_u64);
+        let exp = exp_num.as_bytes();
+        let make_prefix = |kind: &'static [u8]| -> ([&[u8]; 5], usize) {
+            if let Some(db_str) = db_bytes {
+                ([DATABASE, db_str, kind, key, exp], 5)
+            } else {
+                ([kind, key, exp, b"", b""], 3)
             }
         };
+
         match value {
             ValueRef::String(text) => {
-                let mut record = head(b"STRING");
-                record.push(Bytes::copy_from_slice(text));
-                records.push(record);
+                let (prefix, plen) = make_prefix(b"STRING");
+                chunk.push_prefixed(&prefix[..plen], &[text])?;
             }
-            ValueRef::List(list) => chunked(b"LIST", &mut list.iter().cloned()),
+            ValueRef::List(list) => {
+                let (prefix, plen) = make_prefix(b"LIST");
+                let mut tail: Vec<&[u8]> = Vec::with_capacity(list.len().min(CHUNK));
+                for item in list {
+                    tail.push(item.as_ref());
+                    if tail.len() >= CHUNK {
+                        chunk.push_prefixed(&prefix[..plen], &tail)?;
+                        tail.clear();
+                    }
+                }
+                if !tail.is_empty() {
+                    chunk.push_prefixed(&prefix[..plen], &tail)?;
+                }
+            }
             ValueRef::Hash(hash) if hash.tracks_expiry() => {
                 // In threes, so no record is cut inside one.
-                let mut record = head(b"HASHX");
+                let (prefix, plen) = make_prefix(b"HASHX");
+                let mut triples: Vec<(&[u8], &[u8], Decimal)> =
+                    Vec::with_capacity(hash.len().min(CHUNK / 3));
                 for (field, value) in hash {
-                    let at = hash.expiry_of(field);
-                    record.extend([
-                        field.clone(),
-                        value.clone(),
-                        at.map_or_else(Bytes::new, |at| bytes(&at.to_string())),
-                    ]);
-                    if record.len() - data + 3 > CHUNK {
-                        records.push(std::mem::replace(&mut record, head(b"HASHX")));
+                    let at = hash.expiry_of(field).map_or_else(Decimal::empty, Decimal::from_u64);
+                    triples.push((field.as_ref(), value.as_ref(), at));
+                    if triples.len() * 3 + 3 > CHUNK {
+                        let mut tail: Vec<&[u8]> = Vec::with_capacity(triples.len() * 3);
+                        for (f, v, at) in &triples {
+                            tail.push(f);
+                            tail.push(v);
+                            tail.push(at.as_bytes());
+                        }
+                        chunk.push_prefixed(&prefix[..plen], &tail)?;
+                        triples.clear();
                     }
                 }
-                if record.len() > data {
-                    records.push(record);
+                if !triples.is_empty() {
+                    let mut tail: Vec<&[u8]> = Vec::with_capacity(triples.len() * 3);
+                    for (f, v, at) in &triples {
+                        tail.push(f);
+                        tail.push(v);
+                        tail.push(at.as_bytes());
+                    }
+                    chunk.push_prefixed(&prefix[..plen], &tail)?;
                 }
             }
-            ValueRef::Hash(hash) => chunked(
-                b"HASH",
-                &mut hash.iter().flat_map(|(f, v)| [f.clone(), v.clone()]),
-            ),
+            ValueRef::Hash(hash) => {
+                let (prefix, plen) = make_prefix(b"HASH");
+                let mut tail: Vec<&[u8]> = Vec::with_capacity((hash.len() * 2).min(CHUNK));
+                for (f, v) in hash {
+                    tail.push(f.as_ref());
+                    tail.push(v.as_ref());
+                    if tail.len() >= CHUNK {
+                        chunk.push_prefixed(&prefix[..plen], &tail)?;
+                        tail.clear();
+                    }
+                }
+                if !tail.is_empty() {
+                    chunk.push_prefixed(&prefix[..plen], &tail)?;
+                }
+            }
             ValueRef::Set(set) if set.tracks_expiry() => {
                 // In pairs, so no record is cut inside one.
-                let mut record = head(b"SETX");
+                let (prefix, plen) = make_prefix(b"SETX");
+                let mut pairs: Vec<(&[u8], Decimal)> =
+                    Vec::with_capacity(set.len().min(CHUNK / 2));
                 for member in set {
-                    let at = set.expiry_of(member);
-                    record.extend([member.clone(), at.map_or_else(Bytes::new, |at| bytes(&at.to_string()))]);
-                    if record.len() - data + 2 > CHUNK {
-                        records.push(std::mem::replace(&mut record, head(b"SETX")));
+                    let at = set.expiry_of(member).map_or_else(Decimal::empty, Decimal::from_u64);
+                    pairs.push((member.as_ref(), at));
+                    if pairs.len() * 2 + 2 > CHUNK {
+                        let mut tail: Vec<&[u8]> = Vec::with_capacity(pairs.len() * 2);
+                        for (m, at) in &pairs {
+                            tail.push(m);
+                            tail.push(at.as_bytes());
+                        }
+                        chunk.push_prefixed(&prefix[..plen], &tail)?;
+                        pairs.clear();
                     }
                 }
-                if record.len() > data {
-                    records.push(record);
+                if !pairs.is_empty() {
+                    let mut tail: Vec<&[u8]> = Vec::with_capacity(pairs.len() * 2);
+                    for (m, at) in &pairs {
+                        tail.push(m);
+                        tail.push(at.as_bytes());
+                    }
+                    chunk.push_prefixed(&prefix[..plen], &tail)?;
                 }
             }
-            ValueRef::Set(set) => chunked(b"SET", &mut set.iter().cloned()),
-            ValueRef::ZSet(zset) => chunked(
-                b"ZSET",
-                &mut zset
-                    .iter()
-                    .flat_map(|(member, score)| [member.clone(), bytes(&score.to_bits().to_string())]),
-            ),
-            ValueRef::Stream(stream) => crate::commands::streams::dump(stream, CHUNK, &mut |data| {
-                let mut record = head(b"STREAM");
-                record.extend(data);
-                records.push(record);
-            }),
-            ValueRef::Array(array) => crate::commands::arrays::dump(array, CHUNK, &mut |data| {
-                let mut record = head(b"ARRAY");
-                record.extend(data);
-                records.push(record);
-            }),
-            ValueRef::VectorSet(set) => crate::commands::vectors::dump(set, CHUNK, &mut |data| {
-                let mut record = head(b"VECTORSET");
-                record.extend(data);
-                records.push(record);
-            }),
+            ValueRef::Set(set) => {
+                let (prefix, plen) = make_prefix(b"SET");
+                let mut tail: Vec<&[u8]> = Vec::with_capacity(set.len().min(CHUNK));
+                for member in set {
+                    tail.push(member.as_ref());
+                    if tail.len() >= CHUNK {
+                        chunk.push_prefixed(&prefix[..plen], &tail)?;
+                        tail.clear();
+                    }
+                }
+                if !tail.is_empty() {
+                    chunk.push_prefixed(&prefix[..plen], &tail)?;
+                }
+            }
+            ValueRef::ZSet(zset) => {
+                let (prefix, plen) = make_prefix(b"ZSET");
+                let mut pairs: Vec<(&[u8], Decimal)> =
+                    Vec::with_capacity(zset.len().min(CHUNK / 2));
+                for (member, score) in zset.iter() {
+                    pairs.push((member.as_ref(), Decimal::from_u64(score.to_bits())));
+                    if pairs.len() * 2 >= CHUNK {
+                        let mut tail: Vec<&[u8]> = Vec::with_capacity(pairs.len() * 2);
+                        for (m, bits) in &pairs {
+                            tail.push(m);
+                            tail.push(bits.as_bytes());
+                        }
+                        chunk.push_prefixed(&prefix[..plen], &tail)?;
+                        pairs.clear();
+                    }
+                }
+                if !pairs.is_empty() {
+                    let mut tail: Vec<&[u8]> = Vec::with_capacity(pairs.len() * 2);
+                    for (m, bits) in &pairs {
+                        tail.push(m);
+                        tail.push(bits.as_bytes());
+                    }
+                    chunk.push_prefixed(&prefix[..plen], &tail)?;
+                }
+            }
+            ValueRef::Stream(stream) => {
+                let (prefix, plen) = make_prefix(b"STREAM");
+                let mut err = None;
+                crate::commands::streams::dump(stream, CHUNK, &mut |items| {
+                    if err.is_some() {
+                        return;
+                    }
+                    if let Err(e) = chunk.push_prefixed(&prefix[..plen], &items) {
+                        err = Some(e);
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+            }
+            ValueRef::Array(array) => {
+                let (prefix, plen) = make_prefix(b"ARRAY");
+                let mut err = None;
+                crate::commands::arrays::dump(array, CHUNK, &mut |items| {
+                    if err.is_some() {
+                        return;
+                    }
+                    if let Err(e) = chunk.push_prefixed(&prefix[..plen], &items) {
+                        err = Some(e);
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+            }
+            ValueRef::VectorSet(set) => {
+                let (prefix, plen) = make_prefix(b"VECTORSET");
+                let mut err = None;
+                crate::commands::vectors::dump(set, CHUNK, &mut |items| {
+                    if err.is_some() {
+                        return;
+                    }
+                    if let Err(e) = chunk.push_prefixed(&prefix[..plen], &items) {
+                        err = Some(e);
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+            }
         }
         if blessed {
-            records.push(in_database(
-                db,
-                vec![
-                    Bytes::from_static(b"BLESS"),
-                    Bytes::from_static(b"SET"),
-                    key,
-                    Bytes::from_static(b"NO-EVICT"),
-                ],
-            ));
+            if let Some(db_str) = db_bytes {
+                chunk.push(&[DATABASE, db_str, b"BLESS", b"SET", key, b"NO-EVICT"])?;
+            } else {
+                chunk.push(&[b"BLESS".as_slice(), b"SET", key, b"NO-EVICT"])?;
+            }
         }
     }
+    Ok(())
 }
 
 /// Apply one snapshot record to `engine`'s store (not yet journaled).

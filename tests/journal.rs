@@ -2643,3 +2643,257 @@ fn bless_survives_wal_and_snapshots() {
         assert_eq!(run(&recovered, T, "BLESS GET vset"), Resp::bulk_array(["NO-EVICT"]));
     }
 }
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Once a dataset's snapshot outgrows `snapshot_threshold`, automatic
+/// compaction backs off proportionally to `max(threshold, base_snapshot_size)`
+/// instead of re-triggering on every `threshold` bytes of WAL. The base size
+/// also survives restart and shrinks back after `FLUSHALL` + compaction.
+#[test]
+fn growth_based_snapshot_trigger_backs_off_with_dataset_size() {
+    let dir = TempDir::new("growth-trigger");
+    let threshold = 16 * 1024u64;
+    let (engine, journal) = open(dir.path(), threshold);
+    let engine = Arc::new(engine);
+    assert_eq!(journal.snapshot_threshold(), threshold);
+    assert_eq!(journal.base_snapshot_size(), 0);
+    assert_eq!(journal.effective_snapshot_threshold(), threshold);
+    journal.start(Arc::clone(&engine)).unwrap();
+
+    // Load a ~160 KB dataset (10x `threshold`) with a mix of TTLs.
+    let payload = "x".repeat(700);
+    for i in 0..220u32 {
+        if i % 5 == 0 {
+            run(&engine, T, &format!("SET k{i:04} {payload} EX {}", 100 + i));
+        } else {
+            run(&engine, T, &format!("SET k{i:04} {payload}"));
+        }
+    }
+    journal.dir().wal().sync().unwrap();
+
+    // Wait for automatic compaction to run and settle.
+    wait_until("initial automatic snapshot", || journal.snapshots() >= 1);
+    wait_until("snapshot thread idle", || !journal.saving());
+    // If the first auto-snapshot cut partway through loading, take one more
+    // snapshot so the full ~160 KB dataset is in `base_snapshot_size`.
+    if journal.base_snapshot_size() < threshold * 6 {
+        journal.snapshot(engine.store()).unwrap();
+    }
+    wait_until("snapshot thread idle after baseline", || !journal.saving());
+
+    let base = journal.base_snapshot_size();
+    let snaps_before = journal.snapshots();
+    assert!(
+        base > threshold * 6,
+        "expected snapshot size ({base}) >> threshold ({threshold})"
+    );
+    assert_eq!(journal.effective_snapshot_threshold(), base);
+
+    // Write ~3x `threshold` (~48 KB) of overwrites: far above `threshold`,
+    // yet well below `base` (~160 KB). Must NOT trigger auto-compaction.
+    let update = "y".repeat(700);
+    for i in 0..65u32 {
+        run(&engine, T + 1_000, &format!("SET k{:04} {update}", i % 220));
+    }
+    journal.dir().wal().sync().unwrap();
+    let wal_after_small_writes = journal.dir().wal_bytes();
+    assert!(
+        wal_after_small_writes >= threshold * 2 && wal_after_small_writes < base,
+        "WAL size {wal_after_small_writes} should sit between 2*threshold ({}) and base ({base})",
+        threshold * 2
+    );
+    // Wait past several CHECK_EVERY (100 ms) intervals.
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    assert_eq!(
+        journal.snapshots(),
+        snaps_before,
+        "auto-compaction re-triggered prematurely at WAL {wal_after_small_writes} < base {base}"
+    );
+
+    // Now write enough additional updates to push WAL >= `base`.
+    let update2 = "z".repeat(700);
+    let mut seq = 0u32;
+    while journal.dir().wal_bytes() < base + 8 * 1024 {
+        run(&engine, T + 2_000, &format!("SET k{:04} {update2}", seq % 220));
+        seq += 1;
+        if seq.is_multiple_of(16) {
+            journal.dir().wal().sync().unwrap();
+        }
+    }
+    journal.dir().wal().sync().unwrap();
+    wait_until("growth-based automatic snapshot", || journal.snapshots() > snaps_before);
+    wait_until("snapshot thread idle after growth snapshot", || !journal.saving());
+    let snaps_after = journal.snapshots();
+    assert_eq!(snaps_after, snaps_before + 1);
+    let final_base = journal.base_snapshot_size();
+    assert!(final_base > threshold * 6);
+    assert_eq!(journal.effective_snapshot_threshold(), final_base);
+
+    // Reopen and verify every write and TTL survived, AND that reopening
+    // restores `base_snapshot_size` from the existing `snapshot.resp`.
+    let before = contents(&engine);
+    journal.close().unwrap();
+    drop((engine, journal));
+
+    let (recovered, journal) = open(dir.path(), threshold);
+    assert_eq!(contents(&recovered), before);
+    assert_eq!(journal.base_snapshot_size(), final_base);
+    assert_eq!(journal.effective_snapshot_threshold(), final_base);
+
+    // Shrinking the dataset via FLUSHALL + snapshot drops the trigger back to
+    // `threshold`.
+    run(&recovered, T + 3_000, "FLUSHALL");
+    let stats = journal.snapshot(recovered.store()).unwrap();
+    assert!(stats.bytes < threshold);
+    assert_eq!(journal.base_snapshot_size(), stats.bytes);
+    assert_eq!(journal.effective_snapshot_threshold(), threshold);
+    journal.close().unwrap();
+}
+
+/// `snapshot_threshold == 0` never triggers automatic compaction, either before
+/// or after a manual snapshot establishes a non-zero `base_snapshot_size`.
+#[test]
+fn snapshot_threshold_zero_never_auto_compacts() {
+    let dir = TempDir::new("threshold-zero");
+    let (engine, journal) = open(dir.path(), 0);
+    let engine = Arc::new(engine);
+    assert_eq!(journal.effective_snapshot_threshold(), 0);
+    journal.start(Arc::clone(&engine)).unwrap();
+
+    let payload = "a".repeat(1024);
+    for i in 0..150u32 {
+        run(&engine, T, &format!("SET k{i} {payload}"));
+    }
+    journal.dir().wal().sync().unwrap();
+    assert!(journal.dir().wal_bytes() > 128 * 1024);
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    assert_eq!(journal.snapshots(), 0);
+    assert!(!cachyon::persist::snapshot_path(dir.path()).exists());
+
+    // A manual snapshot still works and records `base_snapshot_size`, while
+    // automatic compaction stays disabled.
+    let stats = journal.snapshot(engine.store()).unwrap();
+    assert!(stats.bytes > 128 * 1024);
+    assert_eq!(journal.snapshots(), 1);
+    assert_eq!(journal.base_snapshot_size(), stats.bytes);
+    assert_eq!(journal.effective_snapshot_threshold(), 0);
+
+    // Writing > `base_snapshot_size` more WAL still never auto-compacts.
+    let payload2 = "b".repeat(1024);
+    for i in 0..200u32 {
+        run(&engine, T + 1_000, &format!("SET k{i} {payload2}"));
+    }
+    journal.dir().wal().sync().unwrap();
+    assert!(journal.dir().wal_bytes() > stats.bytes);
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    assert_eq!(journal.snapshots(), 1);
+
+    let before = contents(&engine);
+    journal.close().unwrap();
+    drop((engine, journal));
+    let (recovered, journal) = open(dir.path(), 0);
+    journal.close().unwrap();
+    assert_eq!(contents(&recovered), before);
+}
+
+/// Multiple growth-based automatic compactions running concurrently with
+/// writes across types and TTLs lose 0 acknowledged writes and preserve every
+/// expiry on recovery.
+#[test]
+fn multiple_growth_based_compactions_preserve_writes_and_ttls() {
+    let dir = TempDir::new("growth-multi");
+    let threshold = 8 * 1024u64;
+    let (engine, journal) = open_with(Store::new(8), dir.path(), threshold);
+    let engine = Arc::new(engine);
+    journal.start(Arc::clone(&engine)).unwrap();
+
+    // Drive three growth waves with concurrent writers. Each wave doubles its
+    // write volume so WAL growth crosses the rising `effective_snapshot_threshold`
+    // and triggers multiple overlapping automatic compactions across strings,
+    // hashes (with field TTLs), lists, and key TTLs.
+    let pad = "v".repeat(300);
+    for wave in 0..3u32 {
+        let before_snaps = journal.snapshots();
+        let per_writer = 40u32 << wave;
+        let writers: Vec<_> = (0..4u32)
+            .map(|w| {
+                let engine = Arc::clone(&engine);
+                let pad = pad.clone();
+                std::thread::spawn(move || {
+                    let base_now = T + u64::from(wave) * 1_000;
+                    for i in 0..per_writer {
+                        let key = format!("w{w}:k{wave}:{i}");
+                        if i % 3 == 0 {
+                            run(&engine, base_now, &format!("SET {key} {pad}-{i} EX {}", 300 + i));
+                        } else {
+                            run(&engine, base_now, &format!("SET {key} {pad}-{i}"));
+                        }
+                        if i % 10 == 0 {
+                            run(&engine, base_now, &format!("HSET h{w}:{wave} f{i} {pad}"));
+                            run(
+                                &engine,
+                                base_now,
+                                &format!(
+                                    "HPEXPIRE h{w}:{wave} {} FIELDS 1 f{i}",
+                                    60_000 + u64::from(i) * 100
+                                ),
+                            );
+                        }
+                        if i % 15 == 0 {
+                            run(&engine, base_now, &format!("RPUSH l{w} {wave}-{i}"));
+                        }
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        // Top up WAL past `effective_snapshot_threshold()` if concurrent
+        // compaction during the wave raised the base size mid-wave.
+        let mut extra = 0u32;
+        while journal.snapshots() == before_snaps
+            && journal.dir().wal_bytes() < journal.effective_snapshot_threshold() + 4 * 1024
+        {
+            run(&engine, T + u64::from(wave) * 1_000, &format!("SET pad:{wave}:{extra} {pad}"));
+            extra += 1;
+            if extra.is_multiple_of(8) {
+                journal.dir().wal().sync().unwrap();
+            }
+        }
+        journal.dir().wal().sync().unwrap();
+        wait_until("wave compaction", || journal.snapshots() > before_snaps);
+        wait_until("wave compaction idle", || !journal.saving());
+    }
+    assert!(
+        journal.snapshots() >= 3,
+        "expected at least 3 automatic compactions, got {}",
+        journal.snapshots()
+    );
+    assert!(
+        journal.effective_snapshot_threshold() > threshold,
+        "expected effective threshold ({}) > base threshold ({threshold})",
+        journal.effective_snapshot_threshold()
+    );
+
+    // Post-compaction mutations in the WAL after the last snapshot.
+    run(&engine, T + 5_000, "SET tail_ttl tail EX 500");
+    run(&engine, T + 5_000, "DEL w0:k0:0");
+    let before = contents(&engine);
+    journal.close().unwrap();
+    drop((engine, journal));
+
+    let (recovered, journal) = open(dir.path(), 0);
+    journal.close().unwrap();
+    assert_eq!(contents(&recovered), before);
+    assert_eq!(run(&recovered, T + 6_000, "PTTL tail_ttl"), Resp::Integer(499_000));
+    assert_eq!(run(&recovered, T + 6_000, "GET w0:k0:0"), Resp::Null);
+    assert_eq!(run(&recovered, T + 1_000, "TTL w0:k0:3"), Resp::Integer(302));
+}
