@@ -17,6 +17,7 @@ pub mod scripting;
 pub mod server;
 pub mod store;
 pub mod stream;
+pub mod tls;
 pub(crate) mod tracking;
 pub mod transaction;
 pub mod value;

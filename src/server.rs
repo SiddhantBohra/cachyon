@@ -62,11 +62,12 @@ use std::io;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use tokio_rustls::TlsAcceptor;
 
 mod lifecycle;
 
@@ -97,10 +98,46 @@ const SWEEP_EVERY: Duration = Duration::from_millis(100);
 pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
 /// Default time connections get to finish their work at shutdown.
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Default time a TLS client gets to complete the handshake before being dropped.
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Sent, as Redis does, to a client that connects while `max_clients` are
 /// already connected; the connection is then closed.
 const MAX_CLIENTS_REPLY: &[u8] = b"-ERR max number of clients reached\r\n";
+
+/// Plaintext TCP and/or TLS listeners served together by [`serve_until`].
+///
+/// Both listeners share the same [`Engine`], pub/sub hub, ACL table, client
+/// registry, `max_clients` budget, and graceful shutdown signal.
+pub struct Listeners {
+    /// Plaintext TCP listener, if enabled.
+    pub tcp: Option<TcpListener>,
+    /// TLS TCP listener and acceptor, if enabled.
+    pub tls: Option<(TcpListener, TlsAcceptor)>,
+}
+
+impl Listeners {
+    /// Serve plaintext TCP connections only.
+    pub fn tcp(listener: TcpListener) -> Listeners {
+        Listeners { tcp: Some(listener), tls: None }
+    }
+
+    /// Serve TLS connections only.
+    pub fn tls(listener: TcpListener, acceptor: TlsAcceptor) -> Listeners {
+        Listeners { tcp: None, tls: Some((listener, acceptor)) }
+    }
+
+    /// Serve both plaintext TCP and TLS connections simultaneously.
+    pub fn both(tcp: TcpListener, tls: TcpListener, acceptor: TlsAcceptor) -> Listeners {
+        Listeners { tcp: Some(tcp), tls: Some((tls, acceptor)) }
+    }
+}
+
+impl From<TcpListener> for Listeners {
+    fn from(listener: TcpListener) -> Listeners {
+        Listeners::tcp(listener)
+    }
+}
 
 /// How a server runs.
 #[derive(Debug, Clone)]
@@ -110,6 +147,9 @@ pub struct Options {
     /// At shutdown, how long connections may take to finish the command they
     /// are running and send their pending replies before they are dropped.
     pub shutdown_grace: Duration,
+    /// How long a TLS client has to complete its TLS handshake before the
+    /// connection is dropped (protects against slowloris / non-TLS peers).
+    pub tls_handshake_timeout: Duration,
     /// The password of the `default` user (`--requirepass`): a connection
     /// must `AUTH` with it before anything else. `None` asks for none.
     pub requirepass: Option<String>,
@@ -126,6 +166,7 @@ impl Default for Options {
         Options {
             max_clients: DEFAULT_MAX_CLIENTS,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            tls_handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             requirepass: None,
             aclfile: None,
             enable_debug_command: DebugCommand::No,
@@ -138,28 +179,49 @@ pub async fn serve(listener: TcpListener, engine: Arc<Engine>) -> io::Result<()>
     serve_until(listener, engine, Options::default(), std::future::pending()).await
 }
 
-/// Accept connections on `listener`, running commands on `engine`, until
-/// `shutdown` completes or a client sends `SHUTDOWN`
-/// ([`crate::commands::persistence`]). Then stop accepting, let every connection finish the
-/// command it is running and send the replies it owes (for at most
-/// `options.shutdown_grace`), close them all and return.
+async fn accept_opt(
+    listener: Option<&TcpListener>,
+) -> io::Result<(TcpStream, std::net::SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Accept connections on `listeners` (plaintext TCP, TLS, or both), running
+/// commands on `engine`, until `shutdown` completes or a client sends
+/// `SHUTDOWN` ([`crate::commands::persistence`]). Then stop accepting, let
+/// every connection finish the command it is running and send the replies it
+/// owes (for at most `options.shutdown_grace`), close them all and return.
 pub async fn serve_until(
-    listener: TcpListener,
+    listeners: impl Into<Listeners>,
     engine: Arc<Engine>,
     options: Options,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    let listeners = listeners.into();
+    if listeners.tcp.is_none() && listeners.tls.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "at least one TCP or TLS listener is required",
+        ));
+    }
+    let tcp_listener = listeners.tcp;
+    let tls_pair = listeners.tls;
+
     let (stop_tx, stop_rx) = watch::channel(false);
     let clients = Arc::new(AtomicUsize::new(0));
-    let acl = Acl::new(options.requirepass.as_deref(), options.aclfile.clone()).map_err(io::Error::other)?;
+    let acl = Acl::new(options.requirepass.as_deref(), options.aclfile.clone())
+        .map_err(io::Error::other)?;
     let shared = Arc::new(Shared { acl: Arc::new(acl), ..Shared::default() });
     // What INFO and CONFIG report of the server, and CONFIG SET changes.
     let stats = Arc::clone(engine.stats());
     stats.set_max_clients(options.max_clients);
-    if let Ok(address) = listener.local_addr() {
+    if let Some(Ok(address)) = tcp_listener.as_ref().map(TcpListener::local_addr) {
         stats.listen(address);
     }
     engine.diagnostics().enable_debug_command(options.enable_debug_command);
+    let handshake_timeout = options.tls_handshake_timeout;
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
@@ -167,7 +229,7 @@ pub async fn serve_until(
             () = &mut shutdown => break,
             // A client sent SHUTDOWN.
             () = engine.lifecycle().stop_requested() => break,
-            accepted = listener.accept() => {
+            accepted = accept_opt(tcp_listener.as_ref()), if tcp_listener.is_some() => {
                 let (socket, peer) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
@@ -198,12 +260,72 @@ pub async fn serve_until(
                     }
                 });
             }
+            accepted = accept_opt(tls_pair.as_ref().map(|(l, _)| l)), if tls_pair.is_some() => {
+                let (socket, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        tracing::warn!(%error, "TLS accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let acceptor = tls_pair
+                    .as_ref()
+                    .expect("tls_pair checked by select guard")
+                    .1
+                    .clone();
+                let Some(slot) = ClientSlot::claim(&clients, stats.max_clients()) else {
+                    tracing::debug!(%peer, "refusing TLS client: max number of clients reached");
+                    stats.refused();
+                    connections.spawn(refuse_tls(socket, acceptor));
+                    continue;
+                };
+                let engine = Arc::clone(&engine);
+                let shared = Arc::clone(&shared);
+                let stop = stop_rx.clone();
+                // Always run the TLS handshake inside the spawned connection
+                // task so slowloris or plaintext peers never stall the accept loop.
+                connections.spawn(async move {
+                    let _slot = slot;
+                    if let Err(error) = socket.set_nodelay(true) {
+                        tracing::debug!(%peer, %error, "cannot set TCP_NODELAY on TLS socket");
+                        return;
+                    }
+                    let mut stop_wait = stop.clone();
+                    let handshake = acceptor.accept(socket);
+                    let mut stream = tokio::select! {
+                        biased;
+                        _ = stop_wait.wait_for(|&stopping| stopping) => {
+                            tracing::debug!(%peer, "server shutting down during TLS handshake");
+                            return;
+                        }
+                        result = tokio::time::timeout(handshake_timeout, handshake) => match result {
+                            Ok(Ok(stream)) => stream,
+                            Ok(Err(error)) => {
+                                tracing::debug!(%peer, %error, "TLS handshake failed");
+                                return;
+                            }
+                            Err(_) => {
+                                tracing::debug!(%peer, "TLS handshake timed out");
+                                return;
+                            }
+                        }
+                    };
+                    match handle(&mut stream, &engine, &shared, stop).await {
+                        Ok(how) => close(stream, how).await,
+                        Err(error) => {
+                            tracing::debug!(%peer, %error, "TLS connection ended with an error");
+                        }
+                    }
+                });
+            }
             // Reap finished connections so the set does not grow.
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     }
 
-    drop(listener);
+    drop(tcp_listener);
+    drop(tls_pair);
     stop_tx.send_replace(true);
     let finish = async { while connections.join_next().await.is_some() {} };
     if tokio::time::timeout(options.shutdown_grace, finish)
@@ -217,6 +339,57 @@ pub async fn serve_until(
         connections.shutdown().await;
     }
     Ok(())
+}
+
+/// Static transport abstraction for [`handle`], [`Blocking`], [`refuse`], and
+/// [`close`]. Monomorphized separately for [`TcpStream`] (zero overhead on
+/// plaintext) and [`tokio_rustls::server::TlsStream<TcpStream>`].
+trait ConnectionStream: AsyncRead + AsyncWrite + Unpin {
+    fn tcp_ref(&self) -> &TcpStream;
+
+    fn write_reply<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> impl Future<Output = io::Result<()>> + Send + 'a;
+
+    fn discard_ready(&self, sink: &mut [u8]) {
+        let tcp = self.tcp_ref();
+        let mut discarded = 0;
+        while discarded < DISCARD_AT_CLOSE {
+            match tcp.try_read(sink) {
+                Ok(n) if n > 0 => discarded += n,
+                _ => break,
+            }
+        }
+    }
+}
+
+impl ConnectionStream for TcpStream {
+    #[inline]
+    fn tcp_ref(&self) -> &TcpStream {
+        self
+    }
+
+    #[inline]
+    fn write_reply<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> impl Future<Output = io::Result<()>> + Send + 'a {
+        self.write_all(buf)
+    }
+}
+
+impl ConnectionStream for tokio_rustls::server::TlsStream<TcpStream> {
+    #[inline]
+    fn tcp_ref(&self) -> &TcpStream {
+        self.get_ref().0
+    }
+
+    #[inline]
+    async fn write_reply(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.write_all(buf).await?;
+        self.flush().await
+    }
 }
 
 /// One place in the `max_clients` budget, given back when dropped.
@@ -240,11 +413,21 @@ impl Drop for ClientSlot {
 }
 
 /// Tell a client over the `max_clients` limit why it is being closed.
-async fn refuse(mut socket: TcpStream) {
-    let sent = tokio::time::timeout(LINGER, socket.write_all(MAX_CLIENTS_REPLY)).await;
+async fn refuse<S: ConnectionStream + Send>(mut socket: S) {
+    let sent = tokio::time::timeout(LINGER, socket.write_reply(MAX_CLIENTS_REPLY)).await;
     if matches!(sent, Ok(Ok(()))) {
         close(socket, Close::Linger).await;
     }
+}
+
+/// Complete a brief TLS handshake (bounded by [`LINGER`]) so a TLS client over
+/// the `max_clients` limit receives `-ERR max number of clients reached`.
+async fn refuse_tls(socket: TcpStream, acceptor: TlsAcceptor) {
+    let _ = socket.set_nodelay(true);
+    let Ok(Ok(stream)) = tokio::time::timeout(LINGER, acceptor.accept(socket)).await else {
+        return;
+    };
+    refuse(stream).await;
 }
 
 /// Longest a closing connection waits for its peer to stop sending.
@@ -270,20 +453,14 @@ enum Close {
 /// yet. So send FIN after the replies, then discard input: what has already
 /// arrived, and with [`Close::Linger`] whatever arrives until the peer closes
 /// its side or [`LINGER`] has passed.
-async fn close(mut socket: TcpStream, how: Close) {
+async fn close<S: ConnectionStream + Send>(mut socket: S, how: Close) {
     if socket.shutdown().await.is_err() {
         return;
     }
     let mut sink = [0u8; 16 * 1024];
     match how {
         Close::Now => {
-            let mut discarded = 0;
-            while discarded < DISCARD_AT_CLOSE {
-                match socket.try_read(&mut sink) {
-                    Ok(n) if n > 0 => discarded += n,
-                    _ => break,
-                }
-            }
+            socket.discard_ready(&mut sink);
         }
         Close::Linger => {
             let drain = async { while matches!(socket.read(&mut sink).await, Ok(n) if n > 0) {} };
@@ -363,13 +540,13 @@ pub async fn sweep_expired(engine: Arc<Engine>) {
 /// Serve one client until it disconnects, quits, breaks the protocol or the
 /// server shuts down. Returns `Ok` when the replies owed have all been
 /// written and the connection should be closed.
-async fn handle(
-    socket: &mut TcpStream,
+async fn handle<S: ConnectionStream + Send>(
+    socket: &mut S,
     engine: &Engine,
     shared: &Arc<Shared>,
     stop: watch::Receiver<bool>,
 ) -> io::Result<Close> {
-    socket.set_nodelay(true)?;
+    socket.tcp_ref().set_nodelay(true)?;
     // The parser keeps its place between reads; each finished command leaves
     // `input` as a shared slice of its buffer, so `input` holds the
     // unfinished command (from its first byte) plus whatever follows it.
@@ -387,7 +564,7 @@ async fn handle(
     // subscriptions with them.
     let mut session = Session {
         engine,
-        client: Client::connect(shared, Some(socket)),
+        client: Client::connect(shared, Some(socket.tcp_ref())),
     };
     // What INFO counts of this connection (see `commands::stats`).
     let mut counted = engine.stats().connect();
@@ -407,7 +584,7 @@ async fn handle(
             // is a single atomic load.
             if stop.has_changed().unwrap_or(true) {
                 engine.durable(unsynced.take()).await;
-                socket.write_all(&output).await?;
+                socket.write_reply(&output).await?;
                 return Ok(Close::Linger);
             }
             match parser.next(&mut input) {
@@ -418,11 +595,11 @@ async fn handle(
                     // the replies before it are sent.
                     if shared.pause.active() && session.client.paused(args) {
                         engine.durable(unsynced.take()).await;
-                        socket.write_all(&output).await?;
+                        socket.write_reply(&output).await?;
                         session.client.wrote(&mut output);
                         session.client.publish();
                         if while_paused(&mut session.client, args, &mut output, &mut stopping).await {
-                            socket.write_all(&output).await?;
+                            socket.write_reply(&output).await?;
                             return Ok(Close::Now);
                         }
                     }
@@ -435,7 +612,7 @@ async fn handle(
                         // connection quit no longer finds it subscribed.
                         session.client.leave_all();
                         engine.durable(unsynced.take()).await;
-                        socket.write_all(&output).await?;
+                        socket.write_reply(&output).await?;
                         return Ok(Close::Linger);
                     }
                     // One load, unless a script is running: then the
@@ -461,7 +638,7 @@ async fn handle(
                         // sent, and nothing after it is run until it is
                         // answered.
                         engine.durable(unsynced.take()).await;
-                        socket.write_all(&output).await?;
+                        socket.write_reply(&output).await?;
                         if next == Next::Close {
                             return Ok(Close::Linger);
                         }
@@ -481,7 +658,7 @@ async fn handle(
                     }
                     if output.len() >= FLUSH_AT {
                         engine.durable(unsynced.take()).await;
-                        socket.write_all(&output).await?;
+                        socket.write_reply(&output).await?;
                         session.client.wrote(&mut output);
                     }
                 }
@@ -492,14 +669,14 @@ async fn handle(
                 Err(ParseError::Invalid(reason)) => {
                     Resp::error(format!("ERR Protocol error: {reason}")).encode(&mut output);
                     engine.durable(unsynced.take()).await;
-                    socket.write_all(&output).await?;
+                    socket.write_reply(&output).await?;
                     return Ok(Close::Linger);
                 }
             }
         }
         if !output.is_empty() {
             engine.durable(unsynced.take()).await;
-            socket.write_all(&output).await?;
+            socket.write_reply(&output).await?;
             session.client.wrote(&mut output);
         }
         // What CLIENT LIST says of this connection to the others: once for
@@ -543,7 +720,7 @@ async fn handle(
                 let mailbox = Arc::clone(&session.client.peer.mailbox);
                 tokio::select! {
                     biased;
-                    written = socket.write_all(&output) => written?,
+                    written = socket.write_reply(&output) => written?,
                     () = mailbox.killed() => return Ok(Close::Now),
                 }
                 session.client.wrote(&mut output);
@@ -581,8 +758,8 @@ const BLOCKED_READ_AHEAD: usize = 1024 * 1024;
 
 /// A connection whose command is waiting ([`Client::blocked`]), with what
 /// [`handle`] lends it to wait with.
-struct Blocking<'a> {
-    socket: &'a mut TcpStream,
+struct Blocking<'a, S> {
+    socket: &'a mut S,
     engine: &'a Engine,
     client: &'a mut Client,
     input: &'a mut BytesMut,
@@ -590,7 +767,7 @@ struct Blocking<'a> {
     output: &'a mut BytesMut,
 }
 
-impl Blocking<'_> {
+impl<S: ConnectionStream + Send> Blocking<'_, S> {
     /// Wait until the command is answered: served by a writer or ended by
     /// `CLIENT UNBLOCK` (either hands over the reply as
     /// [`Event::Unblocked`]), or timed out. The reply is then in `output`
@@ -638,7 +815,7 @@ impl Blocking<'_> {
                     let mailbox = Arc::clone(&client.peer.mailbox);
                     tokio::select! {
                         biased;
-                        written = socket.write_all(output) => written?,
+                        written = socket.write_reply(output) => written?,
                         () = mailbox.killed() => {
                             client.end_block(engine);
                             return Ok(Some(Close::Now));
@@ -671,7 +848,7 @@ impl Blocking<'_> {
         };
         client.unblocked();
         if client.reply(&reply, output) {
-            socket.write_all(output).await?;
+            socket.write_reply(output).await?;
             return Ok(Some(Close::Linger));
         }
         Ok(None)
