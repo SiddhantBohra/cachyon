@@ -793,10 +793,7 @@ impl Held<'_, '_> {
         let _protocol = ProtocolScope::set(resp3);
         let (engine, db, now) = (self.engine, self.db, self.now);
         let run = || engine.dispatch_held(db, args, now);
-        match self.running.log.as_mut() {
-            Some((journal, log)) => journal.step(log, &mut self.running.hold, db, args, now, run),
-            None => run(),
-        }
+        self.running.step(db, args, now, run)
     }
 }
 
@@ -827,7 +824,7 @@ impl Engine {
         if let Some(error) = refused {
             return (error, None);
         }
-        on_script_stack(move || {
+        let (reply, ticket, repl_offset) = on_script_stack(move || {
             let store = self.store();
             let turn = self.scripting().turn();
             let mut running = self.running(store.hold((0..store.shard_count()).collect()));
@@ -837,14 +834,18 @@ impl Engine {
                 Kind::Run(runner) => self.run_script(&mut running, runner, db, args, resp3, outside, now),
                 Kind::Script | Kind::Function => unreachable!("answered above"),
             };
-            let ticket = running.commit();
+            let (ticket, repl_offset) = running.commit_with_offset();
             drop(running);
             drop(turn);
             // Once the script is over and the shards are released, those
             // blocked on keys it gave something are served.
             self.serve_blocked();
-            (reply, ticket)
-        })
+            (reply, ticket, repl_offset)
+        });
+        if let Some(off) = repl_offset {
+            crate::replication::note_last_write_offset(off);
+        }
+        (reply, ticket)
     }
 
     /// Run the script `args` asks for under `running`, which holds every
@@ -959,16 +960,23 @@ impl Engine {
     fn function_command(&self, db: u32, args: &[Bytes], now: Option<u64>) -> (Resp, Option<Ticket>) {
         let run = move || {
             let now = now.unwrap_or_else(now_ms);
-            match self.journal() {
-                None => (self.dispatch(db, args, now), None),
-                Some(journal) => journal.record(db, args, now, || self.dispatch(db, args, now)),
+            if self.journal().is_some() || self.replication().is_streaming() {
+                let (reply, ticket, off) =
+                    crate::journal::record_with(db, args, now, || self.dispatch(db, args, now));
+                (reply, ticket, off)
+            } else {
+                (self.dispatch(db, args, now), None, None)
             }
         };
-        if runs_a_library(args) {
+        let (reply, ticket, repl_offset) = if runs_a_library(args) {
             on_script_stack(run)
         } else {
             run()
+        };
+        if let Some(off) = repl_offset {
+            crate::replication::note_last_write_offset(off);
         }
+        (reply, ticket)
     }
 
     /// A `FUNCTION` command read back from the log, which must do again

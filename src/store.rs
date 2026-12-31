@@ -2446,6 +2446,16 @@ impl Shard {
         self.changed || !self.expired.is_empty() || !self.expired_fields.is_empty()
     }
 
+    /// Enable or disable per-shard change/expiry tracking for hooks.
+    pub(crate) fn set_journaled(&mut self, enabled: bool) {
+        self.journaled = enabled;
+        if enabled {
+            self.changed = false;
+            self.expired.clear();
+            self.expired_fields.clear();
+        }
+    }
+
     // ---- watched keys ------------------------------------------------------
     //
     // `WATCH` needs to know whether one key was touched, which `changed`
@@ -3145,6 +3155,10 @@ struct MemoryConfig {
     /// (`allkeys-lru` or `volatile-lru`). False under `noeviction` and
     /// non-LRU policies so `GET` and `SET` perform zero LRU clock updates.
     lru_active: AtomicBool,
+    /// Whether installed [`Hooks`] are active (journal or replication).
+    /// Checked on a read-mostly cache line so standalone servers pay zero
+    /// hook dispatch overhead.
+    hooks_active: AtomicBool,
 }
 
 /// Approximate keyspace memory bytes across all shards and databases, isolated
@@ -3259,16 +3273,49 @@ impl Store {
     pub fn set_hooks(&mut self, hooks: Arc<dyn Hooks>) {
         for shard in self.shards.iter() {
             let mut shard = shard.0.lock();
-            shard.journaled = true;
-            shard.changed = false;
-            shard.expired.clear();
-            shard.expired_fields.clear();
+            shard.set_journaled(true);
         }
+        self.counters.mem_config.hooks_active.store(true, Ordering::Release);
         self.hooks = Some(hooks);
     }
 
+    /// Install `hooks` without activating them yet. Call [`Store::activate_hooks`]
+    /// (or [`Store::set_hooks_active`] under `lock_all`) once a journal or
+    /// replication stream needs notifications.
+    pub(crate) fn set_lazy_hooks(&mut self, hooks: Arc<dyn Hooks>) {
+        self.hooks = Some(hooks);
+    }
+
+    /// Activate lazily installed hooks across all shards, discarding prior
+    /// unrecorded changes.
+    pub(crate) fn activate_hooks(&self) {
+        let mut all = self.lock_all();
+        for shard in all.shards_mut() {
+            shard.set_journaled(true);
+        }
+        self.counters.mem_config.hooks_active.store(true, Ordering::Release);
+    }
+
+    /// Toggle whether lazily installed hooks are dispatched. Callers enabling
+    /// this must have already enabled `shard.set_journaled(true)` under `lock_all`.
+    #[inline]
+    pub(crate) fn set_hooks_active(&self, active: bool) {
+        self.counters.mem_config.hooks_active.store(active, Ordering::Release);
+    }
+
+    /// Whether hooks are currently active.
+    #[inline]
+    pub(crate) fn hooks_active(&self) -> bool {
+        self.counters.mem_config.hooks_active.load(Ordering::Relaxed)
+    }
+
+    #[inline]
     fn hooks(&self) -> Option<&dyn Hooks> {
-        self.hooks.as_deref()
+        if self.counters.mem_config.hooks_active.load(Ordering::Relaxed) {
+            self.hooks.as_deref()
+        } else {
+            None
+        }
     }
 
     /// What tells this key space from another: its shards, which the

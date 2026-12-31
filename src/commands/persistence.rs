@@ -186,8 +186,15 @@ pub(crate) fn dispatch(engine: &Engine, name: &[u8], args: &[Bytes], now: u64) -
         b"BGSAVE" => bgsave(engine, args, Sent::Queued),
         b"BGREWRITEAOF" => bgrewriteaof(engine, args, Sent::Queued),
         b"LASTSAVE" => lastsave(engine, args),
-        b"WAIT" => Wait::parse(args, now).map(|_| Resp::Integer(0)),
-        b"WAITAOF" => WaitAof::parse(engine, args, now).map(|wait| wait.reply(engine)),
+        b"WAIT" => Wait::parse(args, now).map(|_| {
+            let off = engine.replication().master_offset();
+            Resp::Integer(engine.replication().count_acks(off) as i64)
+        }),
+        b"WAITAOF" => WaitAof::parse(engine, args, now).map(|wait| {
+            let off = engine.replication().master_offset();
+            let acked = engine.replication().count_acks(off) as i64;
+            wait.reply_with_replicas(engine, acked)
+        }),
         // There is no connection to close: the answer says it was heard.
         b"SHUTDOWN" => shutdown(engine, args).map(|()| Resp::ok()),
         _ => return None,
@@ -283,18 +290,20 @@ fn timeout(text: &[u8], now: u64) -> Result<u64, Resp> {
     Ok(wait)
 }
 
-/// Whether a number of replicas is one the reference would wait for: it
-/// keeps the number in an `int`, and waits when that is positive.
-fn asks_for_replicas(replicas: i64) -> bool {
-    replicas as i32 > 0
+/// How many replicas the reference would wait for: it keeps the number in an
+/// `int`, and waits when that is positive.
+fn requested_replicas(replicas: i64) -> usize {
+    let n = replicas as i32;
+    if n > 0 { n as usize } else { 0 }
 }
 
 /// `WAIT numreplicas timeout`, checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Wait {
-    /// Replicas are asked for, and there are none: the answer comes when
-    /// the timeout has passed.
+    /// Whether the command asks for at least one replica.
     pub(crate) waits: bool,
+    /// Number of replicas requested (0 if non-positive in 32-bit signed range).
+    pub(crate) numreplicas: usize,
     /// In milliseconds; 0 is for ever.
     pub(crate) timeout: u64,
 }
@@ -307,7 +316,8 @@ impl Wait {
         };
         let replicas = parse_i64(replicas).ok_or_else(|| Resp::error(NOT_INTEGER))?;
         let timeout = timeout(wait, now)?;
-        Ok(Wait { waits: asks_for_replicas(replicas), timeout })
+        let numreplicas = requested_replicas(replicas);
+        Ok(Wait { waits: numreplicas > 0, numreplicas, timeout })
     }
 }
 
@@ -316,6 +326,8 @@ impl Wait {
 pub(crate) struct WaitAof {
     /// As [`Wait::waits`].
     pub(crate) waits: bool,
+    /// As [`Wait::numreplicas`].
+    pub(crate) numreplicas: usize,
     /// As [`Wait::timeout`].
     pub(crate) timeout: u64,
 }
@@ -340,14 +352,13 @@ impl WaitAof {
                 "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.",
             ));
         }
-        Ok(WaitAof { waits: asks_for_replicas(replicas), timeout })
+        let numreplicas = requested_replicas(replicas);
+        Ok(WaitAof { waits: numreplicas > 0, numreplicas, timeout })
     }
 
-    /// The answer, now or when the wait is over: `[local, 0]`. With a log,
-    /// it is fsynced first, so that the 1 is true whatever the fsync
-    /// policy; a log that cannot be fsynced stops the server, as always.
-    pub(crate) fn reply(&self, engine: &Engine) -> Resp {
-        let local = match engine.journal() {
+    /// Sync the local WAL if persistence is enabled and return `1` or `0`.
+    pub(crate) fn sync_local(&self, engine: &Engine) -> i64 {
+        match engine.journal() {
             None => 0,
             Some(journal) => {
                 if let Err(error) = off_worker(|| journal.dir().wal().sync()) {
@@ -355,8 +366,13 @@ impl WaitAof {
                 }
                 1
             }
-        };
-        Resp::Array(vec![Resp::Integer(local), Resp::Integer(0)])
+        }
+    }
+
+    /// The answer `[local, replicas]`, fsyncing the local log first if enabled.
+    pub(crate) fn reply_with_replicas(&self, engine: &Engine, replicas: i64) -> Resp {
+        let local = self.sync_local(engine);
+        Resp::Array(vec![Resp::Integer(local), Resp::Integer(replicas)])
     }
 }
 
@@ -365,6 +381,7 @@ impl WaitAof {
 struct Shutdown {
     save: bool,
     nosave: bool,
+    now: bool,
     force: bool,
     abort: bool,
 }
@@ -372,8 +389,6 @@ struct Shutdown {
 impl Shutdown {
     fn parse(args: &[Bytes]) -> Result<Shutdown, Resp> {
         let mut how = Shutdown::default();
-        // `NOW`: do not wait for replicas, of which there are none.
-        let mut now = false;
         for arg in args {
             let is = |word: &[u8]| arg.eq_ignore_ascii_case(word);
             if is(b"NOSAVE") {
@@ -381,7 +396,7 @@ impl Shutdown {
             } else if is(b"SAVE") {
                 how.save = true;
             } else if is(b"NOW") {
-                now = true;
+                how.now = true;
             } else if is(b"FORCE") {
                 how.force = true;
             } else if is(b"ABORT") {
@@ -390,7 +405,7 @@ impl Shutdown {
                 return Err(Resp::error(SYNTAX));
             }
         }
-        let others = how.save || how.nosave || how.force || now;
+        let others = how.save || how.nosave || how.force || how.now;
         if (how.abort && others) || (how.save && how.nosave) {
             return Err(Resp::error(SYNTAX));
         }
@@ -434,6 +449,9 @@ pub(crate) fn shutdown(engine: &Engine, args: &[Bytes]) -> Result<(), Resp> {
             return Err(Resp::error(busy));
         }
         exit_now(engine);
+    }
+    if !how.now {
+        off_worker(|| engine.replication().flush_replicas_for_shutdown());
     }
     let saved = match engine.journal() {
         Some(journal) if !how.nosave => off_worker(|| journal.snapshot(engine.store())).map(drop),

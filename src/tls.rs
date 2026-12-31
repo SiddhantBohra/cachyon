@@ -8,14 +8,14 @@
 use anyhow::{bail, Context, Result};
 use rustls::crypto::ring;
 use rustls::server::WebPkiClientVerifier;
-use rustls::{RootCertStore, ServerConfig};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::{Error as PemError, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// How the server authenticates TLS clients (`--tls-auth-clients`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -212,6 +212,65 @@ fn build_acceptor_from_der(
     };
 
     Ok(TlsAcceptor::from(Arc::new(server_config)))
+}
+
+/// Build a [`TlsConnector`] for outbound TLS connections (e.g. a replica
+/// connecting to a TLS-enabled primary).
+pub fn build_connector(
+    ca_cert_file: &Path,
+    client_cert_file: Option<&Path>,
+    client_key_file: Option<&Path>,
+) -> Result<TlsConnector> {
+    let ca_certs = load_certs(ca_cert_file)?;
+    let client_auth = match (client_cert_file, client_key_file) {
+        (Some(cert), Some(key)) => Some((load_certs(cert)?, load_private_key(key)?)),
+        (None, None) => None,
+        _ => bail!("TLS client authentication requires both cert and key files"),
+    };
+    build_connector_from_der(ca_certs, client_auth)
+}
+
+/// Build a [`TlsConnector`] directly from in-memory PEM buffers.
+pub fn build_connector_from_pem(
+    ca_pem: &[u8],
+    client_cert_pem: Option<&[u8]>,
+    client_key_pem: Option<&[u8]>,
+) -> Result<TlsConnector> {
+    let ca_certs = parse_certs_pem(ca_pem, "CA certificate PEM")?;
+    let client_auth = match (client_cert_pem, client_key_pem) {
+        (Some(cert), Some(key)) => Some((
+            parse_certs_pem(cert, "client certificate PEM")?,
+            parse_private_key_pem(key, "client private key PEM")?,
+        )),
+        (None, None) => None,
+        _ => bail!("TLS client authentication requires both client cert and key PEM"),
+    };
+    build_connector_from_der(ca_certs, client_auth)
+}
+
+fn build_connector_from_der(
+    ca_certs: Vec<CertificateDer<'static>>,
+    client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+) -> Result<TlsConnector> {
+    #[allow(deprecated)]
+    let provider = Arc::new(ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    for (idx, cert) in ca_certs.into_iter().enumerate() {
+        roots
+            .add(cert)
+            .with_context(|| format!("cannot add CA certificate #{idx} to TLS trust store"))?;
+    }
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .context("cannot configure TLS 1.2 / TLS 1.3 protocol versions")?
+        .with_root_certificates(roots);
+    let client_config = match client_auth {
+        Some((certs, key)) => builder
+            .with_client_auth_cert(certs, key)
+            .context("invalid TLS client certificate or private key")?,
+        None => builder.with_no_client_auth(),
+    };
+    Ok(TlsConnector::from(Arc::new(client_config)))
 }
 
 #[cfg(test)]

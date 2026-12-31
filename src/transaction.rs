@@ -250,20 +250,24 @@ impl Engine {
                 Turn::Answered(reply) => reply,
                 Turn::Run(db) => self.dispatch_held(db, args, now),
             };
-            replies.push(match running.log.as_mut() {
-                Some((journal, log)) => journal.step(log, &mut running.hold, db, args, now, run),
-                None => run(),
-            });
+            replies.push(running.step(db, args, now, run));
         }
-        let ticket = running.commit();
+        let (ticket, repl_offset) = running.commit_with_offset();
+        if let Some(off) = repl_offset {
+            crate::replication::note_last_write_offset(off);
+        }
         (Resp::Array(replies), ticket)
     }
 
-    /// What is run under `hold`, with its record if there is a journal.
+    /// What is run under `hold`, with its record if there is a journal or
+    /// active replication stream.
     pub(crate) fn running<'a>(&'a self, hold: Hold<'a>) -> Running<'a> {
+        let record = self.journal().is_some() || self.replication().is_streaming();
         Running {
             hold,
-            log: self.journal().map(|journal| (&**journal, TransactionLog::new())),
+            journal: self.journal().map(|journal| &**journal),
+            replication: self.replication(),
+            log: record.then(TransactionLog::new),
         }
     }
 
@@ -305,14 +309,41 @@ impl Engine {
 /// transaction of one command (see [`crate::blocking`]).
 pub(crate) struct Running<'a> {
     pub(crate) hold: Hold<'a>,
-    pub(crate) log: Option<(&'a Journal, TransactionLog)>,
+    journal: Option<&'a Journal>,
+    replication: &'a crate::replication::Replication,
+    pub(crate) log: Option<TransactionLog>,
 }
 
 impl Running<'_> {
-    /// Log the transaction; the ticket is `None` if it changed nothing.
+    /// Run one command under this hold, capturing its deterministic effects if
+    /// persistence or replication is active.
+    pub(crate) fn step(
+        &mut self,
+        db: u32,
+        args: &[Bytes],
+        now: u64,
+        execute: impl FnOnce() -> Resp,
+    ) -> Resp {
+        match self.log.as_mut() {
+            Some(log) => crate::journal::step_log(log, &mut self.hold, db, args, now, execute),
+            None => execute(),
+        }
+    }
+
+    /// Log and replicate the transaction; returns the durability ticket if any.
     pub(crate) fn commit(&mut self) -> Option<Ticket> {
-        let (journal, log) = self.log.take()?;
-        journal.commit(log, &self.hold)
+        self.commit_with_offset().0
+    }
+
+    /// Log and replicate the transaction, returning both the durability ticket
+    /// and the resulting replication stream offset.
+    pub(crate) fn commit_with_offset(&mut self) -> (Option<Ticket>, Option<u64>) {
+        let Some(log) = self.log.take() else {
+            return (None, None);
+        };
+        let ticket = self.journal.and_then(|journal| journal.commit_ref(&log, &self.hold));
+        let repl_offset = self.replication.feed_transaction(&log);
+        (ticket, repl_offset)
     }
 }
 

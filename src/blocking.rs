@@ -592,7 +592,7 @@ impl Engine {
         let request = &mut job.request;
         let ready = job.ready;
         let skipped = Cell::new(false);
-        let mut run = || {
+        let run = || {
             if let Some((key, kind, on_missing)) = ready {
                 // Looked at inside the step, so that a key found expired
                 // here is logged as gone.
@@ -610,10 +610,7 @@ impl Engine {
                 None => self.dispatch_held(db, args, now),
             }
         };
-        let reply = match running.log.as_mut() {
-            Some((journal, log)) => journal.step(log, &mut running.hold, db, args, now, run),
-            None => run(),
-        };
+        let reply = running.step(db, args, now, run);
         if skipped.get() {
             return Outcome::Skipped;
         }

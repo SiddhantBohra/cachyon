@@ -267,6 +267,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "PING",
     "PSETEX",
     "PSUBSCRIBE",
+    "PSYNC",
     "PTTL",
     "PUBLISH",
     "PUBSUB",
@@ -281,6 +282,8 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "RANDOMKEY",
     "RENAME",
     "RENAMENX",
+    "REPLCONF",
+    "REPLICAOF",
     "RESET",
     "RESTORE",
     "ROLE",
@@ -317,6 +320,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "SINTERCARD",
     "SINTERSTORE",
     "SISMEMBER",
+    "SLAVEOF",
     "SLOWLOG",
     "SLOWLOG|GET",
     "SLOWLOG|HELP",
@@ -347,6 +351,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "SUNIONSTORE",
     "SUNSUBSCRIBE",
     "SWAPDB",
+    "SYNC",
     "TIME",
     "TOUCH",
     "TTL",
@@ -592,6 +597,13 @@ pub(crate) fn may_replicate(command: &Command) -> bool {
         || (has_flag(command, "script_runner") && !has_flag(command, "readonly"))
 }
 
+/// Whether `command` mutates keyspace state and must be refused on a read-only
+/// replica (`READONLY`) or when `min-replicas-to-write` is not met (`NOREPLICAS`).
+pub(crate) fn is_write(command: &Command) -> bool {
+    has_flag(command, "write")
+        || (has_flag(command, "script_runner") && !has_flag(command, "readonly"))
+}
+
 /// The row of the command `args` invokes, without any check but that it
 /// exists: for `redis.acl_check_cmd`, and for a server that is busy.
 pub(crate) fn lookup(args: &[Bytes]) -> Result<&'static Command, Refused> {
@@ -753,7 +765,7 @@ const KEYLESS_AND_STORELESS: &[&str] = &[
     "HIMPORT|DISCARD", "HIMPORT|DISCARDALL", "HIMPORT|PREPARE",
     "HOTKEYS|GET", "HOTKEYS|HELP",
     "HOTKEYS|RESET", "HOTKEYS|START", "HOTKEYS|STOP", "LOLWUT", "MEMORY|HELP", "MEMORY|MALLOC-STATS",
-    "MEMORY|PURGE", "ROLE", "FUNCTION|DUMP", "FUNCTION|HELP", "FUNCTION|KILL", "FUNCTION|LIST",
+    "MEMORY|PURGE", "REPLCONF", "REPLICAOF", "ROLE", "SLAVEOF", "FUNCTION|DUMP", "FUNCTION|HELP", "FUNCTION|KILL", "FUNCTION|LIST",
     "FUNCTION|STATS", "OBJECT|HELP", "PFSELFTEST", "PUBSUB|HELP", "SCRIPT|DEBUG", "SCRIPT|EXISTS",
     "SCRIPT|FLUSH", "SCRIPT|HELP", "SCRIPT|KILL", "SCRIPT|LOAD", "TIME", "XGROUP|HELP", "XINFO|HELP",
     // Inside `EXEC` these only ask the snapshot thread, or read a time.

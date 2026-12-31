@@ -162,9 +162,7 @@ fn print(engine: &Engine, section: Section, now: u64) -> String {
             line!("total_error_replies:{error_replies}");
         }
         Section::Replication => {
-            line!("# Replication");
-            line!("role:master");
-            line!("connected_slaves:0");
+            engine.replication().format_info(&mut out);
         }
         Section::Cpu => {
             line!("# CPU");
@@ -307,7 +305,9 @@ mod tests {
         assert_eq!(text(run(&e, "INFO nosuch commandstats")), "");
         // Sections are parted by an empty line, and each line ends in CRLF.
         let two = text(run(&e, "INFO cluster replication"));
-        assert_eq!(two, "# Replication\r\nrole:master\r\nconnected_slaves:0\r\n\r\n# Cluster\r\ncluster_enabled:0\r\n");
+        assert!(two.starts_with("# Replication\r\nrole:master\r\nconnected_slaves:0\r\n"));
+        assert!(two.contains("\r\n\r\n# Cluster\r\ncluster_enabled:0\r\n"));
+        assert!(two.ends_with("# Cluster\r\ncluster_enabled:0\r\n"));
     }
 
     #[test]

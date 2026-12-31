@@ -70,6 +70,16 @@ enum Setting {
     Bind,
     /// Password of the `default` user (`--requirepass`).
     RequirePass,
+    /// Password used by a replica to authenticate with its primary.
+    MasterAuth,
+    /// Whether a replica rejects client write commands (`yes` by default).
+    ReplicaReadOnly,
+    /// Replication backlog ring buffer size in bytes (1 MiB by default).
+    ReplBacklogSize,
+    /// Minimum online healthy replicas required for a primary to accept writes.
+    MinReplicasToWrite,
+    /// Maximum replica ACK lag in seconds for `min-replicas-to-write`.
+    MinReplicasMaxLag,
     /// One of the slow log settings (`crate::diagnostics`).
     Slowlog(&'static str),
 }
@@ -83,14 +93,20 @@ const PARAMETERS: &[(&str, Setting)] = &[
     ("databases", Setting::Fixed("16")),
     ("dir", Setting::Dir),
     ("lua-time-limit", Setting::ScriptTimeLimit),
+    ("masterauth", Setting::MasterAuth),
     ("maxclients", Setting::MaxClients),
     ("maxmemory", Setting::MaxMemory),
     ("maxmemory-policy", Setting::MaxMemoryPolicy),
+    ("min-replicas-max-lag", Setting::MinReplicasMaxLag),
+    ("min-replicas-to-write", Setting::MinReplicasToWrite),
     ("notify-keyspace-events", Setting::Fixed("")),
     ("port", Setting::Port),
     ("proto-max-bulk-len", Setting::Fixed("536870912")),
+    ("repl-backlog-size", Setting::ReplBacklogSize),
+    ("replica-read-only", Setting::ReplicaReadOnly),
     ("requirepass", Setting::RequirePass),
     ("save", Setting::Fixed("")),
+    ("slave-read-only", Setting::ReplicaReadOnly),
     ("slowlog-entry-max-argc", Setting::Slowlog("slowlog-entry-max-argc")),
     ("slowlog-entry-max-string-len", Setting::Slowlog("slowlog-entry-max-string-len")),
     ("slowlog-log-slower-than", Setting::Slowlog("slowlog-log-slower-than")),
@@ -127,6 +143,17 @@ fn value(engine: &Engine, acl: Option<&Acl>, setting: Setting) -> Option<Resp> {
             Some(acl) => Resp::Bulk(acl.requirepass()),
             None => Resp::bulk(""),
         },
+        Setting::MasterAuth => Resp::bulk(engine.replication().masterauth()),
+        Setting::ReplicaReadOnly => {
+            Resp::bulk(if engine.replication().replica_read_only() { "yes" } else { "no" })
+        }
+        Setting::ReplBacklogSize => Resp::bulk(engine.replication().repl_backlog_size().to_string()),
+        Setting::MinReplicasToWrite => {
+            Resp::bulk(engine.replication().min_replicas_to_write().to_string())
+        }
+        Setting::MinReplicasMaxLag => {
+            Resp::bulk(engine.replication().min_replicas_max_lag().to_string())
+        }
         Setting::Slowlog(name) => {
             let value = engine
                 .diagnostics()
@@ -244,6 +271,11 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             | Setting::MaxMemory
             | Setting::MaxMemoryPolicy
             | Setting::ScriptTimeLimit
+            | Setting::MasterAuth
+            | Setting::ReplicaReadOnly
+            | Setting::ReplBacklogSize
+            | Setting::MinReplicasToWrite
+            | Setting::MinReplicasMaxLag
             | Setting::Slowlog(_) => {}
             Setting::RequirePass if acl.is_some() => {}
             // Redis fsyncs as it is told from one write to the next;
@@ -267,6 +299,11 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
         MaxMemoryPolicy(EvictionPolicy),
         ScriptTimeLimit(u64),
         RequirePass(&'a Bytes),
+        MasterAuth(String),
+        ReplicaReadOnly(bool),
+        ReplBacklogSize(u64),
+        MinReplicasToWrite(u64),
+        MinReplicasMaxLag(u64),
         Slowlog(diagnostics::Setting),
     }
     let mut changes: Vec<Change<'_>> = Vec::new();
@@ -274,6 +311,32 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
         let name = c_str(&pair[0]);
         if setting == Setting::RequirePass {
             changes.push(Change::RequirePass(&pair[1]));
+            continue;
+        }
+        if setting == Setting::MasterAuth {
+            changes.push(Change::MasterAuth(String::from_utf8_lossy(&pair[1]).into_owned()));
+            continue;
+        }
+        if setting == Setting::ReplicaReadOnly {
+            let val = c_str(&pair[1]);
+            let enabled = if val.eq_ignore_ascii_case(b"yes") {
+                true
+            } else if val.eq_ignore_ascii_case(b"no") {
+                false
+            } else {
+                return Err(failed(name, "argument must be 'yes' or 'no'"));
+            };
+            changes.push(Change::ReplicaReadOnly(enabled));
+            continue;
+        }
+        if setting == Setting::ReplBacklogSize {
+            let Some(bytes) = parse_memory_bytes(&pair[1]) else {
+                return Err(failed(name, "argument couldn't be parsed into a memory size"));
+            };
+            if bytes == 0 {
+                return Err(failed(name, "argument must be at least 1"));
+            }
+            changes.push(Change::ReplBacklogSize(bytes));
             continue;
         }
         if setting == Setting::MaxMemory {
@@ -313,6 +376,8 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
         }
         changes.push(match setting {
             Setting::MaxClients => Change::MaxClients(value as u64),
+            Setting::MinReplicasToWrite => Change::MinReplicasToWrite(value as u64),
+            Setting::MinReplicasMaxLag => Change::MinReplicasMaxLag(value as u64),
             _ => Change::ScriptTimeLimit(value as u64),
         });
     }
@@ -327,6 +392,11 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
                     acl.set_requirepass(password);
                 }
             }
+            Change::MasterAuth(password) => engine.replication().set_masterauth(password),
+            Change::ReplicaReadOnly(enabled) => engine.replication().set_replica_read_only(enabled),
+            Change::ReplBacklogSize(bytes) => engine.replication().set_repl_backlog_size(bytes),
+            Change::MinReplicasToWrite(n) => engine.replication().set_min_replicas_to_write(n),
+            Change::MinReplicasMaxLag(secs) => engine.replication().set_min_replicas_max_lag(secs),
             Change::Slowlog(setting) => engine.diagnostics().set(setting),
         }
     }
@@ -657,5 +727,37 @@ mod tests {
         assert_eq!(run(&e, "CONFIG SET maxmemory 1024 maxmemory-policy noeviction"), Resp::ok());
         assert!(error(run(&e, "CONFIG SET maxmemory 2048 maxmemory-policy bogus")).contains("maxmemory-policy"));
         assert_eq!(run(&e, "CONFIG GET maxmemory"), bulks(&["maxmemory", "1024"]));
+    }
+
+    #[test]
+    fn replication_config_settings_get_set_and_validate() {
+        let e = engine();
+        assert_eq!(run(&e, "CONFIG GET masterauth"), bulks(&["masterauth", ""]));
+        assert_eq!(run(&e, "CONFIG GET replica-read-only"), bulks(&["replica-read-only", "yes"]));
+        assert_eq!(run(&e, "CONFIG GET slave-read-only"), bulks(&["slave-read-only", "yes"]));
+        assert_eq!(run(&e, "CONFIG GET repl-backlog-size"), bulks(&["repl-backlog-size", "1048576"]));
+        assert_eq!(run(&e, "CONFIG GET min-replicas-to-write"), bulks(&["min-replicas-to-write", "0"]));
+        assert_eq!(run(&e, "CONFIG GET min-replicas-max-lag"), bulks(&["min-replicas-max-lag", "10"]));
+
+        assert_eq!(run(&e, "CONFIG SET masterauth s3cr3t"), Resp::ok());
+        assert_eq!(run(&e, "CONFIG GET masterauth"), bulks(&["masterauth", "s3cr3t"]));
+
+        assert_eq!(run(&e, "CONFIG SET replica-read-only no"), Resp::ok());
+        assert_eq!(run(&e, "CONFIG GET slave-read-only"), bulks(&["slave-read-only", "no"]));
+        assert_eq!(run(&e, "CONFIG SET slave-read-only YES"), Resp::ok());
+        assert_eq!(run(&e, "CONFIG GET replica-read-only"), bulks(&["replica-read-only", "yes"]));
+        assert!(error(run(&e, "CONFIG SET replica-read-only maybe")).contains("yes"));
+        assert!(error(run(&e, "CONFIG SET replica-read-only yes slave-read-only no")).contains("duplicate"));
+
+        assert_eq!(run(&e, "CONFIG SET repl-backlog-size 2mb"), Resp::ok());
+        assert_eq!(run(&e, "CONFIG GET repl-backlog-size"), bulks(&["repl-backlog-size", "2097152"]));
+        assert!(error(run(&e, "CONFIG SET repl-backlog-size 0")).contains("at least 1"));
+        assert!(error(run(&e, "CONFIG SET repl-backlog-size bogus")).contains("memory size"));
+
+        assert_eq!(run(&e, "CONFIG SET min-replicas-to-write 2 min-replicas-max-lag 5"), Resp::ok());
+        assert_eq!(run(&e, "CONFIG GET min-replicas-to-write"), bulks(&["min-replicas-to-write", "2"]));
+        assert_eq!(run(&e, "CONFIG GET min-replicas-max-lag"), bulks(&["min-replicas-max-lag", "5"]));
+        assert!(error(run(&e, "CONFIG SET min-replicas-to-write -1")).contains("between 0"));
+        assert!(error(run(&e, "CONFIG SET min-replicas-max-lag -1")).contains("between 0"));
     }
 }
