@@ -7,15 +7,13 @@ the scripts in [`bench/`](../../bench).
 | Date | Where | What | Report |
 |---|---|---|---|
 | 2026-12-31 | GCP: **one server VM** + one client VM, 16 vCPU each (`c2d-standard-16`, 31 Gbit/s, `io_uring`) | **Main result.** Cachyon vs Redis 8.12, Valkey 9.2, Dragonfly (`io_uring`); `redis-benchmark` and `memtier`; 9 workloads × 3 rounds; Cachyon 1–16 thread sweep | [fair-gcp](2026-12-31-fair-gcp.md) ([raw log](2026-12-31-fair-gcp.log)) |
-| 2026-12-12 | MacBook Pro (M3 Pro), native, loopback | Local loopback and single-threaded per-core comparison | [local-macos](2026-12-12-local-macos.md) |
-| 2026-12-11 | MacBook Pro (M3 Pro), one machine | Cachyon vs Redis, Valkey; persistence; `kill -9` crash test | [p1-macos](2026-12-11-p1-macos.md) |
 
 ## Headline results
 
-### GCP, fair run (main result)
+### GCP fair run (2026-12-31, baseline `caef708`)
 
-Every server on the same dedicated 16 vCPU VM (`c2d-standard-16`), one at a
-time; colocated 16 vCPU client VM (30.9 Gbit/s measured via `iperf3`, ~0.07 ms
+Every server ran on the same dedicated 16 vCPU VM (`c2d-standard-16`), one at
+a time; colocated 16 vCPU client VM (30.9 Gbit/s measured via `iperf3`, ~0.07 ms
 RTT); median of 3 rounds in alternating order. Thousands of operations per
 second:
 
@@ -39,19 +37,36 @@ second:
   ahead of 8-I/O-thread Redis and Valkey.
 - All 54,000 checked replies (27 checks × 2,000 keys) were exact, with 0 errors.
 
-### Laptop: persistence and crashes
+### Follow-up: PR #33 hot-path optimizations
 
-- With the log on (`--appendfsync everysec`), the default snapshot trigger
-  re-snapshots about once a second once the data outgrows 64 MB, cutting
-  batched SET throughput to about 590k/sec (Redis AOF: about 900k). With
-  snapshots off, the log alone does 2.05M/sec. Fix pending: a growth-based
-  trigger.
-- `kill -9` under load, 5 runs (`everysec` and `always`): 2.1 million
-  acknowledged writes, none lost, all TTLs intact.
+After the `caef708` baseline above, PR #33 (`1439f32`) landed four server
+hot-path changes — `mimalloc` as global allocator, randomly seeded 64-bit
+`XXH3` in place of SipHash-1-3, a 1-lookup `SET` fast path, and zero-allocation
+direct-write `GET` — and re-ran Cachyon on the same GCP `c2d-standard-16` VMs
+(3-round medians):
+
+| Config | Workload | Baseline (`caef708`) | PR #33 (`1439f32`) | Change / Notes |
+|---|---|---:|---:|---|
+| `cachyon-t1` (1 vCPU) | `rb-set-p64` | 1,192k | **1,438k** | **+20.7%** (+26% vs Redis 1t) |
+| `cachyon-t1` (1 vCPU) | `rb-get-p64` | 1,309k | **1,597k** | **+22.0%** (+11% vs Redis 1t) |
+| `cachyon-t1` (1 vCPU) | `mt-1to10-p16` | 716k | **822k** | **+14.7%** |
+| `cachyon-t4` | `rb-set-p64` | 3,328k | **4,437k** | **+33.3%** |
+| `cachyon-t4` | `rb-get-p64` | 4,207k | **4,698k** | **+11.7%** |
+| `cachyon-t4` | `mt-1to10-p16` | 2,570k | **2,788k** | **+8.5%** |
+| `cachyon-t8` | `mt-1to10-p16` | 4,443k | **5,073k** | **+14.2%** |
+| `cachyon-t16` | `mt-1to10-p16` | 4,941k | **5,109k** | -7% server CPU |
+| `cachyon-t16` | `mt-hot-p16` | 5,037k | **5,084k** | -9% server CPU |
+| `cachyon-t16` | `mt-1kb-p8` | 2,129k | **2,203k** | 18.4 Gbps |
+| `cachyon-t16` | `mt-16kb-p8` | 243k | **245k** | -11% server CPU, 31.4 Gbps |
+
+At 1 vCPU, Cachyon now beats 1-thread Redis on both batched `SET` (+26%) and
+batched `GET` (+11%). At 16 threads, throughput past ~5M ops/s remains limited
+by the 16-vCPU client VM (and the 31 Gbit/s NIC on 16 KB values), so the gain
+shows up mainly as 7–11% lower server CPU.
 
 ## Machines
 
-### GCP fair run (2026-12-31, main result)
+### GCP fair run (2026-12-31)
 
 | | Server VM | Client VM |
 |---|---|---|
@@ -66,19 +81,14 @@ Server settings: Cachyon 16 worker threads (sweep: 1, 2, 4, 8); Redis 1 thread;
 Redis and Valkey 8 I/O threads; Dragonfly 16 proactor threads on native
 `io_uring`. Persistence off everywhere.
 
-### Laptop run (2026-12-11 / 2026-12-12)
+## Caveats
 
-| | |
-|---|---|
-| Machine | MacBook Pro, Mac15,6 |
-| CPU | Apple M3 Pro: 5 performance cores (16 MB L2) + 6 efficiency cores (4 MB L2) |
-| Memory | 36 GB |
-| OS | macOS 27.0.1 (26A434) |
-| Toolchain | rustc 1.96.0; Redis 8.12.2 and Valkey 9.2.2 from Homebrew |
-| Layout | Client and server on the same machine, 4 threads each, over loopback |
-
-The laptop's client and server compete for cores, so its comparisons at high
-load are unreliable. Use the GCP numbers for server-to-server comparisons.
+- **No eviction bookkeeping yet:** Cachyon does not yet enforce `maxmemory` or
+  maintain LRU/LFU eviction metadata on accesses, which Redis, Valkey, and
+  Dragonfly do.
+- **Persistence off** for every server.
+- **Client ceiling above ~5M ops/s:** A 32-vCPU client VM (or two client VMs)
+  is needed to measure Cachyon's uncapped 16-core ceiling.
 
 ## Reproducing
 
@@ -87,13 +97,14 @@ load are unreliable. Use the GCP numbers for server-to-server comparisons.
   PROJECT=<your-gcp-project> ZONE=us-central1-a bash bench/gcp/run_gcp.sh
   python3 bench/gcp/summarize.py bench-out/<date>-fair-gcp.log
   ```
-- **Laptop:** `bench/compare.sh NAME PORT -- <server command>` per server,
-  `bench/local/fair_local.py`, and `bench/crash_test.sh everysec 5` for the
-  crash test.
+- **Local loopback and crash testing:** [`bench/compare.sh`](../../bench/compare.sh)
+  (`bench/compare.sh NAME PORT -- <server command>` per server),
+  [`bench/local/fair_local.py`](../../bench/local/fair_local.py), and
+  [`bench/crash_test.sh`](../../bench/crash_test.sh) (`bench/crash_test.sh everysec 5`).
 
 ## Still to do
 
 - A 32-vCPU client VM (or two client VMs) to measure Cachyon's uncapped 16-core
   ceiling past ~5.7M ops/s.
-- Persistence benchmarks on GCP after the growth-based snapshot-trigger fix.
+- Persistence benchmarks on GCP after a growth-based snapshot-trigger fix.
 - Re-benchmark once `maxmemory` / eviction bookkeeping is implemented.
