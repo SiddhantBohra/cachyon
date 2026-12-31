@@ -4,8 +4,9 @@ use cachyon::engine::Engine;
 use cachyon::journal::{Journal, DEFAULT_SNAPSHOT_THRESHOLD};
 use cachyon::persist::FsyncPolicy;
 use cachyon::scripting;
-use cachyon::server::{self, Options};
+use cachyon::server::{self, Listeners, Options};
 use cachyon::store::Store;
+use cachyon::tls::{self, ClientAuth, TlsConfig};
 use mimalloc::MiMalloc;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,10 +23,13 @@ const USAGE: &str = "\
 Usage: cachyon [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
                [--requirepass PASSWORD] [--aclfile PATH]
                [--enable-debug-command no|local|yes]
+               [--tls-port PORT --tls-cert-file PATH --tls-key-file PATH
+                 [--tls-ca-cert-file PATH] [--tls-auth-clients yes|optional|no]]
                [--dir PATH [--appendfsync always|everysec] [--snapshot-threshold SIZE]]
 
   --bind ADDR       address to listen on (default 127.0.0.1)
-  --port PORT       port to listen on (default 6379)
+  --port PORT       plaintext TCP port (default 6379; set to 0 alongside
+                    --tls-port to disable plaintext for TLS-only mode)
   --shards N        number of shards, 1 to 1024 (default: 8 per CPU core)
   --maxclients N    most clients connected at once (default 10000)
   --requirepass PASSWORD
@@ -36,6 +40,21 @@ Usage: cachyon [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
   --enable-debug-command no|local|yes
                     who may send DEBUG: nobody (default), connections from
                     this machine, or everybody
+
+TLS (off unless --tls-port is given and non-zero):
+  --tls-port PORT   port to listen on for TLS connections (default: disabled;
+                    0 disables TLS)
+  --tls-cert-file PATH
+                    PEM certificate chain for the server (required with --tls-port)
+  --tls-key-file PATH
+                    PEM private key for the server, PKCS#8/RSA/EC (required with
+                    --tls-port)
+  --tls-ca-cert-file PATH
+                    PEM CA certificate bundle for verifying client certificates
+                    (optional; required when --tls-auth-clients is yes or optional)
+  --tls-auth-clients yes|optional|no
+                    client certificate authentication policy (default: yes when
+                    --tls-ca-cert-file is given, otherwise no)
 
 Persistence (off unless --dir is given):
   --dir PATH        keep data in PATH (created if missing): a write-ahead log
@@ -61,6 +80,8 @@ do so at any time.";
 struct Config {
     bind: String,
     port: u16,
+    tls_port: Option<u16>,
+    tls: Option<TlsConfig>,
     shards: Option<usize>,
     max_clients: usize,
     requirepass: Option<String>,
@@ -92,6 +113,8 @@ fn parse_args() -> Result<Config> {
     let mut config = Config {
         bind: "127.0.0.1".to_string(),
         port: 6379,
+        tls_port: None,
+        tls: None,
         shards: None,
         max_clients: server::DEFAULT_MAX_CLIENTS,
         requirepass: None,
@@ -102,12 +125,40 @@ fn parse_args() -> Result<Config> {
         snapshot_threshold: DEFAULT_SNAPSHOT_THRESHOLD,
     };
     let mut needs_dir = None;
+    let mut needs_tls_port = None;
+    let mut tls_port_given = false;
+    let mut tls_cert_file: Option<PathBuf> = None;
+    let mut tls_key_file: Option<PathBuf> = None;
+    let mut tls_ca_cert_file: Option<PathBuf> = None;
+    let mut tls_auth_clients: Option<ClientAuth> = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let mut value = || args.next().with_context(|| format!("{flag} needs a value"));
         match flag.as_str() {
             "--bind" => config.bind = value()?,
             "--port" => config.port = value()?.parse().context("invalid --port")?,
+            "--tls-port" => {
+                tls_port_given = true;
+                let port: u16 = value()?.parse().context("invalid --tls-port")?;
+                config.tls_port = (port != 0).then_some(port);
+            }
+            "--tls-cert-file" => {
+                needs_tls_port = Some("--tls-cert-file");
+                tls_cert_file = Some(PathBuf::from(value()?));
+            }
+            "--tls-key-file" => {
+                needs_tls_port = Some("--tls-key-file");
+                tls_key_file = Some(PathBuf::from(value()?));
+            }
+            "--tls-ca-cert-file" => {
+                needs_tls_port = Some("--tls-ca-cert-file");
+                tls_ca_cert_file = Some(PathBuf::from(value()?));
+            }
+            "--tls-auth-clients" => {
+                needs_tls_port = Some("--tls-auth-clients");
+                let text = value()?;
+                tls_auth_clients = Some(text.parse::<ClientAuth>().map_err(anyhow::Error::msg)?);
+            }
             "--shards" => {
                 let shards: usize = value()?.parse().context("invalid --shards")?;
                 if !(1..=MAX_SHARDS).contains(&shards) {
@@ -156,6 +207,37 @@ fn parse_args() -> Result<Config> {
     }
     if let (Some(flag), None) = (needs_dir, &config.dir) {
         bail!("{flag} needs --dir");
+    }
+    if let (Some(flag), false) = (needs_tls_port, tls_port_given) {
+        bail!("{flag} needs --tls-port");
+    }
+    if let Some(tls_port) = config.tls_port {
+        if config.port != 0 && config.port == tls_port {
+            bail!("--port and --tls-port cannot both be {tls_port}");
+        }
+        let cert_file = tls_cert_file.context("--tls-port requires --tls-cert-file")?;
+        let key_file = tls_key_file.context("--tls-port requires --tls-key-file")?;
+        let client_auth = match tls_auth_clients {
+            Some(mode) => mode,
+            None => {
+                if tls_ca_cert_file.is_some() {
+                    ClientAuth::Yes
+                } else {
+                    ClientAuth::No
+                }
+            }
+        };
+        if matches!(client_auth, ClientAuth::Yes | ClientAuth::Optional)
+            && tls_ca_cert_file.is_none()
+        {
+            bail!("--tls-auth-clients {client_auth} requires --tls-ca-cert-file");
+        }
+        config.tls = Some(TlsConfig {
+            cert_file,
+            key_file,
+            ca_cert_file: tls_ca_cert_file,
+            client_auth,
+        });
     }
     Ok(config)
 }
@@ -214,6 +296,12 @@ async fn run() -> Result<()> {
         .init();
 
     let config = parse_args()?;
+    // Load and validate TLS certificates/keys before replaying the WAL or
+    // binding ports, so configuration mistakes fail fast.
+    let tls_acceptor = match &config.tls {
+        Some(tls_cfg) => Some(tls::build_acceptor(tls_cfg).context("cannot initialize TLS")?),
+        None => None,
+    };
     let shutdown = shutdown_signals()?;
     let store = match config.shards {
         Some(shards) => Store::new(shards),
@@ -250,15 +338,49 @@ async fn run() -> Result<()> {
             .context("cannot start the snapshot thread")?;
     }
 
-    let listener = TcpListener::bind((config.bind.as_str(), config.port))
-        .await
-        .with_context(|| format!("cannot listen on {}:{}", config.bind, config.port))?;
-    tracing::info!(
-        addr = %listener.local_addr()?,
-        shards,
-        maxclients = config.max_clients,
-        "cachyon listening"
-    );
+    let tcp_listener = if config.port == 0 && config.tls_port.is_some() {
+        None
+    } else {
+        Some(
+            TcpListener::bind((config.bind.as_str(), config.port))
+                .await
+                .with_context(|| format!("cannot listen on {}:{}", config.bind, config.port))?,
+        )
+    };
+    let tls_pair = match (config.tls_port, tls_acceptor) {
+        (Some(tls_port), Some(acceptor)) => {
+            let listener = TcpListener::bind((config.bind.as_str(), tls_port))
+                .await
+                .with_context(|| {
+                    format!("cannot listen for TLS on {}:{}", config.bind, tls_port)
+                })?;
+            Some((listener, acceptor))
+        }
+        _ => None,
+    };
+
+    match (tcp_listener.as_ref(), tls_pair.as_ref()) {
+        (Some(tcp), Some((tls, _))) => tracing::info!(
+            addr = %tcp.local_addr()?,
+            tls_addr = %tls.local_addr()?,
+            shards,
+            maxclients = config.max_clients,
+            "cachyon listening"
+        ),
+        (Some(tcp), None) => tracing::info!(
+            addr = %tcp.local_addr()?,
+            shards,
+            maxclients = config.max_clients,
+            "cachyon listening"
+        ),
+        (None, Some((tls, _))) => tracing::info!(
+            tls_addr = %tls.local_addr()?,
+            shards,
+            maxclients = config.max_clients,
+            "cachyon listening"
+        ),
+        (None, None) => bail!("no listening port configured"),
+    }
 
     let sweeper = tokio::spawn(server::sweep_expired(Arc::clone(&engine)));
     let options = Options {
@@ -268,10 +390,11 @@ async fn run() -> Result<()> {
         enable_debug_command: config.debug_command,
         ..Options::default()
     };
+    let listeners = Listeners { tcp: tcp_listener, tls: tls_pair };
     // Returns once a shutdown signal or a client's SHUTDOWN has arrived and
     // every connection has finished (or the grace period has run out). No
     // command runs after this.
-    server::serve_until(listener, Arc::clone(&engine), options, shutdown).await?;
+    server::serve_until(listeners, Arc::clone(&engine), options, shutdown).await?;
     sweeper.abort();
     let _ = sweeper.await;
 
