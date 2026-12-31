@@ -534,6 +534,10 @@ struct State {
     sync_at: Option<Instant>,
     /// When the last fsync completed (or the log was opened).
     last_sync: Instant,
+    /// Highest `Io::write_seq` whose fsync has completed (synchronized under
+    /// `state` with `sync_at` so a write racing an in-flight fsync can never
+    /// lose its follow-up periodic fsync schedule).
+    synced_seq: u64,
     /// Empty buffers that have been written, to swap into the lanes as they
     /// are emptied, so a lane does not grow a new buffer from nothing for
     /// every batch.
@@ -712,20 +716,29 @@ impl Shared {
                 return Err(failure.to_error());
             }
             st.queued_bytes = 0;
-            if st.sync_at.is_none() && st.queue.iter().any(|item| matches!(item, Item::Data { .. })) {
-                st.sync_at = Some(st.last_sync + SYNC_INTERVAL);
-            }
             std::mem::take(&mut st.queue)
         };
+        let prev_write_seq = io.write_seq;
         let mut spare = Vec::new();
         let outcome = self.process(io, &mut batch, &mut spare);
-        if !spare.is_empty() {
+        let wrote_data = io.write_seq > prev_write_seq;
+        if !spare.is_empty() || wrote_data {
             let mut st = self.state.lock();
             for mut bytes in spare {
                 if st.spare.len() < LANES {
                     bytes.clear();
                     st.spare.push(bytes);
                 }
+            }
+            // Schedule the periodic `EverySec` fsync under `state` after
+            // `write_all` has updated `io.write_seq` / `self.write_seq`. Even
+            // if a concurrent `sync_target` cleared `st.sync_at` while our
+            // `write_all` was in flight, `io.write_seq > st.synced_seq` holds
+            // here so the follow-up fsync is always scheduled and `Writer`
+            // woken.
+            if wrote_data && io.write_seq > st.synced_seq && st.sync_at.is_none() {
+                st.sync_at = Some(st.last_sync + SYNC_INTERVAL);
+                self.work.notify_one();
             }
         }
         if let Err(e) = outcome {
@@ -790,6 +803,7 @@ impl Shared {
                 .store(target.total_written_bytes, Ordering::Release);
             let mut st = self.state.lock();
             st.last_sync = sync_st.last_sync;
+            st.synced_seq = sync_st.synced_seq;
             if self.write_seq.load(Ordering::Acquire) == sync_st.synced_seq {
                 st.sync_at = None;
             } else {
@@ -817,6 +831,7 @@ impl Shared {
                 .store(io.total_written_bytes, Ordering::Release);
             let mut st = self.state.lock();
             st.last_sync = sync_st.last_sync;
+            st.synced_seq = sync_st.synced_seq;
             st.sync_at = None;
         }
         if io.written > sync_st.synced_ticket {
@@ -970,6 +985,7 @@ impl Wal {
                 accepted: 0,
                 sync_at: None,
                 last_sync: now,
+                synced_seq: 0,
                 spare: Vec::new(),
                 failed: None,
                 closing: false,
@@ -2473,9 +2489,8 @@ impl Drop for PreparedSnapshot {
             return;
         }
         self.writer = None;
-        if self.wal_file.take().is_some() {
-            let _ = fs::remove_file(&self.next_wal_path);
-        }
+        self.wal_file = None;
+        let _ = fs::remove_file(&self.next_wal_path);
         self.dir.state.lock().snapshotting = false;
     }
 }
@@ -2643,12 +2658,19 @@ mod tests {
         /// While set, `sync` waits (after counting itself in `syncs_entered`).
         hold_syncs: AtomicBool,
         syncs_entered: AtomicU64,
+        /// While set, `write_all` waits (after counting itself in `writes_entered`).
+        hold_writes: AtomicBool,
+        writes_entered: AtomicU64,
     }
 
     struct FakeSink(Arc<Disk>);
 
     impl Sink for FakeSink {
         fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+            self.0.writes_entered.fetch_add(1, Ordering::SeqCst);
+            while self.0.hold_writes.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
             if self.0.fail_writes.load(Ordering::SeqCst) {
                 return Err(io::Error::new(io::ErrorKind::StorageFull, "disk full"));
             }
@@ -3291,5 +3313,77 @@ mod tests {
         syncer.join().unwrap();
         r.wal.close().unwrap();
         assert_eq!(decode(&r.disk.written.lock()).len(), 202);
+    }
+
+    /// Deterministically exercises the exact race where an `EverySec`
+    /// `pump_write` drains its batch and is inside `write_all` (before
+    /// updating `self.write_seq`) when a concurrent periodic `sync_target`
+    /// completes and clears `st.sync_at`. The follow-up periodic fsync MUST
+    /// still fire without any additional write arriving.
+    #[test]
+    fn everysec_write_racing_in_flight_periodic_fsync_schedules_followup_fsync() {
+        let r = rig(FsyncPolicy::EverySec);
+        r.wal.append(&rec(&["SET", "k", "first"])).unwrap();
+        assert_eq!(r.disk.writes_entered.load(Ordering::SeqCst), 1);
+
+        // Hold periodic fsync #1 in flight once the 1s timer triggers it.
+        r.disk.hold_syncs.store(true, Ordering::SeqCst);
+        wait_until("periodic fsync #1 to enter", || {
+            r.disk.syncs_entered.load(Ordering::SeqCst) >= 1
+        });
+
+        // Hold the next `write_all` inside `process()`, BEFORE `write_seq` is
+        // incremented, and launch a concurrent `EverySec` append.
+        r.disk.hold_writes.store(true, Ordering::SeqCst);
+        let writer = {
+            let wal = Arc::clone(&r.wal);
+            thread::spawn(move || wal.append(&rec(&["SET", "k", "during_fsync"])).unwrap())
+        };
+        wait_until("concurrent EverySec write to enter write_all", || {
+            r.disk.writes_entered.load(Ordering::SeqCst) >= 2
+        });
+
+        // Let periodic fsync #1 finish while write #2 is still inside
+        // `write_all` (before `self.write_seq` advances).
+        r.disk.hold_syncs.store(false, Ordering::SeqCst);
+        wait_until("periodic fsync #1 to finish", || {
+            r.disk.syncs.load(Ordering::SeqCst) >= 1
+        });
+
+        // Now let write #2 finish `write_all` and complete. No further writes
+        // arrive; the background writer must still fire follow-up fsync #2.
+        r.disk.hold_writes.store(false, Ordering::SeqCst);
+        writer.join().unwrap();
+
+        let total_len = r.disk.written.lock().len() as u64;
+        wait_until("follow-up periodic fsync #2", || {
+            r.disk.syncs.load(Ordering::SeqCst) >= 2
+                && r.disk.synced_len.load(Ordering::SeqCst) == total_len
+        });
+        r.wal.close().unwrap();
+    }
+
+    /// If `PreparedSnapshot::enqueue_cut` fails (e.g. after the WAL is
+    /// closed), dropping `PreparedSnapshot` must still remove the pre-created
+    /// empty `wal-(G+1)` file and `snapshot.resp.tmp` and clear `snapshotting`.
+    #[test]
+    fn prepared_snapshot_cleans_up_precreated_wal_on_enqueue_cut_failure() {
+        let tmp = TempDir::new("prepfail");
+        let data = tmp.0.join("data");
+        let (dir, _) = DataDir::open(&data, FsyncPolicy::EverySec, |_, _| Ok(())).unwrap();
+        let prepared = dir.prepare_snapshot().unwrap();
+        let next_wal = wal_path(&data, 1);
+        let tmp_snap = snapshot_tmp_path(&snapshot_path(&data));
+        assert!(next_wal.exists());
+        assert!(tmp_snap.exists());
+
+        // Closing the WAL forces `enqueue_cut` to fail after taking `wal_file`.
+        dir.close().unwrap();
+        let err = prepared.enqueue_cut().err().expect("closed WAL must refuse cut");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        assert!(!next_wal.exists(), "empty pre-created WAL file leaked on failed cut");
+        assert!(!tmp_snap.exists(), "snapshot.resp.tmp leaked on failed cut");
+        assert!(!dir.inner.state.lock().snapshotting);
     }
 }
