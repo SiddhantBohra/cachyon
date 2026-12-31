@@ -6,7 +6,8 @@ the scripts in [`bench/`](../../bench).
 
 | Date | Where | What | Report |
 |---|---|---|---|
-| 2026-12-11 | Railway: **one server VM** + one client VM, 8 vCPU each | **Main result.** Cachyon vs Redis, Valkey, Dragonfly; redis-benchmark and memtier; 9 workloads × 3 rounds; Cachyon thread sweep | [fair-railway](2026-12-11-fair-railway.md) ([raw log](2026-12-11-fair-railway.log)) |
+| 2026-12-31 | GCP: **one server VM** + one client VM, 16 vCPU each (`c2d-standard-16`, 31 Gbit/s, `io_uring`) | **Main result.** Cachyon vs Redis, Valkey, Dragonfly (`io_uring`); redis-benchmark and memtier; 9 workloads × 3 rounds; Cachyon 1–16 thread sweep | [fair-gcp](2026-12-31-fair-gcp.md) ([raw log](2026-12-31-fair-gcp.log)) |
+| 2026-12-11 | Railway: one server VM + one client VM, 8 vCPU each | Superseded by GCP run (1.2 Gbit/s cap, no `io_uring`) | [fair-railway](2026-12-11-fair-railway.md) ([raw log](2026-12-11-fair-railway.log)) |
 | 2026-12-12 | MacBook Pro (M3 Pro), native, loopback | Same workloads without the network cap; single-threaded per-core comparison | [local-macos](2026-12-12-local-macos.md) |
 | 2026-12-11 | Railway, 6 separate VMs, 4 vCPU each | Preliminary, superseded by the fair run | [p1-railway](2026-12-11-p1-railway.md) ([raw CSV](2026-12-11-p1-railway.csv)) |
 | 2026-12-11 | MacBook Pro (M3 Pro), one machine | Cachyon vs Redis, Valkey; persistence; `kill -9` crash test | [p1-macos](2026-12-11-p1-macos.md) |
