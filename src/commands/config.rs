@@ -4,15 +4,16 @@
 //! than Redis. `CONFIG` knows exactly the ones in [`PARAMETERS`], each of
 //! which is true of the running server:
 //!
-//! * what a running server can be told to change (`maxclients`, and
-//!   `lua-time-limit` with its newer name `busy-reply-threshold`) is read
-//!   and set here, and the change takes effect at once;
+//! * what a running server can be told to change (`maxclients`, `maxmemory`,
+//!   `maxmemory-policy`, and `lua-time-limit` with its newer name
+//!   `busy-reply-threshold`) is read and set here, and the change takes effect
+//!   at once;
 //! * how the server was started (`port`, `bind`, `dir`, `appendonly`,
 //!   `appendfsync`) is reported and cannot be changed without starting it
 //!   again;
-//! * what Cachyon is (sixteen databases, no memory limit, no eviction, no
-//!   password, no keyspace notifications, no idle timeout, nothing saved on
-//!   a schedule) is reported as the value Redis has for the same thing.
+//! * what Cachyon is (sixteen databases, no password, no keyspace
+//!   notifications, no idle timeout, nothing saved on a schedule) is reported
+//!   as the value Redis has for the same thing.
 //!
 //! A parameter of Redis that is not here is not reported by `CONFIG GET`
 //! (an invented value would be a lie) and is unknown to `CONFIG SET`. One
@@ -26,6 +27,7 @@ use crate::diagnostics;
 use crate::engine::{c_str, error_from_bytes, parse_i64, wrong_arity, Engine, Reply, SYNTAX};
 use crate::persist::FsyncPolicy;
 use crate::resp::Resp;
+use crate::store::EvictionPolicy;
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -50,6 +52,10 @@ enum Setting {
     Fixed(&'static str),
     /// Most clients connected at once.
     MaxClients,
+    /// Memory limit in bytes (`0` = unlimited).
+    MaxMemory,
+    /// Eviction policy when `used_memory > maxmemory`.
+    MaxMemoryPolicy,
     /// Milliseconds a script may run before the server answers that it is
     /// busy.
     ScriptTimeLimit,
@@ -78,8 +84,8 @@ const PARAMETERS: &[(&str, Setting)] = &[
     ("dir", Setting::Dir),
     ("lua-time-limit", Setting::ScriptTimeLimit),
     ("maxclients", Setting::MaxClients),
-    ("maxmemory", Setting::Fixed("0")),
-    ("maxmemory-policy", Setting::Fixed("noeviction")),
+    ("maxmemory", Setting::MaxMemory),
+    ("maxmemory-policy", Setting::MaxMemoryPolicy),
     ("notify-keyspace-events", Setting::Fixed("")),
     ("port", Setting::Port),
     ("proto-max-bulk-len", Setting::Fixed("536870912")),
@@ -106,6 +112,8 @@ fn value(engine: &Engine, acl: Option<&Acl>, setting: Setting) -> Option<Resp> {
     Some(match setting {
         Setting::Fixed(value) => Resp::bulk(value),
         Setting::MaxClients => Resp::bulk(engine.stats().max_clients().to_string()),
+        Setting::MaxMemory => Resp::bulk(engine.store().maxmemory().to_string()),
+        Setting::MaxMemoryPolicy => Resp::bulk(engine.store().maxmemory_policy().as_str()),
         Setting::ScriptTimeLimit => Resp::bulk(engine.script_time_limit().as_millis().to_string()),
         Setting::AppendOnly => Resp::bulk(if engine.journal().is_some() { "yes" } else { "no" }),
         Setting::AppendFsync => Resp::bulk(match engine.journal()?.policy() {
@@ -232,7 +240,11 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             ));
         };
         match setting {
-            Setting::MaxClients | Setting::ScriptTimeLimit | Setting::Slowlog(_) => {}
+            Setting::MaxClients
+            | Setting::MaxMemory
+            | Setting::MaxMemoryPolicy
+            | Setting::ScriptTimeLimit
+            | Setting::Slowlog(_) => {}
             Setting::RequirePass if acl.is_some() => {}
             // Redis fsyncs as it is told from one write to the next;
             // Cachyon's log is opened with its policy and keeps it.
@@ -251,6 +263,8 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
     }
     enum Change<'a> {
         MaxClients(u64),
+        MaxMemory(u64),
+        MaxMemoryPolicy(EvictionPolicy),
         ScriptTimeLimit(u64),
         RequirePass(&'a Bytes),
         Slowlog(diagnostics::Setting),
@@ -260,6 +274,23 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
         let name = c_str(&pair[0]);
         if setting == Setting::RequirePass {
             changes.push(Change::RequirePass(&pair[1]));
+            continue;
+        }
+        if setting == Setting::MaxMemory {
+            let Some(bytes) = parse_memory_bytes(&pair[1]) else {
+                return Err(failed(name, "argument couldn't be parsed into a memory size"));
+            };
+            changes.push(Change::MaxMemory(bytes));
+            continue;
+        }
+        if setting == Setting::MaxMemoryPolicy {
+            let Some(policy) = EvictionPolicy::parse(&pair[1]) else {
+                return Err(failed(
+                    name,
+                    "argument must be one of the following: noeviction, allkeys-lru, volatile-lru, allkeys-random, volatile-random, volatile-ttl",
+                ));
+            };
+            changes.push(Change::MaxMemoryPolicy(policy));
             continue;
         }
         if let Setting::Slowlog(canonical) = setting {
@@ -288,6 +319,8 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
     for change in changes {
         match change {
             Change::MaxClients(value) => engine.stats().set_max_clients(usize::try_from(value).unwrap_or(usize::MAX)),
+            Change::MaxMemory(bytes) => engine.store().set_maxmemory(bytes),
+            Change::MaxMemoryPolicy(policy) => engine.store().set_maxmemory_policy(policy),
             Change::ScriptTimeLimit(value) => engine.set_script_time_limit(Duration::from_millis(value)),
             Change::RequirePass(password) => {
                 if let Some(acl) = acl {
@@ -298,6 +331,44 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
         }
     }
     Ok(Resp::ok())
+}
+
+/// Parse a Redis memory size (`memtoll`): non-negative decimal bytes with an
+/// optional case-insensitive unit suffix (`b`, `k`, `kb`, `m`, `mb`, `g`,
+/// `gb`). Matches Redis units: `k`/`m`/`g` are powers of 1000, while
+/// `kb`/`mb`/`gb` are powers of 1024.
+fn parse_memory_bytes(raw: &[u8]) -> Option<u64> {
+    if raw.is_empty() {
+        return None;
+    }
+    let split = raw
+        .iter()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(raw.len());
+    if split == 0 {
+        return None;
+    }
+    let digits = std::str::from_utf8(&raw[..split]).ok()?;
+    let amount: u64 = digits.parse().ok()?;
+    let unit = &raw[split..];
+    let multiplier: u64 = if unit.is_empty() || unit.eq_ignore_ascii_case(b"b") {
+        1
+    } else if unit.eq_ignore_ascii_case(b"k") {
+        1_000
+    } else if unit.eq_ignore_ascii_case(b"kb") {
+        1024
+    } else if unit.eq_ignore_ascii_case(b"m") {
+        1_000_000
+    } else if unit.eq_ignore_ascii_case(b"mb") {
+        1024 * 1024
+    } else if unit.eq_ignore_ascii_case(b"g") {
+        1_000_000_000
+    } else if unit.eq_ignore_ascii_case(b"gb") {
+        1024 * 1024 * 1024
+    } else {
+        return None;
+    };
+    amount.checked_mul(multiplier)
 }
 
 #[cfg(test)]
@@ -391,7 +462,7 @@ mod tests {
             format!("ERR CONFIG SET failed (possibly related to argument '{name}') - can't set immutable config")
         };
         assert_eq!(error(run(&e, "CONFIG SET databases 1")), immutable("databases"));
-        assert_eq!(error(run(&e, "CONFIG SET maxmemory 100")), immutable("maxmemory"));
+        assert_eq!(error(run(&e, "CONFIG SET save 60")), immutable("save"));
         assert_eq!(error(run(&e, "CONFIG SET timeout 0 save x")), immutable("timeout"));
         // An odd number of arguments is a syntax error, before any name is
         // looked at.
@@ -402,11 +473,11 @@ mod tests {
         // The names are looked at in order, and an unknown one is told
         // from one that cannot be set.
         assert_eq!(
-            error(run(&e, "CONFIG SET nosuch 1 maxmemory 2")),
+            error(run(&e, "CONFIG SET nosuch 1 databases 2")),
             "ERR Unknown option or number of arguments for CONFIG SET - 'nosuch'"
         );
-        assert_eq!(error(run(&e, "CONFIG SET maxmemory 2 nosuch 1")), immutable("maxmemory"));
-        assert_eq!(error(run(&e, "CONFIG SET MaxMemory 1")), immutable("MaxMemory"));
+        assert_eq!(error(run(&e, "CONFIG SET databases 2 nosuch 1")), immutable("databases"));
+        assert_eq!(error(run(&e, "CONFIG SET Databases 1")), immutable("Databases"));
     }
 
     #[test]
@@ -456,7 +527,7 @@ mod tests {
             ),
             ("CONFIG SET databases 16", failed("databases", "can't set immutable config")),
             ("CONFIG SET maxclients abc databases 1", failed("databases", "can't set immutable config")),
-            ("CONFIG SET maxmemory 100", failed("maxmemory", "can't set immutable config")),
+            ("CONFIG SET timeout 100", failed("timeout", "can't set immutable config")),
             ("CONFIG SET port 1", failed("port", "can't set immutable config")),
             ("CONFIG SET maxclients 1 maxclients abc", failed("maxclients", "duplicate parameter")),
             ("CONFIG SET MAXCLIENTS 5 maxclients 6", failed("maxclients", "duplicate parameter")),
@@ -532,5 +603,59 @@ mod tests {
         assert_eq!(e.stats().errors(), (0, Vec::new()));
         // The data is as it was.
         assert_eq!(run(&e, "GET a"), Resp::bulk("1"));
+    }
+
+    #[test]
+    fn set_maxmemory_and_policy_accept_redis_units_and_validate() {
+        let e = engine();
+        for (input, expected) in [
+            ("0", "0"),
+            ("512", "512"),
+            ("512b", "512"),
+            ("10k", "10000"),
+            ("10K", "10000"),
+            ("10kb", "10240"),
+            ("10KB", "10240"),
+            ("2m", "2000000"),
+            ("2mb", "2097152"),
+            ("1g", "1000000000"),
+            ("1gb", "1073741824"),
+            ("0mb", "0"),
+        ] {
+            assert_eq!(run(&e, &format!("CONFIG SET maxmemory {input}")), Resp::ok(), "{input}");
+            assert_eq!(run(&e, "CONFIG GET maxmemory"), bulks(&["maxmemory", expected]), "{input}");
+        }
+        for bad in ["-1", "abc", "10tb", "kb", "+10", "99999999999999999999gb"] {
+            assert!(
+                error(run(&e, &format!("CONFIG SET maxmemory {bad}")))
+                    .contains("argument couldn't be parsed into a memory size"),
+                "{bad}"
+            );
+        }
+        for policy in [
+            "noeviction",
+            "allkeys-lru",
+            "volatile-lru",
+            "allkeys-random",
+            "volatile-random",
+            "volatile-ttl",
+            "ALLKEYS-LRU",
+        ] {
+            assert_eq!(
+                run(&e, &format!("CONFIG SET maxmemory-policy {policy}")),
+                Resp::ok(),
+                "{policy}"
+            );
+            assert_eq!(
+                run(&e, "CONFIG GET maxmemory-policy"),
+                bulks(&["maxmemory-policy", &policy.to_ascii_lowercase()]),
+                "{policy}"
+            );
+        }
+        assert!(error(run(&e, "CONFIG SET maxmemory-policy bogus")).contains("maxmemory-policy"));
+        // Atomic multi-parameter CONFIG SET: invalid second arg leaves first unchanged.
+        assert_eq!(run(&e, "CONFIG SET maxmemory 1024 maxmemory-policy noeviction"), Resp::ok());
+        assert!(error(run(&e, "CONFIG SET maxmemory 2048 maxmemory-policy bogus")).contains("maxmemory-policy"));
+        assert_eq!(run(&e, "CONFIG GET maxmemory"), bulks(&["maxmemory", "1024"]));
     }
 }

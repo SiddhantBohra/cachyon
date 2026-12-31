@@ -6,7 +6,7 @@ use crate::journal::{self, Journal};
 use crate::persist::Ticket;
 use crate::resp::Resp;
 use crate::scripting::{self, Scripting};
-use crate::store::{now_ms, Store, DATABASES};
+use crate::store::{now_ms, EvictOutcome, EvictionPolicy, Store, DATABASES};
 use crate::value::{Value, ValueRef};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::sync::Arc;
@@ -19,6 +19,9 @@ pub(crate) type Reply = Result<Resp, Resp>;
 pub(crate) const WRONG_TYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 pub(crate) const NOT_INTEGER: &str = "ERR value is not an integer or out of range";
 pub(crate) const SYNTAX: &str = "ERR syntax error";
+/// Exact Redis 8 error reply when `used_memory > maxmemory` and a
+/// memory-increasing command cannot proceed.
+pub(crate) const OOM: &str = "OOM command not allowed when used memory > 'maxmemory'.";
 
 /// What Redis says when an INCRBYFLOAT operand or sum is infinite.
 const INCREMENT_NOT_FINITE: &str = "ERR increment would produce NaN or Infinity";
@@ -311,6 +314,14 @@ impl Engine {
             }
             None => b"",
         };
+        // Enforce `maxmemory` only when configured (> 0) and exceeded. When
+        // `maxmemory == 0` (the default), this is a single relaxed load on a
+        // read-only cache line.
+        if store.maxmemory() != 0 && store.used_memory() > store.maxmemory() {
+            if let Err(oom) = self.enforce_maxmemory(upper, rest, now) {
+                return oom;
+            }
+        }
         // Only the lookups of commands that read count as hits and misses.
         let _counting = commands::stats::reads(upper).then(crate::store::count_lookups);
         let reply = match upper {
@@ -1517,6 +1528,90 @@ impl Engine {
             return Err(wrong_arity("dbsize"));
         }
         Ok(Resp::Integer(store.len() as i64))
+    }
+
+    /// Enforce `maxmemory` before executing a command when `used_memory >
+    /// maxmemory`. Non-`denyoom` commands (reads, `DEL`, `FLUSHALL`, `CONFIG`,
+    /// `INFO`, `PING`, etc.) and wrong-arity invocations are allowed through.
+    #[cold]
+    #[inline(never)]
+    fn enforce_maxmemory(&self, upper: &[u8], rest: &[Bytes], now: u64) -> Result<(), Resp> {
+        if !is_denyoom_command(upper, rest) {
+            return Ok(());
+        }
+        let store = self.store();
+        let policy = store.maxmemory_policy();
+        if policy == EvictionPolicy::NoEviction {
+            // Reap any already-expired keys before rejecting with OOM so dead
+            // keys awaiting the background sweeper do not cause false OOMs.
+            store.reap_expired_for_oom(now);
+            if store.over_maxmemory() {
+                return Err(Resp::error(OOM));
+            }
+            return Ok(());
+        }
+        let mut evicted_any = false;
+        let mut retries = 0usize;
+        while store.over_maxmemory() {
+            match store.evict_one(policy, now) {
+                EvictOutcome::Evicted => {
+                    evicted_any = true;
+                    retries = 0;
+                }
+                EvictOutcome::Retry => {
+                    retries += 1;
+                    if retries >= 8 {
+                        break;
+                    }
+                }
+                EvictOutcome::NoneEligible => break,
+            }
+        }
+        if evicted_any && store.tracking().broadcasting() {
+            store.tracking().broadcast();
+        }
+        if store.over_maxmemory() {
+            return Err(Resp::error(OOM));
+        }
+        Ok(())
+    }
+}
+
+/// Whether `upper` (plus optional subcommand in `rest[0]`) is a Redis
+/// `denyoom` command with valid arity.
+fn is_denyoom_command(upper: &[u8], rest: &[Bytes]) -> bool {
+    let Some(cmd) = commands::table::lookup(upper) else {
+        return false;
+    };
+    let resolved = if !cmd.subcommands.is_empty() {
+        let Some(sub) = rest.first() else {
+            return false;
+        };
+        let mut buf = [0u8; MAX_COMMAND_NAME * 2 + 1];
+        let total = upper.len() + 1 + sub.len();
+        if total > buf.len() {
+            return false;
+        }
+        buf[..upper.len()].copy_from_slice(upper);
+        buf[upper.len()] = b'|';
+        let sub_dst = &mut buf[upper.len() + 1..total];
+        sub_dst.copy_from_slice(sub);
+        sub_dst.make_ascii_uppercase();
+        let Some(subcmd) = commands::table::lookup(&buf[..total]) else {
+            return false;
+        };
+        subcmd
+    } else {
+        cmd
+    };
+    if !resolved.flags.contains(&"denyoom") {
+        return false;
+    }
+    let argc = (rest.len() + 1) as i32;
+    if resolved.arity >= 0 {
+        argc == resolved.arity
+    } else {
+        argc >= -resolved.arity
     }
 }
 
@@ -3956,5 +4051,54 @@ mod tests {
         // Past PXAT with GET deletes and returns old value.
         assert_eq!(run_at(&e, NOW, "SET g1 gone GET PXAT 1"), bulk("v_eq"));
         assert_eq!(run_at(&e, NOW, "GET g1"), Resp::Null);
+    }
+
+    #[test]
+    fn direct_get_into_refreshes_lru_and_eviction_notifies_tracking() {
+        let e = Engine::new(Store::new(4));
+        assert_eq!(run(&e, "CONFIG SET maxmemory-policy allkeys-lru"), Resp::ok());
+        let val = "v".repeat(200);
+        assert_eq!(run(&e, &format!("SET k_keep {val}")), Resp::ok());
+        assert_eq!(run(&e, &format!("SET k_evict {val}")), Resp::ok());
+
+        // Enable maxmemory before refreshing `k_keep` via the zero-alloc
+        // `execute_get_into` direct-write path.
+        assert_eq!(run(&e, "CONFIG SET maxmemory 300"), Resp::ok());
+
+        // Register a tracking client on `k_evict` (default mode).
+        let (mailbox, mut events) = crate::pubsub::Mailbox::new(1);
+        let tracker = crate::tracking::Tracker::new(&mailbox);
+        e.store().tracking().enable(&tracker, 0, None, &[]);
+        e.store().remember(b"k_evict", &tracker);
+
+        // Direct-write GET on `k_keep` refreshes its LRU clock so `k_evict` is oldest.
+        let mut out = BytesMut::new();
+        e.execute_get_into(
+            0,
+            &[Bytes::from_static(b"GET"), Bytes::from_static(b"k_keep")],
+            false,
+            true,
+            &mut out,
+        );
+        assert!(out.starts_with(b"$200\r\n"));
+
+        // Writing `k_new` evicts `k_evict`, keeps `k_keep`, and notifies the tracker!
+        assert_eq!(run(&e, &format!("SET k_new {val}")), Resp::ok());
+        assert_eq!(run(&e, "GET k_evict"), Resp::Null);
+        assert_eq!(run(&e, "GET k_keep"), Resp::bulk(val.clone()));
+
+        let event = events
+            .try_recv()
+            .expect("expected tracking invalidation on eviction");
+        match event {
+            crate::pubsub::Event::Invalidate(Some(frame), _) => {
+                assert!(
+                    frame.windows(b"k_evict".len()).any(|w| w == b"k_evict"),
+                    "unexpected invalidation frame: {frame:?}"
+                );
+            }
+            other => panic!("expected Invalidate event, got {other:?}"),
+        }
+        e.store().tracking().disable(&tracker);
     }
 }

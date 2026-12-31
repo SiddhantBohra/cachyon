@@ -57,11 +57,126 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use packed::Packed;
 use table::{table_hash, Block, BlockAddr, Payload, Table, INLINE_MAX};
+
+/// Number of candidate keys sampled per eviction pass (matching Redis's
+/// default `maxmemory-samples 5`).
+const EVICTION_SAMPLES: usize = 5;
+
+/// Configured `maxmemory-policy`, controlling what happens when
+/// `used_memory > maxmemory` (for `maxmemory > 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EvictionPolicy {
+    #[default]
+    NoEviction = 0,
+    AllKeysLru = 1,
+    VolatileLru = 2,
+    AllKeysRandom = 3,
+    VolatileRandom = 4,
+    VolatileTtl = 5,
+}
+
+impl EvictionPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EvictionPolicy::NoEviction => "noeviction",
+            EvictionPolicy::AllKeysLru => "allkeys-lru",
+            EvictionPolicy::VolatileLru => "volatile-lru",
+            EvictionPolicy::AllKeysRandom => "allkeys-random",
+            EvictionPolicy::VolatileRandom => "volatile-random",
+            EvictionPolicy::VolatileTtl => "volatile-ttl",
+        }
+    }
+
+    pub fn parse(raw: &[u8]) -> Option<EvictionPolicy> {
+        if raw.eq_ignore_ascii_case(b"noeviction") {
+            Some(EvictionPolicy::NoEviction)
+        } else if raw.eq_ignore_ascii_case(b"allkeys-lru") {
+            Some(EvictionPolicy::AllKeysLru)
+        } else if raw.eq_ignore_ascii_case(b"volatile-lru") {
+            Some(EvictionPolicy::VolatileLru)
+        } else if raw.eq_ignore_ascii_case(b"allkeys-random") {
+            Some(EvictionPolicy::AllKeysRandom)
+        } else if raw.eq_ignore_ascii_case(b"volatile-random") {
+            Some(EvictionPolicy::VolatileRandom)
+        } else if raw.eq_ignore_ascii_case(b"volatile-ttl") {
+            Some(EvictionPolicy::VolatileTtl)
+        } else {
+            None
+        }
+    }
+
+    fn from_u8(raw: u8) -> EvictionPolicy {
+        match raw {
+            1 => EvictionPolicy::AllKeysLru,
+            2 => EvictionPolicy::VolatileLru,
+            3 => EvictionPolicy::AllKeysRandom,
+            4 => EvictionPolicy::VolatileRandom,
+            5 => EvictionPolicy::VolatileTtl,
+            _ => EvictionPolicy::NoEviction,
+        }
+    }
+
+    #[inline]
+    pub fn is_volatile(self) -> bool {
+        matches!(
+            self,
+            EvictionPolicy::VolatileLru
+                | EvictionPolicy::VolatileRandom
+                | EvictionPolicy::VolatileTtl
+        )
+    }
+
+    #[inline]
+    pub fn is_random(self) -> bool {
+        matches!(
+            self,
+            EvictionPolicy::AllKeysRandom | EvictionPolicy::VolatileRandom
+        )
+    }
+}
+
+/// Outcome of one [`Store::evict_one`] step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EvictOutcome {
+    /// One key was evicted (or expired keys were reaped), freeing memory.
+    Evicted,
+    /// The sampled candidate changed concurrently before deletion; retry.
+    Retry,
+    /// No eligible evictable key exists in the store.
+    NoneEligible,
+}
+
+thread_local! {
+    /// Fast per-thread xorshift64* PRNG for eviction sampling, seeded once
+    /// from OS randomness so sampling never touches a shared mutex.
+    static EVICT_RNG: Cell<u64> = const { Cell::new(0) };
+}
+
+fn evict_rand() -> u64 {
+    EVICT_RNG.with(|cell| {
+        let mut s = cell.get();
+        if s == 0 {
+            s = rand::random::<u64>() | 1;
+        }
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        cell.set(s);
+        s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    })
+}
+
+/// Estimate the memory usage of a boxed `Value` (O(1) via 5-element sampling),
+/// matching `commands::memory::usage`.
+fn estimate_usage(key: &[u8], value: ValueRef<'_>, expiring: bool) -> usize {
+    usize::try_from(crate::commands::memory::usage(key, value, expiring, 5)).unwrap_or(usize::MAX)
+}
 
 /// The longest one call of [`Store::sweep`] keeps reclaiming expired keys:
 /// 25 ms, as in Redis's active expire cycle (at most 25 ms of each 100 ms
@@ -262,7 +377,6 @@ impl Expiries {
         (sum - u128::from(now) * live as u128, live)
     }
 
-    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.total == 0
     }
@@ -436,6 +550,8 @@ pub struct Shard {
     blessed: HashSet<Bytes>,
     /// The store's hasher (a copy: same seed, same hashes).
     hasher: Hasher,
+    /// Shared store counters (memory limit, policy, used memory, LRU clock).
+    counters: Arc<Counters>,
     /// The key [`Store::lock`] last hashed to pick this shard, and its hash.
     memo: Memo,
     /// Set by every method that may change a key's value or expiry; read and
@@ -463,6 +579,11 @@ pub struct Shard {
     /// [`Shard::get_or_insert_with`] lent since the lock was taken or
     /// [`Shard::mark_changed`] last ran: the keys that call is about.
     lent: Vec<Box<[u8]>>,
+    /// Slot of a boxed block recently lent by [`Shard::get_mut`] or
+    /// [`Shard::get_or_insert_with`] whose memory size may have changed in
+    /// place; kept next to `lent` so [`Shard::end_hold`] checks both on one
+    /// cache line.
+    dirty_boxed: Option<usize>,
     /// The connections blocked on a key of this shard (`BLPOP` and the
     /// like), per key in the order they started waiting. See
     /// [`crate::blocking`]. Empty unless someone is blocked here, so what
@@ -477,6 +598,9 @@ pub struct Shard {
     /// numbers, moved on under the shard's lock: counting costs the
     /// commands nothing they would notice.
     tally: Tally,
+    /// Approximate keyspace memory bytes of the open database in this shard
+    /// (sum of `Block::mem_bytes()` for every block in `self.table`).
+    memory_bytes: usize,
 }
 
 thread_local! {
@@ -523,6 +647,8 @@ pub struct Tally {
     pub expired_keys: u64,
     /// Fields taken out of hashes, and members out of sets, likewise.
     pub expired_subkeys: u64,
+    /// Keys removed by `maxmemory` eviction.
+    pub evicted_keys: u64,
 }
 
 impl Tally {
@@ -531,6 +657,7 @@ impl Tally {
         self.misses += other.misses;
         self.expired_keys += other.expired_keys;
         self.expired_subkeys += other.expired_subkeys;
+        self.evicted_keys += other.evicted_keys;
     }
 }
 
@@ -559,6 +686,7 @@ struct Parked {
     blessed: HashSet<Bytes>,
     watched: HashMap<Box<[u8]>, Watched>,
     waiting: HashMap<Box<[u8]>, Queue>,
+    memory_bytes: usize,
 }
 
 /// The connections blocked on one key.
@@ -603,11 +731,84 @@ impl Default for Memo {
 }
 
 impl Shard {
-    fn with_hasher(hasher: Hasher) -> Shard {
+    fn with_hasher(hasher: Hasher, counters: Arc<Counters>) -> Shard {
         Shard {
             hasher,
+            counters,
             ..Shard::default()
         }
+    }
+
+    // ---- memory accounting & LRU -------------------------------------------
+
+    #[inline]
+    fn add_memory(&mut self, bytes: usize) {
+        if bytes != 0 {
+            self.memory_bytes += bytes;
+            self.counters
+                .mem_counters
+                .used_memory
+                .fetch_add(bytes as i64, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn sub_memory(&mut self, bytes: usize) {
+        if bytes != 0 {
+            self.memory_bytes = self.memory_bytes.saturating_sub(bytes);
+            self.counters
+                .mem_counters
+                .used_memory
+                .fetch_sub(bytes as i64, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn adjust_memory(&mut self, old: usize, new: usize) {
+        if new > old {
+            self.add_memory(new - old);
+        } else if old > new {
+            self.sub_memory(old - new);
+        }
+    }
+
+    /// Reconcile a boxed block lent by `get_mut`/`get_or_insert_with` whose
+    /// in-place mutations may have changed its memory footprint.
+    #[inline]
+    fn reconcile_dirty_boxed(&mut self) {
+        if let Some(at) = self.dirty_boxed.take() {
+            self.reconcile_slot(at);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reconcile_slot(&mut self, at: usize) {
+        let block = self.table.block_mut(at);
+        debug_assert!(block.is_boxed());
+        let old = block.mem_bytes();
+        let new = estimate_usage(block.key(), block.value(), block.expiry().is_some());
+        if old != new {
+            block.set_boxed_mem_bytes(new);
+            self.adjust_memory(old, new);
+        }
+    }
+
+    /// Refresh the block's coarse LRU clock when `maxmemory > 0`.
+    /// When `maxmemory == 0` (the default), this is a single relaxed load on a
+    /// read-only cache line, costing zero extra writes or atomic RMWs.
+    #[inline]
+    fn touch_lru(&mut self, at: usize) {
+        if self.counters.mem_config.maxmemory.load(Ordering::Relaxed) != 0 {
+            self.touch_lru_cold(at);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn touch_lru_cold(&mut self, at: usize) {
+        let tick = self.counters.next_lru_tick();
+        self.table.block_mut(at).set_lru(tick);
     }
 
     // ---- databases ---------------------------------------------------------
@@ -636,6 +837,9 @@ impl Shard {
     #[cold]
     #[inline(never)]
     fn switch(&mut self, db: u32) {
+        // Reconcile any mutated boxed value in the outgoing database before
+        // swapping `self.table`.
+        self.reconcile_dirty_boxed();
         // A value lent in one database is not marked changed in another.
         self.lent.clear();
         let incoming = self.parked.get_mut(db as usize).and_then(Option::take);
@@ -671,6 +875,7 @@ impl Shard {
         std::mem::swap(&mut self.blessed, &mut parked.blessed);
         std::mem::swap(&mut self.watched, &mut parked.watched);
         std::mem::swap(&mut self.waiting, &mut parked.waiting);
+        std::mem::swap(&mut self.memory_bytes, &mut parked.memory_bytes);
     }
 
     /// Whether the open database has nothing in this shard: no key, and
@@ -743,17 +948,21 @@ impl Shard {
             }
         }
         self.open(a);
+        self.reconcile_dirty_boxed();
         let mut data = (
             std::mem::take(&mut self.table),
             std::mem::take(&mut self.expiries),
             std::mem::take(&mut self.fields),
             std::mem::take(&mut self.blessed),
+            std::mem::take(&mut self.memory_bytes),
         );
         self.open(b);
+        self.reconcile_dirty_boxed();
         std::mem::swap(&mut self.table, &mut data.0);
         std::mem::swap(&mut self.expiries, &mut data.1);
         std::mem::swap(&mut self.fields, &mut data.2);
         std::mem::swap(&mut self.blessed, &mut data.3);
+        std::mem::swap(&mut self.memory_bytes, &mut data.4);
         if !self.waiting.is_empty() {
             self.signal_all();
         }
@@ -762,6 +971,7 @@ impl Shard {
         self.expiries = data.1;
         self.fields = data.2;
         self.blessed = data.3;
+        self.memory_bytes = data.4;
         if !self.waiting.is_empty() {
             self.signal_all();
         }
@@ -838,6 +1048,7 @@ impl Shard {
     /// or members that have expired by `now`, and the key if none is left.
     /// Returns how many went, and whether the key did.
     fn reap_fields(&mut self, at: usize, now: u64, limit: usize) -> (usize, bool) {
+        self.reconcile_dirty_boxed();
         let (fields, emptied, set) = match self.table.block_mut(at).value_mut() {
             Some(Value::Hash(hash)) => (hash.take_expired(now, limit), hash.is_empty(), false),
             Some(Value::Set(set)) => (set.take_expired(now, limit), set.is_empty(), true),
@@ -851,6 +1062,7 @@ impl Shard {
         if emptied {
             self.remove_at(at);
         } else {
+            self.reconcile_slot(at);
             self.refile(at);
         }
         let count = fields.len();
@@ -942,9 +1154,26 @@ impl Shard {
         }
     }
 
-    /// Take the block in slot `at` out, keeping `expiries` in step.
+    /// Note that `key` was removed by `maxmemory` eviction.
+    ///
+    /// Like `note_expired`, this records the deletion in `self.expired` (without
+    /// setting `self.changed`) so the WAL logs `[SELECT db,] DEL key` on this
+    /// shard's lane before the triggering command's own record is logged.
+    fn note_evicted(&mut self, key: &[u8]) {
+        self.tally.evicted_keys += 1;
+        self.touch(key);
+        self.signal(key);
+        if self.journaled {
+            self.expired.push((self.open, Bytes::copy_from_slice(key)));
+        }
+    }
+
+    /// Take the block in slot `at` out, keeping `expiries` and memory
+    /// accounting in step.
     fn remove_at(&mut self, at: usize) -> Block {
+        self.reconcile_dirty_boxed();
         let block = self.table.remove(at);
+        self.sub_memory(block.mem_bytes());
         self.expiries.replace(expiry_entry(&block), None);
         if !self.fields.is_empty() {
             self.fields.file(block.key(), None);
@@ -956,29 +1185,31 @@ impl Shard {
     }
 
     /// Replace the block in slot `at` with `f` of it (same key), keeping
-    /// `expiries` in step.
+    /// `expiries` and memory accounting in step.
     fn rebuild(&mut self, at: usize, f: impl FnOnce(Block) -> Block) {
-        let old = expiry_entry(self.table.block(at));
+        self.reconcile_dirty_boxed();
+        let old_block = self.table.block(at);
+        let old = expiry_entry(old_block);
+        let old_mem = old_block.mem_bytes();
         self.table.map_block(at, f);
-        self.expiries
-            .replace(old, expiry_entry(self.table.block(at)));
+        let new_block = self.table.block(at);
+        let new_mem = new_block.mem_bytes();
+        self.expiries.replace(old, expiry_entry(new_block));
+        self.adjust_memory(old_mem, new_mem);
     }
 
-    /// Make the block in slot `at` hold a boxed [`Value`] (see
-    /// [`Block::into_boxed`]) and lend it.
-    fn boxed_value(&mut self, at: usize) -> &mut Value {
+    /// Ensure the block in slot `at` holds a boxed [`Value`] (see
+    /// [`Block::into_boxed`]).
+    fn ensure_boxed(&mut self, at: usize) {
         if !self.table.block(at).is_boxed() {
             self.rebuild(at, Block::into_boxed);
         }
-        self.table
-            .block_mut(at)
-            .value_mut()
-            .expect("the block was just boxed")
     }
 
     pub fn get(&mut self, key: &[u8], now: u64) -> Option<ValueRef<'_>> {
         let at = self.find_live(key, now);
         let at = self.looked_up(at)?;
+        self.touch_lru(at);
         Some(self.table.block(at).value())
     }
 
@@ -1005,9 +1236,18 @@ impl Shard {
     /// must say so with [`Shard::mark_changed`], or persistence will not log
     /// it.
     pub fn get_mut(&mut self, key: &[u8], now: u64) -> Option<&mut Value> {
+        self.reconcile_dirty_boxed();
         let at = self.find_live(key, now)?;
+        self.touch_lru(at);
         self.lend(key);
-        Some(self.boxed_value(at))
+        self.ensure_boxed(at);
+        self.dirty_boxed = Some(at);
+        Some(
+            self.table
+                .block_mut(at)
+                .value_mut()
+                .expect("the block was just boxed"),
+        )
     }
 
     pub fn contains(&mut self, key: &[u8], now: u64) -> bool {
@@ -1026,7 +1266,10 @@ impl Shard {
             Value::String(text) if text.len() <= INLINE_MAX => {
                 self.store(key, Payload::Inline(&text), expires_at)
             }
-            other => self.store(key, Payload::Boxed(Box::new(other)), expires_at),
+            other => {
+                let tracked = estimate_usage(key, other.view(), expires_at.is_some());
+                self.store(key, Payload::Boxed(Box::new(other), tracked), expires_at)
+            }
         }
     }
 
@@ -1039,11 +1282,13 @@ impl Shard {
             self.store(key, Payload::Inline(value), expires_at);
         } else {
             let value = Value::String(Bytes::copy_from_slice(value));
-            self.store(key, Payload::Boxed(Box::new(value)), expires_at);
+            let tracked = estimate_usage(key, value.view(), expires_at.is_some());
+            self.store(key, Payload::Boxed(Box::new(value), tracked), expires_at);
         }
     }
 
     fn store(&mut self, key: &[u8], payload: Payload<'_>, expires_at: Option<u64>) {
+        self.reconcile_dirty_boxed();
         self.changed = true;
         self.touch(key);
         self.signal(key);
@@ -1053,23 +1298,25 @@ impl Shard {
         // set `SUNIONSTORE` and its kin), is filed; whatever the key held is
         // not.
         let fielded = match &payload {
-            Payload::Boxed(value) => value.view().soonest_part_expiry().is_some(),
+            Payload::Boxed(value, _) => value.view().soonest_part_expiry().is_some(),
             Payload::Inline(_) => false,
         };
         match self.locate(key) {
             (_, Some(at)) => {
                 // A string replacing one of the same length is written over
-                // it, saving an allocation.
+                // it, saving an allocation. Memory size does not change.
                 if let Payload::Inline(text) = payload {
                     let block = self.table.block_mut(at);
                     let old = expiry_entry(block);
                     if block.overwrite_inline(text, expires_at) {
                         let new = expiry_entry(block);
                         self.expiries.replace(old, new);
+                        self.touch_lru(at);
                         return;
                     }
                 }
-                let block = Block::new(key, payload, expires_at);
+                let lru = self.counters.next_lru_tick();
+                let block = Block::new(key, payload, expires_at, lru);
                 // The old block is freed here, under the lock, as before.
                 self.rebuild(at, |_| block);
                 if fielded || !self.fields.is_empty() {
@@ -1077,9 +1324,12 @@ impl Shard {
                 }
             }
             (hash, None) => {
-                let block = Block::new(key, payload, expires_at);
+                let lru = self.counters.next_lru_tick();
+                let block = Block::new(key, payload, expires_at, lru);
+                let mem = block.mem_bytes();
                 self.expiries.replace(None, expiry_entry(&block));
                 let at = self.table.insert(hash, block);
+                self.add_memory(mem);
                 if fielded {
                     self.refile(at);
                 }
@@ -1097,6 +1347,7 @@ impl Shard {
         now: u64,
         make: impl FnOnce() -> Value,
     ) -> &mut Value {
+        self.reconcile_dirty_boxed();
         let (hash, found) = self.locate(key);
         let live = match found {
             // Expired: replace it as if it had been deleted.
@@ -1109,9 +1360,16 @@ impl Shard {
             found => found,
         };
         let at = match live {
-            Some(at) => at,
+            Some(at) => {
+                self.touch_lru(at);
+                at
+            }
             None => {
-                let block = Block::new(key, Payload::Boxed(Box::new(make())), None);
+                let value = Box::new(make());
+                let tracked = estimate_usage(key, value.view(), false);
+                let lru = self.counters.next_lru_tick();
+                let block = Block::new(key, Payload::Boxed(value, tracked), None, lru);
+                self.add_memory(tracked);
                 self.changed = true;
                 self.touch(key);
                 self.signal(key);
@@ -1119,7 +1377,12 @@ impl Shard {
             }
         };
         self.lend(key);
-        self.boxed_value(at)
+        self.ensure_boxed(at);
+        self.dirty_boxed = Some(at);
+        self.table
+            .block_mut(at)
+            .value_mut()
+            .expect("the block was just boxed")
     }
 
     /// Note that a value lent by [`Shard::get_mut`] or
@@ -1127,6 +1390,7 @@ impl Shard {
     /// changes a key notes it itself. Call it only for a real change: an
     /// unchanged key is not logged, and a failed command must not be.
     pub fn mark_changed(&mut self) {
+        self.reconcile_dirty_boxed();
         self.changed = true;
         if !self.lent.is_empty() {
             self.touch_lent();
@@ -1139,6 +1403,7 @@ impl Shard {
     /// keeps about its consumer groups, its counters and its settings. A
     /// connection watching the key hears nothing.
     pub fn mark_changed_unwatched(&mut self) {
+        self.reconcile_dirty_boxed();
         self.changed = true;
         if !self.lent.is_empty() {
             self.lent.clear();
@@ -1255,6 +1520,8 @@ impl Shard {
     }
 
     pub fn clear(&mut self) {
+        self.dirty_boxed = None;
+        self.sub_memory(self.memory_bytes);
         self.changed = true;
         if self.tracking.active {
             self.tracking.clear();
@@ -1362,6 +1629,7 @@ impl Shard {
     /// removed entries into `garbage` so the caller can free them after
     /// releasing the lock.
     fn sweep_into(&mut self, now: u64, limit: usize, garbage: &mut Vec<Block>) -> usize {
+        self.reconcile_dirty_boxed();
         let mut removed = 0;
         while removed < limit {
             let Some(addr) = self.expiries.pop_expired(now) else {
@@ -1373,6 +1641,7 @@ impl Shard {
             let hash = table_hash(self.hasher.hash_one(unsafe { addr.key() }));
             if let Some(at) = self.table.find_addr(hash, addr) {
                 let block = self.table.remove(at);
+                self.sub_memory(block.mem_bytes());
                 if !self.fields.is_empty() {
                     self.fields.file(block.key(), None);
                 }
@@ -1522,10 +1791,12 @@ impl Shard {
         }
     }
 
-    /// The lock on this shard is being released: lends not followed by
-    /// [`Shard::mark_changed`] changed nothing.
+    /// The lock on this shard is being released: reconcile any lent boxed
+    /// value whose size changed, and clear lends not followed by
+    /// [`Shard::mark_changed`].
     #[inline]
     fn end_hold(&mut self) {
+        self.reconcile_dirty_boxed();
         if !self.lent.is_empty() {
             self.lent.clear();
         }
@@ -1703,6 +1974,338 @@ impl Shard {
     pub fn tally(&self) -> Tally {
         self.tally
     }
+
+    // ---- eviction sampling -------------------------------------------------
+
+    /// Look up a block in `self.table` by its `BlockAddr` from `self.expiries`.
+    fn block_at_addr(&self, addr: BlockAddr) -> Option<&Block> {
+        // SAFETY: every address in `self.expiries` names a live block in
+        // `self.table`, and the shard lock is held.
+        let hash = table_hash(self.hasher.hash_one(unsafe { addr.key() }));
+        self.table.find_addr(hash, addr).map(|at| self.table.block(at))
+    }
+
+    /// Sample up to `want` distinct evictable keys from the currently open
+    /// database according to `policy` at time `now`. Returns
+    /// `(best_key_and_score, eligible_inspected, saw_expired)`.
+    ///
+    /// Never selects a blessed (`NO-EVICT`) key or an expired key; for
+    /// volatile policies, never selects a key without an expiry.
+    fn sample_evictable_open(
+        &self,
+        policy: EvictionPolicy,
+        now: u64,
+        clock: u32,
+        want: usize,
+    ) -> (Option<(Bytes, u64)>, usize, bool) {
+        let want = want.max(1);
+        let mut saw_expired = false;
+        let is_eligible = |block: &Block, saw_expired: &mut bool| -> bool {
+            if block.expired(now) || self.all_fields_expired(block, now) {
+                *saw_expired = true;
+                return false;
+            }
+            !self.is_blessed(block.key())
+        };
+        let score_of = |block: &Block| -> u64 {
+            match policy {
+                EvictionPolicy::AllKeysLru | EvictionPolicy::VolatileLru => {
+                    u64::from(clock.wrapping_sub(block.lru()))
+                }
+                EvictionPolicy::VolatileTtl => u64::MAX - block.expiry().unwrap_or(u64::MAX),
+                _ => 0,
+            }
+        };
+
+        if policy == EvictionPolicy::VolatileTtl {
+            if self.expiries.is_empty() {
+                return (None, 0, false);
+            }
+            let mut pairs = self.expiries.pairs.iter().peekable();
+            let mut buckets = self.expiries.buckets.iter().peekable();
+            loop {
+                let next_pair = pairs.peek().map(|&(at, _)| at);
+                let next_bucket = buckets.peek().map(|(&at, _)| at);
+                match (next_pair, next_bucket) {
+                    (Some(p_at), Some(b_at)) if p_at <= b_at => {
+                        let (at, addr) = pairs.next().expect("peeked");
+                        if at <= now {
+                            saw_expired = true;
+                            continue;
+                        }
+                        if let Some(block) = self.block_at_addr(addr) {
+                            if is_eligible(block, &mut saw_expired) {
+                                return (
+                                    Some((Bytes::copy_from_slice(block.key()), u64::MAX - at)),
+                                    1,
+                                    saw_expired,
+                                );
+                            }
+                        }
+                    }
+                    (Some(_), None) => {
+                        let (at, addr) = pairs.next().expect("peeked");
+                        if at <= now {
+                            saw_expired = true;
+                            continue;
+                        }
+                        if let Some(block) = self.block_at_addr(addr) {
+                            if is_eligible(block, &mut saw_expired) {
+                                return (
+                                    Some((Bytes::copy_from_slice(block.key()), u64::MAX - at)),
+                                    1,
+                                    saw_expired,
+                                );
+                            }
+                        }
+                    }
+                    (_, Some(b_at)) => {
+                        let (&at, bucket) = buckets.next().expect("peeked");
+                        if b_at <= now {
+                            saw_expired = true;
+                            continue;
+                        }
+                        for addr in bucket.iter() {
+                            if let Some(block) = self.block_at_addr(addr) {
+                                if is_eligible(block, &mut saw_expired) {
+                                    return (
+                                        Some((Bytes::copy_from_slice(block.key()), u64::MAX - at)),
+                                        1,
+                                        saw_expired,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    (None, None) => return (None, 0, saw_expired),
+                }
+            }
+        }
+
+        if policy.is_volatile() {
+            if self.expiries.is_empty() {
+                return (None, 0, false);
+            }
+            let mut best: Option<(&[u8], u64)> = None;
+            let mut sampled = 0usize;
+            // Fast path: probe occupied slots from a random offset when
+            // volatile keys are dense.
+            let slots = self.table.slots();
+            if slots > 0 && self.expiries.len() * 4 >= self.table.len() {
+                let start = (evict_rand() as usize) % slots;
+                let mut seen_occupied = 0usize;
+                let probe_limit = want.saturating_mul(8).max(8);
+                for step in 0..slots {
+                    if let Some(block) = self.table.slot((start + step) % slots) {
+                        if block.expiry().is_some() && is_eligible(block, &mut saw_expired) {
+                            let score = score_of(block);
+                            if best.is_none_or(|(_, best_score)| score > best_score) {
+                                best = Some((block.key(), score));
+                            }
+                            sampled += 1;
+                            if sampled >= want {
+                                return (
+                                    best.map(|(k, s)| (Bytes::copy_from_slice(k), s)),
+                                    sampled,
+                                    saw_expired,
+                                );
+                            }
+                        }
+                        seen_occupied += 1;
+                        if seen_occupied >= probe_limit {
+                            break;
+                        }
+                    }
+                }
+                if best.is_some() {
+                    return (
+                        best.map(|(k, s)| (Bytes::copy_from_slice(k), s)),
+                        sampled,
+                        saw_expired,
+                    );
+                }
+            }
+            // Fallback for sparse volatile keys: sample directly from `expiries`.
+            let pair_len = self.expiries.pairs.len();
+            if pair_len > 0 {
+                let skip = (evict_rand() as usize) % pair_len.min(64);
+                for (at, addr) in self
+                    .expiries
+                    .pairs
+                    .iter()
+                    .skip(skip)
+                    .chain(self.expiries.pairs.iter().take(skip))
+                {
+                    if at <= now {
+                        saw_expired = true;
+                        continue;
+                    }
+                    if let Some(block) = self.block_at_addr(addr) {
+                        if is_eligible(block, &mut saw_expired) {
+                            let score = score_of(block);
+                            if best.is_none_or(|(_, best_score)| score > best_score) {
+                                best = Some((block.key(), score));
+                            }
+                            sampled += 1;
+                            if sampled >= want {
+                                return (
+                                    best.map(|(k, s)| (Bytes::copy_from_slice(k), s)),
+                                    sampled,
+                                    saw_expired,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let bucket_count = self.expiries.buckets.len();
+            if bucket_count > 0 {
+                let skip = (evict_rand() as usize) % bucket_count;
+                for (&at, bucket) in self
+                    .expiries
+                    .buckets
+                    .iter()
+                    .skip(skip)
+                    .chain(self.expiries.buckets.iter().take(skip))
+                {
+                    if at <= now {
+                        saw_expired = true;
+                        continue;
+                    }
+                    for addr in bucket.iter() {
+                        if let Some(block) = self.block_at_addr(addr) {
+                            if is_eligible(block, &mut saw_expired) {
+                                let score = score_of(block);
+                                if best.is_none_or(|(_, best_score)| score > best_score) {
+                                    best = Some((block.key(), score));
+                                }
+                                sampled += 1;
+                                if sampled >= want {
+                                    return (
+                                        best.map(|(k, s)| (Bytes::copy_from_slice(k), s)),
+                                        sampled,
+                                        saw_expired,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return (
+                best.map(|(k, s)| (Bytes::copy_from_slice(k), s)),
+                sampled,
+                saw_expired,
+            );
+        }
+
+        // All-keys policies (`AllKeysLru`, `AllKeysRandom`).
+        let slots = self.table.slots();
+        if slots == 0 {
+            return (None, 0, false);
+        }
+        let start = (evict_rand() as usize) % slots;
+        let mut best: Option<(&[u8], u64)> = None;
+        let mut sampled = 0usize;
+        for step in 0..slots {
+            if let Some(block) = self.table.slot((start + step) % slots) {
+                if is_eligible(block, &mut saw_expired) {
+                    let score = score_of(block);
+                    if best.is_none_or(|(_, best_score)| score > best_score) {
+                        best = Some((block.key(), score));
+                    }
+                    sampled += 1;
+                    if sampled >= want {
+                        break;
+                    }
+                }
+            }
+        }
+        (
+            best.map(|(k, s)| (Bytes::copy_from_slice(k), s)),
+            sampled,
+            saw_expired,
+        )
+    }
+
+    /// Sample up to `want` distinct evictable keys across every database
+    /// stored in this shard.
+    fn sample_evictable(
+        &mut self,
+        policy: EvictionPolicy,
+        now: u64,
+        clock: u32,
+        want: usize,
+    ) -> (Option<(u32, Bytes, u64)>, usize, bool) {
+        if !self.has_parked() {
+            let db = self.open;
+            let (found, count, saw_expired) = self.sample_evictable_open(policy, now, clock, want);
+            return (found.map(|(k, s)| (db, k, s)), count, saw_expired);
+        }
+        let mut best: Option<(u32, Bytes, u64)> = None;
+        let mut total_sampled = 0usize;
+        let mut saw_expired = false;
+        self.each_database(|db, shard| {
+            let remaining = want.saturating_sub(total_sampled);
+            if remaining == 0 && !policy.is_random() && policy != EvictionPolicy::VolatileTtl {
+                return;
+            }
+            let db_want = if policy.is_random() || policy == EvictionPolicy::VolatileTtl {
+                1
+            } else {
+                remaining.max(1)
+            };
+            let (found, count, exp) = shard.sample_evictable_open(policy, now, clock, db_want);
+            saw_expired |= exp;
+            total_sampled += count;
+            if let Some((key, score)) = found {
+                let take = match &best {
+                    None => true,
+                    Some((_, _, best_score)) => {
+                        if policy.is_random() {
+                            evict_rand() & 1 == 0
+                        } else {
+                            score > *best_score
+                        }
+                    }
+                };
+                if take {
+                    best = Some((db, key, score));
+                }
+            }
+        });
+        (best, total_sampled, saw_expired)
+    }
+
+    /// Evict `key` in the open database if it is still live and eligible
+    /// under `policy`. Returns the outcome and the removed block (to drop
+    /// after releasing the shard lock).
+    fn evict_key(
+        &mut self,
+        key: &[u8],
+        policy: EvictionPolicy,
+        now: u64,
+    ) -> (EvictOutcome, Option<Block>) {
+        let (_, Some(at)) = self.locate(key) else {
+            return (EvictOutcome::Retry, None);
+        };
+        if self.table.block(at).expired(now) {
+            self.remove_expired_at(at);
+            return (EvictOutcome::Evicted, None);
+        }
+        if !self.fields.is_empty() && !self.settle_fields(at, now) {
+            return (EvictOutcome::Evicted, None);
+        }
+        if self.is_blessed(key) {
+            return (EvictOutcome::Retry, None);
+        }
+        if policy.is_volatile() && self.table.block(at).expiry().is_none() {
+            return (EvictOutcome::Retry, None);
+        }
+        let block = self.remove_at(at);
+        self.note_evicted(block.key());
+        (EvictOutcome::Evicted, Some(block))
+    }
 }
 
 /// A shard's lock, alone on its cache lines (128 bytes covers the line size
@@ -1793,6 +2396,37 @@ pub struct Store {
     counters: Arc<Counters>,
 }
 
+/// Read-mostly `maxmemory` configuration, isolated on its own cache line so
+/// hot-path checks when `maxmemory == 0` never suffer false sharing from
+/// writes to `used_memory` or `lru_clock`.
+#[repr(align(128))]
+#[derive(Default)]
+struct MemoryConfig {
+    /// Configured `maxmemory` in bytes (`0` = unlimited).
+    maxmemory: AtomicU64,
+    /// Configured `maxmemory-policy` (`EvictionPolicy as u8`).
+    policy: AtomicU8,
+}
+
+/// Mutable memory accounting and coarse LRU clock, isolated on its own cache
+/// line from `MemoryConfig`.
+#[repr(align(128))]
+struct MemoryCounters {
+    /// Approximate keyspace memory bytes across all shards and databases.
+    used_memory: AtomicI64,
+    /// Monotonic logical 32-bit LRU clock (wrapping).
+    lru_clock: AtomicU32,
+}
+
+impl Default for MemoryCounters {
+    fn default() -> MemoryCounters {
+        MemoryCounters {
+            used_memory: AtomicI64::new(0),
+            lru_clock: AtomicU32::new(1),
+        }
+    }
+}
+
 /// What the stores of every database share besides the shards.
 #[derive(Default)]
 struct Counters {
@@ -1812,6 +2446,23 @@ struct Counters {
     blocked: AtomicUsize,
     /// The connections that track keys: see [`crate::tracking`].
     tracking: crate::tracking::Table,
+    mem_config: MemoryConfig,
+    mem_counters: MemoryCounters,
+}
+
+impl Counters {
+    #[inline]
+    fn next_lru_tick(&self) -> u32 {
+        self.mem_counters
+            .lru_clock
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    #[inline]
+    fn lru_clock(&self) -> u32 {
+        self.mem_counters.lru_clock.load(Ordering::Relaxed)
+    }
 }
 
 impl Store {
@@ -1819,14 +2470,15 @@ impl Store {
     pub fn new(shards: usize) -> Store {
         let shards = shards.max(1);
         let hasher = Hasher::random();
+        let counters = Arc::new(Counters::default());
         Store {
             shards: (0..shards)
-                .map(|_| PaddedShard(Mutex::new(Shard::with_hasher(hasher))))
+                .map(|_| PaddedShard(Mutex::new(Shard::with_hasher(hasher, Arc::clone(&counters)))))
                 .collect(),
             hasher,
             db: 0,
             hooks: None,
-            counters: Arc::default(),
+            counters,
         }
     }
 
@@ -2010,6 +2662,156 @@ impl Store {
     /// database).
     pub fn blocked(&self) -> usize {
         self.counters.blocked.load(Ordering::Relaxed)
+    }
+
+    // ---- maxmemory & eviction ----------------------------------------------
+
+    /// Approximate keyspace memory bytes across every shard and database.
+    #[inline]
+    pub fn used_memory(&self) -> u64 {
+        self.counters
+            .mem_counters
+            .used_memory
+            .load(Ordering::Relaxed)
+            .max(0) as u64
+    }
+
+    /// Configured `maxmemory` in bytes (`0` = unlimited).
+    #[inline]
+    pub fn maxmemory(&self) -> u64 {
+        self.counters.mem_config.maxmemory.load(Ordering::Relaxed)
+    }
+
+    /// Set `maxmemory` in bytes (`0` = unlimited).
+    pub fn set_maxmemory(&self, bytes: u64) {
+        self.counters
+            .mem_config
+            .maxmemory
+            .store(bytes, Ordering::Relaxed);
+    }
+
+    /// Configured `maxmemory-policy`.
+    #[inline]
+    pub fn maxmemory_policy(&self) -> EvictionPolicy {
+        EvictionPolicy::from_u8(self.counters.mem_config.policy.load(Ordering::Relaxed))
+    }
+
+    /// Set `maxmemory-policy`.
+    pub fn set_maxmemory_policy(&self, policy: EvictionPolicy) {
+        self.counters
+            .mem_config
+            .policy
+            .store(policy as u8, Ordering::Relaxed);
+    }
+
+    /// Whether `maxmemory` is enabled and current keyspace memory exceeds it.
+    #[inline]
+    pub fn over_maxmemory(&self) -> bool {
+        let limit = self.maxmemory();
+        limit != 0 && self.used_memory() > limit
+    }
+
+    /// Which shard indices this thread may safely lock for eviction or
+    /// emergency expiry reaping. Outside a transaction/script hold, all shards
+    /// are available; inside a hold on this store, only the held shards are
+    /// touched so locking order is never violated.
+    fn evictable_shards(&self) -> Option<Vec<usize>> {
+        if !HOLDING.get() {
+            return None;
+        }
+        HELD.with(|held| {
+            let held = held.borrow();
+            if std::ptr::eq(held.store, self.identity()) {
+                Some(held.shards.iter().map(|shard| shard.index).collect())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Reap already-expired keys across allowed shards until `used_memory <=
+    /// maxmemory` or no expired keys remain. Returns how many keys/subkeys
+    /// were reaped.
+    pub(crate) fn reap_expired_for_oom(&self, now: u64) -> usize {
+        let held = self.evictable_shards();
+        let count = held.as_ref().map_or(self.shards.len(), Vec::len);
+        let mut garbage = Vec::new();
+        let mut total = 0;
+        for pos in 0..count {
+            if !self.over_maxmemory() {
+                break;
+            }
+            let index = held.as_ref().map_or(pos, |list| list[pos]);
+            let mut shard = self.lock_shard(index);
+            let reaped = shard.sweep_all_into(now, 64, &mut garbage);
+            drop(shard);
+            garbage.clear();
+            total += reaped;
+        }
+        total
+    }
+
+    /// Sample up to [`EVICTION_SAMPLES`] eligible keys across shards and evict
+    /// the best candidate under `policy`.
+    pub(crate) fn evict_one(&self, policy: EvictionPolicy, now: u64) -> EvictOutcome {
+        let held = self.evictable_shards();
+        let count = held.as_ref().map_or(self.shards.len(), Vec::len);
+        if count == 0 {
+            return EvictOutcome::NoneEligible;
+        }
+        let shard_at = |pos: usize| held.as_ref().map_or(pos, |list| list[pos]);
+        let clock = self.counters.lru_clock();
+
+        let start = (evict_rand() as usize) % count;
+        let want_per_shard = if policy.is_random() || policy == EvictionPolicy::VolatileTtl {
+            1
+        } else {
+            EVICTION_SAMPLES.div_ceil(count).max(1)
+        };
+        let mut best: Option<(usize, u32, Bytes, u64)> = None;
+        let mut samples = 0usize;
+        let mut saw_expired = false;
+
+        for step in 0..count {
+            let index = shard_at((start + step) % count);
+            let remaining = EVICTION_SAMPLES.saturating_sub(samples).max(1);
+            let (found, count_seen, exp) = {
+                let mut shard = self.read_shard(index);
+                let want = if policy.is_random() || policy == EvictionPolicy::VolatileTtl {
+                    1
+                } else if shard.len_of_all() <= remaining {
+                    remaining
+                } else {
+                    want_per_shard.min(remaining)
+                };
+                shard.sample_evictable(policy, now, clock, want)
+            };
+            saw_expired |= exp;
+            if let Some((db, key, score)) = found {
+                samples += count_seen;
+                if best.as_ref().is_none_or(|b| score > b.3) {
+                    best = Some((index, db, key, score));
+                }
+                if policy.is_random() || samples >= EVICTION_SAMPLES {
+                    break;
+                }
+            }
+        }
+
+        if let Some((index, db, key, _)) = best {
+            let (outcome, removed_block) = {
+                let mut shard = self.lock_shard(index);
+                shard.in_database(db, |shard| shard.evict_key(&key, policy, now))
+            };
+            drop(removed_block);
+            return outcome;
+        }
+
+        if saw_expired && self.reap_expired_for_oom(now) > 0 {
+            return EvictOutcome::Evicted;
+        }
+
+        EvictOutcome::NoneEligible
     }
 
     /// What `INFO` says of each database, by index, as one point-in-time
@@ -3079,6 +3881,14 @@ mod tests {
             assert_eq!(indexed.len(), entries.len());
             assert_eq!(entries.len(), self.expiries.len());
         }
+
+        /// Check that `memory_bytes` matches the exact sum of every block's
+        /// `mem_bytes()` in the open database.
+        fn check_memory(&mut self) {
+            self.reconcile_dirty_boxed();
+            let sum: usize = self.table.iter().map(|(_, block)| block.mem_bytes()).sum();
+            assert_eq!(self.memory_bytes, sum);
+        }
     }
 
     /// A shard against a plain map of (value, expiry), through every kind of
@@ -3196,6 +4006,7 @@ mod tests {
             );
             if step % 100 == 0 {
                 shard.check_expiries();
+                shard.check_memory();
                 let mut seen: Vec<_> = shard
                     .iter_live(now)
                     .map(|(key, value)| (key.to_vec(), value.to_value()))
@@ -3210,9 +4021,13 @@ mod tests {
             }
         }
         shard.check_expiries();
+        shard.check_memory();
         shard.clear();
         shard.check_expiries();
+        shard.check_memory();
         assert!(shard.is_empty());
+        drop(shard);
+        assert_eq!(store.used_memory(), 0);
     }
 
     #[test]
