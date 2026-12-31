@@ -141,6 +141,39 @@ impl Server {
         }
     }
 
+    fn drain_logs(&mut self, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match self.log.recv_timeout(left) {
+                Ok(line) => self.lines.push(line),
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn log_count(&self, text: &str) -> usize {
+        self.lines.iter().filter(|line| line.contains(text)).count()
+    }
+
+    fn wait_for_log_count(&mut self, text: &str, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.log_count(text) < count {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.log.recv_timeout(left) {
+                Ok(line) => self.lines.push(line),
+                Err(_) => panic!(
+                    "expected at least {count} log lines containing {text:?}, got {}: {:?}",
+                    self.log_count(text),
+                    self.lines
+                ),
+            }
+        }
+    }
+
     fn client(&self) -> Client {
         Client::connect(self.port)
     }
@@ -447,6 +480,139 @@ fn snapshot_then_more_writes_then_restart() {
     assert_eq!(c.strings("LRANGE list 0 -1"), ["b", "c"]);
     assert_eq!(c.run("GET new"), bulk("v"));
     assert_eq!(c.int("DBSIZE"), 1_001);
+    server.stop();
+}
+
+/// With `--snapshot-threshold 16k`, once the dataset outgrows 16 KB,
+/// automatic compaction backs off to the snapshot size instead of
+/// re-snapshotting on every 16 KB of WAL, and SIGKILL recovery across
+/// multiple compactions loses 0 acknowledged writes and preserves TTLs.
+#[test]
+fn growth_based_snapshot_trigger_end_to_end() {
+    let dir = TempDir::new("growth");
+    let args = ["--appendfsync", "everysec", "--snapshot-threshold", "16k"];
+    let mut server = Server::start(dir.path(), &args);
+    let mut c = server.client();
+
+    // Load ~150 KB of data with TTLs on every 5th key.
+    let val = "x".repeat(700);
+    for i in 0..200u32 {
+        let cmd = if i % 5 == 0 {
+            format!("SET key{i:04} {val} EX 300")
+        } else {
+            format!("SET key{i:04} {val}")
+        };
+        assert_eq!(c.run(&cmd), Resp::ok());
+    }
+    assert_eq!(c.run("WAITAOF 1 0 0"), Resp::Array(vec![Resp::Integer(1), Resp::Integer(0)]));
+    server.wait_for_log("snapshot written");
+    // Let any in-flight background compaction settle, then ensure the full
+    // dataset is in `snapshot.resp` with a fresh WAL.
+    server.drain_logs(Duration::from_millis(300));
+    let snap_path = dir.path().join("snapshot.resp");
+    if fs::metadata(&snap_path).unwrap().len() < 100_000 {
+        assert_eq!(c.run("SAVE"), Resp::ok());
+    }
+    let snap_size = fs::metadata(&snap_path).unwrap().len();
+    assert!(snap_size >= 100_000, "expected snapshot >= 100 KB, got {snap_size}");
+    let snaps_before = server.log_count("snapshot written");
+
+    // Write ~40 KB of overwrites (> 2x the 16 KB threshold, < snap_size).
+    // Automatic compaction must NOT trigger.
+    let val2 = "y".repeat(700);
+    for i in 0..55u32 {
+        let cmd = if i % 5 == 0 {
+            format!("SET key{i:04} {val2} EX 400")
+        } else {
+            format!("SET key{i:04} {val2}")
+        };
+        assert_eq!(c.run(&cmd), Resp::ok());
+    }
+    assert_eq!(c.run("WAITAOF 1 0 0"), Resp::Array(vec![Resp::Integer(1), Resp::Integer(0)]));
+    let wal_len: u64 = wal_files(dir.path())
+        .iter()
+        .map(|p| fs::metadata(p).unwrap().len())
+        .sum();
+    assert!(
+        wal_len > 32 * 1024 && wal_len < snap_size,
+        "WAL size {wal_len} should be between 32 KB and snapshot size {snap_size}"
+    );
+    server.drain_logs(Duration::from_millis(350));
+    assert_eq!(
+        server.log_count("snapshot written"),
+        snaps_before,
+        "auto-compaction re-triggered before WAL reached snapshot size {snap_size}"
+    );
+
+    // Push WAL past `snap_size` -> a growth-based automatic compaction triggers.
+    let val3 = "z".repeat(700);
+    for i in 55..250u32 {
+        let idx = i % 200;
+        let cmd = if idx % 5 == 0 {
+            format!("SET key{idx:04} {val3} EX 500")
+        } else {
+            format!("SET key{idx:04} {val3}")
+        };
+        assert_eq!(c.run(&cmd), Resp::ok());
+    }
+    assert_eq!(c.run("WAITAOF 1 0 0"), Resp::Array(vec![Resp::Integer(1), Resp::Integer(0)]));
+    server.wait_for_log_count("snapshot written", snaps_before + 1);
+
+    // Post-compaction writes before SIGKILL.
+    assert_eq!(c.run("SET after_compaction alive EX 600"), Resp::ok());
+    assert_eq!(c.int("DEL key0001"), 1);
+    server.kill();
+
+    let server = Server::start(dir.path(), &args);
+    let mut c = server.client();
+    assert_eq!(c.int("DBSIZE"), 200);
+    assert_eq!(c.run("GET key0001"), Resp::Null);
+    assert_eq!(c.run("GET key0000"), bulk(&val3));
+    assert_eq!(c.run("GET key0054"), bulk(&val2));
+    assert_eq!(c.run("GET after_compaction"), bulk("alive"));
+    let ttl_after = c.int("TTL after_compaction");
+    assert!(ttl_after > 550 && ttl_after <= 600, "TTL after_compaction = {ttl_after}");
+    let ttl_k0 = c.int("TTL key0000");
+    assert!(ttl_k0 > 450 && ttl_k0 <= 500, "TTL key0000 = {ttl_k0}");
+    let ttl_k50 = c.int("TTL key0050");
+    assert!(ttl_k50 > 350 && ttl_k50 <= 400, "TTL key0050 = {ttl_k50}");
+    server.stop();
+}
+
+/// `--snapshot-threshold 0` disables automatic compaction while keeping manual
+/// `SAVE` working.
+#[test]
+fn snapshot_threshold_zero_never_auto_compacts_end_to_end() {
+    let dir = TempDir::new("threshold-zero");
+    let args = ["--appendfsync", "everysec", "--snapshot-threshold", "0"];
+    let mut server = Server::start(dir.path(), &args);
+    let mut c = server.client();
+
+    let val = "a".repeat(1024);
+    for i in 0..120u32 {
+        assert_eq!(c.run(&format!("SET k{i} {val}")), Resp::ok());
+    }
+    assert_eq!(c.run("WAITAOF 1 0 0"), Resp::Array(vec![Resp::Integer(1), Resp::Integer(0)]));
+    server.drain_logs(Duration::from_millis(350));
+    assert!(!dir.path().join("snapshot.resp").exists());
+    assert_eq!(server.log_count("snapshot written"), 0);
+
+    // Manual SAVE still writes a snapshot; writing more data afterwards still
+    // does not trigger automatic compaction.
+    assert_eq!(c.run("SAVE"), Resp::ok());
+    assert!(dir.path().join("snapshot.resp").exists());
+    for i in 120..260u32 {
+        assert_eq!(c.run(&format!("SET k{i} {val}")), Resp::ok());
+    }
+    assert_eq!(c.run("WAITAOF 1 0 0"), Resp::Array(vec![Resp::Integer(1), Resp::Integer(0)]));
+    server.drain_logs(Duration::from_millis(350));
+    assert_eq!(server.log_count("snapshot written"), 0);
+    server.stop();
+
+    let server = Server::start(dir.path(), &args);
+    let mut c = server.client();
+    assert_eq!(c.int("DBSIZE"), 260);
+    assert_eq!(c.run("GET k259"), bulk(&val));
     server.stop();
 }
 

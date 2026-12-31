@@ -124,7 +124,7 @@
 //! after power loss) is reported as corruption rather than repaired.
 
 use crate::resp::{self, ParseError};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::VecDeque;
 use std::fmt;
@@ -328,7 +328,7 @@ mod trace {
 }
 
 /// Check that `replay` would read `record` back.
-fn check_record(record: &[Bytes]) -> io::Result<()> {
+fn check_parts<B: AsRef<[u8]>>(record: &[B]) -> io::Result<()> {
     let bad = |msg: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, msg.to_string()));
     if record.is_empty() {
         return bad("a record needs at least one element");
@@ -339,47 +339,87 @@ fn check_record(record: &[Bytes]) -> io::Result<()> {
     if record.len() as u64 > resp::MAX_COMMAND_ARGS {
         return bad("a record has too many elements");
     }
-    if record.iter().any(|part| part.len() > resp::MAX_BULK_LEN) {
+    if record.iter().any(|part| part.as_ref().len() > resp::MAX_BULK_LEN) {
         return bad("a record element is too large");
     }
     Ok(())
 }
 
+/// Check that `replay` would read `record` back.
+fn check_record(record: &[Bytes]) -> io::Result<()> {
+    check_parts(record)
+}
+
+fn write_resp_header(out: &mut Vec<u8>, kind: u8, n: usize) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut n = n;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push(kind);
+    out.extend_from_slice(&digits[at..]);
+    out.extend_from_slice(b"\r\n");
+}
+
+fn write_resp_bulk(out: &mut Vec<u8>, part: &[u8]) {
+    write_resp_header(out, b'$', part.len());
+    out.extend_from_slice(part);
+    out.extend_from_slice(b"\r\n");
+}
+
 /// Append the RESP encoding of `record` (an array of bulk strings) to `out`,
 /// copying the bytes: nothing of `record` is kept.
-fn encode_into(record: &[Bytes], out: &mut Vec<u8>) {
-    fn header(out: &mut Vec<u8>, kind: u8, n: usize) {
-        let mut digits = [0u8; 20];
-        let mut at = digits.len();
-        let mut n = n;
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        out.push(kind);
-        out.extend_from_slice(&digits[at..]);
-        out.extend_from_slice(b"\r\n");
-    }
-    let size: usize = record.iter().map(|part| part.len() + 16).sum::<usize>() + 16;
+fn encode_parts_into<B: AsRef<[u8]>>(record: &[B], out: &mut Vec<u8>) {
+    let size: usize = record.iter().map(|part| part.as_ref().len() + 16).sum::<usize>() + 16;
     out.reserve(size);
-    header(out, b'*', record.len());
+    write_resp_header(out, b'*', record.len());
     for part in record {
-        header(out, b'$', part.len());
-        out.extend_from_slice(part);
-        out.extend_from_slice(b"\r\n");
+        write_resp_bulk(out, part.as_ref());
     }
 }
 
+/// Append the RESP encoding of `record` (an array of bulk strings) to `out`,
+/// copying the bytes: nothing of `record` is kept.
+fn encode_into(record: &[Bytes], out: &mut Vec<u8>) {
+    encode_parts_into(record, out);
+}
+
+/// Validate and append one snapshot data record to `out`, escaping reserved
+/// leading markers so no data record can pass for the footer.
+fn encode_snapshot_record<B: AsRef<[u8]>>(record: &[B], out: &mut Vec<u8>) -> io::Result<()> {
+    check_parts(record)?;
+    if record.first().is_some_and(|first| is_reserved(first.as_ref())) {
+        if (record.len() as u64) + 1 > resp::MAX_COMMAND_ARGS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a record has too many elements",
+            ));
+        }
+        let size: usize =
+            record.iter().map(|part| part.as_ref().len() + 16).sum::<usize>() + 48;
+        out.reserve(size);
+        write_resp_header(out, b'*', record.len() + 1);
+        write_resp_bulk(out, SNAPSHOT_ESCAPE);
+        for part in record {
+            write_resp_bulk(out, part.as_ref());
+        }
+    } else {
+        encode_parts_into(record, out);
+    }
+    Ok(())
+}
+
 /// Encode one record, refusing anything `replay` would not read back.
-fn encode_record(record: &[Bytes], out: &mut BytesMut) -> io::Result<()> {
+#[cfg(test)]
+fn encode_record(record: &[Bytes], out: &mut Vec<u8>) -> io::Result<()> {
     check_record(record)?;
-    let mut encoded = Vec::new();
-    encode_into(record, &mut encoded);
-    out.extend_from_slice(&encoded);
+    encode_into(record, out);
     Ok(())
 }
 
@@ -1407,12 +1447,95 @@ fn snapshot_tmp_path(path: &Path) -> PathBuf {
 /// it again. (Plain [`replay`] reads the file too, and yields header, footer
 /// and escaped records as they are stored.) Such a record therefore cannot
 /// have the maximum number of elements.
+/// Pre-encoded snapshot records ready to be written into a [`Snapshot`] or
+/// [`SnapshotWriter`] in one contiguous write, avoiding per-record allocations
+/// while copying shards.
+#[derive(Default)]
+pub struct SnapshotChunk {
+    bytes: Vec<u8>,
+    records: u64,
+}
+
+impl SnapshotChunk {
+    pub fn new() -> SnapshotChunk {
+        SnapshotChunk::default()
+    }
+
+    pub fn with_capacity(bytes: usize) -> SnapshotChunk {
+        SnapshotChunk {
+            bytes: Vec::with_capacity(bytes),
+            records: 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records == 0
+    }
+
+    pub fn records(&self) -> u64 {
+        self.records
+    }
+
+    pub fn bytes_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Append one record, applying the same validation and escaping as
+    /// [`SnapshotWriter::write`].
+    pub fn push<B: AsRef<[u8]>>(&mut self, record: &[B]) -> io::Result<()> {
+        encode_snapshot_record(record, &mut self.bytes)?;
+        self.records += 1;
+        Ok(())
+    }
+
+    /// Append one record made of `prefix` followed by `tail`, applying the
+    /// same validation and escaping as [`SnapshotWriter::write`].
+    pub fn push_prefixed<B: AsRef<[u8]>>(&mut self, prefix: &[&[u8]], tail: &[B]) -> io::Result<()> {
+        let len = prefix.len().saturating_add(tail.len());
+        let bad = |msg: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, msg.to_string()));
+        if len == 0 {
+            return bad("a record needs at least one element");
+        }
+        let first = prefix
+            .first()
+            .copied()
+            .or_else(|| tail.first().map(AsRef::as_ref));
+        let escaped = first.is_some_and(is_reserved);
+        let total = len as u64 + u64::from(escaped);
+        if total > resp::MAX_COMMAND_ARGS {
+            return bad("a record has too many elements");
+        }
+        if prefix.iter().any(|p| p.len() > resp::MAX_BULK_LEN)
+            || tail.iter().any(|p| p.as_ref().len() > resp::MAX_BULK_LEN)
+        {
+            return bad("a record element is too large");
+        }
+        let size: usize = prefix.iter().map(|p| p.len() + 16).sum::<usize>()
+            + tail.iter().map(|p| p.as_ref().len() + 16).sum::<usize>()
+            + if escaped { 48 } else { 16 };
+        self.bytes.reserve(size);
+        write_resp_header(&mut self.bytes, b'*', total as usize);
+        if escaped {
+            write_resp_bulk(&mut self.bytes, SNAPSHOT_ESCAPE);
+        }
+        for part in prefix {
+            write_resp_bulk(&mut self.bytes, part);
+        }
+        for part in tail {
+            write_resp_bulk(&mut self.bytes, part.as_ref());
+        }
+        self.records += 1;
+        Ok(())
+    }
+}
+
 pub struct SnapshotWriter {
     out: Option<BufWriter<File>>,
     tmp: PathBuf,
     path: PathBuf,
     records: u64,
-    scratch: BytesMut,
+    bytes: u64,
+    scratch: Vec<u8>,
 }
 
 impl SnapshotWriter {
@@ -1428,7 +1551,8 @@ impl SnapshotWriter {
             tmp,
             path,
             records: 0,
-            scratch: BytesMut::new(),
+            bytes: 0,
+            scratch: Vec::new(),
         };
         writer.put(&[
             Bytes::from_static(SNAPSHOT_MAGIC),
@@ -1439,27 +1563,48 @@ impl SnapshotWriter {
     }
 
     fn put(&mut self, record: &[Bytes]) -> io::Result<()> {
+        check_record(record)?;
         self.scratch.clear();
-        encode_record(record, &mut self.scratch)?;
+        encode_into(record, &mut self.scratch);
         match &mut self.out {
-            Some(out) => out.write_all(&self.scratch),
+            Some(out) => {
+                out.write_all(&self.scratch)?;
+                self.bytes += self.scratch.len() as u64;
+                Ok(())
+            }
             None => Err(closed_error()),
         }
     }
 
     /// Add one record.
     pub fn write(&mut self, record: &[Bytes]) -> io::Result<()> {
-        match record.first() {
-            Some(first) if is_reserved(first) => {
-                let mut escaped = Vec::with_capacity(record.len() + 1);
-                escaped.push(Bytes::from_static(SNAPSHOT_ESCAPE));
-                escaped.extend_from_slice(record);
-                self.put(&escaped)?;
+        self.scratch.clear();
+        encode_snapshot_record(record, &mut self.scratch)?;
+        match &mut self.out {
+            Some(out) => {
+                out.write_all(&self.scratch)?;
+                self.bytes += self.scratch.len() as u64;
+                self.records += 1;
+                Ok(())
             }
-            _ => self.put(record)?,
+            None => Err(closed_error()),
         }
-        self.records += 1;
-        Ok(())
+    }
+
+    /// Write every record previously encoded into `chunk`.
+    pub fn write_chunk(&mut self, chunk: &SnapshotChunk) -> io::Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        match &mut self.out {
+            Some(out) => {
+                out.write_all(&chunk.bytes)?;
+                self.bytes += chunk.bytes.len() as u64;
+                self.records += chunk.records;
+                Ok(())
+            }
+            None => Err(closed_error()),
+        }
     }
 
     /// Records written so far.
@@ -1467,15 +1612,25 @@ impl SnapshotWriter {
         self.records
     }
 
+    /// Bytes written so far (including the snapshot header).
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     /// Finish the file and publish it at its final path. On error the previous
     /// snapshot (if any) is still in place, with one exception: if the rename
     /// happened but the directory fsync failed, the new file is in place but
     /// could be replaced by the old one after a power failure.
-    pub fn commit(mut self) -> io::Result<()> {
+    pub fn commit(self) -> io::Result<()> {
+        self.commit_bytes().map(|_| ())
+    }
+
+    fn commit_bytes(mut self) -> io::Result<u64> {
         self.put(&[
             Bytes::from_static(SNAPSHOT_END),
             Bytes::from(self.records.to_string()),
         ])?;
+        let total_bytes = self.bytes;
         let out = self.out.take().ok_or_else(closed_error)?;
         let result = (|| {
             let file = out.into_inner().map_err(|e| e.into_error())?;
@@ -1489,7 +1644,7 @@ impl SnapshotWriter {
         if result.is_err() {
             let _ = fs::remove_file(&self.tmp);
         }
-        result
+        result.map(|()| total_bytes)
     }
 }
 
@@ -1699,6 +1854,13 @@ struct DirInner {
     dir: PathBuf,
     wal: Wal,
     state: Mutex<DirState>,
+    /// Size in bytes of the most recently published `snapshot.resp`, or 0 if
+    /// no snapshot exists yet.
+    snapshot_bytes: AtomicU64,
+    /// Total size in bytes of surviving log files older than the current
+    /// generation (0 in normal operation; non-zero after a mid-snapshot crash
+    /// or an abandoned/failed snapshot).
+    prior_wal_bytes: AtomicU64,
     /// Held for its advisory lock. Last, so the log is closed before the lock
     /// is released.
     _lock: DirLock,
@@ -1775,6 +1937,11 @@ impl DataDir {
 
         let mut recovery = Recovery::default();
         let info = load_snapshot(&snapshot, |record| apply(Source::Snapshot, record))?;
+        let snapshot_bytes = if info.is_some() {
+            fs::metadata(&snapshot)?.len()
+        } else {
+            0
+        };
         let base = info.map_or(0, |i| i.wal_generation);
         recovery.snapshot_records = info.map_or(0, |i| i.records);
 
@@ -1798,10 +1965,14 @@ impl DataDir {
         }
         generations.retain(|&g| g >= base);
 
+        let mut prior_wal_bytes = 0u64;
         for (index, &generation) in generations.iter().enumerate() {
             let path = wal_path(&dir, generation);
             let report = replay(&path, |record| apply(Source::Wal, record))?;
             recovery.wal_records += report.records;
+            if index + 1 < generations.len() {
+                prior_wal_bytes = prior_wal_bytes.saturating_add(report.valid_len);
+            }
             if !report.is_torn() {
                 continue;
             }
@@ -1831,6 +2002,8 @@ impl DataDir {
                 last_generation: current,
                 snapshotting: false,
             }),
+            snapshot_bytes: AtomicU64::new(snapshot_bytes),
+            prior_wal_bytes: AtomicU64::new(prior_wal_bytes),
             _lock: lock,
         });
         Ok((DataDir { inner }, recovery))
@@ -1845,6 +2018,20 @@ impl DataDir {
     /// [`Wal::rotate`] on it yourself.
     pub fn wal(&self) -> &Wal {
         &self.inner.wal
+    }
+
+    /// Size in bytes of the most recently published snapshot, or `0` if none
+    /// exists yet.
+    pub fn snapshot_bytes(&self) -> u64 {
+        self.inner.snapshot_bytes.load(Ordering::Acquire)
+    }
+
+    /// Total size in bytes of the uncompacted write-ahead log (the current
+    /// generation plus any older generations that have not yet been covered
+    /// by a committed snapshot).
+    pub fn wal_bytes(&self) -> u64 {
+        let current = fs::metadata(self.inner.wal.path()).map_or(0, |m| m.len());
+        self.inner.prior_wal_bytes.load(Ordering::Acquire).saturating_add(current)
     }
 
     /// Cut the log and start a snapshot of the state as of that cut (steps 1
@@ -1880,6 +2067,7 @@ impl DataDir {
             dir: Arc::clone(&self.inner),
             writer: Some(writer),
             generation,
+            committed: false,
         })
     }
 
@@ -1901,6 +2089,7 @@ pub struct Snapshot {
     dir: Arc<DirInner>,
     writer: Option<SnapshotWriter>,
     generation: u64,
+    committed: bool,
 }
 
 impl Snapshot {
@@ -1912,21 +2101,40 @@ impl Snapshot {
         }
     }
 
+    /// Write every record previously encoded into `chunk`.
+    pub fn write_chunk(&mut self, chunk: &SnapshotChunk) -> io::Result<()> {
+        match &mut self.writer {
+            Some(writer) => writer.write_chunk(chunk),
+            None => Err(closed_error()),
+        }
+    }
+
+    /// Bytes written so far (including the snapshot header).
+    pub fn bytes(&self) -> u64 {
+        self.writer.as_ref().map_or(0, SnapshotWriter::bytes)
+    }
+
     /// Publish the snapshot durably, then delete the log files it covers
     /// (steps 3 and 4). An error means the snapshot was not published (or, if
     /// only the final directory fsync failed, may not survive a power cut); in
     /// both cases no log file has been deleted.
     pub fn commit(mut self) -> io::Result<()> {
         let writer = self.writer.take().ok_or_else(closed_error)?;
-        writer.commit()?;
+        let bytes = writer.commit_bytes()?;
+        self.committed = true;
+        self.dir.snapshot_bytes.store(bytes, Ordering::Release);
         // From here on the snapshot is durable and failures only leave files
         // behind that the next startup removes.
         let dir = &self.dir.dir;
+        let mut remaining_prior = 0u64;
         match wal_generations(dir) {
             Ok(generations) => {
                 for generation in generations.into_iter().filter(|&g| g < self.generation) {
-                    if let Err(e) = fs::remove_file(wal_path(dir, generation)) {
+                    let path = wal_path(dir, generation);
+                    if let Err(e) = fs::remove_file(&path) {
                         tracing::warn!("removing log generation {generation}: {e}");
+                        remaining_prior = remaining_prior
+                            .saturating_add(fs::metadata(&path).map_or(0, |m| m.len()));
                     }
                 }
                 if let Err(e) = sync_dir(dir) {
@@ -1935,6 +2143,7 @@ impl Snapshot {
             }
             Err(e) => tracing::warn!("listing {}: {e}", dir.display()),
         }
+        self.dir.prior_wal_bytes.store(remaining_prior, Ordering::Release);
         Ok(())
     }
 }
@@ -1944,6 +2153,17 @@ impl Drop for Snapshot {
         // Remove the temporary file (if not committed) before letting the
         // next snapshot start.
         self.writer = None;
+        if !self.committed {
+            // The log was rotated in `begin_snapshot`, so the previous
+            // generation(s) remain uncompacted on disk.
+            let prior = wal_generations(&self.dir.dir).map_or(0, |gens| {
+                gens.into_iter()
+                    .filter(|&g| g < self.generation)
+                    .map(|g| fs::metadata(wal_path(&self.dir.dir, g)).map_or(0, |m| m.len()))
+                    .sum()
+            });
+            self.dir.prior_wal_bytes.store(prior, Ordering::Release);
+        }
         self.dir.state.lock().snapshotting = false;
     }
 }
@@ -2319,9 +2539,9 @@ mod tests {
     }
 
     fn encode(record: &[Bytes]) -> Vec<u8> {
-        let mut out = BytesMut::new();
+        let mut out = Vec::new();
         encode_record(record, &mut out).unwrap();
-        out.to_vec()
+        out
     }
 
     #[test]
@@ -2484,5 +2704,95 @@ mod tests {
         assert_eq!(parse_wal_name("wal-1.log"), None);
         assert_eq!(parse_wal_name("snapshot.resp"), None);
         assert_eq!(parse_wal_name("wal-0000000000000000000x.log"), None);
+    }
+
+    #[test]
+    fn snapshot_chunk_round_trips_and_escapes_reserved_markers() {
+        let tmp = TempDir::new("chunk");
+        let snap = tmp.0.join("snapshot.resp");
+
+        let mut chunk = SnapshotChunk::new();
+        assert!(chunk.is_empty());
+        chunk.push(&[b"STRING".as_slice(), b"k1", b"", b"v1"]).unwrap();
+        chunk.push_prefixed(&[b"LIST", b"l1", b""], &[b"a", b"b", b"c"]).unwrap();
+        // Reserved markers must be escaped identically to `SnapshotWriter::write`.
+        chunk.push(&[SNAPSHOT_END, b"fake"]).unwrap();
+        chunk.push_prefixed(&[SNAPSHOT_ESCAPE], &[b"inner"]).unwrap();
+        // Invalid empty record is rejected without mutating the chunk.
+        let len_before = chunk.bytes_len();
+        assert!(chunk.push::<&[u8]>(&[]).is_err());
+        assert!(chunk.push_prefixed::<&[u8]>(&[], &[]).is_err());
+        assert_eq!(chunk.bytes_len(), len_before);
+        assert_eq!(chunk.records(), 4);
+
+        let mut writer = SnapshotWriter::create(&snap, 3).unwrap();
+        writer.write_chunk(&chunk).unwrap();
+        let written = writer.commit_bytes().unwrap();
+        assert_eq!(written, fs::metadata(&snap).unwrap().len());
+
+        let mut seen = Vec::new();
+        let info = load_snapshot(&snap, |r| {
+            seen.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(info, Some(SnapshotInfo { wal_generation: 3, records: 4 }));
+        assert_eq!(
+            seen,
+            vec![
+                rec(&["STRING", "k1", "", "v1"]),
+                rec(&["LIST", "l1", "", "a", "b", "c"]),
+                vec![Bytes::from_static(SNAPSHOT_END), Bytes::from_static(b"fake")],
+                vec![Bytes::from_static(SNAPSHOT_ESCAPE), Bytes::from_static(b"inner")],
+            ]
+        );
+    }
+
+    #[test]
+    fn data_dir_tracks_snapshot_and_wal_bytes_across_commits_abandons_and_reopen() {
+        let tmp = TempDir::new("sizes");
+        let data = tmp.0.join("data");
+        let (dir, _) = DataDir::open(&data, FsyncPolicy::Always, |_, _| Ok(())).unwrap();
+        assert_eq!(dir.snapshot_bytes(), 0);
+        assert_eq!(dir.wal_bytes(), 0);
+
+        dir.wal().append(&rec(&["SET", "k1", "value1"])).unwrap();
+        let wal0_len = fs::metadata(wal_path(&data, 0)).unwrap().len();
+        assert_eq!(dir.wal_bytes(), wal0_len);
+        assert!(wal0_len > 0);
+
+        // An abandoned snapshot rotates the WAL to generation 1; `wal_bytes`
+        // must still account for generation 0 on disk until a snapshot commits.
+        {
+            let mut abandoned = dir.begin_snapshot().unwrap();
+            abandoned.write(&rec(&["STRING", "k1", "", "value1"])).unwrap();
+        }
+        assert_eq!(dir.snapshot_bytes(), 0);
+        assert_eq!(dir.wal_bytes(), wal0_len);
+        dir.wal().append(&rec(&["SET", "k2", "value2"])).unwrap();
+        let wal1_len = fs::metadata(wal_path(&data, 1)).unwrap().len();
+        assert_eq!(dir.wal_bytes(), wal0_len + wal1_len);
+
+        // Reopening with two uncompacted generations preserves `wal_bytes`.
+        drop(dir);
+        let (dir, _) = DataDir::open(&data, FsyncPolicy::Always, |_, _| Ok(())).unwrap();
+        assert_eq!(dir.snapshot_bytes(), 0);
+        assert_eq!(dir.wal_bytes(), wal0_len + wal1_len);
+
+        // Committing a snapshot publishes its size and clears prior WAL bytes.
+        let mut snap = dir.begin_snapshot().unwrap();
+        snap.write(&rec(&["STRING", "k1", "", "value1"])).unwrap();
+        snap.write(&rec(&["STRING", "k2", "", "value2"])).unwrap();
+        snap.commit().unwrap();
+        let snap_len = fs::metadata(snapshot_path(&data)).unwrap().len();
+        assert_eq!(dir.snapshot_bytes(), snap_len);
+        assert_eq!(dir.wal_bytes(), 0);
+
+        // Reopening initializes `snapshot_bytes` from disk.
+        drop(dir);
+        let (dir, _) = DataDir::open(&data, FsyncPolicy::Always, |_, _| Ok(())).unwrap();
+        assert_eq!(dir.snapshot_bytes(), snap_len);
+        assert_eq!(dir.wal_bytes(), 0);
+        drop(dir);
     }
 }
