@@ -8,32 +8,48 @@ work with it unchanged.
 
 ## What works today
 
-- Strings, counters, bitmaps and expiry: `GET`, `SET` (with its options),
-  `INCR`, `EXPIRE`, `TTL`, `MGET`, `MSET`, `APPEND`, `LCS`, `BITFIELD` and more.
-- Hashes (with per-field expiry and `HIMPORT` fieldsets: `HEXPIRE`, `HTTL`,
-  `HGETEX`, `HSETEX`, `HIMPORT`), lists, sets (with per-member expiry), sorted
-  sets, streams, HyperLogLog, Geo, sliced arrays (`AR*`) and vector sets (`V*`,
-  HNSW search with `FILTER` and `DUMP`/`RESTORE`).
-- Key-space commands: `DEL`, `EXISTS`, `TYPE`, `RENAME`, `COPY`, `KEYS`,
-  `SCAN`, `SORT`, `DUMP`, `RESTORE`, `BLESS`, `DBSIZE`, `SELECT`, `FLUSHALL`.
-- Transactions (`MULTI`/`EXEC`/`WATCH`), blocking commands (`BLPOP`, `BZPOPMIN`,
-  `XREAD BLOCK`, `CLIENT UNBLOCK`), pub/sub (including sharded channels), Lua
-  scripting (`EVAL`, `EVALSHA`, `SCRIPT`) and `FUNCTION`/`FCALL`.
-- Access control (`ACL`, `AUTH`, `--requirepass`, `--aclfile`), connection
-  features (`CLIENT TRACKING`, `CLIENT PAUSE`, `CLIENT LIST`/`INFO`),
-  persistence commands (`SAVE`, `BGSAVE`, `BGREWRITEAOF`, `LASTSAVE`,
-  `SHUTDOWN`, `WAIT`, `WAITAOF`), introspection (`INFO`, `CONFIG`, `MEMORY`,
-  `ROLE`, `LOLWUT`, `HOTKEYS`) and diagnostics (`SLOWLOG`, `LATENCY`,
-  `MONITOR`, `DEBUG`).
-- A sharded, multi-threaded key space with lazy and background expiry.
+301 Redis-compatible commands, differential-tested against real Redis 8.12.2
+(`tests/compat.rs`) in both RESP2 and RESP3:
 
-Replies are checked against real Redis 8.12.2 by a compatibility suite
-(`tests/compat.rs`) in both RESP2 and RESP3.
+- **Strings, counters, bitmaps and expiry:** `GET`, `SET` (with its options),
+  `INCR`, `EXPIRE`, `TTL`, `MGET`, `MSET`, `APPEND`, `LCS`, `BITFIELD` and more.
+- **Rich data structures:** hashes (with per-field expiry and `HIMPORT`
+  fieldsets: `HEXPIRE`, `HTTL`, `HGETEX`, `HSETEX`, `HIMPORT`), lists, sets
+  (with per-member expiry), sorted sets, streams, HyperLogLog, Geo, sliced
+  arrays (`AR*`) and vector sets (`V*`, HNSW search with `FILTER` and
+  `DUMP`/`RESTORE`).
+- **Key-space commands:** `DEL`, `EXISTS`, `TYPE`, `RENAME`, `COPY`, `KEYS`,
+  `SCAN`, `SORT`, `DUMP`, `RESTORE`, `BLESS`, `DBSIZE`, `SELECT`, `FLUSHALL`.
+- **Transactions, blocking, pub/sub and scripting:** `MULTI`/`EXEC`/`WATCH`,
+  blocking commands (`BLPOP`, `BZPOPMIN`, `XREAD BLOCK`, `CLIENT UNBLOCK`),
+  pub/sub (including sharded channels), Lua scripting (`EVAL`, `EVALSHA`,
+  `SCRIPT`) and `FUNCTION`/`FCALL`.
+- **Access control, persistence and diagnostics:** `ACL`, `AUTH`,
+  `--requirepass`, `--aclfile`, `CLIENT TRACKING`/`PAUSE`/`LIST`/`INFO`,
+  `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `LASTSAVE`, `SHUTDOWN`, `WAIT`, `WAITAOF`,
+  introspection (`INFO`, `CONFIG`, `MEMORY`, `ROLE`, `LOLWUT`, `HOTKEYS`) and
+  diagnostics (`SLOWLOG`, `LATENCY`, `MONITOR`, `DEBUG`).
+
+## Architecture
+
+- **Sharded multi-core store:** keys are partitioned across independent shards
+  (default 8 per CPU core, configurable via `--shards`), each behind its own
+  mutex. Multi-key commands and transactions lock involved shards in ascending
+  index order for atomicity without a global lock. 16 logical databases
+  (`SELECT 0`–`15`) and lazy + background expiry sweeps are built in.
+- **Compact storage and hot path:** per-shard open-addressing hash tables
+  indexed by randomly seeded 64-bit `XXH3`, single-allocation compact inline
+  blocks for keys and short strings (up to 512 B inline; larger values and
+  collections boxed), a 1-lookup `SET` fast path, zero-allocation direct-write
+  `GET`, and `mimalloc` as the server global allocator.
+- **Opt-in durability:** write-ahead log (WAL) plus periodic snapshot
+  compaction when `--dir` is set, with `--appendfsync everysec` or `always` and
+  startup replay.
 
 ## Planned
 
-A semantic cache for LLM responses, durable queues, multi-tenancy, and
-multi-node clustering/replication. See [PLAN.md](PLAN.md).
+`maxmemory` eviction, TLS, a semantic cache for LLM responses, durable queues,
+multi-tenancy, and multi-node clustering/replication. See [PLAN.md](PLAN.md).
 
 ## Build and run
 
@@ -53,8 +69,8 @@ to a write only once it is fsynced (concurrent writes share an fsync);
 `--appendfsync everysec` (the default) replies once the write is in the log
 file and fsyncs about once a second: as with Redis, killing the server loses
 no acknowledged write, and an OS crash or power failure can lose up to about
-a second of them. A data
-directory is locked: a second server cannot use it at the same time.
+a second of them. A data directory is locked: a second server cannot use it at
+the same time.
 
 ## Command-line client
 
@@ -108,7 +124,8 @@ numbers say more about the machine than about the server.
 Every server on the same 16 vCPU GCP VM (`c2d-standard-16`, AMD EPYC 7B13,
 31 Gbit/s gVNIC, Linux 7.0 with `io_uring`), one at a time, driven from a
 colocated 16 vCPU client VM by `redis-benchmark` and `memtier_benchmark`;
-median of 3 rounds. Thousands of operations per second:
+median of 3 rounds, persistence off. Thousands of operations per second
+(baseline `caef708` cross-server run):
 
 | Workload | Cachyon 16 thr | Redis 8.12, 1 thr | Redis 8.12, 8 I/O thr | Valkey 9.2, 8 I/O thr | Dragonfly 16 thr (`io_uring`) |
 |---|---:|---:|---:|---:|---:|
@@ -121,9 +138,19 @@ median of 3 rounds. Thousands of operations per second:
 
 Cachyon leads 8 of 9 workloads — beating Dragonfly (with native `io_uring`),
 Valkey 9.2, and Redis 8.12 while using less server CPU and lower p99 latency on
-batched traffic. Machines, method, every workload (including 16 KB values and
-the 1–16 thread sweep), caveats, and laptop/crash runs are in
-[docs/benchmarks](docs/benchmarks/README.md).
+batched traffic. A follow-up re-run on the same GCP VMs after PR #33 (`mimalloc`,
+seeded `XXH3`, 1-lookup `SET`, zero-alloc direct `GET`) lifted 1-vCPU Cachyon
+to **1,438k SET** (+26% vs 1-thread Redis) and **1,597k GET** (+11% vs 1-thread
+Redis), 4-thread SET to **4,437k** (+33.3%), 8-thread mixed to **5,073k**
+(+14.2%), and 16-thread mixed to **5,109k** with 7–11% lower server CPU.
+
+**Caveat:** Cachyon does not yet perform `maxmemory` / LRU/LFU eviction
+bookkeeping on accesses, which Redis, Valkey, and Dragonfly maintain.
+
+Machines, method, every workload (including 16 KB values and the 1–16 thread
+sweep), PR #33 follow-up numbers, and caveats are in
+[docs/benchmarks/README.md](docs/benchmarks/README.md) and the full report
+[docs/benchmarks/2026-12-31-fair-gcp.md](docs/benchmarks/2026-12-31-fair-gcp.md).
 
 ## Test
 
@@ -137,4 +164,4 @@ docker stop cachyon-ref-compat
 
 ## License
 
-MIT
+[MIT](LICENSE)
