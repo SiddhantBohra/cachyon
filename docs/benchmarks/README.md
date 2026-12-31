@@ -7,6 +7,7 @@ the scripts in [`bench/`](../../bench).
 | Date | Where | What | Report |
 |---|---|---|---|
 | 2026-12-31 | GCP: **one server VM** + one client VM, 16 vCPU each (`c2d-standard-16`, 31 Gbit/s, `io_uring`) | **Main result.** Cachyon vs Redis 8.12, Valkey 9.2, Dragonfly (`io_uring`); `redis-benchmark` and `memtier`; 9 workloads × 3 rounds; Cachyon 1–16 thread sweep | [fair-gcp](2026-12-31-fair-gcp.md) ([raw log](2026-12-31-fair-gcp.log)) |
+| 2026-12-31 | Same GCP pair + 375 GB Local NVMe SSD (`/mnt/nvme`) | **Post-merge (`dcc8a17`) follow-up.** `allkeys-lru` (`maxmemory 46gb`) overhead vs default, plus `everysec` NVMe persistence (`cachyon-persist` vs `redis-aof` vs `valkey-aof`, 3 rounds) | [gcp-lru-persist](2026-12-31-gcp-lru-persist.md) ([LRU log](2026-12-31-gcp-lru.log), [persist log](2026-12-31-gcp-persist.log)) |
 
 ## Headline results
 
@@ -64,6 +65,32 @@ batched `GET` (+11%). At 16 threads, throughput past ~5M ops/s remains limited
 by the 16-vCPU client VM (and the 31 Gbit/s NIC on 16 KB values), so the gain
 shows up mainly as 7–11% lower server CPU.
 
+### Follow-up: `allkeys-lru` overhead & NVMe persistence (`dcc8a17`)
+
+After merging growth-based snapshots (PR #34), `rustls` TLS/mTLS (PR #35), and
+`maxmemory` eviction (PR #37), we ran two 3-round suites on the same GCP
+`c2d-standard-16` pair with a 375 GB Local NVMe SSD (`/mnt/nvme`). Full tables
+and raw logs are in [2026-12-31-gcp-lru-persist.md](2026-12-31-gcp-lru-persist.md).
+
+- **`allkeys-lru` (`maxmemory 46gb`) vs default (`maxmemory 0`):** Zero
+  regression on default `main` (`5,078k` uniform / `5,029k` hot keys / `2,175k`
+  1 KB), and **< 1% overhead** (`-0.7%` to `+0.5%`) across all sustained 20 s
+  `memtier` workloads (`5,044k` uniform, `5,039k` hot keys, `2,167k` 1 KB,
+  `234k` 16 KB; `12,000 / 12,000` reply checks exact).
+- **Local NVMe persistence (`--appendfsync everysec`, 3-round medians, k ops/s):**
+
+| Workload | Cachyon (`everysec`) | Redis 8.12 AOF (8 I/O) | Valkey 9.2 AOF (8 I/O) | Cachyon p99 vs Redis / Valkey |
+|---|---:|---:|---:|---|
+| SET, unbatched, 64 B (`redis-benchmark`) | **348k** | 307k | 266k | **1.86 ms** vs 3.42 / 5.21 ms |
+| SET, batches of 64, 64 B (`redis-benchmark`) | **2,070k** | 768k | 726k | 379 ms* vs 145 / 282 ms |
+| 1:10 SET:GET, batches of 16 (`memtier`) | **4,532k** | 1,380k | 1,203k | **4.89 ms** vs 8.26 / 19.7 ms |
+| 1:1 SET:GET, batches of 16 (`memtier`) | **2,649k** | 890k | 782k | **4.22 ms** vs 31.2 / 69.1 ms |
+
+Cachyon leads by **2.7×–3.8×** on batched persisted workloads (`18,000 / 18,000`
+reply checks exact). *Under sustained pure-write storms (`rb-set-p64`, and at
+p99.9 on 1:1 mixed), background snapshot compaction adds brief tail-latency
+spikes (`379 ms` p99 on `rb-set-p64`, `307 ms` p99.9 on `mt-1to1-p16`).
+
 ## Machines
 
 ### GCP fair run (2026-12-31)
@@ -83,12 +110,15 @@ Redis and Valkey 8 I/O threads; Dragonfly 16 proactor threads on native
 
 ## Caveats
 
-- **No eviction bookkeeping yet:** Cachyon does not yet enforce `maxmemory` or
-  maintain LRU/LFU eviction metadata on accesses, which Redis, Valkey, and
-  Dragonfly do.
-- **Persistence off** for every server.
 - **Client ceiling above ~5M ops/s:** A 32-vCPU client VM (or two client VMs)
   is needed to measure Cachyon's uncapped 16-core ceiling.
+- **Persistence compaction tail latency:** Under heavy sustained write storms
+  with `--appendfsync everysec`, background snapshot compaction causes brief
+  tail spikes (`rb-set-p64` p99 `379 ms`, `mt-1to1-p16` p99.9 `307 ms`); see
+  [2026-12-31-gcp-lru-persist.md](2026-12-31-gcp-lru-persist.md).
+- **Main cross-server run (`caef708`) was pre-eviction / persistence off:**
+  Follow-up runs on `dcc8a17` confirm `< 1%` `allkeys-lru` overhead and measure
+  NVMe `everysec` persistence head-to-head against Redis and Valkey AOF.
 
 ## Reproducing
 
@@ -106,5 +136,6 @@ Redis and Valkey 8 I/O threads; Dragonfly 16 proactor threads on native
 
 - A 32-vCPU client VM (or two client VMs) to measure Cachyon's uncapped 16-core
   ceiling past ~5.7M ops/s.
-- Persistence benchmarks on GCP after a growth-based snapshot-trigger fix.
-- Re-benchmark once `maxmemory` / eviction bookkeeping is implemented.
+- Smooth background snapshot compaction pacing to cut tail latency spikes
+  during sustained write storms.
+- Benchmark TLS (`--tls-port`) throughput overhead against Redis/Valkey TLS.
