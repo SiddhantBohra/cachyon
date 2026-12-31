@@ -1516,7 +1516,7 @@ impl Shard {
     fn touch_all_present(&mut self) {
         let Shard { watched, table, hasher, .. } = self;
         for (key, watched) in watched.iter_mut() {
-            if table.find(table_hash(hasher.hash_one(&**key)), key).is_some() {
+            if table.find(table_hash(hasher.hash_one(key)), key).is_some() {
                 watched.version = watched.version.wrapping_add(1);
             }
         }
