@@ -8,7 +8,7 @@ use crate::resp::Resp;
 use crate::scripting::{self, Scripting};
 use crate::store::{now_ms, Store, DATABASES};
 use crate::value::{Value, ValueRef};
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -217,6 +217,66 @@ impl Engine {
         done
     }
 
+    /// Direct-write fast path for `GET key`: writes the RESP2 or RESP3 reply
+    /// directly into `output` while holding the shard lock, avoiding the
+    /// intermediate `Bytes::copy_from_slice` heap allocation and second copy.
+    ///
+    /// When `write` is `false` (`CLIENT REPLY OFF`/`SKIP`), the lookup still
+    /// runs (updating hits/misses and lazy expiry / WAL) without appending
+    /// bytes to `output`.
+    #[inline]
+    pub(crate) fn execute_get_into(
+        &self,
+        db: u32,
+        args: &[Bytes],
+        resp3: bool,
+        write: bool,
+        output: &mut BytesMut,
+    ) -> Option<Ticket> {
+        debug_assert_eq!(args.len(), 2);
+        let key = &args[1];
+        let now = now_ms();
+        let store = &self.databases[db as usize];
+        let mut run = || {
+            let _counting = crate::store::count_lookups();
+            let mut shard = store.lock(key);
+            match shard.get(key, now) {
+                None => {
+                    if write {
+                        output.put_slice(if resp3 { b"_\r\n" } else { b"$-1\r\n" });
+                    }
+                }
+                Some(ValueRef::String(value)) => {
+                    if write {
+                        write_bulk_slice(output, value);
+                    }
+                }
+                Some(_) => {
+                    if write {
+                        output.put_u8(b'-');
+                        output.put_slice(WRONG_TYPE.as_bytes());
+                        output.put_slice(b"\r\n");
+                    }
+                }
+            }
+        };
+        let ticket = match &self.journal {
+            None => {
+                run();
+                None
+            }
+            Some(journal) => {
+                let (_, ticket) = journal.record(db, args, now, || {
+                    run();
+                    Resp::Null
+                });
+                ticket
+            }
+        };
+        self.serve_blocked();
+        ticket
+    }
+
     /// Reclaim up to `limit` expired keys per shard, as of `now` (see
     /// [`Store::sweep`]), and tell those blocked on a key that went.
     pub fn sweep(&self, now: u64, limit: usize) -> usize {
@@ -358,6 +418,19 @@ impl Engine {
         let [key, value, options @ ..] = args else {
             return Err(wrong_arity("set"));
         };
+        // Fast path for plain `SET key value`: one hash-table lookup instead
+        // of three. If the key is blessed, settle any expiry first so
+        // overwriting an already-expired blessed key clears `NO-EVICT` on both
+        // live state and WAL replay (`is_blessed` is a single empty-set check
+        // when no key in the shard is blessed).
+        if options.is_empty() {
+            let mut shard = store.lock(key);
+            if shard.is_blessed(key) {
+                shard.settle_expired(key, now);
+            }
+            shard.set_string(key, value, None);
+            return Ok(Resp::ok());
+        }
         let (mut nx, mut xx, mut get, mut keep_ttl) = (false, false, false, false);
         let mut expire: Option<(Expire, &Bytes)> = None;
         let mut condition: Option<(Condition, &Bytes)> = None;
@@ -426,45 +499,68 @@ impl Engine {
         }
 
         let mut shard = store.lock(key);
-        // The current value is only read for GET or a condition; a plain SET
-        // does not copy it.
+        // Only read the current value when GET or a value/digest condition
+        // needs it; only inspect existence/expiry when NX, XX, or KEEPTTL
+        // needs it.
         let reads_current = get || condition.is_some();
-        let current = {
+        let (unset_reply, exists, allowed) = if reads_current {
             // With GET this is a read of the key, and counts as a hit or a miss.
             let _counting = get.then(crate::store::count_lookups);
             match shard.get(key, now) {
-                Some(ValueRef::String(current)) if reads_current => Some(Bytes::copy_from_slice(current)),
-                Some(ValueRef::String(_)) => None,
-                Some(_) if reads_current => return Err(Resp::error(WRONG_TYPE)),
-                _ => None,
-            }
-        };
-        let old = current.clone().filter(|_| get).map(Resp::Bulk);
-        let allowed = match (condition, &current) {
-            (None, _) => true,
-            (Some((kind, _)), None) => matches!(kind, Condition::NotEqual | Condition::DigestNotEqual),
-            (Some((kind, operand)), Some(current)) => match kind {
-                Condition::Equal => current == operand,
-                Condition::NotEqual => current != operand,
-                Condition::DigestEqual | Condition::DigestNotEqual => {
-                    if operand.len() != commands::keyspace::DIGEST_LEN {
-                        return Err(Resp::error(
-                            "ERR must be exactly 16 hexadecimal characters",
-                        ));
-                    }
-                    let same = commands::keyspace::digest(current).eq_ignore_ascii_case(operand);
-                    same == (kind == Condition::DigestEqual)
+                Some(ValueRef::String(current)) => {
+                    let allowed = match condition {
+                        None => true,
+                        Some((Condition::Equal, operand)) => current == operand.as_ref(),
+                        Some((Condition::NotEqual, operand)) => current != operand.as_ref(),
+                        Some((kind @ (Condition::DigestEqual | Condition::DigestNotEqual), operand)) => {
+                            if operand.len() != commands::keyspace::DIGEST_LEN {
+                                return Err(Resp::error(
+                                    "ERR must be exactly 16 hexadecimal characters",
+                                ));
+                            }
+                            let same = commands::keyspace::digest(current).eq_ignore_ascii_case(operand);
+                            same == (kind == Condition::DigestEqual)
+                        }
+                    };
+                    let reply = if get {
+                        Resp::Bulk(Bytes::copy_from_slice(current))
+                    } else {
+                        Resp::Null
+                    };
+                    (reply, true, allowed)
                 }
-            },
+                Some(_) => return Err(Resp::error(WRONG_TYPE)),
+                None => {
+                    let allowed = match condition {
+                        None => true,
+                        Some((kind, _)) => matches!(kind, Condition::NotEqual | Condition::DigestNotEqual),
+                    };
+                    (Resp::Null, false, allowed)
+                }
+            }
+        } else {
+            (Resp::Null, false, true)
         };
-        let existing = shard.expiry(key, now);
-        // What a SET that did not happen, or a SET ... GET, replies with.
-        let unset_reply = old.clone().unwrap_or(Resp::Null);
-        if !allowed || (xx && existing.is_none()) || (nx && existing.is_some()) {
+        if !allowed {
             return Ok(unset_reply);
         }
-        if keep_ttl {
-            expires_at = existing.flatten();
+        if reads_current {
+            if (xx && !exists) || (nx && exists) {
+                return Ok(unset_reply);
+            }
+            if keep_ttl && exists {
+                expires_at = shard.expiry(key, now).flatten();
+            }
+        } else if nx || xx || keep_ttl {
+            let existing = shard.expiry(key, now);
+            if (xx && existing.is_none()) || (nx && existing.is_some()) {
+                return Ok(Resp::Null);
+            }
+            if keep_ttl {
+                expires_at = existing.flatten();
+            }
+        } else if shard.is_blessed(key) {
+            shard.settle_expired(key, now);
         }
         match expires_at {
             // An absolute time already reached: the key is set and expires at
@@ -1469,6 +1565,31 @@ pub(crate) fn error_from_bytes(message: &[u8]) -> Resp {
         .map(|&b| if is_newline(&b) { b' ' } else { b })
         .collect();
     Resp::Error(Bytes::from(clean))
+}
+
+/// Encode a bulk string (`$<len>\r\n<value>\r\n`) directly from a borrowed
+/// slice into `out` without an intermediate `Bytes` allocation. Identical in
+/// RESP2 and RESP3.
+#[inline]
+fn write_bulk_slice(out: &mut BytesMut, value: &[u8]) {
+    let mut digits = [0u8; 20]; // u64::MAX has 20 digits
+    let mut n = value.len() as u64;
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let header_digits = &digits[at..];
+    out.reserve(1 + header_digits.len() + 2 + value.len() + 2);
+    out.put_u8(b'$');
+    out.put_slice(header_digits);
+    out.put_slice(b"\r\n");
+    out.put_slice(value);
+    out.put_slice(b"\r\n");
 }
 
 /// The bytes before the first NUL: how Redis sees an argument it reads as a C
@@ -3759,5 +3880,81 @@ mod tests {
             assert_eq!(run(&e, &format!("LCS big1 big2 {options}")), too_large, "{options}");
         }
         assert_eq!(run(&e, "LCS big1 a LEN"), Resp::Integer(1));
+    }
+
+    #[test]
+    fn set_fast_path_and_optioned_semantics() {
+        const NOW: u64 = 1_000_000;
+        let e = engine();
+        // Plain SET does not count keyspace hits or misses.
+        assert_eq!(run(&e, "SET a 1"), Resp::ok());
+        assert_eq!(run(&e, "SET a 2"), Resp::ok());
+        assert_eq!(run(&e, "SET a 3 EX 60"), Resp::ok());
+        assert_eq!(e.store().tally().hits, 0);
+        assert_eq!(e.store().tally().misses, 0);
+
+        // Plain SET overwrites non-strings (including a hash with field expiries).
+        assert_eq!(run(&e, "HSET h f1 v1"), Resp::Integer(1));
+        assert_eq!(run(&e, "HPEXPIRE h 100 FIELDS 1 f1"), Resp::Array(vec![Resp::Integer(1)]));
+        assert_eq!(run(&e, "SET h plain"), Resp::ok());
+        assert_eq!(run(&e, "GET h"), bulk("plain"));
+        assert_eq!(run(&e, "PTTL h"), Resp::Integer(-1));
+
+        // Plain SET and SET EX clear blessing on an expired blessed key,
+        // while preserving blessing on a live blessed key.
+        assert_eq!(run_at(&e, NOW, "SET bl_live v PX 100"), Resp::ok());
+        assert_eq!(run_at(&e, NOW, "BLESS SET bl_live NO-EVICT"), Resp::Integer(1));
+        assert_eq!(run_at(&e, NOW + 50, "SET bl_live v2"), Resp::ok());
+        assert_eq!(run_at(&e, NOW + 50, "BLESS GET bl_live"), Resp::bulk_array(["NO-EVICT"]));
+
+        assert_eq!(run_at(&e, NOW, "SET bl_exp1 v PX 50"), Resp::ok());
+        assert_eq!(run_at(&e, NOW, "BLESS SET bl_exp1 NO-EVICT"), Resp::Integer(1));
+        assert_eq!(run_at(&e, NOW + 100, "SET bl_exp1 fresh"), Resp::ok());
+        assert_eq!(run_at(&e, NOW + 100, "BLESS GET bl_exp1"), Resp::Array(vec![]));
+
+        assert_eq!(run_at(&e, NOW, "SET bl_exp2 v PX 50"), Resp::ok());
+        assert_eq!(run_at(&e, NOW, "BLESS SET bl_exp2 NO-EVICT"), Resp::Integer(1));
+        assert_eq!(run_at(&e, NOW + 100, "SET bl_exp2 fresh EX 60"), Resp::ok());
+        assert_eq!(run_at(&e, NOW + 100, "BLESS GET bl_exp2"), Resp::Array(vec![]));
+
+        // NX / XX / KEEPTTL without GET do not count hits/misses and do not
+        // return WRONGTYPE on non-strings.
+        let before = e.store().tally();
+        assert_eq!(run(&e, "RPUSH lst x"), Resp::Integer(1));
+        assert_eq!(run(&e, "SET lst nope NX"), Resp::Null);
+        assert_eq!(run(&e, "SET lst overwritten XX"), Resp::ok());
+        assert_eq!(run(&e, "GET lst"), bulk("overwritten"));
+        // Only the GET above counted a hit.
+        assert_eq!(e.store().tally().hits, before.hits + 1);
+        assert_eq!(e.store().tally().misses, before.misses);
+
+        // SET ... GET counts exactly 1 hit or 1 miss, even with KEEPTTL.
+        let before = e.store().tally();
+        assert_eq!(run_at(&e, NOW, "SET g1 v1 PX 5000"), Resp::ok());
+        assert_eq!(run_at(&e, NOW, "SET g1 v2 GET KEEPTTL"), bulk("v1"));
+        assert_eq!(run_at(&e, NOW, "PTTL g1"), Resp::Integer(5000));
+        assert_eq!(run_at(&e, NOW, "SET g_miss v3 GET KEEPTTL"), Resp::Null);
+        assert_eq!(run_at(&e, NOW, "PTTL g_miss"), Resp::Integer(-1));
+        // Hits: SET g1 GET KEEPTTL (1) + PTTL g1 (1) + PTTL g_miss (1) = 3;
+        // Misses: SET g_miss GET KEEPTTL (1) = 1.
+        assert_eq!(e.store().tally().hits, before.hits + 3);
+        assert_eq!(e.store().tally().misses, before.misses + 1);
+
+        // SET ... GET with NX / XX / IFEQ / IFNE / IFDEQ / IFDNE / WRONGTYPE.
+        assert_eq!(run(&e, "RPUSH lst2 x"), Resp::Integer(1));
+        assert_eq!(run(&e, "SET lst2 v GET"), Resp::error(WRONG_TYPE));
+        assert_eq!(run(&e, "SET lst2 v IFEQ x"), Resp::error(WRONG_TYPE));
+        assert_eq!(run(&e, "SET g1 v_nx NX GET"), bulk("v2"));
+        assert_eq!(run(&e, "GET g1"), bulk("v2"));
+        assert_eq!(run(&e, "SET g_nope v_xx XX GET"), Resp::Null);
+        assert_eq!(run(&e, "GET g_nope"), Resp::Null);
+        assert_eq!(run(&e, "SET g1 v_eq IFEQ wrong GET"), bulk("v2"));
+        assert_eq!(run(&e, "GET g1"), bulk("v2"));
+        assert_eq!(run_at(&e, NOW, "SET g1 v_eq IFEQ v2 GET KEEPTTL"), bulk("v2"));
+        assert_eq!(run_at(&e, NOW, "GET g1"), bulk("v_eq"));
+        assert_eq!(run_at(&e, NOW, "PTTL g1"), Resp::Integer(5000));
+        // Past PXAT with GET deletes and returns old value.
+        assert_eq!(run_at(&e, NOW, "SET g1 gone GET PXAT 1"), bulk("v_eq"));
+        assert_eq!(run_at(&e, NOW, "GET g1"), Resp::Null);
     }
 }

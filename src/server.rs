@@ -823,6 +823,47 @@ async fn while_script_runs(engine: &Engine, client: &mut Client, args: &[Bytes])
     Some(busy)
 }
 
+/// Whether `args` is a well-formed `GET key` command outside a `MULTI`
+/// transaction, eligible for the zero-allocation direct-write fast path.
+#[inline]
+fn is_direct_get(client: &Client, args: &[Bytes]) -> bool {
+    client.multi.is_none()
+        && args.len() == 2
+        && args[0].len() == 3
+        && args[0].eq_ignore_ascii_case(b"GET")
+}
+
+/// Fast path for `GET key` (outside `MULTI`): checks ACLs, writes the wire
+/// reply directly into `output` under the shard lock (when replies are
+/// enabled), and observes latency / SLOWLOG / MONITOR.
+///
+/// Returns `Ok(ticket)` once the reply has been handled directly, or
+/// `Err(refusal)` if ACL refused the command before it ran.
+#[inline]
+fn run_direct_get(
+    engine: &Engine,
+    client: &mut Client,
+    args: &[Bytes],
+    output: &mut BytesMut,
+) -> Result<Option<Ticket>, Resp> {
+    if !client.access.free() {
+        if let Some(refusal) = access::gate(engine, client, args) {
+            return Err(refusal);
+        }
+    }
+    let started = Instant::now();
+    let resp3 = client.mode & RESP3 != 0;
+    let write = client.replies == Replies::On;
+    let ticket = engine.execute_get_into(client.db, args, resp3, write, output);
+    engine.diagnostics().ran(
+        &mut client.seen,
+        args,
+        started,
+        Caller { addr: &client.peer.addr, name: client.name.as_ref(), db: client.db },
+    );
+    Ok(ticket)
+}
+
 /// Run one command of a connection and append what it is answered with to
 /// `output`. The answer may be sent once the ticket, if any, is durable;
 /// `true` means the connection is to be closed once it has been.
@@ -841,6 +882,22 @@ fn answer(
     // have to say whose it is, see `crate::tracking`.)
     client.traffic.command(args);
     if client.mode == PLAIN && !engine.store().tracking().active() {
+        if is_direct_get(client, args) {
+            return match run_direct_get(engine, client, args, output) {
+                Ok(ticket) => (ticket, Next::Go),
+                Err(refusal) => {
+                    if let Resp::Error(message) = &refusal {
+                        client.traffic.refused(message);
+                    }
+                    if client.mode == PLAIN {
+                        refusal.encode(output);
+                        (None, Next::Go)
+                    } else {
+                        (None, client.answered(&refusal, output))
+                    }
+                }
+            };
+        }
         let (reply, ticket) = run_command(engine, client, args);
         if let Resp::Error(refusal) = &reply {
             client.traffic.refused(refusal);
@@ -909,6 +966,17 @@ fn answer_special(
     let _protocol = (client.mode & RESP3 != 0).then(crate::resp::Resp3Scope::enter);
     let table = engine.store().tracking();
     if !table.active() {
+        if is_direct_get(client, args) {
+            return match run_direct_get(engine, client, args, output) {
+                Ok(ticket) => (ticket, client.answered_direct(output)),
+                Err(refusal) => {
+                    if let Resp::Error(message) = &refusal {
+                        client.traffic.refused(message);
+                    }
+                    (None, client.answered(&refusal, output))
+                }
+            };
+        }
         let (reply, ticket) = run_command(engine, client, args);
         if let Resp::Error(refusal) = &reply {
             client.traffic.refused(refusal);
@@ -926,10 +994,23 @@ fn answer_special(
     if let Some(reader) = &reader {
         tracking::remember(engine.store(), reader, args);
     }
-    let (reply, ticket) = run_command(engine, client, args);
-    if let Resp::Error(refusal) = &reply {
-        client.traffic.refused(refusal);
-    }
+    let (reply, ticket) = if is_direct_get(client, args) {
+        match run_direct_get(engine, client, args, output) {
+            Ok(ticket) => (None, ticket),
+            Err(refusal) => {
+                if let Resp::Error(message) = &refusal {
+                    client.traffic.refused(message);
+                }
+                (Some(refusal), None)
+            }
+        }
+    } else {
+        let (reply, ticket) = run_command(engine, client, args);
+        if let Resp::Error(refusal) = &reply {
+            client.traffic.refused(refusal);
+        }
+        (Some(reply), ticket)
+    };
     if let Some(reader) = &reader {
         tracking::remember(engine.store(), reader, args);
     }
@@ -951,7 +1032,10 @@ fn answer_special(
     }) {
         client.deliver(output);
     }
-    (ticket, client.answered(&reply, output))
+    match reply {
+        Some(reply) => (ticket, client.answered(&reply, output)),
+        None => (ticket, client.answered_direct(output)),
+    }
 }
 
 /// What a RESP2 connection with subscriptions is told instead of having
@@ -2027,6 +2111,13 @@ impl Client {
     /// connection is to be closed.
     fn reply(&mut self, reply: &Resp, output: &mut BytesMut) -> bool {
         write_reply(reply, self.mode & RESP3 != 0, self.replies == Replies::On, output);
+        self.finish_reply(output)
+    }
+
+    /// Post-reply housekeeping shared by [`Client::reply`] and direct-write
+    /// commands whose reply has already been appended to `output` (or omitted
+    /// when `CLIENT REPLY` is not `ON`).
+    fn finish_reply(&mut self, output: &mut BytesMut) -> bool {
         if self.replies == Replies::Skip || self.skip_next {
             // The command that was skipped has ended, or SKIP itself has.
             if self.replies == Replies::Skip {
@@ -2086,6 +2177,16 @@ impl Client {
             return Next::Block;
         }
         if self.reply(reply, output) {
+            Next::Close
+        } else {
+            Next::Go
+        }
+    }
+
+    /// [`Client::answered`] for a command that already wrote its reply
+    /// directly into `output` (and never blocks).
+    fn answered_direct(&mut self, output: &mut BytesMut) -> Next {
+        if self.finish_reply(output) {
             Next::Close
         } else {
             Next::Go
@@ -3395,10 +3496,272 @@ mod tests {
     fn get_and_set_allocations() {
         let engine = Engine::new(Store::new(4));
         engine.execute_at(&[Bytes::from("SET"), Bytes::from("k"), Bytes::from("v")], 1_000_000);
+        let big = "x".repeat(16 * 1024);
+        engine.execute_at(&[Bytes::from("SET"), Bytes::from("big"), Bytes::from(big)], 1_000_000);
         assert_eq!(allocations_per_command(&engine, &["SET", "k", "w"]), 0.0);
         assert_eq!(allocations_per_command(&engine, &["GET", "missing"]), 0.0);
-        // The reply to a hit is a copy of the value, made under the lock.
-        assert_eq!(allocations_per_command(&engine, &["GET", "k"]), 1.0);
+        // Direct-write GET encodes straight from the shard into the reply
+        // buffer with zero heap allocations per hit (both small and 16 KB).
+        assert_eq!(allocations_per_command(&engine, &["GET", "k"]), 0.0);
+        assert_eq!(allocations_per_command(&engine, &["GET", "big"]), 0.0);
+    }
+
+    #[test]
+    fn direct_get_preserves_all_invariants() {
+        let engine = Engine::new(Store::new(4));
+        let mut client = Client::new();
+
+        // Empty, small, and 16 KB binary values (with NUL and CRLF).
+        let mut binary_16k = vec![0u8; 16 * 1024];
+        for (i, b) in binary_16k.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        binary_16k[10] = 0;
+        binary_16k[11] = b'\r';
+        binary_16k[12] = b'\n';
+        assert_eq!(
+            engine.execute_at(
+                &[Bytes::from_static(b"SET"), Bytes::from_static(b"empty"), Bytes::new()],
+                crate::store::now_ms(),
+            ),
+            Resp::ok()
+        );
+        assert_eq!(send(&engine, &mut client, "SET k hello"), Resp::ok());
+        assert_eq!(
+            engine.execute_at(
+                &[
+                    Bytes::from_static(b"SET"),
+                    Bytes::from_static(b"bin16k"),
+                    Bytes::from(binary_16k.clone()),
+                ],
+                crate::store::now_ms(),
+            ),
+            Resp::ok()
+        );
+        assert_eq!(send(&engine, &mut client, "RPUSH list a"), Resp::Integer(1));
+
+        // RESP2 wire encoding: empty, small, 16 KB binary, miss, WRONGTYPE.
+        assert_eq!(wire(&engine, &mut client, "GET empty"), "$0  ");
+        assert_eq!(wire(&engine, &mut client, "GET k"), "$5 hello ");
+        assert_eq!(wire(&engine, &mut client, "GET missing"), "$-1 ");
+        assert_eq!(
+            wire(&engine, &mut client, "GET list"),
+            "-WRONGTYPE Operation against a key holding the wrong kind of value "
+        );
+        {
+            let mut out = BytesMut::new();
+            let args = [Bytes::from_static(b"GET"), Bytes::from_static(b"bin16k")];
+            let (_, next) = answer(&engine, &mut client, &args, &mut out);
+            assert_eq!(next, Next::Go);
+            let mut expected = BytesMut::new();
+            expected.put_slice(b"$16384\r\n");
+            expected.put_slice(&binary_16k);
+            expected.put_slice(b"\r\n");
+            assert_eq!(out, expected);
+        }
+
+        // Case-insensitive GET and wrong arity (falls back to normal error).
+        assert_eq!(wire(&engine, &mut client, "get k"), "$5 hello ");
+        assert_eq!(
+            send(&engine, &mut client, "GET"),
+            Resp::error("ERR wrong number of arguments for 'get' command")
+        );
+        assert_eq!(
+            send(&engine, &mut client, "GET a b"),
+            Resp::error("ERR wrong number of arguments for 'get' command")
+        );
+
+        // INFO keyspace_hits / keyspace_misses:
+        // Hits so far: empty, k, list (WRONGTYPE), bin16k, get k = 5
+        // Misses so far: missing = 1
+        let tally = engine.store().tally();
+        assert_eq!(tally.hits, 5);
+        assert_eq!(tally.misses, 1);
+
+        // RESP3 encoding (`_\r\n` for null) and zero allocations on RESP3 hit.
+        let mut resp3 = peer_of(&client);
+        wire(&engine, &mut resp3, "HELLO 3");
+        assert_eq!(wire(&engine, &mut resp3, "GET k"), "$5 hello ");
+        assert_eq!(wire(&engine, &mut resp3, "GET missing"), "_ ");
+        assert_eq!(
+            wire(&engine, &mut resp3, "GET list"),
+            "-WRONGTYPE Operation against a key holding the wrong kind of value "
+        );
+        {
+            let get_big = [Bytes::from_static(b"GET"), Bytes::from_static(b"bin16k")];
+            let mut out = BytesMut::with_capacity(32 * 1024);
+            // Warm up latency histogram / seen cache on this thread.
+            answer(&engine, &mut resp3, &get_big, &mut out);
+            out.clear();
+            let allocs = crate::resp::alloc_probe::allocations_during(|| {
+                answer(&engine, &mut resp3, &get_big, &mut out);
+            });
+            assert_eq!(allocs, 0, "RESP3 direct GET should allocate 0 times");
+            assert_eq!(out.len(), "$16384\r\n".len() + binary_16k.len() + 2);
+        }
+
+        // Database selection (`SELECT 2`).
+        assert_eq!(send(&engine, &mut client, "SELECT 2"), Resp::ok());
+        assert_eq!(wire(&engine, &mut client, "GET k"), "$-1 ");
+        assert_eq!(send(&engine, &mut client, "SET k db2val"), Resp::ok());
+        assert_eq!(wire(&engine, &mut client, "GET k"), "$6 db2val ");
+        assert_eq!(send(&engine, &mut client, "SELECT 0"), Resp::ok());
+        assert_eq!(wire(&engine, &mut client, "GET k"), "$5 hello ");
+
+        // MULTI / EXEC queueing still queues GET.
+        assert_eq!(send(&engine, &mut client, "MULTI"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "GET k"), queued());
+        assert_eq!(send(&engine, &mut client, "GET missing"), queued());
+        assert_eq!(
+            send(&engine, &mut client, "EXEC"),
+            Resp::Array(vec![Resp::bulk("hello"), Resp::Null])
+        );
+
+        // CLIENT REPLY OFF and SKIP suppress direct GET replies while still
+        // counting hits and advancing SKIP.
+        let hits_before = engine.store().tally().hits;
+        assert_eq!(wire(&engine, &mut client, "CLIENT REPLY OFF"), "");
+        assert_eq!(wire(&engine, &mut client, "GET k"), "");
+        assert_eq!(engine.store().tally().hits, hits_before + 1);
+        assert_eq!(wire(&engine, &mut client, "CLIENT REPLY ON"), "+OK ");
+        assert_eq!(wire(&engine, &mut client, "CLIENT REPLY SKIP"), "");
+        assert_eq!(wire(&engine, &mut client, "GET k"), "");
+        assert_eq!(wire(&engine, &mut client, "GET k"), "$5 hello ");
+
+        // MONITOR and SLOWLOG observe direct GET (and WRONGTYPE GET).
+        assert_eq!(send(&engine, &mut client, "CONFIG SET slowlog-log-slower-than 0"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "SLOWLOG RESET"), Resp::ok());
+        let mut mon = peer_of(&client);
+        assert_eq!(send(&engine, &mut mon, "MONITOR"), Resp::ok());
+        assert_eq!(wire(&engine, &mut client, "GET k"), "$5 hello ");
+        assert_eq!(
+            wire(&engine, &mut client, "GET list"),
+            "-WRONGTYPE Operation against a key holding the wrong kind of value "
+        );
+        let mon_out = wire(&engine, &mut mon, "PING");
+        assert!(mon_out.contains("\"GET\" \"k\""), "monitor missed GET k: {mon_out}");
+        assert!(mon_out.contains("\"GET\" \"list\""), "monitor missed WRONGTYPE GET: {mon_out}");
+        drop(mon);
+        let Resp::Array(entries) = send(&engine, &mut client, "SLOWLOG GET 10") else {
+            panic!("expected slowlog array");
+        };
+        assert!(
+            entries.iter().any(|entry| matches!(
+                entry,
+                Resp::Array(fields) if matches!(
+                    fields.get(3),
+                    Some(Resp::Array(cmd)) if cmd == &[Resp::bulk("GET"), Resp::bulk("k")]
+                )
+            )),
+            "slowlog missed GET k: {entries:?}"
+        );
+
+        // CLIENT TRACKING invalidation registration (normal & OPTIN).
+        let mut tracker = peer_of(&client);
+        wire(&engine, &mut tracker, "HELLO 3");
+        wire(&engine, &mut tracker, "CLIENT TRACKING ON");
+        assert_eq!(wire(&engine, &mut tracker, "GET k"), "$5 hello ");
+        assert_eq!(send(&engine, &mut client, "SET k updated"), Resp::ok());
+        assert_eq!(
+            wire(&engine, &mut tracker, "PING"),
+            ">2 $10 invalidate *1 $1 k +PONG "
+        );
+
+        // CLIENT TRACKING OPTIN + CLIENT CACHING YES.
+        let mut optin = peer_of(&client);
+        wire(&engine, &mut optin, "HELLO 3");
+        wire(&engine, &mut optin, "CLIENT TRACKING ON OPTIN");
+        assert_eq!(wire(&engine, &mut optin, "GET k"), "$7 updated ");
+        assert_eq!(send(&engine, &mut client, "SET k v2"), Resp::ok());
+        // Not cached without CLIENT CACHING YES.
+        assert_eq!(wire(&engine, &mut optin, "PING"), "+PONG ");
+        assert_eq!(wire(&engine, &mut optin, "CLIENT CACHING YES"), "+OK ");
+        assert_eq!(wire(&engine, &mut optin, "GET k"), "$2 v2 ");
+        assert_eq!(send(&engine, &mut client, "SET k v3"), Resp::ok());
+        assert_eq!(
+            wire(&engine, &mut optin, "PING"),
+            ">2 $10 invalidate *1 $1 k +PONG "
+        );
+
+        // ACL checks: allowed key succeeds, denied key fails with NOPERM.
+        assert_eq!(
+            send(&engine, &mut client, "ACL SETUSER reader on >pw ~allowed:* +get"),
+            Resp::ok()
+        );
+        assert_eq!(send(&engine, &mut client, "SET allowed:1 okval"), Resp::ok());
+        assert_eq!(send(&engine, &mut client, "SET secret:1 nope"), Resp::ok());
+        let mut restricted = peer_of(&client);
+        assert_eq!(send(&engine, &mut restricted, "AUTH reader pw"), Resp::ok());
+        assert_eq!(wire(&engine, &mut restricted, "GET allowed:1"), "$5 okval ");
+        assert!(
+            wire(&engine, &mut restricted, "GET secret:1").starts_with("-NOPERM "),
+            "ACL should block GET on unpermitted key"
+        );
+    }
+
+    #[test]
+    fn direct_get_of_expired_key_journals_delete_and_returns_ticket() {
+        let dir = std::env::temp_dir().join(format!(
+            "cachyon-direct-get-wal-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let mut engine = Engine::new(Store::new(4));
+        let (journal, _) = crate::journal::Journal::open(
+            &engine,
+            &dir,
+            crate::persist::FsyncPolicy::Always,
+            0,
+        )
+        .unwrap();
+        engine.set_journal(Arc::clone(&journal));
+
+        // Store a key that expires in the past relative to wall-clock `now_ms()`.
+        let past = crate::store::now_ms().saturating_sub(1_000);
+        engine.execute_at(
+            &[
+                Bytes::from_static(b"SET"),
+                Bytes::from_static(b"exp"),
+                Bytes::from_static(b"stale"),
+                Bytes::from_static(b"PXAT"),
+                Bytes::from(past.to_string()),
+            ],
+            past.saturating_sub(1_000),
+        );
+
+        let mut client = Client::new();
+        let mut out = BytesMut::new();
+        let args = [Bytes::from_static(b"GET"), Bytes::from_static(b"exp")];
+        let (ticket, next) = answer(&engine, &mut client, &args, &mut out);
+        assert_eq!(next, Next::Go);
+        assert_eq!(&out[..], b"$-1\r\n");
+        let ticket = ticket.expect("lazy expiry on direct GET must return a WAL ticket");
+        journal.wait_blocking(ticket);
+        drop(journal);
+        drop(engine);
+
+        // Replay must see `exp` as deleted (even at replay time 0).
+        let recovered = Engine::new(Store::new(4));
+        let (_j2, _) = crate::journal::Journal::open(
+            &recovered,
+            &dir,
+            crate::persist::FsyncPolicy::Always,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            recovered.execute_at(&[Bytes::from_static(b"GET"), Bytes::from_static(b"exp")], 0),
+            Resp::Null
+        );
     }
 
     // ------------------------------------------------- connection commands
