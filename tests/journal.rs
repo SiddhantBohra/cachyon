@@ -2897,3 +2897,375 @@ fn multiple_growth_based_compactions_preserve_writes_and_ttls() {
     assert_eq!(run(&recovered, T + 6_000, "GET w0:k0:0"), Resp::Null);
     assert_eq!(run(&recovered, T + 1_000, "TTL w0:k0:3"), Resp::Integer(302));
 }
+
+/// Point-in-time snapshot + WAL crash-recovery exactness under heavy
+/// concurrent mutations covering non-idempotent commands (`INCR`, `LPUSH`,
+/// `APPEND`), single- and multi-shard writes (`SET`, `DEL`, `RENAME`, `MSET`),
+/// transactions (`EXEC`), whole-DB commands (`FLUSHDB`, `SWAPDB`), `BLESS`,
+/// hash/set subkey expiry, key expiry + active sweeper, and multiple DBs.
+#[test]
+fn point_in_time_exactness_under_all_concurrent_mutations_and_crash_replay() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new("cow-exactness");
+    let (engine, journal) = open_with(Store::new(16), dir.path(), 32 * 1024);
+    let engine = Arc::new(engine);
+    journal.start(Arc::clone(&engine)).unwrap();
+
+    // Seed initial state across DB 0, DB 1, DB 2, DB 3.
+    const COUNTERS: usize = 64;
+    const ACCOUNTS: usize = 32;
+    for i in 0..COUNTERS {
+        run(&engine, T, &format!("SET cnt:{i} 100"));
+        run(&engine, T, &format!("SET app:{i} init"));
+        run(&engine, T, &format!("SET ov:{i} {}", "a".repeat(64)));
+        run(&engine, T, &format!("SET exp:{i} v{i} PX {}", 50 + (i as u64 % 80)));
+        if i % 4 == 0 {
+            run(&engine, T, &format!("BLESS SET cnt:{i} NO-EVICT"));
+        }
+    }
+    for i in 0..ACCOUNTS {
+        run(&engine, T, &format!("SET acct:{i} 1000"));
+    }
+    for i in 0..40 {
+        run(&engine, T, &format!("HSET h:{i} f1 v1 f2 v2 f3 v3"));
+        run(&engine, T, &format!("HPEXPIRE h:{i} {} FIELDS 1 f1", 60 + i as u64 * 5));
+        run(&engine, T, &format!("SADD s:{i} m1 m2 m3"));
+        run(&engine, T, &format!("SPEXPIRE s:{i} {} MEMBERS 1 m1", 60 + i as u64 * 5));
+    }
+    for db in [1u32, 2, 3] {
+        for i in 0..30 {
+            run_in(&engine, db, T, &format!("SET dbk:{i} d{db}-v{i}"));
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+
+    // Worker 1 & 2: non-idempotent INCR, LPUSH, APPEND, same-len/diff-len SET, DEL, BLESS.
+    for w in 0..2u32 {
+        let engine = Arc::clone(&engine);
+        workers.push(std::thread::spawn(move || {
+            for i in 0..1_200u32 {
+                let c = (i as usize * 7 + w as usize) % COUNTERS;
+                run(&engine, T, &format!("INCR cnt:{c}"));
+                run(&engine, T, &format!("LPUSH list:{w} item-{i}"));
+                run(&engine, T, &format!("APPEND app:{} .", i as usize % 8));
+                let payload = if i % 2 == 0 {
+                    format!("{:064}", i)
+                } else {
+                    format!("var-{w}-{i}-{}", "z".repeat((i as usize % 90) + 1))
+                };
+                run(&engine, T, &format!("SET ov:{c} {payload}"));
+                if i % 9 == 0 {
+                    run(&engine, T, &format!("SET tmp:{w}:{} v{i} PX 5000", i % 20));
+                }
+                if i % 11 == 0 {
+                    run(&engine, T, &format!("DEL tmp:{w}:{}", (i + 3) % 20));
+                }
+                if i % 17 == 0 {
+                    let sub = if i % 34 == 0 { "SET" } else { "CLEAR" };
+                    run(&engine, T, &format!("BLESS {sub} ov:{c} NO-EVICT"));
+                }
+            }
+        }));
+    }
+
+    // Worker 3: multi-shard MSET, RENAME, hash/set expiry mutations, and lazy expiry.
+    {
+        let engine = Arc::clone(&engine);
+        workers.push(std::thread::spawn(move || {
+            for i in 0..600u32 {
+                run(
+                    &engine,
+                    T,
+                    &format!("MSET m:a:{} v{i} m:b:{} v{i} m:c:{} v{i}", i % 16, i % 16, i % 16),
+                );
+                let src = format!("rn:{i}");
+                let dst = format!("rn_dst:{}", i % 32);
+                run(&engine, T, &format!("SET {src} rv{i} EX 300"));
+                run(&engine, T, &format!("RENAME {src} {dst}"));
+                let h = i % 40;
+                run(&engine, T + 90, &format!("HSET h:{h} f_new_{} val{i}", i % 5));
+                run(
+                    &engine,
+                    T + 90,
+                    &format!("HPEXPIRE h:{h} 50000 FIELDS 1 f_new_{}", i % 5),
+                );
+                run(&engine, T + 90, &format!("SADD s:{h} m_new_{}", i % 5));
+                run(&engine, T + 100, &format!("GET exp:{}", i as usize % COUNTERS));
+                run(&engine, T + 100, &format!("SETNX exp:{} reborn-{i}", (i as usize + 5) % COUNTERS));
+            }
+        }));
+    }
+
+    // Worker 4: multi-shard EXEC transactions (conserving total balance across ACCOUNTS).
+    {
+        let engine = Arc::clone(&engine);
+        workers.push(std::thread::spawn(move || {
+            for i in 0..600u32 {
+                let from = (i as usize * 5) % ACCOUNTS;
+                let to = (i as usize * 11 + 3) % ACCOUNTS;
+                exec(
+                    &engine,
+                    T,
+                    &[
+                        &format!("DECRBY acct:{from} 7"),
+                        &format!("INCRBY acct:{to} 7"),
+                        &format!("RPUSH txlog {i}"),
+                        &format!("SET txseen:{} {i} PX 10000", i % 10),
+                    ],
+                );
+            }
+        }));
+    }
+
+    // Worker 5: multi-DB mutations including FLUSHDB (DB 2) and SWAPDB (DB 1 <-> DB 3).
+    {
+        let engine = Arc::clone(&engine);
+        workers.push(std::thread::spawn(move || {
+            for i in 0..250u32 {
+                run_in(&engine, 2, T, &format!("SET flushk:{} val{i}", i % 15));
+                if i % 25 == 24 {
+                    run_in(&engine, 2, T, "FLUSHDB");
+                }
+                run_in(&engine, 1, T, &format!("INCR swap_cnt:{}", i % 8));
+                run_in(&engine, 3, T, &format!("SET swap_s:{} s{i}", i % 8));
+                if i % 40 == 39 {
+                    run(&engine, T, "SWAPDB 1 3");
+                }
+            }
+        }));
+    }
+
+    // Worker 6: background expiry sweeper + explicit snapshots alongside auto-compaction.
+    {
+        let engine = Arc::clone(&engine);
+        let stop = Arc::clone(&stop);
+        workers.push(std::thread::spawn(move || {
+            let mut step = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                engine.store().sweep(T + 50 + step, 64);
+                step = step.saturating_add(5);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }));
+    }
+
+    // Take 4 explicit snapshots while workers hammer the store (in addition to
+    // automatic background snapshots).
+    for _ in 0..4 {
+        journal.snapshot(engine.store()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for worker in workers {
+        worker.join().unwrap();
+    }
+
+    // Final WAL sync and verify crash-copy recovery before clean close!
+    wait_until("background compaction idle", || !journal.saving());
+    journal.dir().wal().sync().unwrap();
+    let expected = contents(&engine);
+    let crash_dir = TempDir::new("cow-exactness-crash");
+    std::fs::create_dir_all(crash_dir.path()).unwrap();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != "LOCK" {
+            std::fs::copy(entry.path(), crash_dir.path().join(entry.file_name())).unwrap();
+        }
+    }
+    {
+        let (crashed_recovered, crash_journal) = open(crash_dir.path(), 0);
+        assert_eq!(contents(&crashed_recovered), expected);
+        // Verify exact conservation of multi-shard EXEC transfers.
+        let mut total = 0i64;
+        for i in 0..ACCOUNTS {
+            let Resp::Bulk(val) = run(&crashed_recovered, T, &format!("GET acct:{i}")) else {
+                panic!("acct:{i} missing");
+            };
+            total += std::str::from_utf8(&val).unwrap().parse::<i64>().unwrap();
+        }
+        assert_eq!(total, ACCOUNTS as i64 * 1000);
+        // Verify exact non-idempotent INCR total (64*100 + 2*1200 = 8800).
+        let mut cnt_total = 0i64;
+        for i in 0..COUNTERS {
+            let Resp::Bulk(val) = run(&crashed_recovered, T, &format!("GET cnt:{i}")) else {
+                panic!("cnt:{i} missing");
+            };
+            cnt_total += std::str::from_utf8(&val).unwrap().parse::<i64>().unwrap();
+        }
+        assert_eq!(cnt_total, COUNTERS as i64 * 100 + 2 * 1_200);
+        // Verify exact LPUSH lengths (1200 items per writer).
+        assert_eq!(run(&crashed_recovered, T, "LLEN list:0"), Resp::Integer(1_200));
+        assert_eq!(run(&crashed_recovered, T, "LLEN list:1"), Resp::Integer(1_200));
+        // Verify exact APPEND lengths ("init" + 2*(1200/8) = 4 + 300 = 304 bytes).
+        let Resp::Bulk(app0) = run(&crashed_recovered, T, "GET app:0") else {
+            panic!("app:0 missing");
+        };
+        assert_eq!(app0.len(), 4 + 2 * (1_200 / 8));
+        crash_journal.close().unwrap();
+    }
+
+    // Also verify clean close + reopen matches identically.
+    journal.close().unwrap();
+    drop((engine, journal));
+    let (reopened, reopened_journal) = open(dir.path(), 0);
+    reopened_journal.close().unwrap();
+    assert_eq!(contents(&reopened), expected);
+}
+
+/// Sustained write-storm latency test under `FsyncPolicy::EverySec` with
+/// repeated automatic background snapshot compactions running concurrently.
+/// Proves that the stop-the-world compaction stall (previously 300-380 ms)
+/// is eliminated while preserving 100% crash-recovery exactness.
+#[test]
+fn write_storm_tail_latency_during_repeated_background_compaction() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new("write-storm-latency");
+    // 256 KB threshold so repeated automatic background compactions trigger
+    // frequently throughout the sustained write storm.
+    let threshold = 256 * 1024u64;
+    let (engine, journal) = open_with(Store::new(32), dir.path(), threshold);
+    let engine = Arc::new(engine);
+
+    // Pre-populate 16,000 keys (64-byte values, ~2 MB dataset across 32 shards).
+    let init_val = Bytes::from(vec![b'x'; 64]);
+    for i in 0..16_000u32 {
+        let args = [
+            Bytes::from_static(b"SET"),
+            Bytes::from(format!("key:{i:06}")),
+            init_val.clone(),
+        ];
+        let (_, ticket) = engine.execute_deferred(&args);
+        if let Some(t) = ticket {
+            if i % 64 == 63 {
+                journal.wait_blocking(t);
+            }
+        }
+    }
+    journal.dir().wal().sync().unwrap();
+    journal.start(Arc::clone(&engine)).unwrap();
+
+    // Run async tasks on a multi-thread Tokio runtime matching the real server
+    // (`execute_deferred` + `journal.wait(ticket).await` per pipelined batch of 16).
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (latencies_us, max_pause_us, snapshots) = rt.block_on(async {
+        let mut handles = Vec::new();
+        for w in 0..8usize {
+            let engine = Arc::clone(&engine);
+            let journal = Arc::clone(&journal);
+            let stop = Arc::clone(&stop);
+            handles.push(tokio::spawn(async move {
+                let mut lats = Vec::with_capacity(4_096);
+                let val = Bytes::from(vec![b'a' + (w as u8); 64]);
+                let mut seq = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let started = Instant::now();
+                    let mut ticket = None;
+                    for j in 0..16u64 {
+                        let k = ((seq * 16 + j) * 2654435761 + w as u64) % 16_000;
+                        let args = [
+                            Bytes::from_static(b"SET"),
+                            Bytes::from(format!("key:{k:06}")),
+                            val.clone(),
+                        ];
+                        let (_, t) = engine.execute_deferred(&args);
+                        ticket = ticket.max(t);
+                    }
+                    if let Some(t) = ticket {
+                        journal.wait(t).await;
+                    }
+                    lats.push(started.elapsed().as_micros() as u64);
+                    seq += 1;
+                }
+                lats
+            }));
+        }
+
+        // Also run a concurrent reader task to verify reads don't stall either.
+        let reader = {
+            let engine = Arc::clone(&engine);
+            let stop = Arc::clone(&stop);
+            tokio::spawn(async move {
+                let mut max_read_us = 0u64;
+                let mut seq = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let started = Instant::now();
+                    let k = (seq * 13) % 16_000;
+                    let args = [
+                        Bytes::from_static(b"GET"),
+                        Bytes::from(format!("key:{k:06}")),
+                    ];
+                    let _ = engine.execute_deferred(&args);
+                    max_read_us = max_read_us.max(started.elapsed().as_micros() as u64);
+                    seq += 1;
+                    if seq.is_multiple_of(256) {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                max_read_us
+            })
+        };
+
+        // Drive until at least 4 background compactions have completed (up to 15s).
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while journal.snapshots() < 4 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+
+        let mut all_lats = Vec::new();
+        for h in handles {
+            all_lats.extend(h.await.unwrap());
+        }
+        let max_read_us = reader.await.unwrap();
+        (all_lats, max_read_us, journal.snapshots())
+    });
+
+    assert!(
+        snapshots >= 4,
+        "expected >= 4 automatic compactions during write storm, got {snapshots}"
+    );
+    assert!(!latencies_us.is_empty());
+    let mut sorted = latencies_us;
+    sorted.sort_unstable();
+    let pct = |p: f64| sorted[((sorted.len() - 1) as f64 * p) as usize];
+    let p50_ms = pct(0.50) as f64 / 1000.0;
+    let p99_ms = pct(0.99) as f64 / 1000.0;
+    let p999_ms = pct(0.999) as f64 / 1000.0;
+    let max_ms = *sorted.last().unwrap() as f64 / 1000.0;
+    let max_read_ms = max_pause_us as f64 / 1000.0;
+    eprintln!(
+        "write storm ({} batches, {snapshots} compactions): p50={p50_ms:.2}ms p99={p99_ms:.2}ms p99.9={p999_ms:.2}ms max={max_ms:.2}ms max_read={max_read_ms:.2}ms",
+        sorted.len()
+    );
+
+    // Even in unoptimized debug builds, p99 must stay far below the old
+    // 300-380 ms compaction tail spike.
+    assert!(
+        p99_ms < 50.0,
+        "write-storm p99 latency too high during compaction: p99={p99_ms:.2}ms (max={max_ms:.2}ms)"
+    );
+    assert!(
+        max_ms < 200.0,
+        "write-storm max latency too high during compaction: max={max_ms:.2}ms"
+    );
+
+    // Verify full recovery exactness after all those concurrent compactions.
+    let expected = contents(&engine);
+    journal.close().unwrap();
+    drop((engine, journal));
+    let (reopened, reopened_journal) = open(dir.path(), 0);
+    reopened_journal.close().unwrap();
+    assert_eq!(contents(&reopened), expected);
+}

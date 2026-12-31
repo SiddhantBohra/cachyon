@@ -375,6 +375,45 @@ impl Block {
         shape.boxed.then(|| unsafe { &mut *self.boxed_ptr(shape) })
     }
 
+    /// Whether [`Block::overwrite_inline`] would succeed for a string of
+    /// length `value_len` and `expiry`.
+    #[inline]
+    pub fn can_overwrite_inline(&self, value_len: usize, expiry: Option<u64>) -> bool {
+        let shape = self.shape();
+        !shape.boxed
+            && shape.payload_len == value_len
+            && expiry_code(expiry) == shape.expiry_code
+    }
+
+    /// Deep copy of this block (key, value, expiry and LRU clock) for
+    /// copy-on-write snapshot capture.
+    pub fn clone_for_cow(&self) -> Block {
+        let shape = self.shape();
+        if shape.boxed {
+            // SAFETY: `shape.boxed` means the payload holds an owned
+            // `*mut Value` valid for `&self`.
+            let value = unsafe { &*self.boxed_ptr(shape) }.clone();
+            Block::new(
+                self.key(),
+                Payload::Boxed(Box::new(value), self.mem_bytes()),
+                self.expiry(),
+                self.lru(),
+            )
+        } else {
+            let layout = shape.layout();
+            // SAFETY: `layout` is non-zero (it always includes the header byte),
+            // and `self.0` points to `shape.size()` initialized bytes.
+            let raw = unsafe { alloc::alloc(layout) };
+            let Some(ptr) = NonNull::new(raw) else {
+                alloc::handle_alloc_error(layout);
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.0.as_ptr(), ptr.as_ptr(), shape.size());
+            }
+            Block(ptr)
+        }
+    }
+
     /// Replace an inline string with `value` and the expiry with `expiry`
     /// in place, if neither changes the block's size. Returns whether it
     /// did.
@@ -894,5 +933,40 @@ mod tests {
             table.remove(at);
         }
         assert_eq!((table.len(), table.capacity()), (0, 0));
+    }
+
+    #[test]
+    fn clone_for_cow_produces_independent_inline_and_boxed_copies() {
+        let long_key = vec![b'k'; 300];
+        let long_val = vec![b'v'; 400];
+        for (key, val, exp) in [
+            (b"short".as_slice(), b"abc".as_slice(), None),
+            (b"exp6".as_slice(), b"123456".as_slice(), Some(1_700_000_000_000)),
+            (long_key.as_slice(), long_val.as_slice(), Some(u64::MAX)),
+        ] {
+            let mut orig = inline(key, val, exp);
+            let copy = orig.clone_for_cow();
+            assert_eq!(copy.key(), key);
+            assert_eq!(copy.value(), ValueRef::String(val));
+            assert_eq!(copy.expiry(), exp);
+            assert_eq!(copy.lru(), orig.lru());
+            // Mutating the original inline block must not affect the COW copy.
+            let mutated = vec![b'Z'; val.len()];
+            assert!(orig.overwrite_inline(&mutated, exp));
+            assert_eq!(copy.value(), ValueRef::String(val));
+        }
+
+        let list = Value::List(VecDeque::from([Bytes::from("a"), Bytes::from("b")]));
+        let mut boxed = Block::new(b"lst", Payload::Boxed(Box::new(list), 128), Some(500), 77);
+        let copy = boxed.clone_for_cow();
+        if let Some(Value::List(items)) = boxed.value_mut() {
+            items.push_back(Bytes::from("c"));
+        }
+        assert_eq!(
+            copy.value(),
+            Value::List(VecDeque::from([Bytes::from("a"), Bytes::from("b")])).view()
+        );
+        assert_eq!(copy.expiry(), Some(500));
+        assert_eq!(copy.lru(), 77);
     }
 }

@@ -459,23 +459,23 @@ pub struct WalStats {
 }
 
 /// Where the writer thread puts bytes. A trait so tests can inject failures.
-trait Sink: Send {
-    fn write_all(&mut self, buf: &[u8]) -> io::Result<()>;
-    fn sync(&mut self) -> io::Result<()>;
+trait Sink: Send + Sync {
+    fn write_all(&self, buf: &[u8]) -> io::Result<()>;
+    fn sync(&self) -> io::Result<()>;
 }
 
 impl Sink for File {
-    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        Write::write_all(self, buf)
+    fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+        Write::write_all(&mut (&*self), buf)
     }
 
-    fn sync(&mut self) -> io::Result<()> {
+    fn sync(&self) -> io::Result<()> {
         self.sync_data()
     }
 }
 
 /// Creates the sink for a rotation target.
-type Opener = Box<dyn FnMut(&Path) -> io::Result<Box<dyn Sink>> + Send>;
+type Opener = Box<dyn FnMut(&Path) -> io::Result<Arc<dyn Sink>> + Send>;
 
 /// Number of lanes [`Wal::submit_to`] spreads records over.
 pub const LANES: usize = 256;
@@ -517,6 +517,9 @@ enum Item {
     /// Switch to a new file once everything queued before this is durable.
     Rotate {
         path: PathBuf,
+        /// Pre-opened sink (already created and directory-synced before the
+        /// cut), or `None` to create it via `io.opener` during rotation.
+        preopened: Option<Arc<dyn Sink>>,
         reply: mpsc::Sender<io::Result<()>>,
     },
 }
@@ -529,6 +532,8 @@ struct State {
     accepted: u64,
     /// Written data is waiting for its periodic fsync, due at this time.
     sync_at: Option<Instant>,
+    /// When the last fsync completed (or the log was opened).
+    last_sync: Instant,
     /// Empty buffers that have been written, to swap into the lanes as they
     /// are emptied, so a lane does not grow a new buffer from nothing for
     /// every batch.
@@ -538,21 +543,41 @@ struct State {
     path: PathBuf,
 }
 
-/// The file side of the log. Whoever holds this lock writes: a caller of
-/// [`Wal::wait`] whose record is not written yet (the leader of a group
-/// commit), `sync`, `rotate`, or the background writer thread.
+/// The write side of the log. Held only while handing bytes to the OS via
+/// `write` (and while switching files on rotation), NEVER across a periodic or
+/// explicit `fdatasync`, so `EverySec` writers never stall behind fsync.
 struct Io {
-    sink: Box<dyn Sink>,
+    sink: Arc<dyn Sink>,
     opener: Opener,
     /// Every record with a ticket up to this has been handed to the sink.
     written: u64,
-    /// Every record with a ticket up to this is known to be fsynced.
-    synced: u64,
-    /// Bytes have been handed to the sink since the last fsync.
-    dirty: bool,
+    /// Monotonic counter incremented on every `write_all`.
+    write_seq: u64,
+    /// Cumulative bytes written across the lifetime of this WAL.
+    total_written_bytes: u64,
     /// Reused to join a batch's data into one write.
     joined: Vec<u8>,
+}
+
+/// The fsync side of the log. Serializes `fdatasync` calls independently of
+/// [`Io`], so `write_all` under `EverySec` proceeds concurrently while an
+/// fsync is in flight. Lock order: `io` -> `sync_io` -> `state`.
+struct SyncIo {
+    /// Highest `Io::write_seq` known to have been fsynced.
+    synced_seq: u64,
+    /// Highest ticket known to be fsynced.
+    synced_ticket: u64,
+    /// When the last fsync finished (or the log was opened).
     last_sync: Instant,
+}
+
+/// Snapshot of what a [`Shared::pump_write`] handed to the sink, passed to
+/// [`Shared::sync_target`] after `io` has been dropped.
+struct SyncTarget {
+    sink: Arc<dyn Sink>,
+    seq: u64,
+    written: u64,
+    total_written_bytes: u64,
 }
 
 /// Whether a [`Shared::pump`] fsyncs.
@@ -569,6 +594,7 @@ enum Fsync {
 struct Shared {
     state: Mutex<State>,
     io: Mutex<Io>,
+    sync_io: Mutex<SyncIo>,
     /// A [`Wal::wait`] caller is writing for everyone (group commit);
     /// the others wait on `led` rather than queue on `io`, so none waits
     /// behind a write or fsync it does not need.
@@ -594,9 +620,14 @@ struct Shared {
     /// The writer thread is waiting, or about to wait, on `work`. Lane
     /// submitters take `state` to wake it only then.
     writer_idle: AtomicBool,
-    /// Copies of `Io::written` and `Io::synced`, for [`Wal::wait`].
+    /// Copies of `Io::written` and `SyncIo::synced_ticket`, for [`Wal::wait`].
     written: AtomicU64,
     durable: AtomicU64,
+    /// Copy of `Io::write_seq`, updated under `io`.
+    write_seq: AtomicU64,
+    /// Cumulative bytes written to and synced from the log.
+    total_written_bytes: AtomicU64,
+    total_synced_bytes: AtomicU64,
 }
 
 impl Shared {
@@ -657,9 +688,18 @@ impl Shared {
         epoch
     }
 
-    /// Write out everything accepted so far, then fsync as `fsync` says.
-    /// Fails (and poisons the log) if the sink does.
-    fn pump(&self, io: &mut Io, fsync: Fsync) -> io::Result<()> {
+    /// Wake callers waiting on `led` / `on_led` after releasing `io`.
+    fn notify_io_done(&self) {
+        self.led.notify_all();
+        if let Some(hook) = self.on_led.get() {
+            hook();
+        }
+    }
+
+    /// Write out everything accepted so far under `io`, returning a
+    /// [`SyncTarget`] that may be fsynced after `io` is dropped. Fails (and
+    /// poisons the log) if the sink does.
+    fn pump_write(&self, io: &mut Io) -> io::Result<SyncTarget> {
         if self.stopped.load(Ordering::Acquire) {
             if let Some(failure) = &self.state.lock().failed {
                 return Err(failure.to_error());
@@ -673,7 +713,7 @@ impl Shared {
             }
             st.queued_bytes = 0;
             if st.sync_at.is_none() && st.queue.iter().any(|item| matches!(item, Item::Data { .. })) {
-                st.sync_at = Some(io.last_sync + SYNC_INTERVAL);
+                st.sync_at = Some(st.last_sync + SYNC_INTERVAL);
             }
             std::mem::take(&mut st.queue)
         };
@@ -696,16 +736,92 @@ impl Shared {
         }
         io.written = io.written.max(epoch);
         self.written.store(io.written, Ordering::Release);
+        Ok(SyncTarget {
+            sink: Arc::clone(&io.sink),
+            seq: io.write_seq,
+            written: io.written,
+            total_written_bytes: io.total_written_bytes,
+        })
+    }
+
+    /// Write out everything accepted so far (holding `io` only for `write`),
+    /// notify any waiting async callers, and then fsync outside `io` if
+    /// `fsync` says so.
+    fn pump_full(&self, fsync: Fsync) -> io::Result<()> {
+        let target = {
+            let mut io = self.io.lock();
+            let res = self.pump_write(&mut io);
+            drop(io);
+            self.notify_io_done();
+            res?
+        };
+        if fsync != Fsync::Never {
+            self.sync_target(target, fsync)?;
+        }
+        Ok(())
+    }
+
+    /// Fsync `target` under `sync_io` (without holding `io`), if `fsync` says
+    /// it is due and `target.seq` has not already been synced.
+    fn sync_target(&self, target: SyncTarget, fsync: Fsync) -> io::Result<()> {
+        let mut sync_st = self.sync_io.lock();
+        if self.stopped.load(Ordering::Acquire) {
+            if let Some(failure) = &self.state.lock().failed {
+                return Err(failure.to_error());
+            }
+        }
         let due = match fsync {
             Fsync::Now => true,
-            Fsync::IfDue => io.last_sync.elapsed() >= SYNC_INTERVAL,
+            Fsync::IfDue => sync_st.last_sync.elapsed() >= SYNC_INTERVAL,
             Fsync::Never => false,
         };
-        if due || !io.dirty {
-            if let Err(e) = self.sync_now(io) {
+        if sync_st.synced_seq < target.seq {
+            if !due {
+                return Ok(());
+            }
+            if let Err(e) = target.sink.sync() {
                 self.fail(&e);
                 return Err(e);
             }
+            self.fsyncs.fetch_add(1, Ordering::Relaxed);
+            sync_st.synced_seq = target.seq;
+            sync_st.last_sync = Instant::now();
+            self.total_synced_bytes
+                .store(target.total_written_bytes, Ordering::Release);
+            let mut st = self.state.lock();
+            st.last_sync = sync_st.last_sync;
+            if self.write_seq.load(Ordering::Acquire) == sync_st.synced_seq {
+                st.sync_at = None;
+            } else {
+                st.sync_at = Some(sync_st.last_sync + SYNC_INTERVAL);
+            }
+        }
+        if target.written > sync_st.synced_ticket {
+            sync_st.synced_ticket = target.written;
+            self.durable.store(sync_st.synced_ticket, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Fsync `io.sink` while holding `io` (for `Item::Rotate`, which must
+    /// ensure the old generation is completely durable before switching to
+    /// the new one). Lock order: `io` -> `sync_io` -> `state`.
+    fn sync_under_io(&self, io: &mut Io) -> io::Result<()> {
+        let mut sync_st = self.sync_io.lock();
+        if sync_st.synced_seq < io.write_seq {
+            io.sink.sync()?;
+            self.fsyncs.fetch_add(1, Ordering::Relaxed);
+            sync_st.synced_seq = io.write_seq;
+            sync_st.last_sync = Instant::now();
+            self.total_synced_bytes
+                .store(io.total_written_bytes, Ordering::Release);
+            let mut st = self.state.lock();
+            st.last_sync = sync_st.last_sync;
+            st.sync_at = None;
+        }
+        if io.written > sync_st.synced_ticket {
+            sync_st.synced_ticket = io.written;
+            self.durable.store(sync_st.synced_ticket, Ordering::Release);
         }
         Ok(())
     }
@@ -729,27 +845,37 @@ impl Shared {
                         buffers.push(bytes);
                         last = last.max(tag);
                     }
-                    if let [only] = buffers.as_slice() {
+                    let written_len = if let [only] = buffers.as_slice() {
                         io.sink.write_all(only)?;
+                        only.len()
                     } else {
                         io.joined.clear();
                         for bytes in &buffers {
                             io.joined.extend_from_slice(bytes);
                         }
                         io.sink.write_all(&io.joined)?;
-                    }
+                        io.joined.len()
+                    };
                     spare.extend(
                         buffers
                             .into_iter()
                             .filter(|bytes| bytes.capacity() <= SPARE_CAPACITY),
                     );
-                    io.dirty = true;
+                    io.write_seq += 1;
+                    self.write_seq.store(io.write_seq, Ordering::Release);
+                    io.total_written_bytes = io.total_written_bytes.saturating_add(written_len as u64);
+                    self.total_written_bytes
+                        .store(io.total_written_bytes, Ordering::Release);
                     io.written = io.written.max(last);
                 }
-                Item::Rotate { path, reply } => {
+                Item::Rotate {
+                    path,
+                    preopened,
+                    reply,
+                } => {
                     // The old file must be complete on disk before the new one
-                    // can be seen to exist: startup relies on that.
-                    if let Err(e) = self.sync_now(io) {
+                    // can receive records: startup relies on that.
+                    if let Err(e) = self.sync_under_io(io) {
                         // Poison the log before the caller can hear about
                         // it: once `rotate` has returned this error, no
                         // `submit` may be accepted (under `EverySec` its
@@ -758,10 +884,17 @@ impl Shared {
                         let _ = reply.send(Err(Failure::of(&e).to_error()));
                         return Err(e);
                     }
-                    let outcome = (io.opener)(&path).map(|sink| {
-                        io.sink = sink;
-                        self.state.lock().path = path;
-                    });
+                    let outcome = match preopened {
+                        Some(sink) => {
+                            io.sink = sink;
+                            self.state.lock().path = path;
+                            Ok(())
+                        }
+                        None => (io.opener)(&path).map(|sink| {
+                            io.sink = sink;
+                            self.state.lock().path = path;
+                        }),
+                    };
                     let _ = reply.send(outcome);
                 }
             }
@@ -777,23 +910,6 @@ impl Shared {
         }
         self.stopped.store(true, Ordering::Release);
         self.work.notify_all();
-    }
-
-    /// Fsync what has been written, if anything, and publish how far the log
-    /// is durable.
-    fn sync_now(&self, io: &mut Io) -> io::Result<()> {
-        if io.dirty {
-            io.sink.sync()?;
-            self.fsyncs.fetch_add(1, Ordering::Relaxed);
-            io.dirty = false;
-            io.last_sync = Instant::now();
-            self.state.lock().sync_at = None;
-        }
-        if io.written > io.synced {
-            io.synced = io.written;
-            self.durable.store(io.synced, Ordering::Release);
-        }
-        Ok(())
     }
 
     /// The error for a refused submission.
@@ -835,23 +951,25 @@ impl Wal {
                 let _ = fs::remove_file(new_path);
                 return Err(e);
             }
-            Ok(Box::new(file) as Box<dyn Sink>)
+            Ok(Arc::new(file) as Arc<dyn Sink>)
         });
-        Wal::start(path.to_path_buf(), Box::new(file), opener, policy)
+        Wal::start(path.to_path_buf(), Arc::new(file), opener, policy)
     }
 
     fn start(
         path: PathBuf,
-        sink: Box<dyn Sink>,
+        sink: Arc<dyn Sink>,
         opener: Opener,
         policy: FsyncPolicy,
     ) -> io::Result<Wal> {
+        let now = Instant::now();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
                 queued_bytes: 0,
                 accepted: 0,
                 sync_at: None,
+                last_sync: now,
                 spare: Vec::new(),
                 failed: None,
                 closing: false,
@@ -861,10 +979,14 @@ impl Wal {
                 sink,
                 opener,
                 written: 0,
-                synced: 0,
-                dirty: false,
+                write_seq: 0,
+                total_written_bytes: 0,
                 joined: Vec::new(),
-                last_sync: Instant::now(),
+            }),
+            sync_io: Mutex::new(SyncIo {
+                synced_seq: 0,
+                synced_ticket: 0,
+                last_sync: now,
             }),
             leader: Mutex::new(false),
             led: Condvar::new(),
@@ -880,6 +1002,9 @@ impl Wal {
             writer_idle: AtomicBool::new(false),
             written: AtomicU64::new(0),
             durable: AtomicU64::new(0),
+            write_seq: AtomicU64::new(0),
+            total_written_bytes: AtomicU64::new(0),
+            total_synced_bytes: AtomicU64::new(0),
         });
         let writer = Writer {
             shared: Arc::clone(&shared),
@@ -1007,10 +1132,17 @@ impl Wal {
         Ok(Ticket(ticket))
     }
 
-    /// Write and fsync as `fsync` says, under the `io` lock.
+    /// Write and fsync as `fsync` says.
     fn pump(&self, fsync: Fsync) -> io::Result<()> {
-        let mut io = self.shared.io.lock();
-        self.shared.pump(&mut io, fsync)
+        self.shared.pump_full(fsync)
+    }
+
+    /// Bytes written to the OS since the last completed fsync.
+    pub(crate) fn unsynced_bytes(&self) -> u64 {
+        self.shared
+            .total_written_bytes
+            .load(Ordering::Acquire)
+            .saturating_sub(self.shared.total_synced_bytes.load(Ordering::Acquire))
     }
 
     /// Return once the record behind `ticket` is as safe as the policy
@@ -1067,7 +1199,7 @@ impl Wal {
                     std::hint::spin_loop();
                 }
             }
-            {
+            let io_guard = {
                 let mut leading = shared.leader.lock();
                 if done() {
                     return Ok(true);
@@ -1081,22 +1213,40 @@ impl Wal {
                     shared.led.wait(&mut leading);
                     continue;
                 }
-                *leading = true;
-                shared.leading.store(true, Ordering::Release);
-            }
-            let outcome = {
-                let mut io = shared.io.lock();
-                shared.pump(&mut io, fsync)
+                if !block {
+                    // Non-blocking (async EverySec): yield rather than block a
+                    // runtime worker if `Writer` or `rotate` currently holds
+                    // `io`. Whoever holds `io` wakes `on_led` on release.
+                    let Some(io) = shared.io.try_lock() else {
+                        return Ok(false);
+                    };
+                    *leading = true;
+                    shared.leading.store(true, Ordering::Release);
+                    Some(io)
+                } else {
+                    *leading = true;
+                    shared.leading.store(true, Ordering::Release);
+                    None
+                }
+            };
+            let outcome = match io_guard {
+                Some(mut io) => {
+                    let res = shared.pump_write(&mut io);
+                    drop(io);
+                    match res {
+                        Ok(target) if fsync != Fsync::Never => shared.sync_target(target, fsync),
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                }
+                None => shared.pump_full(fsync),
             };
             {
                 let mut leading = shared.leader.lock();
                 *leading = false;
                 shared.leading.store(false, Ordering::Release);
             }
-            shared.led.notify_all();
-            if let Some(hook) = shared.on_led.get() {
-                hook();
-            }
+            shared.notify_io_done();
             outcome?;
         }
     }
@@ -1125,6 +1275,28 @@ impl Wal {
     /// file and only this call fails. If the current file cannot be fsynced
     /// the log fails as a whole.
     pub fn rotate(&self, new_path: impl AsRef<Path>) -> io::Result<()> {
+        let pending = self.enqueue_rotate_inner(new_path.as_ref().to_path_buf(), None)?;
+        self.finish_rotate(pending)
+    }
+
+    /// Queue a rotation to a pre-opened, directory-synced file in memory
+    /// without performing any disk I/O. Every record accepted before this call
+    /// stays in the current generation; every record accepted after lands in
+    /// `new_path`. Call [`Wal::finish_rotate`] outside any global lock to
+    /// drive the rotation to completion.
+    pub(crate) fn enqueue_rotate_preopened(
+        &self,
+        new_path: PathBuf,
+        file: File,
+    ) -> io::Result<PendingRotate> {
+        self.enqueue_rotate_inner(new_path, Some(Arc::new(file)))
+    }
+
+    fn enqueue_rotate_inner(
+        &self,
+        path: PathBuf,
+        preopened: Option<Arc<dyn Sink>>,
+    ) -> io::Result<PendingRotate> {
         let (reply, result) = mpsc::channel();
         {
             let mut lanes = self.shared.lock_lanes();
@@ -1137,13 +1309,20 @@ impl Wal {
             }
             self.shared.flush_lanes(&mut lanes, &mut st);
             st.queue.push_back(Item::Rotate {
-                path: new_path.as_ref().to_path_buf(),
+                path,
+                preopened,
                 reply,
             });
+            self.shared.work.notify_one();
         }
+        Ok(PendingRotate(result))
+    }
+
+    /// Complete a rotation queued by [`Wal::enqueue_rotate_preopened`].
+    pub(crate) fn finish_rotate(&self, pending: PendingRotate) -> io::Result<()> {
         // Takes the rotation (or finds that another pump already did).
         self.pump(Fsync::Never)?;
-        match result.recv() {
+        match pending.0.recv() {
             Ok(outcome) => outcome,
             // The request was dropped: the log failed underneath it.
             Err(_) => Err(self.shared.refusal()),
@@ -1239,10 +1418,7 @@ impl Writer {
                 return;
             };
             let closing = fsync == Fsync::Now && self.shared.stopped.load(Ordering::Acquire);
-            let outcome = {
-                let mut io = self.shared.io.lock();
-                self.shared.pump(&mut io, fsync)
-            };
+            let outcome = self.shared.pump_full(fsync);
             if let Err(e) = outcome {
                 tracing::error!("write-ahead log stopped: {e}");
                 guard.clean = true;
@@ -1480,6 +1656,18 @@ impl SnapshotChunk {
         self.bytes.len()
     }
 
+    /// Clear all records while keeping the underlying byte buffer for reuse
+    /// across shards (capping retained capacity to avoid holding onto a
+    /// one-off spike from an oversized shard).
+    pub fn clear(&mut self) {
+        const MAX_RETAINED_CAPACITY: usize = 16 * 1024 * 1024;
+        self.bytes.clear();
+        self.records = 0;
+        if self.bytes.capacity() > MAX_RETAINED_CAPACITY {
+            self.bytes.shrink_to(MAX_RETAINED_CAPACITY);
+        }
+    }
+
     /// Append one record, applying the same validation and escaping as
     /// [`SnapshotWriter::write`].
     pub fn push<B: AsRef<[u8]>>(&mut self, record: &[B]) -> io::Result<()> {
@@ -1527,6 +1715,80 @@ impl SnapshotChunk {
         self.records += 1;
         Ok(())
     }
+
+    /// Fast path for encoding a `STRING` snapshot record (`[SELECT db,] STRING
+    /// key expiry value`), avoiding reserved-marker checks and slice-of-slices
+    /// overhead on the 99% string case.
+    pub fn push_string_record(
+        &mut self,
+        db_bytes: Option<&[u8]>,
+        key: &[u8],
+        expiry: &[u8],
+        value: &[u8],
+    ) -> io::Result<()> {
+        if key.len() > resp::MAX_BULK_LEN || value.len() > resp::MAX_BULK_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a record element is too large",
+            ));
+        }
+        let extra = db_bytes.map_or(0, |d| d.len() + 32);
+        self.bytes.reserve(key.len() + expiry.len() + value.len() + extra + 64);
+        if let Some(db) = db_bytes {
+            self.bytes.extend_from_slice(b"*6\r\n$6\r\nSELECT\r\n");
+            write_resp_bulk(&mut self.bytes, db);
+            self.bytes.extend_from_slice(b"$6\r\nSTRING\r\n");
+        } else {
+            self.bytes.extend_from_slice(b"*4\r\n$6\r\nSTRING\r\n");
+        }
+        write_resp_bulk(&mut self.bytes, key);
+        write_resp_bulk(&mut self.bytes, expiry);
+        write_resp_bulk(&mut self.bytes, value);
+        self.records += 1;
+        Ok(())
+    }
+}
+
+/// Flush & initiate background page-cache writeback of `snapshot.resp.tmp`
+/// every 4 MB so dirty pages stay bounded (~8 MB max) and the final `fsync`
+/// does not saturate the NVMe queue or stall WAL writes.
+const SNAPSHOT_SYNC_WINDOW: u64 = 4 * 1024 * 1024;
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn sync_range_and_evict(file: &File, prev_start: u64, prev_end: u64, cur_end: u64) {
+    use std::os::unix::io::AsRawFd;
+    const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1;
+    const SYNC_FILE_RANGE_WRITE: u32 = 2;
+    const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    extern "C" {
+        fn sync_file_range(fd: i32, offset: i64, nbytes: i64, flags: u32) -> i32;
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is an open file descriptor owned by `file`. Both calls are
+    // best-effort writeback/cache hints; durability still comes from the final
+    // `sync_file()` in `commit_bytes()`.
+    unsafe {
+        if cur_end > prev_end {
+            let _ = sync_file_range(
+                fd,
+                prev_end as i64,
+                (cur_end - prev_end) as i64,
+                SYNC_FILE_RANGE_WRITE,
+            );
+        }
+        if prev_end > prev_start {
+            let len = (prev_end - prev_start) as i64;
+            let _ = sync_file_range(
+                fd,
+                prev_start as i64,
+                len,
+                SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER,
+            );
+            let _ = posix_fadvise(fd, prev_start as i64, len, POSIX_FADV_DONTNEED);
+        }
+    }
 }
 
 pub struct SnapshotWriter {
@@ -1535,6 +1797,11 @@ pub struct SnapshotWriter {
     path: PathBuf,
     records: u64,
     bytes: u64,
+    /// Offset up to which background writeback has already been waited on and
+    /// evicted from the page cache.
+    synced_offset: u64,
+    /// Offset up to which background writeback has been initiated.
+    flushed_offset: u64,
     scratch: Vec<u8>,
 }
 
@@ -1552,6 +1819,8 @@ impl SnapshotWriter {
             path,
             records: 0,
             bytes: 0,
+            synced_offset: 0,
+            flushed_offset: 0,
             scratch: Vec::new(),
         };
         writer.put(&[
@@ -1560,6 +1829,24 @@ impl SnapshotWriter {
             Bytes::from(wal_generation.to_string()),
         ])?;
         Ok(writer)
+    }
+
+    /// Initiate smooth background writeback when enough new bytes have
+    /// accumulated since the last window, preventing huge dirty-page bursts at
+    /// `commit` time.
+    fn maybe_pace_writeback(&mut self) -> io::Result<()> {
+        if self.bytes.saturating_sub(self.flushed_offset) < SNAPSHOT_SYNC_WINDOW {
+            return Ok(());
+        }
+        let Some(out) = self.out.as_mut() else {
+            return Ok(());
+        };
+        out.flush()?;
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        sync_range_and_evict(out.get_ref(), self.synced_offset, self.flushed_offset, self.bytes);
+        self.synced_offset = self.flushed_offset;
+        self.flushed_offset = self.bytes;
+        Ok(())
     }
 
     fn put(&mut self, record: &[Bytes]) -> io::Result<()> {
@@ -1585,10 +1872,10 @@ impl SnapshotWriter {
                 out.write_all(&self.scratch)?;
                 self.bytes += self.scratch.len() as u64;
                 self.records += 1;
-                Ok(())
             }
-            None => Err(closed_error()),
+            None => return Err(closed_error()),
         }
+        self.maybe_pace_writeback()
     }
 
     /// Write every record previously encoded into `chunk`.
@@ -1601,10 +1888,10 @@ impl SnapshotWriter {
                 out.write_all(&chunk.bytes)?;
                 self.bytes += chunk.bytes.len() as u64;
                 self.records += chunk.records;
-                Ok(())
             }
-            None => Err(closed_error()),
+            None => return Err(closed_error()),
         }
+        self.maybe_pace_writeback()
     }
 
     /// Records written so far.
@@ -2071,6 +2358,62 @@ impl DataDir {
         })
     }
 
+    /// Prepare a snapshot outside any global store lock: reserves the next
+    /// WAL generation, creates and directory-syncs the new empty WAL file, and
+    /// creates `snapshot.resp.tmp` with its header.
+    ///
+    /// Call [`PreparedSnapshot::enqueue_cut`] while holding all shard locks
+    /// (pure in-memory, zero disk I/O), release all shard locks, and then call
+    /// [`CutSnapshot::finish`] to complete the WAL rotation and obtain the
+    /// [`Snapshot`] writer.
+    pub(crate) fn prepare_snapshot(&self) -> io::Result<PreparedSnapshot> {
+        let generation = {
+            let mut st = self.inner.state.lock();
+            if st.snapshotting {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "a snapshot is already in progress",
+                ));
+            }
+            let generation = st.last_generation.checked_add(1).ok_or_else(|| {
+                io::Error::other(
+                    "the log generation counter is exhausted; no further snapshot is possible",
+                )
+            })?;
+            st.last_generation = generation;
+            st.snapshotting = true;
+            generation
+        };
+        let next_wal_path = wal_path(&self.inner.dir, generation);
+        let setup = (|| -> io::Result<(File, SnapshotWriter)> {
+            let wal_file = OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .open(&next_wal_path)?;
+            if let Err(e) = sync_dir(parent_dir(&next_wal_path)) {
+                drop(wal_file);
+                let _ = fs::remove_file(&next_wal_path);
+                return Err(e);
+            }
+            let writer = SnapshotWriter::create(snapshot_path(&self.inner.dir), generation)?;
+            Ok((wal_file, writer))
+        })();
+        match setup {
+            Ok((wal_file, writer)) => Ok(PreparedSnapshot {
+                dir: Arc::clone(&self.inner),
+                generation,
+                next_wal_path,
+                wal_file: Some(wal_file),
+                writer: Some(writer),
+                handed_off: false,
+            }),
+            Err(e) => {
+                self.inner.state.lock().snapshotting = false;
+                Err(e)
+            }
+        }
+    }
+
     /// Flush, fsync and close the log. See [`Wal::close`].
     pub fn close(&self) -> io::Result<()> {
         self.inner.wal.close()
@@ -2080,6 +2423,116 @@ impl DataDir {
 impl fmt::Debug for DataDir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DataDir").field("dir", &self.inner.dir).finish()
+    }
+}
+
+/// Handle for a WAL rotation queued in memory by
+/// [`Wal::enqueue_rotate_preopened`].
+pub(crate) struct PendingRotate(mpsc::Receiver<io::Result<()>>);
+
+/// A snapshot whose next WAL file and `.tmp` file have been created outside
+/// any global store lock. Call [`PreparedSnapshot::enqueue_cut`] under the
+/// global cut lock (zero disk I/O), then [`CutSnapshot::finish`] after
+/// releasing it.
+pub(crate) struct PreparedSnapshot {
+    dir: Arc<DirInner>,
+    generation: u64,
+    next_wal_path: PathBuf,
+    wal_file: Option<File>,
+    writer: Option<SnapshotWriter>,
+    handed_off: bool,
+}
+
+impl PreparedSnapshot {
+    /// Queue the WAL cut in memory (zero disk I/O). Call while holding all
+    /// shard locks so every pre-cut write stays in the old generation and
+    /// every post-cut write goes to the new generation.
+    pub(crate) fn enqueue_cut(mut self) -> io::Result<CutSnapshot> {
+        let wal_file = self.wal_file.take().ok_or_else(closed_error)?;
+        let pending = self
+            .dir
+            .wal
+            .enqueue_rotate_preopened(self.next_wal_path.clone(), wal_file)?;
+        let writer = self.writer.take().ok_or_else(closed_error)?;
+        let dir = Arc::clone(&self.dir);
+        let generation = self.generation;
+        self.handed_off = true;
+        Ok(CutSnapshot {
+            dir,
+            generation,
+            writer: Some(writer),
+            pending: Some(pending),
+            handed_off: false,
+        })
+    }
+}
+
+impl Drop for PreparedSnapshot {
+    fn drop(&mut self) {
+        if self.handed_off {
+            return;
+        }
+        self.writer = None;
+        if self.wal_file.take().is_some() {
+            let _ = fs::remove_file(&self.next_wal_path);
+        }
+        self.dir.state.lock().snapshotting = false;
+    }
+}
+
+/// A snapshot whose WAL cut has been queued in memory and is awaiting
+/// completion outside the global store lock.
+pub(crate) struct CutSnapshot {
+    dir: Arc<DirInner>,
+    generation: u64,
+    writer: Option<SnapshotWriter>,
+    pending: Option<PendingRotate>,
+    handed_off: bool,
+}
+
+impl CutSnapshot {
+    /// Complete the queued WAL rotation (fsyncing the previous WAL generation
+    /// and switching to the pre-opened file) and return the [`Snapshot`].
+    pub(crate) fn finish(mut self) -> io::Result<Snapshot> {
+        let pending = self.pending.take().ok_or_else(closed_error)?;
+        self.dir.wal.finish_rotate(pending)?;
+        let writer = self.writer.take().ok_or_else(closed_error)?;
+        let dir = Arc::clone(&self.dir);
+        let generation = self.generation;
+        self.handed_off = true;
+        Ok(Snapshot {
+            dir,
+            writer: Some(writer),
+            generation,
+            committed: false,
+        })
+    }
+}
+
+impl Drop for CutSnapshot {
+    fn drop(&mut self) {
+        if self.handed_off {
+            return;
+        }
+        self.writer = None;
+        self.pending = None;
+        // Refresh prior WAL bytes if rotation had already switched files.
+        let current_gen = self
+            .dir
+            .wal
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(parse_wal_name)
+            .unwrap_or(0);
+        let prior = wal_generations(&self.dir.dir).map_or(0, |gens| {
+            gens.into_iter()
+                .filter(|&g| g < current_gen)
+                .map(|g| fs::metadata(wal_path(&self.dir.dir, g)).map_or(0, |m| m.len()))
+                .sum()
+        });
+        self.dir.prior_wal_bytes.store(prior, Ordering::Release);
+        self.dir.state.lock().snapshotting = false;
     }
 }
 
@@ -2195,7 +2648,7 @@ mod tests {
     struct FakeSink(Arc<Disk>);
 
     impl Sink for FakeSink {
-        fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        fn write_all(&self, buf: &[u8]) -> io::Result<()> {
             if self.0.fail_writes.load(Ordering::SeqCst) {
                 return Err(io::Error::new(io::ErrorKind::StorageFull, "disk full"));
             }
@@ -2203,7 +2656,7 @@ mod tests {
             Ok(())
         }
 
-        fn sync(&mut self) -> io::Result<()> {
+        fn sync(&self) -> io::Result<()> {
             self.0.syncs_entered.fetch_add(1, Ordering::SeqCst);
             while self.0.hold_syncs.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(1));
@@ -2242,11 +2695,11 @@ mod tests {
             }
             let next = Arc::new(Disk::default());
             list.lock().push(Arc::clone(&next));
-            Ok(Box::new(FakeSink(next)) as Box<dyn Sink>)
+            Ok(Arc::new(FakeSink(next)) as Arc<dyn Sink>)
         });
         let wal = Wal::start(
             PathBuf::from("fake"),
-            Box::new(FakeSink(Arc::clone(&disk))),
+            Arc::new(FakeSink(Arc::clone(&disk))),
             opener,
             policy,
         )
@@ -2794,5 +3247,49 @@ mod tests {
         assert_eq!(dir.snapshot_bytes(), snap_len);
         assert_eq!(dir.wal_bytes(), 0);
         drop(dir);
+    }
+
+    /// Under `EverySec`, a slow in-flight `fdatasync` (e.g. periodic 1s fsync
+    /// or pre-snapshot `wal.sync()`) must NEVER block `EverySec` `write()` /
+    /// `append()` / `try_wait()` callers.
+    #[test]
+    fn everysec_writes_do_not_block_behind_in_flight_fsync() {
+        let r = rig(FsyncPolicy::EverySec);
+        r.wal.append(&rec(&["SET", "init", "1"])).unwrap();
+
+        // Stall the next fsync indefinitely until we explicitly release it.
+        r.disk.hold_syncs.store(true, Ordering::SeqCst);
+        let syncer = {
+            let wal = Arc::clone(&r.wal);
+            thread::spawn(move || wal.sync().unwrap())
+        };
+        wait_until("fsync to enter", || {
+            r.disk.syncs_entered.load(Ordering::SeqCst) >= 1
+        });
+
+        // While `fdatasync` is stalled, `EverySec` writers (both `append` and
+        // `submit_to` + `try_wait`) must keep completing immediately!
+        let started = Instant::now();
+        for i in 0..200u32 {
+            let t = r
+                .wal
+                .submit_to(i as usize, &rec(&["SET", "k", &i.to_string()]))
+                .unwrap();
+            while !r.wal.try_wait(t).unwrap() {
+                thread::yield_now();
+            }
+        }
+        r.wal.append(&rec(&["SET", "after", "sync_blocked"])).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "EverySec writes stalled behind in-flight fsync: {:?}",
+            started.elapsed()
+        );
+
+        // Release the stalled fsync and verify everything lands cleanly.
+        r.disk.hold_syncs.store(false, Ordering::SeqCst);
+        syncer.join().unwrap();
+        r.wal.close().unwrap();
+        assert_eq!(decode(&r.disk.written.lock()).len(), 202);
     }
 }

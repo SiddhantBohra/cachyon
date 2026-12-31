@@ -568,6 +568,13 @@ pub struct Shard {
     /// Whether [`Hooks`] are installed, so that expired keys removed here
     /// are noted in `expired`.
     journaled: bool,
+    /// Whether a point-in-time snapshot is currently capturing this shard via
+    /// copy-on-write. Checked on mutations; `false` when no snapshot is active
+    /// (a single predicted-not-taken branch, zero allocations, zero atomics).
+    cow_active: bool,
+    /// Pre-cut entries preserved while `cow_active` is true, taken and dropped
+    /// outside the shard lock once the snapshot thread captures this shard.
+    cow: Option<Box<CowOverlay>>,
     /// Keys removed because they had expired since the lock was taken (only
     /// when `journaled`), each with its database, for the [`Hooks`] to log.
     expired: Vec<(u32, Bytes)>,
@@ -695,6 +702,91 @@ struct Parked {
     watched: HashMap<Box<[u8]>, Watched>,
     waiting: HashMap<Box<[u8]>, Queue>,
     memory_bytes: usize,
+}
+
+/// One key's pre-cut state saved before a post-cut mutation during a snapshot.
+pub(crate) enum CowEntry {
+    /// The key did not exist at the snapshot cut (inserted after the cut).
+    Absent,
+    /// The key existed at the snapshot cut with this block and `NO-EVICT` flag.
+    Present { block: Block, blessed: bool },
+}
+
+impl CowEntry {
+    pub(crate) fn as_present(&self) -> Option<(&[u8], ValueRef<'_>, Option<u64>, bool)> {
+        match self {
+            CowEntry::Absent => None,
+            CowEntry::Present { block, blessed } => {
+                Some((block.key(), block.value(), block.expiry(), *blessed))
+            }
+        }
+    }
+}
+
+/// Pre-cut database contents moved out of a shard on `FLUSHDB` (or finalized
+/// on `SWAPDB`) while a snapshot is in progress.
+pub(crate) struct FrozenDb {
+    table: Table,
+    blessed: HashSet<Bytes>,
+}
+
+impl FrozenDb {
+    pub(crate) fn iter_all(&self) -> impl Iterator<Item = (&[u8], ValueRef<'_>, Option<u64>, bool)> {
+        self.table.iter().map(|(_, block)| {
+            let key = block.key();
+            let blessed = !self.blessed.is_empty() && self.blessed.contains(key);
+            (key, block.value(), block.expiry(), blessed)
+        })
+    }
+}
+
+/// Pre-cut state preserved for one database in a shard.
+#[derive(Default)]
+pub(crate) struct CowDb {
+    /// Keys whose pre-cut state has been saved individually.
+    pub(crate) keys: HashMap<Box<[u8]>, CowEntry>,
+    /// Set by `FLUSHDB` (`clear`, moving the remaining un-overlaid `table` and
+    /// `blessed` here in O(1)) or `SWAPDB` (cloning remaining un-overlaid keys
+    /// into `keys`). Once `Some`, this database's pre-cut state is complete and
+    /// no further COW tracking is needed for it.
+    pub(crate) frozen: Option<FrozenDb>,
+}
+
+impl CowDb {
+    #[inline]
+    pub(crate) fn contains_key(&self, key: &[u8]) -> bool {
+        self.keys.contains_key(key)
+    }
+
+    #[inline]
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.frozen.is_some()
+    }
+}
+
+/// Per-shard pre-cut state accumulated while a point-in-time snapshot is
+/// capturing this shard.
+#[derive(Default)]
+pub(crate) struct CowOverlay {
+    dbs: [Option<Box<CowDb>>; DATABASES],
+}
+
+impl CowOverlay {
+    #[inline]
+    pub(crate) fn db(&self, db: u32) -> Option<&CowDb> {
+        self.dbs[db as usize].as_deref()
+    }
+
+    fn db_mut(&mut self, db: u32) -> &mut CowDb {
+        self.dbs[db as usize].get_or_insert_with(Box::default)
+    }
+
+    pub(crate) fn into_dbs(self) -> impl Iterator<Item = (u32, Box<CowDb>)> {
+        self.dbs
+            .into_iter()
+            .enumerate()
+            .filter_map(|(db, entry)| entry.map(|cow| (db as u32, cow)))
+    }
 }
 
 /// The connections blocked on one key.
@@ -832,6 +924,120 @@ impl Shard {
         }
     }
 
+    // ---- snapshot copy-on-write overlay ------------------------------------
+
+    /// Arm copy-on-write preservation on this shard at a snapshot cut.
+    pub(crate) fn begin_snapshot_cow(&mut self) {
+        debug_assert!(!self.cow_active);
+        debug_assert!(self.cow.is_none());
+        self.cow_active = true;
+    }
+
+    /// Disarm copy-on-write preservation and return any pre-cut entries
+    /// accumulated since the cut (to be encoded and dropped outside the shard
+    /// lock).
+    pub(crate) fn take_cow_overlay(&mut self) -> Option<Box<CowOverlay>> {
+        self.cow_active = false;
+        self.cow.take()
+    }
+
+    #[inline]
+    fn cow_before_insert(&mut self, key: &[u8]) {
+        if self.cow_active {
+            self.cow_record_absent(key);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cow_record_absent(&mut self, key: &[u8]) {
+        let db = self.cow.get_or_insert_with(Box::default).db_mut(self.open);
+        if db.frozen.is_none() && !db.keys.contains_key(key) {
+            db.keys.insert(key.into(), CowEntry::Absent);
+        }
+    }
+
+    #[inline]
+    fn cow_before_mutate_slot(&mut self, at: usize) {
+        if self.cow_active {
+            self.cow_record_slot_clone(at);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cow_record_slot_clone(&mut self, at: usize) {
+        let db = self.cow.get_or_insert_with(Box::default).db_mut(self.open);
+        if db.frozen.is_some() {
+            return;
+        }
+        let block = self.table.block(at);
+        let key = block.key();
+        if !db.keys.contains_key(key) {
+            let blessed = !self.blessed.is_empty() && self.blessed.contains(key);
+            let cloned = block.clone_for_cow();
+            db.keys.insert(key.into(), CowEntry::Present { block: cloned, blessed });
+        }
+    }
+
+    /// Preserve a removed or replaced block in the COW overlay without cloning
+    /// it. Returns `Some(old)` if the overlay did not need it (so the caller
+    /// may drop or recycle it), or `None` if moved into the overlay.
+    #[cold]
+    #[inline(never)]
+    fn cow_take_replaced_block(&mut self, old: Block, was_blessed: bool) -> Option<Block> {
+        let db = self.cow.get_or_insert_with(Box::default).db_mut(self.open);
+        if db.frozen.is_some() || db.keys.contains_key(old.key()) {
+            return Some(old);
+        }
+        let key: Box<[u8]> = old.key().into();
+        db.keys.insert(key, CowEntry::Present { block: old, blessed: was_blessed });
+        None
+    }
+
+    /// Freeze the open database on `FLUSHDB` in O(1) by moving the remaining
+    /// live table and blessed set into the COW overlay.
+    #[cold]
+    #[inline(never)]
+    fn cow_freeze_open_db_take(&mut self) {
+        let db = self.cow.get_or_insert_with(Box::default).db_mut(self.open);
+        if db.frozen.is_none() {
+            let table = std::mem::take(&mut self.table);
+            let blessed = std::mem::take(&mut self.blessed);
+            db.frozen = Some(FrozenDb { table, blessed });
+        }
+    }
+
+    /// Freeze `target_db` on `SWAPDB` by cloning any remaining un-overlaid
+    /// pre-cut keys into its COW map.
+    #[cold]
+    #[inline(never)]
+    fn cow_freeze_db_clone(&mut self, target_db: u32) {
+        self.in_database(target_db, |shard| {
+            let db = shard.cow.get_or_insert_with(Box::default).db_mut(target_db);
+            if db.frozen.is_some() {
+                return;
+            }
+            for (_, block) in shard.table.iter() {
+                let key = block.key();
+                if !db.keys.contains_key(key) {
+                    let blessed = !shard.blessed.is_empty() && shard.blessed.contains(key);
+                    db.keys.insert(
+                        key.into(),
+                        CowEntry::Present {
+                            block: block.clone_for_cow(),
+                            blessed,
+                        },
+                    );
+                }
+            }
+            db.frozen = Some(FrozenDb {
+                table: Table::default(),
+                blessed: HashSet::new(),
+            });
+        });
+    }
+
     // ---- databases ---------------------------------------------------------
 
     /// The database that is open: the one every method works on.
@@ -953,6 +1159,10 @@ impl Shard {
         if a == b {
             return;
         }
+        if self.cow_active {
+            self.cow_freeze_db_clone(a);
+            self.cow_freeze_db_clone(b);
+        }
         let back = self.open;
         for (this, other) in [(a, b), (b, a)] {
             self.open(this);
@@ -1070,6 +1280,9 @@ impl Shard {
     /// Returns how many went, and whether the key did.
     fn reap_fields(&mut self, at: usize, now: u64, limit: usize) -> (usize, bool) {
         self.reconcile_dirty_boxed();
+        if self.cow_active && self.table.block(at).value().has_expired_part(now) {
+            self.cow_record_slot_clone(at);
+        }
         let (fields, emptied, set) = match self.table.block_mut(at).value_mut() {
             Some(Value::Hash(hash)) => (hash.take_expired(now, limit), hash.is_empty(), false),
             Some(Value::Set(set)) => (set.take_expired(now, limit), set.is_empty(), true),
@@ -1161,8 +1374,12 @@ impl Shard {
 
     /// Take out the block in slot `at`, which has expired.
     fn remove_expired_at(&mut self, at: usize) {
+        let was_blessed = self.cow_active && self.is_blessed(self.table.block(at).key());
         let block = self.remove_at(at);
         self.note_expired(block.key());
+        if self.cow_active {
+            let _ = self.cow_take_replaced_block(block, was_blessed);
+        }
     }
 
     /// Note that `key` was removed because it had expired.
@@ -1260,6 +1477,7 @@ impl Shard {
         self.reconcile_dirty_boxed();
         let at = self.find_live(key, now)?;
         self.touch_lru(at);
+        self.cow_before_mutate_slot(at);
         self.lend(key);
         self.ensure_boxed(at);
         self.dirty_boxed = Some(at);
@@ -1327,6 +1545,9 @@ impl Shard {
                 // A string replacing one of the same length is written over
                 // it, saving an allocation. Memory size does not change.
                 if let Payload::Inline(text) = payload {
+                    if self.cow_active && self.table.block(at).can_overwrite_inline(text.len(), expires_at) {
+                        self.cow_record_slot_clone(at);
+                    }
                     let block = self.table.block_mut(at);
                     let old = expiry_entry(block);
                     if block.overwrite_inline(text, expires_at) {
@@ -1338,13 +1559,26 @@ impl Shard {
                 }
                 let lru = self.next_lru_if_active();
                 let block = Block::new(key, payload, expires_at, lru);
-                // The old block is freed here, under the lock, as before.
-                self.rebuild(at, |_| block);
+                if self.cow_active {
+                    let was_blessed = self.is_blessed(key);
+                    let mut old_block = None;
+                    self.rebuild(at, |old| {
+                        old_block = Some(old);
+                        block
+                    });
+                    if let Some(old) = old_block {
+                        let _ = self.cow_take_replaced_block(old, was_blessed);
+                    }
+                } else {
+                    // The old block is freed here, under the lock, as before.
+                    self.rebuild(at, |_| block);
+                }
                 if fielded || !self.fields.is_empty() {
                     self.refile(at);
                 }
             }
             (hash, None) => {
+                self.cow_before_insert(key);
                 let lru = self.next_lru_if_active();
                 let block = Block::new(key, payload, expires_at, lru);
                 let mem = block.mem_bytes();
@@ -1383,9 +1617,11 @@ impl Shard {
         let at = match live {
             Some(at) => {
                 self.touch_lru(at);
+                self.cow_before_mutate_slot(at);
                 at
             }
             None => {
+                self.cow_before_insert(key);
                 let value = Box::new(make());
                 let tracked = estimate_usage(key, value.view(), false);
                 let lru = self.next_lru_if_active();
@@ -1449,7 +1685,11 @@ impl Shard {
         let (_, found) = self.locate(key);
         match found {
             Some(at) if self.table.block(at).value().is_empty_collection() => {
-                self.remove_at(at);
+                let was_blessed = self.cow_active && self.is_blessed(key);
+                let block = self.remove_at(at);
+                if self.cow_active {
+                    let _ = self.cow_take_replaced_block(block, was_blessed);
+                }
                 self.changed = true;
                 self.touch(key);
                 self.signal(key);
@@ -1469,6 +1709,7 @@ impl Shard {
         {
             return None;
         }
+        self.cow_before_mutate_slot(at);
         let block = self.remove_at(at);
         if block.expired(now) {
             self.note_expired(key);
@@ -1492,7 +1733,13 @@ impl Shard {
         {
             return false;
         }
-        if self.remove_at(at).expired(now) {
+        let was_blessed = self.cow_active && self.is_blessed(key);
+        let block = self.remove_at(at);
+        let expired = block.expired(now);
+        if self.cow_active {
+            let _ = self.cow_take_replaced_block(block, was_blessed);
+        }
+        if expired {
             self.note_expired(key);
             return false;
         }
@@ -1518,6 +1765,7 @@ impl Shard {
         let Some(at) = self.find_live(key, now) else {
             return false;
         };
+        self.cow_before_mutate_slot(at);
         self.changed = true;
         self.touch(key);
         let block = self.table.block_mut(at);
@@ -1553,6 +1801,9 @@ impl Shard {
         if !self.waiting.is_empty() {
             self.signal_all();
         }
+        if self.cow_active {
+            self.cow_freeze_open_db_take();
+        }
         self.table.clear();
         self.expiries.clear();
         self.fields.clear();
@@ -1583,15 +1834,19 @@ impl Shard {
     /// (`true` when the flag changed, marking the shard changed for the
     /// journal).
     pub fn set_blessed(&mut self, key: &[u8], blessed: bool, now: u64) -> Option<bool> {
-        self.find_live(key, now)?;
+        let at = self.find_live(key, now)?;
         let changed = if blessed {
             if self.blessed.contains(key) {
                 false
             } else {
+                self.cow_before_mutate_slot(at);
                 self.blessed.insert(Bytes::copy_from_slice(key))
             }
+        } else if !self.blessed.is_empty() && self.blessed.contains(key) {
+            self.cow_before_mutate_slot(at);
+            self.blessed.remove(key)
         } else {
-            !self.blessed.is_empty() && self.blessed.remove(key)
+            false
         };
         if changed {
             self.changed = true;
@@ -1602,6 +1857,11 @@ impl Shard {
     /// Set `key`'s `NO-EVICT` flag to `blessed` on an entry just stored
     /// (`RENAME`, `RENAMENX`, `COPY`, `MOVE`).
     pub fn set_blessed_raw(&mut self, key: &[u8], blessed: bool) {
+        if self.cow_active {
+            if let (_, Some(at)) = self.locate(key) {
+                self.cow_record_slot_clone(at);
+            }
+        }
         if blessed {
             debug_assert!(self.locate(key).1.is_some());
             if !self.blessed.contains(key) {
@@ -1666,11 +1926,15 @@ impl Shard {
                 if !self.fields.is_empty() {
                     self.fields.file(block.key(), None);
                 }
-                if !self.blessed.is_empty() {
-                    self.blessed.remove(block.key());
-                }
+                let was_blessed = !self.blessed.is_empty() && self.blessed.remove(block.key());
                 self.note_expired(block.key());
-                garbage.push(block);
+                if self.cow_active {
+                    if let Some(block) = self.cow_take_replaced_block(block, was_blessed) {
+                        garbage.push(block);
+                    }
+                } else {
+                    garbage.push(block);
+                }
             }
             removed += 1;
         }
@@ -2323,9 +2587,15 @@ impl Shard {
         if policy.is_volatile() && self.table.block(at).expiry().is_none() {
             return (EvictOutcome::Retry, None);
         }
+        let was_blessed = self.cow_active && self.is_blessed(self.table.block(at).key());
         let block = self.remove_at(at);
         self.note_evicted(block.key());
-        (EvictOutcome::Evicted, Some(block))
+        let returned = if self.cow_active {
+            self.cow_take_replaced_block(block, was_blessed)
+        } else {
+            Some(block)
+        };
+        (EvictOutcome::Evicted, returned)
     }
 }
 
@@ -2627,6 +2897,30 @@ impl Store {
         indexes.sort_unstable();
         indexes.dedup();
         self.lock_indexes(indexes)
+    }
+
+    /// Lock shard number `index` for background snapshot capture, bypassing
+    /// [`Hooks`] and unlocking fairly so waiting clients run next.
+    pub(crate) fn with_shard_for_snapshot<R>(&self, index: usize, f: impl FnOnce(&mut Shard) -> R) -> R {
+        let mut shard = self.shards[index].lock();
+        let result = f(&mut shard);
+        MutexGuard::unlock_fair(shard);
+        result
+    }
+
+    /// Disarm copy-on-write snapshot overlays on shards `start_index..` (used
+    /// for cleanup when a snapshot aborts early). Each overlay is dropped
+    /// outside its shard lock.
+    pub(crate) fn disarm_snapshot_cow(&self, start_index: usize) {
+        for index in start_index..self.shards.len() {
+            let overlay = {
+                let mut shard = self.shards[index].lock();
+                let overlay = shard.take_cow_overlay();
+                MutexGuard::unlock_fair(shard);
+                overlay
+            };
+            drop(overlay);
+        }
     }
 
     /// Lock every shard, for commands that act on the whole key space.
@@ -5422,5 +5716,191 @@ mod tests {
         for key in &keys {
             assert_eq!(store.lock(key).get(key, 100), None);
         }
+    }
+
+    #[test]
+    fn cow_overlay_preserves_pre_cut_state_across_all_mutations() {
+        use crate::value::Hash;
+
+        // Collect a canonical sorted snapshot of `(db, key, value, expiry, blessed)`
+        // from a shard (either directly, or by merging live state + CowOverlay).
+        type SnapshotMap = BTreeMap<(u32, Vec<u8>), (Value, Option<u64>, bool)>;
+        let read_all = |shard: &mut Shard| -> SnapshotMap {
+            let mut out = BTreeMap::new();
+            shard.each_database(|db, shard| {
+                for (k, v, exp) in shard.iter_all() {
+                    let owned = match v {
+                        ValueRef::String(s) => Value::String(Bytes::copy_from_slice(s)),
+                        ValueRef::List(l) => Value::List(l.clone()),
+                        ValueRef::Hash(h) => Value::Hash(h.clone()),
+                        ValueRef::Set(s) => Value::Set(s.clone()),
+                        ValueRef::ZSet(z) => Value::ZSet(z.clone()),
+                        ValueRef::Stream(s) => Value::Stream(Box::new(s.clone())),
+                        ValueRef::Array(a) => Value::Array(Box::new(a.clone())),
+                        ValueRef::VectorSet(v) => Value::VectorSet(Box::new(v.clone())),
+                    };
+                    out.insert((db, k.to_vec()), (owned, exp, shard.is_blessed(k)));
+                }
+            });
+            out
+        };
+
+        let store = Store::new(1);
+        let db1 = store.database(1);
+        let db2 = store.database(2);
+        let db3 = store.database(3);
+
+        // Populate pre-cut state across DBs 0, 1, 2, 3.
+        {
+            let mut s = store.lock_shard(0);
+            s.set_string(b"same_len", b"aaaa", None);
+            s.set_string(b"diff_len", b"short", Some(5_000));
+            s.set_string(b"to_del", b"bye", None);
+            s.set_string(b"to_rem", b"removed", Some(6_000));
+            s.set_string(b"to_exp", b"stale", Some(100));
+            s.set_string(b"to_sweep", b"swept", Some(50));
+            s.set_string(b"to_bless", b"keep", None);
+            s.set_string(b"was_blessed", b"unbless", None);
+            s.set_blessed(b"was_blessed", true, 10);
+            s.set_string(b"untouched", b"static", Some(9_000));
+            s.set(b"list", Value::List(VecDeque::from([Bytes::from("x")])), None);
+            let mut hash = Hash::new();
+            hash.track_expiry();
+            hash.insert(Bytes::from("f1"), Bytes::from("v1"));
+            hash.insert(Bytes::from("f2"), Bytes::from("v2"));
+            hash.set_expiry(b"f1", 100);
+            s.set(b"h", Value::Hash(hash), None);
+        }
+        db1.lock_shard(0).set_string(b"swap_a", b"from_db1", None);
+        db2.lock_shard(0).set_string(b"flush_k1", b"v1", None);
+        db2.lock_shard(0).set_string(b"flush_k2", b"v2", Some(7_000));
+        db2.lock_shard(0).set_blessed(b"flush_k1", true, 10);
+        // DB 3 holds a single key that will be deleted post-cut, causing DB 3
+        // to become vacant and un-parked when switching back to DB 0!
+        db3.lock_shard(0).set_string(b"sole_db3", b"only", Some(8_000));
+
+        // Capture ground truth right at the cut and arm COW.
+        let expected = {
+            let mut s = store.lock_shard(0);
+            let snap = read_all(&mut s);
+            s.begin_snapshot_cow();
+            snap
+        };
+
+        // Execute post-cut mutations covering every mutation path.
+        {
+            let mut s = store.lock_shard(0);
+            // Same-length inline overwrite twice.
+            s.set_string(b"same_len", b"bbbb", None);
+            s.set_string(b"same_len", b"cccc", None);
+            // Different-length overwrite + expiry change.
+            s.set_string(b"diff_len", b"much_longer_value", None);
+            // Brand new post-cut key (should not appear in snapshot).
+            s.set_string(b"post_new", b"new_val", None);
+            s.set_string(b"post_new", b"new_val_2", None);
+            // Delete and re-insert.
+            assert!(s.delete(b"to_del", 10));
+            s.set_string(b"to_del", b"reborn", None);
+            // Remove.
+            assert!(s.remove(b"to_rem", 10).is_some());
+            // Lazy expiry on read.
+            assert_eq!(s.get(b"to_exp", 200), None);
+            // Background sweep.
+            assert!(s.sweep(200, 10) >= 1);
+            // Bless set and bless clear.
+            assert_eq!(s.set_blessed(b"to_bless", true, 10), Some(true));
+            assert_eq!(s.set_blessed(b"was_blessed", false, 10), Some(true));
+            // In-place mutation via get_mut.
+            if let Some(Value::List(l)) = s.get_mut(b"list", 10) {
+                l.push_back(Bytes::from("y"));
+            }
+            // Expiry change in place.
+            assert!(s.set_expiry(b"untouched", Some(12_000), 10));
+            // Hash field lazy expiry.
+            let _ = s.get(b"h", 200);
+        }
+        // DB 2: mutate one key, add one key, FLUSHDB, add another key, FLUSHDB again.
+        {
+            let mut s = db2.lock_shard(0);
+            s.set_string(b"flush_k1", b"mutated_before_flush", None);
+            s.set_string(b"flush_new", b"post_cut", None);
+            s.clear();
+            s.set_string(b"after_flush", b"should_not_appear", None);
+            s.clear();
+        }
+        // DB 3: delete the sole key and switch back to DB 0 so DB 3 un-parks.
+        assert!(db3.lock_shard(0).delete(b"sole_db3", 10));
+        let _ = store.lock_shard(0).get(b"untouched", 10);
+        // SWAPDB 1 and 3 after mutating DB 1.
+        db1.lock_shard(0).set_string(b"swap_new", b"post_swap", None);
+        store.swap_databases(1, 3, 10);
+
+        // Now capture the merged pre-cut snapshot via `take_cow_overlay` + live scan.
+        let mut merged = BTreeMap::new();
+        let cow = store.with_shard_for_snapshot(0, |shard| {
+            let cow = shard.take_cow_overlay();
+            shard.each_database(|db, shard| {
+                let cow_db = cow.as_ref().and_then(|c| c.db(db));
+                if cow_db.is_some_and(CowDb::is_frozen) {
+                    return;
+                }
+                for (k, v, exp) in shard.iter_all() {
+                    if cow_db.is_some_and(|c| c.contains_key(k)) {
+                        continue;
+                    }
+                    let owned = match v {
+                        ValueRef::String(s) => Value::String(Bytes::copy_from_slice(s)),
+                        ValueRef::List(l) => Value::List(l.clone()),
+                        ValueRef::Hash(h) => Value::Hash(h.clone()),
+                        ValueRef::Set(s) => Value::Set(s.clone()),
+                        ValueRef::ZSet(z) => Value::ZSet(z.clone()),
+                        ValueRef::Stream(s) => Value::Stream(Box::new(s.clone())),
+                        ValueRef::Array(a) => Value::Array(Box::new(a.clone())),
+                        ValueRef::VectorSet(v) => Value::VectorSet(Box::new(v.clone())),
+                    };
+                    merged.insert((db, k.to_vec()), (owned, exp, shard.is_blessed(k)));
+                }
+            });
+            cow
+        });
+        if let Some(cow) = cow {
+            for (db, cow_db) in cow.into_dbs() {
+                if let Some(frozen) = &cow_db.frozen {
+                    for (k, v, exp, blessed) in frozen.iter_all() {
+                        if cow_db.keys.contains_key(k) {
+                            continue;
+                        }
+                        let owned = match v {
+                            ValueRef::String(s) => Value::String(Bytes::copy_from_slice(s)),
+                            ValueRef::List(l) => Value::List(l.clone()),
+                            ValueRef::Hash(h) => Value::Hash(h.clone()),
+                            ValueRef::Set(s) => Value::Set(s.clone()),
+                            ValueRef::ZSet(z) => Value::ZSet(z.clone()),
+                            ValueRef::Stream(s) => Value::Stream(Box::new(s.clone())),
+                            ValueRef::Array(a) => Value::Array(Box::new(a.clone())),
+                            ValueRef::VectorSet(v) => Value::VectorSet(Box::new(v.clone())),
+                        };
+                        merged.insert((db, k.to_vec()), (owned, exp, blessed));
+                    }
+                }
+                for entry in cow_db.keys.values() {
+                    if let Some((k, v, exp, blessed)) = entry.as_present() {
+                        let owned = match v {
+                            ValueRef::String(s) => Value::String(Bytes::copy_from_slice(s)),
+                            ValueRef::List(l) => Value::List(l.clone()),
+                            ValueRef::Hash(h) => Value::Hash(h.clone()),
+                            ValueRef::Set(s) => Value::Set(s.clone()),
+                            ValueRef::ZSet(z) => Value::ZSet(z.clone()),
+                            ValueRef::Stream(s) => Value::Stream(Box::new(s.clone())),
+                            ValueRef::Array(a) => Value::Array(Box::new(a.clone())),
+                            ValueRef::VectorSet(v) => Value::VectorSet(Box::new(v.clone())),
+                        };
+                        merged.insert((db, k.to_vec()), (owned, exp, blessed));
+                    }
+                }
+            }
+        }
+
+        assert_eq!(merged, expected);
     }
 }

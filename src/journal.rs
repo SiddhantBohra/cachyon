@@ -164,16 +164,16 @@
 //! 100% of the snapshot's size rather than re-snapshotting on every
 //! `threshold` bytes.
 //!
-//! To compact, the background thread fsyncs the log, then locks every shard
-//! just long enough to cut the log ([`DataDir::begin_snapshot`]) and mark
-//! every shard as "to be dumped". From then on, the first lock taken on a
-//! marked shard (by any client, the sweeper, or the snapshot thread walking
-//! the shards) first encodes that shard's contents into a contiguous
-//! [`SnapshotChunk`] buffer, then unmarks it: a shard is always copied before
-//! anything after the cut changes it, so the snapshot holds exactly the state
-//! at the cut. Chunks are written to disk by the snapshot thread, outside
-//! every shard lock. The pause all writers see is the cut; each shard
-//! additionally pauses once for its own copy.
+//! To compact, the background thread creates the next log file and pre-fsyncs
+//! the current log outside every shard lock, then briefly locks every shard
+//! purely in memory (zero disk I/O) to queue the log cut and arm per-shard
+//! copy-on-write (COW) preservation. After releasing all shard locks, readers
+//! pay zero overhead and post-cut writers preserve only the individual key
+//! they are about to mutate (O(1) per key, moving replaced/removed blocks
+//! without cloning when possible). Meanwhile the snapshot thread captures one
+//! shard at a time (releasing each shard lock fairly before encoding its COW
+//! overlay and writing chunks to disk with paced writeback). The global cut
+//! pause is sub-millisecond and client threads never serialize whole shards.
 //!
 //! The snapshot holds the physical contents, expired-but-unswept keys
 //! included, each with its absolute expiry, and is loaded as-is.
@@ -203,7 +203,7 @@ use crate::commands::owned;
 use crate::engine::Engine;
 use crate::persist::{DataDir, FsyncPolicy, Recovery, SnapshotChunk, Source, Ticket};
 use crate::resp::Resp;
-use crate::store::{Hold, Hooks, Reaped, Shard, Store, DATABASES};
+use crate::store::{CowDb, CowOverlay, Hold, Hooks, Reaped, Shard, Store, DATABASES};
 use crate::value::{Hash, Set, Value, ValueRef, ZSet};
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -211,7 +211,7 @@ use std::cell::RefCell;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -341,12 +341,6 @@ pub struct Journal {
     /// When the last snapshot was written, in seconds since the Unix epoch;
     /// until there is one, when the journal was opened (`LASTSAVE`).
     last_save: AtomicU64,
-    /// A snapshot is waiting for some shards to be copied.
-    dumping: AtomicBool,
-    /// Per shard: still to be copied into the snapshot in progress.
-    pending: Box<[AtomicBool]>,
-    /// Where copied shards go, while a snapshot is in progress.
-    dumps: Mutex<Option<mpsc::Sender<io::Result<SnapshotChunk>>>>,
     stop: Mutex<bool>,
     wake: Condvar,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -387,7 +381,6 @@ impl Journal {
         policy: FsyncPolicy,
         snapshot_threshold: u64,
     ) -> io::Result<(Arc<Journal>, Recovery)> {
-        let store = engine.store();
         let (dir, recovery) = DataDir::open(dir, policy, |source, record| match source {
             Source::Snapshot => load_record(engine, &record),
             Source::Wal => {
@@ -413,9 +406,6 @@ impl Journal {
             snapshotting: Mutex::new(()),
             requested: AtomicBool::new(false),
             last_save: AtomicU64::new(unix_seconds()),
-            dumping: AtomicBool::new(false),
-            pending: (0..store.shard_count()).map(|_| AtomicBool::new(false)).collect(),
-            dumps: Mutex::new(None),
             stop: Mutex::new(false),
             wake: Condvar::new(),
             thread: Mutex::new(None),
@@ -740,52 +730,66 @@ impl Journal {
     pub fn snapshot(&self, store: &Store) -> io::Result<SnapshotStats> {
         let _one = self.snapshotting.lock();
         let started = Instant::now();
-        // Most of the log's fsync happens here, outside every lock; the cut
-        // below then only has to fsync what arrived since.
+        // Pre-create and directory-sync the next WAL generation and the
+        // temporary snapshot file outside every shard lock.
+        let prepared = self.dir.prepare_snapshot()?;
+        // Fsync most of the current WAL outside every shard lock (and without
+        // blocking `EverySec` writers). If heavy writes accumulated > 2 MB
+        // during the first sync, one quick follow-up sync shrinks the pre-cut
+        // delta so the post-cut rotation fsync is tiny.
         self.dir.wal().sync()?;
+        if self.dir.wal().unsynced_bytes() > 2 * 1024 * 1024 {
+            self.dir.wal().sync()?;
+        }
 
-        let (sender, receiver) = mpsc::channel::<io::Result<SnapshotChunk>>();
         let cut = Instant::now();
-        let (mut snapshot, libraries) = {
-            let _all = store.lock_all();
-            let snapshot = self.dir.begin_snapshot()?;
-            *self.dumps.lock() = Some(sender);
-            for pending in self.pending.iter() {
-                pending.store(true, Ordering::Relaxed);
+        let (cut_snapshot, libraries) = {
+            let mut all = store.lock_all();
+            let libraries = self
+                .libraries
+                .lock()
+                .as_ref()
+                .map_or_else(Vec::new, |libraries| libraries());
+            let cut_snapshot = prepared.enqueue_cut()?;
+            for shard in all.shards_mut() {
+                shard.begin_snapshot_cow();
             }
-            self.dumping.store(true, Ordering::Release);
-            let libraries = self.libraries.lock().as_ref().map_or_else(Vec::new, |libraries| libraries());
-            (snapshot, libraries)
+            (cut_snapshot, libraries)
         };
         let pause = cut.elapsed();
-        // However this ends, stop copying shards.
-        let _done = StopDumping(self);
+        // However this ends, disarm COW on any shards not yet captured.
+        let mut stop_cow = StopCow { store, next: 0 };
 
+        let mut snapshot = cut_snapshot.finish()?;
         let mut records = 0u64;
         let mut longest_copy = Duration::ZERO;
         for code in libraries {
             snapshot.write(&[Bytes::from_static(LIBRARY), code])?;
             records += 1;
         }
+        let mut chunk = SnapshotChunk::with_capacity(256 * 1024);
         for index in 0..store.shard_count() {
-            // Copies the shard unless someone else already has.
             let copy = Instant::now();
-            drop(store.lock_shard(index));
+            let (cow, live_res) = store.with_shard_for_snapshot(index, |shard| {
+                let cow = shard.take_cow_overlay();
+                let mut res = Ok(());
+                shard.each_database(|db, shard| {
+                    if res.is_ok() {
+                        let cow_db = cow.as_ref().and_then(|c| c.db(db));
+                        res = dump_live_database(shard, db, cow_db, &mut chunk);
+                    }
+                });
+                (cow, res)
+            });
+            stop_cow.next = index + 1;
             longest_copy = longest_copy.max(copy.elapsed());
-            for chunk in receiver.try_iter() {
-                let chunk = chunk?;
-                snapshot.write_chunk(&chunk)?;
-                records += chunk.records();
+            live_res?;
+            if let Some(cow) = cow {
+                dump_cow_overlay(*cow, &mut chunk)?;
             }
-        }
-        // Every shard has been copied, and each copy sent while its lock was
-        // held, so everything is in the channel now.
-        self.dumping.store(false, Ordering::Release);
-        *self.dumps.lock() = None;
-        for chunk in receiver.try_iter() {
-            let chunk = chunk?;
             snapshot.write_chunk(&chunk)?;
             records += chunk.records();
+            chunk.clear();
         }
         snapshot.commit()?;
         let bytes = self.dir.snapshot_bytes();
@@ -816,13 +820,18 @@ impl Journal {
     }
 }
 
-/// Ends a snapshot's copying phase, even on error.
-struct StopDumping<'a>(&'a Journal);
+/// Disarms copy-on-write snapshot overlays on any remaining shards if a
+/// snapshot aborts early.
+struct StopCow<'a> {
+    store: &'a Store,
+    next: usize,
+}
 
-impl Drop for StopDumping<'_> {
+impl Drop for StopCow<'_> {
     fn drop(&mut self) {
-        self.0.dumping.store(false, Ordering::Release);
-        *self.0.dumps.lock() = None;
+        if self.next < self.store.shard_count() {
+            self.store.disarm_snapshot_cow(self.next);
+        }
     }
 }
 
@@ -838,30 +847,7 @@ impl std::fmt::Debug for Journal {
 }
 
 impl Hooks for Journal {
-    fn locked(&self, index: usize, shard: &mut Shard) {
-        if !self.dumping.load(Ordering::Acquire) {
-            return;
-        }
-        // Read and cleared only under this shard's lock.
-        if !self.pending[index].swap(false, Ordering::AcqRel) {
-            return;
-        }
-        let mut chunk = SnapshotChunk::new();
-        let mut result = Ok(());
-        shard.each_database(|db, shard| {
-            if result.is_ok() {
-                result = dump_database(shard, db, &mut chunk);
-            }
-        });
-        let item = match result {
-            Ok(()) if chunk.is_empty() => return,
-            Ok(()) => Ok(chunk),
-            Err(error) => Err(error),
-        };
-        if let Some(dumps) = &*self.dumps.lock() {
-            let _ = dumps.send(item);
-        }
-    }
+    fn locked(&self, _index: usize, _shard: &mut Shard) {}
 
     fn unlocking(&self, indexes: &[usize], shards: &mut [&mut Shard]) {
         let lane = match indexes {
@@ -1434,29 +1420,77 @@ impl Decimal {
     }
 }
 
-/// Encode into `chunk` the records that rebuild everything `shard` holds of
-/// database `db`, which is open, expired keys included.
-fn dump_database(shard: &Shard, db: u32, chunk: &mut SnapshotChunk) -> io::Result<()> {
+/// Encode into `chunk` the live records of database `db` in `shard` whose
+/// pre-cut state is not already captured in `cow_db`.
+fn dump_live_database(
+    shard: &Shard,
+    db: u32,
+    cow_db: Option<&CowDb>,
+    chunk: &mut SnapshotChunk,
+) -> io::Result<()> {
+    if cow_db.is_some_and(CowDb::is_frozen) {
+        return Ok(());
+    }
     let db_num = (db != 0).then(|| Decimal::from_u64(u64::from(db)));
     let db_bytes: Option<&[u8]> = db_num.as_ref().map(Decimal::as_bytes);
+    let filter = cow_db.filter(|c| !c.keys.is_empty());
 
     for (key, value, expiry) in shard.iter_all() {
-        let blessed = shard.is_blessed(key);
-        let exp_num = expiry.map_or_else(Decimal::empty, Decimal::from_u64);
-        let exp = exp_num.as_bytes();
-        let make_prefix = |kind: &'static [u8]| -> ([&[u8]; 5], usize) {
-            if let Some(db_str) = db_bytes {
-                ([DATABASE, db_str, kind, key, exp], 5)
-            } else {
-                ([kind, key, exp, b"", b""], 3)
-            }
-        };
+        if filter.is_some_and(|c| c.contains_key(key)) {
+            continue;
+        }
+        dump_entry(db_bytes, key, value, expiry, shard.is_blessed(key), chunk)?;
+    }
+    Ok(())
+}
 
-        match value {
-            ValueRef::String(text) => {
-                let (prefix, plen) = make_prefix(b"STRING");
-                chunk.push_prefixed(&prefix[..plen], &[text])?;
+/// Encode into `chunk` every pre-cut entry preserved in `cow` (called outside
+/// the shard lock).
+fn dump_cow_overlay(cow: CowOverlay, chunk: &mut SnapshotChunk) -> io::Result<()> {
+    for (db, cow_db) in cow.into_dbs() {
+        let db_num = (db != 0).then(|| Decimal::from_u64(u64::from(db)));
+        let db_bytes: Option<&[u8]> = db_num.as_ref().map(Decimal::as_bytes);
+        if let Some(frozen) = &cow_db.frozen {
+            let filter = (!cow_db.keys.is_empty()).then_some(&cow_db.keys);
+            for (key, value, expiry, blessed) in frozen.iter_all() {
+                if filter.is_some_and(|keys| keys.contains_key(key)) {
+                    continue;
+                }
+                dump_entry(db_bytes, key, value, expiry, blessed, chunk)?;
             }
+        }
+        for entry in cow_db.keys.values() {
+            if let Some((key, value, expiry, blessed)) = entry.as_present() {
+                dump_entry(db_bytes, key, value, expiry, blessed, chunk)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Encode one key's snapshot record(s) (and optional `BLESS`) into `chunk`.
+fn dump_entry(
+    db_bytes: Option<&[u8]>,
+    key: &[u8],
+    value: ValueRef<'_>,
+    expiry: Option<u64>,
+    blessed: bool,
+    chunk: &mut SnapshotChunk,
+) -> io::Result<()> {
+    let exp_num = expiry.map_or_else(Decimal::empty, Decimal::from_u64);
+    let exp = exp_num.as_bytes();
+    let make_prefix = |kind: &'static [u8]| -> ([&[u8]; 5], usize) {
+        if let Some(db_str) = db_bytes {
+            ([DATABASE, db_str, kind, key, exp], 5)
+        } else {
+            ([kind, key, exp, b"", b""], 3)
+        }
+    };
+
+    match value {
+        ValueRef::String(text) => {
+            chunk.push_string_record(db_bytes, key, exp, text)?;
+        }
             ValueRef::List(list) => {
                 let (prefix, plen) = make_prefix(b"LIST");
                 let mut tail: Vec<&[u8]> = Vec::with_capacity(list.len().min(CHUNK));
@@ -1634,7 +1668,6 @@ fn dump_database(shard: &Shard, db: u32, chunk: &mut SnapshotChunk) -> io::Resul
                 chunk.push(&[b"BLESS".as_slice(), b"SET", key, b"NO-EVICT"])?;
             }
         }
-    }
     Ok(())
 }
 
