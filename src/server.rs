@@ -855,9 +855,11 @@ async fn serve_replica<S: ConnectionStream + Send + 'static>(
     client.changed();
 
     let peer_ip = peer_ip_from_addr(&client.peer.addr);
-    let handle = engine
-        .replication()
-        .register_replica(peer_ip, &client.replica_meta);
+    let handle = engine.replication().register_replica(
+        peer_ip,
+        &client.replica_meta,
+        Arc::clone(&client.peer.mailbox),
+    );
     let replica_id = handle.id();
 
     let partial = psync_req
@@ -920,13 +922,23 @@ async fn serve_replica<S: ConnectionStream + Send + 'static>(
     let read_loop = async move {
         let mut input_grown = false;
         loop {
-            while let Ok(Some(args)) = parser.next(&mut input) {
-                if args.len() >= 3
-                    && args[0].eq_ignore_ascii_case(b"REPLCONF")
-                    && args[1].eq_ignore_ascii_case(b"ACK")
-                {
-                    if let Some(off) = parse_i64(&args[2]).and_then(|v| u64::try_from(v).ok()) {
-                        repl_r.record_ack(replica_id, off);
+            loop {
+                match parser.next(&mut input) {
+                    Ok(Some(args)) => {
+                        if args.len() >= 3
+                            && args[0].eq_ignore_ascii_case(b"REPLCONF")
+                            && args[1].eq_ignore_ascii_case(b"ACK")
+                        {
+                            if let Some(off) =
+                                parse_i64(&args[2]).and_then(|v| u64::try_from(v).ok())
+                            {
+                                repl_r.record_ack(replica_id, off);
+                            }
+                        }
+                    }
+                    Ok(None) | Err(ParseError::Incomplete) => break,
+                    Err(ParseError::Invalid(reason)) => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
                     }
                 }
             }
@@ -1515,12 +1527,13 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
             return (refusal, None);
         }
     }
-    let streaming = engine.replication().is_streaming();
-    if streaming {
+    if engine.replication().is_streaming() {
         let _ = crate::replication::take_last_write_offset();
     }
     let done = run_unobserved(engine, client, args);
-    if streaming {
+    // Re-check `is_streaming()` after execution so a write racing with the
+    // first replica's `PSYNC` activation still records `last_write_offset`.
+    if engine.replication().is_streaming() {
         if let Some(off) = crate::replication::take_last_write_offset() {
             client.last_write_offset = client.last_write_offset.max(off);
         }
@@ -2030,6 +2043,8 @@ struct Peer {
     /// UNBLOCK and CLIENT KILL. Taken by whoever ends the wait. Never held
     /// while anything else is locked.
     blocked: Mutex<Option<Arc<Waiter>>>,
+    /// Replication wait metadata for `CLIENT UNBLOCK <id> TIMEOUT` and cleanup.
+    repl_wait: Mutex<Option<ReplWaitInfo>>,
     /// `CLIENT TRACKING`, as the shards that remember keys for the
     /// connection see it: see [`crate::tracking`].
     tracker: Arc<Tracker>,
@@ -2428,6 +2443,7 @@ impl Client {
             watching: AtomicUsize::new(0),
             status: Mutex::new(Status { user: Bytes::from_static(b"default"), ..Status::default() }),
             blocked: Mutex::new(None),
+            repl_wait: Mutex::new(None),
         });
         shared.clients.lock().insert(id, Arc::clone(&peer));
         Client {
@@ -2680,6 +2696,7 @@ impl Client {
     fn unblocked(&mut self) {
         self.blocked = None;
         self.peer.blocked.lock().take();
+        self.peer.repl_wait.lock().take();
         self.mode &= !BLOCKED;
     }
 
@@ -3460,6 +3477,12 @@ fn client_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply
             let peer = u64::try_from(id).ok().and_then(|id| client.shared.clients.lock().get(&id).cloned());
             let reply = if reason.first().is_some_and(|reason| is_word(reason, "error")) {
                 Resp::error("UNBLOCKED client unblocked via CLIENT UNBLOCK")
+            } else if let Some(info) = peer.as_ref().and_then(|peer| *peer.repl_wait.lock()) {
+                let acked = engine.replication().count_acks(info.target_offset) as i64;
+                match info.local {
+                    None => Resp::Integer(acked),
+                    Some(local) => Resp::Array(vec![Resp::Integer(local), Resp::Integer(acked)]),
+                }
             } else {
                 // What the command answers when its time runs out.
                 let blocked = peer.as_ref().and_then(|peer| peer.blocked.lock().clone());
@@ -3488,6 +3511,11 @@ fn unblock(engine: &Engine, client: &mut Client, peer: &Arc<Peer>, reply: Option
     let Some(waiter) = peer.blocked.lock().take() else {
         return false;
     };
+    if let Some(info) = peer.repl_wait.lock().take() {
+        if let Some(id) = info.waiter_id {
+            engine.replication().remove_waiter(id);
+        }
+    }
     if client.executing.is_some() {
         waiter.revoke();
         client.unblocking.push((Arc::clone(peer), waiter, reply));

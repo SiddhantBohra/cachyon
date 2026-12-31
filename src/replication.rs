@@ -40,6 +40,7 @@ use crate::commands::command;
 use crate::engine::{parse_i64, wrong_arity, Engine, Reply, NOT_INTEGER, SYNTAX};
 use crate::journal::{self, TransactionLog, LIBRARY, REPLAY_NOW};
 use crate::persist::SnapshotChunk;
+use crate::pubsub::Mailbox;
 use crate::resp::{self, CommandParser, ParseError, Resp};
 use crate::store::Shard;
 use bytes::{Buf, Bytes, BytesMut};
@@ -290,6 +291,18 @@ impl Backlog {
         self.write_pos = 0;
         self.stream_db = None;
     }
+
+    /// Discard stale backlog history when this node loads a full resync
+    /// snapshot from a new primary (e.g. a demoted primary becoming a replica).
+    fn reset_inactive(&mut self, offset: u64) {
+        self.buf.clear();
+        self.buf.shrink_to_fit();
+        self.active = false;
+        self.current_offset = offset;
+        self.histlen = 0;
+        self.write_pos = 0;
+        self.stream_db = None;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -329,6 +342,7 @@ struct ConnectedReplica {
     state: ReplicaState,
     ack_offset: Option<u64>,
     last_ack: Instant,
+    mailbox: Arc<Mailbox>,
 }
 
 /// RAII registration for a connected replica; unregisters on drop.
@@ -542,7 +556,7 @@ impl Replication {
 
     #[inline(always)]
     pub(crate) fn is_streaming(&self) -> bool {
-        self.hot.streaming.load(Ordering::Relaxed)
+        self.hot.streaming.load(Ordering::Acquire)
     }
 
     #[inline(always)]
@@ -779,6 +793,7 @@ impl Replication {
         self: &Arc<Self>,
         ip: String,
         meta: &ReplicaMeta,
+        mailbox: Arc<Mailbox>,
     ) -> ReplicaHandle {
         let id = self.next_replica_id.fetch_add(1, Ordering::Relaxed);
         let ip = meta.ip_address.clone().unwrap_or(ip);
@@ -788,6 +803,7 @@ impl Replication {
             state: ReplicaState::WaitBgsave,
             ack_offset: None,
             last_ack: Instant::now(),
+            mailbox,
         };
         self.replicas.lock().insert(id, replica);
         ReplicaHandle {
@@ -1107,6 +1123,28 @@ impl Replication {
         if let Role::Replica(link) = &state.role {
             let _ = link.cancel.send(true);
         }
+    }
+
+    /// Evict any downstream replicas and reset the backlog when this node loads
+    /// a fresh full-resync snapshot from a primary (e.g. a demoted primary), so
+    /// downstream replicas never receive mismatched offsets or stale backlog bytes.
+    fn reset_after_full_resync(&self, new_offset: u64) {
+        let downstream: Vec<Arc<Mailbox>> = self
+            .replicas
+            .lock()
+            .values()
+            .map(|r| Arc::clone(&r.mailbox))
+            .collect();
+        for mailbox in downstream {
+            mailbox.kill();
+        }
+        {
+            let mut backlog = self.backlog.lock();
+            backlog.reset_inactive(new_offset);
+        }
+        self.hot.streaming.store(false, Ordering::Release);
+        self.hot.master_offset.store(new_offset, Ordering::Release);
+        self.offset_tx.send_replace(new_offset);
     }
 
     /// Briefly wait for connected online replicas to catch up during graceful
@@ -1644,6 +1682,7 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     tokio::task::spawn_blocking(move || apply_snapshot(&eng, &payload))
                         .await
                         .map_err(io::Error::other)??;
+                    repl.reset_after_full_resync(off);
                     repl_db = 0;
                     if !repl.update_link(generation, |state, link| {
                         state.master_replid = id.to_string();

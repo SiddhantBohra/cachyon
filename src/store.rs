@@ -3309,6 +3309,14 @@ impl Store {
         self.counters.mem_config.hooks_active.load(Ordering::Relaxed)
     }
 
+    /// Reference to the shared `hooks_active` flag so `journal::record_with`
+    /// can check whether recording is active *after* a command acquires its
+    /// shard lock, closing any race with the first replica's `PSYNC` cut.
+    #[inline]
+    pub(crate) fn hooks_active_flag(&self) -> &AtomicBool {
+        &self.counters.mem_config.hooks_active
+    }
+
     #[inline]
     fn hooks(&self) -> Option<&dyn Hooks> {
         if self.counters.mem_config.hooks_active.load(Ordering::Relaxed) {

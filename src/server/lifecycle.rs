@@ -123,6 +123,13 @@ fn block_repl(
         .replication()
         .add_waiter(target_offset, numreplicas, local, on_ready);
 
+    let info = ReplWaitInfo {
+        waiter_id,
+        target_offset,
+        local,
+    };
+    *client.peer.repl_wait.lock() = Some(info);
+
     // Trigger immediate ACKs from all online replicas.
     engine.replication().request_acks();
 
@@ -133,11 +140,7 @@ fn block_repl(
     client.blocked = Some(Blocked {
         waiter,
         deadline,
-        repl_wait: Some(ReplWaitInfo {
-            waiter_id,
-            target_offset,
-            local,
-        }),
+        repl_wait: Some(info),
     });
     client.mode |= BLOCKED;
     Resp::Several(Vec::new())

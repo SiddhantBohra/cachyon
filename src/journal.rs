@@ -297,16 +297,27 @@ struct Current {
     /// The replication stream offset after feeding this command's effects, if
     /// replication is streaming.
     repl_offset: Option<u64>,
+    /// Optional flag indicating whether hooks (journal or replication) are
+    /// active. `None` means unconditionally active (`Journal::record` /
+    /// `step_log`). `Some(ptr)` points to `Store::hooks_active_flag()` which
+    /// outlives `record_with`.
+    active: Option<*const AtomicBool>,
 }
 
 thread_local! {
     static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
 }
 
-/// Whether a command on this thread is being journaled, so it should report
-/// its effect with [`set_effect`] if it has to.
+/// Whether a command on this thread is being journaled or replicated, so it
+/// should report its effect with [`set_effect`] if it has to.
 pub fn recording() -> bool {
-    CURRENT.with(|current| current.borrow().is_some())
+    CURRENT.with(|current| {
+        current.borrow().as_ref().is_some_and(|c| match c.active {
+            None => true,
+            // SAFETY: `flag` outlives `record_with`, matching `args`.
+            Some(flag) => unsafe { (*flag).load(Ordering::Relaxed) },
+        })
+    })
 }
 
 /// Log `records` for the running command instead of the command itself.
@@ -321,10 +332,16 @@ pub fn set_effect(records: Vec<Vec<Bytes>>) {
 
 /// Run `execute` inside a thread-local recording scope so [`Hooks::unlocking`]
 /// can capture deterministic effects for both the WAL and replication.
+///
+/// When `active` is `Some(flag)`, [`recording`] checks `flag` dynamically
+/// (while the command holds its shard lock) so standalone servers skip
+/// `set_effect` allocations while concurrent writes racing with the first
+/// replica's `PSYNC` cut never miss `CURRENT`.
 pub(crate) fn record_with<R>(
     db: u32,
     args: &[Bytes],
     now: u64,
+    active: Option<&AtomicBool>,
     execute: impl FnOnce() -> R,
 ) -> (R, Option<Ticket>, Option<u64>) {
     CURRENT.with(|current| {
@@ -338,6 +355,7 @@ pub(crate) fn record_with<R>(
             logged: false,
             ticket: None,
             repl_offset: None,
+            active: active.map(|f| f as *const AtomicBool),
         });
     });
     let clear = ClearCurrent;
@@ -431,6 +449,7 @@ pub(crate) fn step_log(
             logged: false,
             ticket: None,
             repl_offset: None,
+            active: None,
         });
     });
     let clear = ClearCurrent;
@@ -612,7 +631,7 @@ impl Journal {
         now: u64,
         execute: impl FnOnce() -> Resp,
     ) -> (Resp, Option<Ticket>) {
-        let (reply, ticket, _) = record_with(db, args, now, execute);
+        let (reply, ticket, _) = record_with(db, args, now, None, execute);
         (reply, ticket)
     }
 

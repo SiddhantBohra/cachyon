@@ -233,15 +233,16 @@ impl Engine {
             reply.make_resp2();
             return reply;
         }
-        let mut reply = if self.journal.is_some() || self.replication.is_streaming() {
-            let (reply, ticket, _) = journal::record_with(db, args, now, || self.dispatch(db, args, now));
-            if let (Some(ticket), Some(journal)) = (ticket, &self.journal) {
-                journal.wait_blocking(ticket);
-            }
-            reply
-        } else {
-            self.dispatch(db, args, now)
-        };
+        // Always install the stack-only TLS recording scope (zero heap
+        // allocations) gated by `hooks_active_flag()`, so an in-flight write
+        // that races with the first replica's `PSYNC` cut never drops its
+        // mutation when `Hooks::unlocking` runs.
+        let active = self.store().hooks_active_flag();
+        let (mut reply, ticket, _) =
+            journal::record_with(db, args, now, Some(active), || self.dispatch(db, args, now));
+        if let (Some(ticket), Some(journal)) = (ticket, &self.journal) {
+            journal.wait_blocking(ticket);
+        }
         self.serve_blocked();
         reply.make_resp2();
         reply
@@ -263,17 +264,14 @@ impl Engine {
             return self.script_command(kind, db, args, crate::resp::for_resp3(), &mut scripting::nobody, None);
         }
         let now = now_ms();
-        let done = if self.journal.is_some() || self.replication.is_streaming() {
-            let (reply, ticket, _) = journal::record_with(db, args, now, || self.dispatch(db, args, now));
-            (reply, ticket)
-        } else {
-            (self.dispatch(db, args, now), None)
-        };
+        let active = self.store().hooks_active_flag();
+        let (reply, ticket, _) =
+            journal::record_with(db, args, now, Some(active), || self.dispatch(db, args, now));
         // The command's locks are released: whoever was blocked on a key it
         // gave something is served before its own client is answered. (One
         // load when nobody is blocked; see `crate::blocking`.)
         self.serve_blocked();
-        done
+        (reply, ticket)
     }
 
     /// Direct-write fast path for `GET key`: writes the RESP2 or RESP3 reply
@@ -320,7 +318,7 @@ impl Engine {
             }
         };
         let ticket = if self.journal.is_some() || self.replication.is_streaming() {
-            let (_, ticket, _) = journal::record_with(db, args, now, || {
+            let (_, ticket, _) = journal::record_with(db, args, now, None, || {
                 run();
                 Resp::Null
             });

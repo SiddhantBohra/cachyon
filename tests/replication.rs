@@ -911,3 +911,259 @@ async fn cli_flags_replicaof_and_masterauth_work_end_to_end() {
     let _ = primary.kill();
     let _ = primary.wait();
 }
+
+#[tokio::test]
+async fn concurrent_writes_during_first_replica_psync_never_diverge() {
+    // Non-journaled primary: hooks_active starts `false`, exercising the exact
+    // transition window where the first replica's PSYNC activates hooks.
+    let primary = TestNode::start(Options::default()).await;
+    let replica = TestNode::start(Options::default()).await;
+
+    let p_addr = primary.addr;
+    let r_addr = replica.addr;
+
+    // 4 concurrent writers hammering SET, INCR, SPOP, HSET, and MULTI/EXEC.
+    let mut writers = Vec::new();
+    for w in 0..4usize {
+        writers.push(tokio::spawn(async move {
+            let mut c = Client::connect(p_addr).await;
+            for i in 0..150usize {
+                let k = format!("race:{w}:{i}");
+                let v = format!("val:{w}:{i}");
+                assert_eq!(c.cmd(&["SET", &k, &v]).await, Resp::ok());
+                let ctr = format!("ctr:{w}");
+                let _ = c.cmd(&["INCR", &ctr]).await;
+                if i % 10 == 0 {
+                    let sk = format!("set:{w}:{i}");
+                    let _ = c.cmd(&["SADD", &sk, "a", "b", "c"]).await;
+                    let _ = c.cmd(&["SPOP", &sk, "1"]).await;
+                }
+                if i % 15 == 0 {
+                    assert_eq!(c.cmd(&["MULTI"]).await, Resp::ok());
+                    let tk = format!("tx:{w}:{i}");
+                    assert_eq!(c.cmd(&["SET", &tk, "ok"]).await, Resp::simple("QUEUED"));
+                    assert_eq!(c.cmd(&["INCR", &ctr]).await, Resp::simple("QUEUED"));
+                    let _ = c.cmd(&["EXEC"]).await;
+                }
+            }
+        }));
+    }
+
+    // Trigger the first replica's REPLICAOF/PSYNC right in the middle of the storm.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut rc = Client::connect(r_addr).await;
+    let port_str = p_addr.port().to_string();
+    assert_eq!(rc.cmd(&["REPLICAOF", "127.0.0.1", &port_str]).await, Resp::ok());
+
+    for handle in writers {
+        handle.await.unwrap();
+    }
+    wait_link_up(&mut rc).await;
+
+    // Write a final sentinel on primary and wait for replica ACK.
+    let mut pc = Client::connect(p_addr).await;
+    assert_eq!(pc.cmd(&["SET", "race:sentinel", "done"]).await, Resp::ok());
+    assert_eq!(pc.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+
+    // Exact keyspace equality between primary and replica!
+    let p_dbsize = pc.cmd(&["DBSIZE"]).await;
+    let r_dbsize = rc.cmd(&["DBSIZE"]).await;
+    assert_eq!(p_dbsize, r_dbsize, "DBSIZE diverged: primary={p_dbsize:?} replica={r_dbsize:?}");
+
+    for w in 0..4usize {
+        let ctr = format!("ctr:{w}");
+        assert_eq!(pc.cmd(&["GET", &ctr]).await, rc.cmd(&["GET", &ctr]).await, "mismatch on {ctr}");
+        for i in 0..150usize {
+            let k = format!("race:{w}:{i}");
+            assert_eq!(pc.cmd(&["GET", &k]).await, rc.cmd(&["GET", &k]).await, "mismatch on {k}");
+            if i % 10 == 0 {
+                let sk = format!("set:{w}:{i}");
+                let Resp::Array(mut pm) = pc.cmd(&["SMEMBERS", &sk]).await else { panic!() };
+                let Resp::Array(mut rm) = rc.cmd(&["SMEMBERS", &sk]).await else { panic!() };
+                pm.sort_by_key(|x| format!("{x:?}"));
+                rm.sort_by_key(|x| format!("{x:?}"));
+                assert_eq!(pm, rm, "mismatch on set {sk}");
+            }
+            if i % 15 == 0 {
+                let tk = format!("tx:{w}:{i}");
+                assert_eq!(pc.cmd(&["GET", &tk]).await, rc.cmd(&["GET", &tk]).await, "mismatch on {tk}");
+            }
+        }
+    }
+    assert_eq!(rc.cmd(&["GET", "race:sentinel"]).await, Resp::bulk("done"));
+
+    replica.shutdown().await;
+    primary.shutdown().await;
+}
+
+#[tokio::test]
+async fn serve_replica_closes_on_malformed_resp() {
+    let primary = TestNode::start(Options::default()).await;
+    let mut raw = TcpStream::connect(primary.addr).await.unwrap();
+    raw.write_all(b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n")
+        .await
+        .unwrap();
+
+    // Drain `+FULLRESYNC ...\r\n` and `$<len>\r\n<payload>`.
+    let mut buf = BytesMut::with_capacity(4096);
+    let line_end = loop {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            break pos;
+        }
+        let n = raw.read_buf(&mut buf).await.unwrap();
+        assert!(n > 0);
+    };
+    assert!(buf[..line_end].starts_with(b"+FULLRESYNC "));
+    buf.advance(line_end + 2);
+
+    let payload_len: usize = loop {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            assert_eq!(buf[0], b'$');
+            let n: usize = std::str::from_utf8(&buf[1..pos]).unwrap().parse().unwrap();
+            buf.advance(pos + 2);
+            break n;
+        }
+        let n = raw.read_buf(&mut buf).await.unwrap();
+        assert!(n > 0);
+    };
+    while buf.len() < payload_len {
+        let n = raw.read_buf(&mut buf).await.unwrap();
+        assert!(n > 0);
+    }
+    buf.advance(payload_len);
+
+    // Send malformed RESP on the replica feedback stream -> primary must close connection.
+    raw.write_all(b"*notanumber\r\n").await.unwrap();
+    let mut tmp = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(3), raw.read(&mut tmp))
+        .await
+        .expect("primary did not close malformed replica stream")
+        .unwrap();
+    assert_eq!(n, 0, "expected EOF after malformed RESP");
+
+    // Primary unregisters the closed replica.
+    wait_until(Duration::from_secs(3), || {
+        let addr = primary.addr;
+        async move {
+            let mut c = Client::connect(addr).await;
+            let info = as_str(&c.cmd(&["INFO", "replication"]).await);
+            info_field(&info, "connected_slaves").as_deref() == Some("0")
+        }
+    })
+    .await;
+
+    primary.shutdown().await;
+}
+
+#[tokio::test]
+async fn demoting_primary_resets_backlog_and_evicts_downstream_replicas() {
+    let node_a = TestNode::start(Options::default()).await;
+    let node_b = TestNode::start(Options::default()).await;
+    let node_c = TestNode::start(Options::default()).await;
+
+    let mut ca = node_a.client().await;
+    let mut cb = node_b.client().await;
+    let mut cc = node_c.client().await;
+
+    assert_eq!(ca.cmd(&["SET", "from_a", "alpha"]).await, Resp::ok());
+    assert_eq!(cb.cmd(&["SET", "from_b", "beta"]).await, Resp::ok());
+
+    // Attach C as replica of B -> B activates backlog and has 1 downstream replica.
+    let b_port = node_b.addr.port().to_string();
+    assert_eq!(cc.cmd(&["REPLICAOF", "127.0.0.1", &b_port]).await, Resp::ok());
+    wait_link_up(&mut cc).await;
+    assert_eq!(cc.cmd(&["GET", "from_b"]).await, Resp::bulk("beta"));
+
+    let b_info_before = as_str(&cb.cmd(&["INFO", "replication"]).await);
+    assert_eq!(info_field(&b_info_before, "connected_slaves").as_deref(), Some("1"));
+    assert_eq!(info_field(&b_info_before, "repl_backlog_active").as_deref(), Some("1"));
+
+    // Demote B to become a replica of A -> B loads A's snapshot, resets backlog,
+    // and evicts C so C re-syncs cleanly from B's new dataset (never stale offsets).
+    let a_port = node_a.addr.port().to_string();
+    assert_eq!(cb.cmd(&["REPLICAOF", "127.0.0.1", &a_port]).await, Resp::ok());
+    wait_link_up(&mut cb).await;
+    assert_eq!(cb.cmd(&["GET", "from_a"]).await, Resp::bulk("alpha"));
+    assert_eq!(cb.cmd(&["GET", "from_b"]).await, Resp::Null);
+
+    // C auto-reconnects to B and receives A's dataset cleanly via full resync.
+    wait_until(Duration::from_secs(5), || {
+        let addr = node_c.addr;
+        async move {
+            let mut c = Client::connect(addr).await;
+            c.cmd(&["GET", "from_a"]).await == Resp::bulk("alpha")
+                && c.cmd(&["GET", "from_b"]).await == Resp::Null
+        }
+    })
+    .await;
+
+    node_c.shutdown().await;
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_unblock_timeout_and_error_on_wait() {
+    let primary = TestNode::start(Options::default()).await;
+    let replica = TestNode::start(Options::default()).await;
+    let mut pc1 = primary.client().await;
+    let mut pc2 = primary.client().await;
+    let mut rc = replica.client().await;
+
+    let port_str = primary.addr.port().to_string();
+    assert_eq!(rc.cmd(&["REPLICAOF", "127.0.0.1", &port_str]).await, Resp::ok());
+    wait_link_up(&mut rc).await;
+
+    let Resp::Integer(cid1) = pc1.cmd(&["CLIENT", "ID"]).await else { panic!() };
+    assert_eq!(pc1.cmd(&["SET", "u1", "v1"]).await, Resp::ok());
+    // Ensure replica catches up to u1 first.
+    assert_eq!(pc1.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+
+    // Now block pc1 on `WAIT 2 0` (waiting forever for 2 replicas when only 1 exists).
+    let wait_task = tokio::spawn(async move {
+        let reply = pc1.cmd(&["WAIT", "2", "0"]).await;
+        (pc1, reply)
+    });
+
+    let cid1_str = cid1.to_string();
+    wait_until(Duration::from_secs(3), || {
+        let addr = primary.addr;
+        let cid = cid1_str.clone();
+        async move {
+            let mut c = Client::connect(addr).await;
+            let list = as_str(&c.cmd(&["CLIENT", "LIST", "ID", &cid]).await);
+            list.contains("flags=b")
+        }
+    })
+    .await;
+
+    // CLIENT UNBLOCK <id> TIMEOUT returns real ACK count (1, not 0).
+    assert_eq!(pc2.cmd(&["CLIENT", "UNBLOCK", &cid1_str, "TIMEOUT"]).await, Resp::Integer(1));
+    let (mut pc1, reply) = wait_task.await.unwrap();
+    assert_eq!(reply, Resp::Integer(1));
+
+    // CLIENT UNBLOCK <id> ERROR returns -UNBLOCKED error.
+    let wait_task2 = tokio::spawn(async move {
+        let reply = pc1.cmd(&["WAIT", "2", "0"]).await;
+        (pc1, reply)
+    });
+    wait_until(Duration::from_secs(3), || {
+        let addr = primary.addr;
+        let cid = cid1_str.clone();
+        async move {
+            let mut c = Client::connect(addr).await;
+            let list = as_str(&c.cmd(&["CLIENT", "LIST", "ID", &cid]).await);
+            list.contains("flags=b")
+        }
+    })
+    .await;
+    assert_eq!(pc2.cmd(&["CLIENT", "UNBLOCK", &cid1_str, "ERROR"]).await, Resp::Integer(1));
+    let (_pc1, reply2) = wait_task2.await.unwrap();
+    assert!(
+        matches!(&reply2, Resp::Error(e) if e.starts_with(b"UNBLOCKED")),
+        "expected UNBLOCKED error, got {reply2:?}"
+    );
+
+    replica.shutdown().await;
+    primary.shutdown().await;
+}

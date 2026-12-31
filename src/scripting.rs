@@ -960,13 +960,10 @@ impl Engine {
     fn function_command(&self, db: u32, args: &[Bytes], now: Option<u64>) -> (Resp, Option<Ticket>) {
         let run = move || {
             let now = now.unwrap_or_else(now_ms);
-            if self.journal().is_some() || self.replication().is_streaming() {
-                let (reply, ticket, off) =
-                    crate::journal::record_with(db, args, now, || self.dispatch(db, args, now));
-                (reply, ticket, off)
-            } else {
-                (self.dispatch(db, args, now), None, None)
-            }
+            let active = self.store().hooks_active_flag();
+            crate::journal::record_with(db, args, now, Some(active), || {
+                self.dispatch(db, args, now)
+            })
         };
         let (reply, ticket, repl_offset) = if runs_a_library(args) {
             on_script_stack(run)
