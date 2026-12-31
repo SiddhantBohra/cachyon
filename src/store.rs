@@ -53,9 +53,7 @@ use crate::value::{Value, ValueRef};
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
 use std::cell::{Cell, RefCell};
-use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::hash::BuildHasher;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -379,6 +377,29 @@ fn expiry_entry(block: &Block) -> Option<(u64, BlockAddr)> {
     block.expiry().map(|at| (at, block.addr()))
 }
 
+/// The store's key hasher: randomly-seeded 64-bit XXH3.
+///
+/// Each [`Store::new`] draws an independent 64-bit seed from OS randomness,
+/// and every shard and database view of that store carries a copy of the same
+/// seed so keys always hash identically across the store.
+#[derive(Clone, Copy, Default)]
+struct Hasher {
+    seed: u64,
+}
+
+impl Hasher {
+    fn random() -> Hasher {
+        Hasher {
+            seed: rand::random::<u64>(),
+        }
+    }
+
+    #[inline]
+    fn hash_one(self, key: &[u8]) -> u64 {
+        crate::xxh3::xxh3_64_with_seed(key, self.seed)
+    }
+}
+
 /// One slice of the key space. Reached only through a lock on [`Store`].
 ///
 /// Each key lives in one [`Block`] (key, expiry and value, with strings of
@@ -413,8 +434,8 @@ pub struct Shard {
     /// Empty unless some key of this shard's database is blessed, so
     /// removals and scans pay for one `is_empty` here and nothing else.
     blessed: HashSet<Bytes>,
-    /// The store's hasher (a copy: same keys, same hashes).
-    hasher: RandomState,
+    /// The store's hasher (a copy: same seed, same hashes).
+    hasher: Hasher,
     /// The key [`Store::lock`] last hashed to pick this shard, and its hash.
     memo: Memo,
     /// Set by every method that may change a key's value or expiry; read and
@@ -582,7 +603,7 @@ impl Default for Memo {
 }
 
 impl Shard {
-    fn with_hasher(hasher: RandomState) -> Shard {
+    fn with_hasher(hasher: Hasher) -> Shard {
         Shard {
             hasher,
             ..Shard::default()
@@ -1495,7 +1516,7 @@ impl Shard {
     fn touch_all_present(&mut self) {
         let Shard { watched, table, hasher, .. } = self;
         for (key, watched) in watched.iter_mut() {
-            if table.find(table_hash(hasher.hash_one(&**key)), key).is_some() {
+            if table.find(table_hash(hasher.hash_one(key)), key).is_some() {
                 watched.version = watched.version.wrapping_add(1);
             }
         }
@@ -1765,7 +1786,7 @@ pub trait Hooks: Send + Sync {
 /// [`Store::database`] the store of another database over the same shards.
 pub struct Store {
     shards: Arc<[PaddedShard]>,
-    hasher: RandomState,
+    hasher: Hasher,
     /// The database this store opens in every shard it locks.
     db: u32,
     hooks: Option<Arc<dyn Hooks>>,
@@ -1797,10 +1818,10 @@ impl Store {
     /// A store with `shards` shards (at least one).
     pub fn new(shards: usize) -> Store {
         let shards = shards.max(1);
-        let hasher = RandomState::new();
+        let hasher = Hasher::random();
         Store {
             shards: (0..shards)
-                .map(|_| PaddedShard(Mutex::new(Shard::with_hasher(hasher.clone()))))
+                .map(|_| PaddedShard(Mutex::new(Shard::with_hasher(hasher))))
                 .collect(),
             hasher,
             db: 0,
@@ -1818,7 +1839,7 @@ impl Store {
         assert!((db as usize) < DATABASES, "there is no database {db}");
         Store {
             shards: Arc::clone(&self.shards),
-            hasher: self.hasher.clone(),
+            hasher: self.hasher,
             db,
             hooks: self.hooks.clone(),
             counters: Arc::clone(&self.counters),
@@ -4474,5 +4495,82 @@ mod tests {
         let (next, batch) = db1.scan_blessed(0, 100, 25);
         assert_eq!(next, 0);
         assert_eq!(batch.into_iter().collect::<BTreeSet<_>>(), expected);
+    }
+
+    #[test]
+    fn stores_have_independent_random_seeds_and_shared_db_seed() {
+        let stores: Vec<Store> = (0..4).map(|_| Store::new(64)).collect();
+        let seeds: HashSet<u64> = stores.iter().map(|s| s.hasher.seed).collect();
+        assert_eq!(seeds.len(), stores.len(), "each Store::new should draw an independent seed");
+
+        // Keys map to different shard sequences across independently seeded stores.
+        let keys: Vec<Vec<u8>> = (0..64).map(|i| format!("key:{i:04}").into_bytes()).collect();
+        let map0: Vec<usize> = keys.iter().map(|k| stores[0].shard_index(k)).collect();
+        let map1: Vec<usize> = keys.iter().map(|k| stores[1].shard_index(k)).collect();
+        assert_ne!(map0, map1);
+
+        // Every database view and shard of one store shares the exact same seed.
+        let db3 = stores[0].database(3);
+        assert_eq!(db3.hasher.seed, stores[0].hasher.seed);
+        for key in &keys {
+            assert_eq!(db3.shard_index(key), stores[0].shard_index(key));
+        }
+        for i in 0..stores[0].shard_count() {
+            assert_eq!(stores[0].lock_shard(i).hasher.seed, stores[0].hasher.seed);
+        }
+    }
+
+    #[test]
+    fn store_distributes_short_medium_and_long_keys_evenly() {
+        const SHARDS: usize = 64;
+        const KEYS: usize = 4096;
+        let store = Store::new(SHARDS);
+        let expected = KEYS as f64 / SHARDS as f64;
+
+        for (label, pad) in [("short", 0usize), ("medium", 64), ("long", 300)] {
+            let prefix = "x".repeat(pad);
+            let mut counts = [0usize; SHARDS];
+            for i in 0..KEYS {
+                let key = format!("{prefix}k:{i:05}");
+                counts[store.shard_index(key.as_bytes())] += 1;
+            }
+            let chi2: f64 = counts
+                .iter()
+                .map(|&c| {
+                    let d = c as f64 - expected;
+                    d * d / expected
+                })
+                .sum();
+            assert!(
+                chi2 < 130.0,
+                "uneven shard distribution for {label} keys: chi2={chi2:.2}"
+            );
+        }
+
+        // Round-trip short, medium, and long keys across lock, lock_many, and sweep.
+        let keys: Vec<Bytes> = [
+            Bytes::from_static(b""),
+            Bytes::from_static(b"a"),
+            Bytes::from_static(b"short"),
+            Bytes::from_static(b"key:000001"),
+            Bytes::from(vec![b'm'; 64]),
+            Bytes::from(vec![b'n'; 200]),
+            Bytes::from(vec![b'l'; 500]),
+        ]
+        .into_iter()
+        .collect();
+        for key in &keys {
+            store.lock(key).set_string(key, key, Some(100));
+        }
+        {
+            let mut locked = store.lock_many(&keys);
+            for key in &keys {
+                assert_eq!(locked.shard(key).get(key, 50), Some(ValueRef::String(key)));
+            }
+        }
+        assert_eq!(store.sweep(100, 100), keys.len());
+        for key in &keys {
+            assert_eq!(store.lock(key).get(key, 100), None);
+        }
     }
 }

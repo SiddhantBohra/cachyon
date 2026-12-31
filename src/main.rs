@@ -6,9 +6,13 @@ use cachyon::persist::FsyncPolicy;
 use cachyon::scripting;
 use cachyon::server::{self, Options};
 use cachyon::store::Store;
+use mimalloc::MiMalloc;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 /// Most shards `--shards` accepts. Each shard is a lock and a map; far more
 /// shards than cores buys nothing and a huge count only exhausts memory.

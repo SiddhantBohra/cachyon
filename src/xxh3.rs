@@ -1,9 +1,9 @@
-//! XXH3, 128 bits: the hash Redis gives an `IDMPAUTO` message its ID with.
+//! XXH3 hash functions:
 //!
-//! Only what that needs is here: the unseeded hash with the default secret,
-//! of an input of eight bytes or more (the shortest thing hashed is an empty
-//! field's eight-byte length). The values are checked against the ones
-//! Redis 8.12.2 itself computes, at every length class the algorithm has.
+//! - [`hash128`]: unseeded 128-bit XXH3 with the default secret (the hash Redis
+//!   gives an `IDMPAUTO` message its ID with), for inputs of 8 bytes or more.
+//! - [`xxh3_64_with_seed`]: seeded 64-bit XXH3 (`XXH3_64bits_withSeed` from
+//!   xxHash 0.8), for inputs of any length, used by the sharded key store.
 
 const PRIME32_1: u64 = 0x9E37_79B1;
 const PRIME32_2: u64 = 0x85EB_CA77;
@@ -36,37 +36,72 @@ const SECRET: [u8; 192] = [
 const STRIPE: usize = 64;
 /// Stripes between two scrambles of the accumulators.
 const STRIPES_PER_BLOCK: usize = (SECRET.len() - STRIPE) / 8;
+/// Secret offset for the final 16 bytes of a 129..=240 byte 64-bit hash
+/// (`XXH3_SECRET_SIZE_MIN - XXH3_MIDSIZE_LASTOFFSET`).
+const MIDSIZE_LAST_SECRET: usize = 136 - 17;
 
+#[inline]
 fn read64(bytes: &[u8], at: usize) -> u64 {
     let mut word = [0; 8];
     word.copy_from_slice(&bytes[at..at + 8]);
     u64::from_le_bytes(word)
 }
 
+#[inline]
 fn read32(bytes: &[u8], at: usize) -> u64 {
     let mut word = [0; 4];
     word.copy_from_slice(&bytes[at..at + 4]);
     u64::from(u32::from_le_bytes(word))
 }
 
+#[inline]
 fn secret64(at: usize) -> u64 {
     read64(&SECRET, at)
 }
 
+#[inline]
+fn xxh64_avalanche(mut hash: u64) -> u64 {
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(PRIME64_2);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(PRIME64_3);
+    hash ^ (hash >> 32)
+}
+
+#[inline]
 fn avalanche(mut hash: u64) -> u64 {
     hash ^= hash >> 37;
     hash = hash.wrapping_mul(PRIME_MX1);
     hash ^ (hash >> 32)
 }
 
+#[inline]
+fn rrmxmx(mut hash: u64, len: u64) -> u64 {
+    hash ^= hash.rotate_left(49) ^ hash.rotate_left(24);
+    hash = hash.wrapping_mul(PRIME_MX2);
+    hash ^= (hash >> 35).wrapping_add(len);
+    hash = hash.wrapping_mul(PRIME_MX2);
+    hash ^ (hash >> 28)
+}
+
 /// The two halves of a 128-bit product, folded together.
+#[inline]
 fn fold(a: u64, b: u64) -> u64 {
     let product = u128::from(a) * u128::from(b);
     product as u64 ^ (product >> 64) as u64
 }
 
+#[inline]
 fn mix16(input: &[u8], at: usize, secret: usize) -> u64 {
     fold(read64(input, at) ^ secret64(secret), read64(input, at + 8) ^ secret64(secret + 8))
+}
+
+#[inline]
+fn mix16_seeded(input: &[u8], at: usize, secret: usize, seed: u64) -> u64 {
+    fold(
+        read64(input, at) ^ secret64(secret).wrapping_add(seed),
+        read64(input, at + 8) ^ secret64(secret + 8).wrapping_sub(seed),
+    )
 }
 
 fn mix32(acc: (u64, u64), input: &[u8], first: usize, second: usize, secret: usize) -> (u64, u64) {
@@ -89,24 +124,181 @@ fn finish_mid(acc: (u64, u64), len: u64) -> (u64, u64) {
     (avalanche(low), 0u64.wrapping_sub(avalanche(high)))
 }
 
-fn accumulate(acc: &mut [u64; 8], input: &[u8], at: usize, secret: usize) {
+fn accumulate_with_secret(
+    acc: &mut [u64; 8],
+    input: &[u8],
+    at: usize,
+    secret: &[u8; SECRET.len()],
+    secret_at: usize,
+) {
     for lane in 0..8 {
         let value = read64(input, at + 8 * lane);
-        let keyed = value ^ secret64(secret + 8 * lane);
+        let keyed = value ^ read64(secret, secret_at + 8 * lane);
         acc[lane ^ 1] = acc[lane ^ 1].wrapping_add(value);
         acc[lane] = acc[lane].wrapping_add((keyed & 0xffff_ffff).wrapping_mul(keyed >> 32));
     }
 }
 
-fn merge(acc: &[u64; 8], secret: usize, start: u64) -> u64 {
+fn accumulate(acc: &mut [u64; 8], input: &[u8], at: usize, secret: usize) {
+    accumulate_with_secret(acc, input, at, &SECRET, secret);
+}
+
+fn scramble_with_secret(acc: &mut [u64; 8], secret: &[u8; SECRET.len()]) {
+    for (lane, value) in acc.iter_mut().enumerate() {
+        *value ^= *value >> 47;
+        *value ^= read64(secret, SECRET.len() - STRIPE + 8 * lane);
+        *value = value.wrapping_mul(PRIME32_1);
+    }
+}
+
+fn merge_with_secret(
+    acc: &[u64; 8],
+    secret: &[u8; SECRET.len()],
+    secret_at: usize,
+    start: u64,
+) -> u64 {
     let mut result = start;
     for pair in 0..4 {
         result = result.wrapping_add(fold(
-            acc[2 * pair] ^ secret64(secret + 16 * pair),
-            acc[2 * pair + 1] ^ secret64(secret + 16 * pair + 8),
+            acc[2 * pair] ^ read64(secret, secret_at + 16 * pair),
+            acc[2 * pair + 1] ^ read64(secret, secret_at + 16 * pair + 8),
         ));
     }
     avalanche(result)
+}
+
+fn merge(acc: &[u64; 8], secret: usize, start: u64) -> u64 {
+    merge_with_secret(acc, &SECRET, secret, start)
+}
+
+/// Derive a 192-byte custom secret from `seed` (`XXH3_initCustomSecret_scalar`).
+fn init_custom_secret(seed: u64) -> [u8; SECRET.len()] {
+    let mut secret = [0u8; SECRET.len()];
+    for i in 0..(SECRET.len() / 16) {
+        let lo = secret64(16 * i).wrapping_add(seed);
+        let hi = secret64(16 * i + 8).wrapping_sub(seed);
+        secret[16 * i..16 * i + 8].copy_from_slice(&lo.to_le_bytes());
+        secret[16 * i + 8..16 * i + 16].copy_from_slice(&hi.to_le_bytes());
+    }
+    secret
+}
+
+#[inline]
+fn hash64_17_to_128(input: &[u8], seed: u64) -> u64 {
+    let len = input.len();
+    let mut acc = (len as u64).wrapping_mul(PRIME64_1);
+    if len > 32 {
+        if len > 64 {
+            if len > 96 {
+                acc = acc.wrapping_add(mix16_seeded(input, 48, 96, seed));
+                acc = acc.wrapping_add(mix16_seeded(input, len - 64, 112, seed));
+            }
+            acc = acc.wrapping_add(mix16_seeded(input, 32, 64, seed));
+            acc = acc.wrapping_add(mix16_seeded(input, len - 48, 80, seed));
+        }
+        acc = acc.wrapping_add(mix16_seeded(input, 16, 32, seed));
+        acc = acc.wrapping_add(mix16_seeded(input, len - 32, 48, seed));
+    }
+    acc = acc.wrapping_add(mix16_seeded(input, 0, 0, seed));
+    acc = acc.wrapping_add(mix16_seeded(input, len - 16, 16, seed));
+    avalanche(acc)
+}
+
+#[inline(never)]
+fn hash64_129_to_240(input: &[u8], seed: u64) -> u64 {
+    let len = input.len();
+    let mut acc = (len as u64).wrapping_mul(PRIME64_1);
+    for i in 0..8 {
+        acc = acc.wrapping_add(mix16_seeded(input, 16 * i, 16 * i, seed));
+    }
+    acc = avalanche(acc);
+    for i in 8..len / 16 {
+        acc = acc.wrapping_add(mix16_seeded(input, 16 * i, 16 * (i - 8) + 3, seed));
+    }
+    acc = acc.wrapping_add(mix16_seeded(input, len - 16, MIDSIZE_LAST_SECRET, seed));
+    avalanche(acc)
+}
+
+fn hash64_long(input: &[u8], secret: &[u8; SECRET.len()]) -> u64 {
+    let len = input.len();
+    let mut acc = [
+        PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1,
+    ];
+    let block = STRIPE * STRIPES_PER_BLOCK;
+    let blocks = (len - 1) / block;
+    for index in 0..blocks {
+        for stripe in 0..STRIPES_PER_BLOCK {
+            accumulate_with_secret(
+                &mut acc,
+                input,
+                index * block + stripe * STRIPE,
+                secret,
+                stripe * 8,
+            );
+        }
+        scramble_with_secret(&mut acc, secret);
+    }
+    let stripes = (len - 1 - block * blocks) / STRIPE;
+    for stripe in 0..stripes {
+        accumulate_with_secret(
+            &mut acc,
+            input,
+            blocks * block + stripe * STRIPE,
+            secret,
+            stripe * 8,
+        );
+    }
+    accumulate_with_secret(&mut acc, input, len - STRIPE, secret, SECRET.len() - STRIPE - 7);
+    merge_with_secret(&acc, secret, 11, (len as u64).wrapping_mul(PRIME64_1))
+}
+
+#[inline(never)]
+fn hash64_long_with_seed(input: &[u8], seed: u64) -> u64 {
+    if seed == 0 {
+        hash64_long(input, &SECRET)
+    } else {
+        let custom = init_custom_secret(seed);
+        hash64_long(input, &custom)
+    }
+}
+
+/// Seeded 64-bit XXH3 (`XXH3_64bits_withSeed` from xxHash 0.8).
+#[inline]
+pub fn xxh3_64_with_seed(input: &[u8], seed: u64) -> u64 {
+    let len = input.len();
+    if len <= 16 {
+        if len > 8 {
+            let flip1 = (secret64(24) ^ secret64(32)).wrapping_add(seed);
+            let flip2 = (secret64(40) ^ secret64(48)).wrapping_sub(seed);
+            let lo = read64(input, 0) ^ flip1;
+            let hi = read64(input, len - 8) ^ flip2;
+            let acc = (len as u64)
+                .wrapping_add(lo.swap_bytes())
+                .wrapping_add(hi)
+                .wrapping_add(fold(lo, hi));
+            avalanche(acc)
+        } else if len >= 4 {
+            let seed = seed ^ (u64::from((seed as u32).swap_bytes()) << 32);
+            let flip = (secret64(8) ^ secret64(16)).wrapping_sub(seed);
+            let joined = read32(input, len - 4).wrapping_add(read32(input, 0) << 32);
+            rrmxmx(joined ^ flip, len as u64)
+        } else if len > 0 {
+            let combined = (u64::from(input[0]) << 16)
+                | (u64::from(input[len >> 1]) << 24)
+                | u64::from(input[len - 1])
+                | ((len as u64) << 8);
+            let flip = (read32(&SECRET, 0) ^ read32(&SECRET, 4)).wrapping_add(seed);
+            xxh64_avalanche(combined ^ flip)
+        } else {
+            xxh64_avalanche(seed ^ secret64(56) ^ secret64(64))
+        }
+    } else if len <= 128 {
+        hash64_17_to_128(input, seed)
+    } else if len <= 240 {
+        hash64_129_to_240(input, seed)
+    } else {
+        hash64_long_with_seed(input, seed)
+    }
 }
 
 /// The hash of `input`, as its (low, high) halves. `input` must be at least
@@ -230,6 +422,178 @@ mod tests {
         for (len, low, high) in vectors {
             let input: Vec<u8> = (0..len).map(|i| (i * 7 + len) as u8).collect();
             assert_eq!(hash128(&input), (low, high), "length {len}");
+        }
+    }
+
+    #[test]
+    fn xxh3_64_seed_zero_matches_redis_vectors() {
+        // Checked against Redis 8.12.2 DIGEST (`XXH3_64bits`, seed 0).
+        assert_eq!(xxh3_64_with_seed(b"", 0), 0x2d06_8005_38d3_94c2);
+        assert_eq!(xxh3_64_with_seed(b"hello", 0), 0x9555_e855_5c62_dcfd);
+
+        let vectors: [(usize, u64); 34] = [
+            (1, 0x13e6_08bc_156d_efed),
+            (2, 0x1c90_74b9_3943_b86c),
+            (3, 0xa908_8dda_485b_481c),
+            (4, 0x6d92_53b1_6c8b_1ed3),
+            (5, 0x9986_20e1_0e3a_4b37),
+            (8, 0x6053_9db6_3047_1163),
+            (9, 0xfeff_6683_61d7_23a8),
+            (15, 0x9ec1_69f4_a982_31c1),
+            (16, 0xb8c8_59b0_f030_b585),
+            (17, 0x714a_0440_8e79_b80f),
+            (31, 0xed41_ac28_3d06_74b3),
+            (32, 0x19ff_4ee1_d6ba_1a55),
+            (33, 0x3e44_983a_d216_79c8),
+            (64, 0x287e_b1fa_9e4b_e2c1),
+            (65, 0x8292_18de_4d79_8646),
+            (96, 0xf084_e7cf_bc62_4743),
+            (97, 0x1daa_8327_1a8e_7b7c),
+            (127, 0x998f_a063_1fd7_8d0b),
+            (128, 0x6742_5a03_6502_61bf),
+            (129, 0xc664_bf33_11c6_abc4),
+            (130, 0xa620_cbbc_569e_eeab),
+            (143, 0x8b31_3780_705a_f3a7),
+            (144, 0x606a_17fa_700b_b932),
+            (239, 0x1d86_1931_c1f3_cafa),
+            (240, 0x6455_6dc6_b462_a6cf),
+            (241, 0x8bea_dd3a_8874_fe17),
+            (255, 0xb67b_6637_a76e_6c39),
+            (256, 0x3c38_817f_6d79_c0da),
+            (1023, 0xd269_86a0_b85d_cc44),
+            (1024, 0x9b81_661c_641c_72b1),
+            (1025, 0x806c_2072_ed71_3576),
+            (2048, 0xabe6_0481_3ba6_2ed1),
+            (4097, 0xa51e_ad01_8cad_b378),
+            (10000, 0xfcd0_ecba_1a48_462d),
+        ];
+        for (len, expected) in vectors {
+            let input: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+            assert_eq!(xxh3_64_with_seed(&input, 0), expected, "length {len}");
+        }
+    }
+
+    #[test]
+    fn xxh3_64_with_seed_is_deterministic() {
+        let lengths = [0, 1, 3, 4, 8, 9, 16, 17, 64, 128, 129, 200, 240, 241, 512, 1024, 2500];
+        let seeds = [0u64, 1, PRIME64_1, 0xdead_beef_cafe_babe, u64::MAX];
+        for &len in &lengths {
+            let input: Vec<u8> = (0..len).map(|i| (i * 13 + 5) as u8).collect();
+            for &seed in &seeds {
+                let first = xxh3_64_with_seed(&input, seed);
+                let second = xxh3_64_with_seed(&input, seed);
+                assert_eq!(first, second, "len={len} seed={seed:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn xxh3_64_with_seed_is_seed_sensitive() {
+        let lengths = [0, 1, 3, 4, 8, 10, 16, 17, 64, 128, 129, 200, 240, 241, 512, 1200];
+        let base_seed = 0x1234_5678_9abc_def0u64;
+        for &len in &lengths {
+            let input: Vec<u8> = (0..len).map(|i| (i * 17 + 11) as u8).collect();
+            let base = xxh3_64_with_seed(&input, base_seed);
+            let mut low_flips = 0u32;
+            let mut high_flips = 0u32;
+            for bit in 0..64 {
+                let h = xxh3_64_with_seed(&input, base_seed ^ (1u64 << bit));
+                assert_ne!(h, base, "seed bit {bit} had no effect for len={len}");
+                let diff = h ^ base;
+                low_flips += (diff as u32).count_ones();
+                high_flips += ((diff >> 32) as u32).count_ones();
+            }
+            // Across 64 seed bit flips, each 32-bit half has 2048 bit positions;
+            // ideal average is 1024 (50%). Require strong mixing in both halves.
+            assert!(
+                (800..=1248).contains(&low_flips),
+                "weak low-half seed avalanche for len={len}: {low_flips}/2048"
+            );
+            assert!(
+                (800..=1248).contains(&high_flips),
+                "weak high-half seed avalanche for len={len}: {high_flips}/2048"
+            );
+        }
+    }
+
+    #[test]
+    fn xxh3_64_with_seed_avalanche_low_and_high_halves() {
+        let lengths = [1, 3, 4, 8, 10, 16, 17, 64, 128, 129, 200, 240, 241, 512, 1200];
+        let seed = 0x9e37_79b9_7f4a_7c15u64;
+        for &len in &lengths {
+            let base_input: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            let base = xxh3_64_with_seed(&base_input, seed);
+            let sample_bits = (len * 8).min(256);
+            let step = ((len * 8) / sample_bits).max(1);
+            let mut tested = 0u32;
+            let mut low_flips = 0u32;
+            let mut high_flips = 0u32;
+            let mut bit = 0;
+            while bit < len * 8 && tested < 256 {
+                let mut mutated = base_input.clone();
+                mutated[bit / 8] ^= 1u8 << (bit % 8);
+                let h = xxh3_64_with_seed(&mutated, seed);
+                assert_ne!(h, base, "input bit {bit} collision for len={len}");
+                let diff = h ^ base;
+                low_flips += (diff as u32).count_ones();
+                high_flips += ((diff >> 32) as u32).count_ones();
+                tested += 1;
+                bit += step;
+            }
+            let total_half_bits = f64::from(tested * 32);
+            let low_ratio = f64::from(low_flips) / total_half_bits;
+            let high_ratio = f64::from(high_flips) / total_half_bits;
+            // Allow wider tolerance for 1-byte keys (only 8 input bits).
+            let (lo_bound, hi_bound) = if tested < 32 { (0.30, 0.70) } else { (0.42, 0.58) };
+            assert!(
+                (lo_bound..=hi_bound).contains(&low_ratio),
+                "weak low-half input avalanche for len={len}: {low_ratio:.3}"
+            );
+            assert!(
+                (lo_bound..=hi_bound).contains(&high_ratio),
+                "weak high-half input avalanche for len={len}: {high_ratio:.3}"
+            );
+        }
+    }
+
+    #[test]
+    fn xxh3_64_with_seed_distribution_low_and_high_bits() {
+        const BUCKETS: usize = 64;
+        const KEYS: usize = 16_384;
+        let expected = KEYS as f64 / BUCKETS as f64;
+        let seed = 0x517c_c1b7_2722_0a95u64;
+
+        let classes: [(&str, usize); 3] = [
+            ("short", 0),   // 8-10 byte keys: "k:000000"
+            ("medium", 64), // 72 byte keys
+            ("long", 300),  // 308 byte keys
+        ];
+        for (name, pad) in classes {
+            let prefix = "p".repeat(pad);
+            let mut low_counts = [0usize; BUCKETS];
+            let mut high_counts = [0usize; BUCKETS];
+            for i in 0..KEYS {
+                let key = format!("{prefix}k:{i:06}");
+                let h = xxh3_64_with_seed(key.as_bytes(), seed);
+                low_counts[(h % BUCKETS as u64) as usize] += 1;
+                let table_h = ((h >> 32) as u32).max(1);
+                let home = ((u64::from(table_h) * BUCKETS as u64) >> 32) as usize;
+                high_counts[home] += 1;
+            }
+            for (half, counts) in [("low", &low_counts), ("high", &high_counts)] {
+                let chi2: f64 = counts
+                    .iter()
+                    .map(|&c| {
+                        let d = c as f64 - expected;
+                        d * d / expected
+                    })
+                    .sum();
+                // 63 degrees of freedom: critical value at p=1e-6 is ~130.
+                assert!(
+                    chi2 < 130.0,
+                    "skewed {half}-bit distribution for {name} keys: chi2={chi2:.2}"
+                );
+            }
         }
     }
 }
