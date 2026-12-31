@@ -127,18 +127,19 @@ colocated 16 vCPU client VM by `redis-benchmark` and `memtier_benchmark`;
 median of 3 rounds, persistence off. Thousands of operations per second
 (baseline `caef708` cross-server run):
 
-| Workload | Cachyon 16 thr | Redis 8.12, 1 thr | Redis 8.12, 8 I/O thr | Valkey 9.2, 8 I/O thr | Dragonfly 16 thr (`io_uring`) |
-|---|---:|---:|---:|---:|---:|
-| SET, batches of 64 | **5,677** | 1,140 | 1,342 | 1,377 | 3,195 |
-| GET, batches of 64 | **5,481** | 1,438 | 1,582 | 1,996 | 3,631 |
-| 1:10 SET:GET, batches of 16 | **4,941** | 877 | 1,589 | 1,571 | 2,794 |
-| 1:10 SET:GET, hot keys | **5,037** | 913 | 1,648 | 1,543 | 2,904 |
-| 1:10 SET:GET, 1 KB values | **2,129** | 502 | 1,126 | 1,105 | 1,443 |
-| SET, unbatched | **380** | 113 | 347 | 308 | 363 |
+| Workload | Cachyon 16 thr | Cachyon 8 thr | Redis 8.12, 1 thr | Redis 8.12, 8 I/O thr | Valkey 9.2, 8 I/O thr | Dragonfly 16 thr (`io_uring`) |
+|---|---:|---:|---:|---:|---:|---:|
+| SET, batches of 64 | **5,677** | 5,127 | 1,140 | 1,342 | 1,377 | 3,195 |
+| GET, batches of 64 | **5,481** | 5,127 | 1,438 | 1,582 | 1,996 | 3,631 |
+| 1:10 SET:GET, batches of 16 | **4,941** | 4,443 | 877 | 1,589 | 1,571 | 2,794 |
+| 1:10 SET:GET, hot keys | **5,037** | – | 913 | 1,648 | 1,543 | 2,904 |
+| 1:10 SET:GET, 1 KB values | **2,129** | – | 502 | 1,126 | 1,105 | 1,443 |
+| SET, unbatched | **380** | – | 113 | 347 | 308 | 363 |
 
-Cachyon leads 8 of 9 workloads — beating Dragonfly (with native `io_uring`),
-Valkey 9.2, and Redis 8.12 while using less server CPU and lower p99 latency on
-batched traffic. A follow-up re-run on the same GCP VMs after PR #33 (`mimalloc`,
+Cachyon leads 8 of 9 workloads — and even at **8 threads** (`5.13M` SET / `5.13M`
+GET / `4.44M` mixed baseline, rising to **`5.07M` mixed** after PR #33), it beats
+8-I/O-thread Redis & Valkey by **2.6×–3.8×** and 16-thread Dragonfly (`io_uring`)
+by **1.4×–1.8×**. A follow-up re-run on the same GCP VMs after PR #33 (`mimalloc`,
 seeded `XXH3`, 1-lookup `SET`, zero-alloc direct `GET`) lifted 1-vCPU Cachyon
 to **1,438k SET** (+26% vs 1-thread Redis) and **1,597k GET** (+11% vs 1-thread
 Redis), 4-thread SET to **4,437k** (+33.3%), 8-thread mixed to **5,073k**
