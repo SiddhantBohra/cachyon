@@ -66,23 +66,45 @@ pub(super) fn run(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp
             client.mode |= CLOSING;
             Resp::Several(Vec::new())
         }),
-        Command::Wait => Wait::parse(rest, now_ms()).map(|wait| {
+        Command::Wait => Wait::parse(rest, now_ms()).and_then(|wait| {
+            if engine.replication().is_replica() {
+                return Err(Resp::error(crate::replication::WAIT_ON_REPLICA_ERROR));
+            }
             let target = client.last_write_offset;
             let acked = engine.replication().count_acks(target);
             if !wait.waits || acked >= wait.numreplicas {
-                Resp::Integer(acked as i64)
+                Ok(Resp::Integer(acked as i64))
             } else {
-                block_repl(engine, client, args, wait.timeout, target, wait.numreplicas, None)
+                Ok(block_repl(
+                    engine,
+                    client,
+                    args,
+                    wait.timeout,
+                    target,
+                    wait.numreplicas,
+                    None,
+                ))
             }
         }),
-        Command::WaitAof => WaitAof::parse(engine, rest, now_ms()).map(|wait| {
+        Command::WaitAof => WaitAof::parse(engine, rest, now_ms()).and_then(|wait| {
+            if engine.replication().is_replica() {
+                return Err(Resp::error(crate::replication::WAITAOF_ON_REPLICA_ERROR));
+            }
             let local = wait.sync_local(engine);
             let target = client.last_write_offset;
             let acked = engine.replication().count_acks(target);
             if !wait.waits || acked >= wait.numreplicas {
-                Resp::Array(vec![Resp::Integer(local), Resp::Integer(acked as i64)])
+                Ok(Resp::Array(vec![Resp::Integer(local), Resp::Integer(acked as i64)]))
             } else {
-                block_repl(engine, client, args, wait.timeout, target, wait.numreplicas, Some(local))
+                Ok(block_repl(
+                    engine,
+                    client,
+                    args,
+                    wait.timeout,
+                    target,
+                    wait.numreplicas,
+                    Some(local),
+                ))
             }
         }),
     };
@@ -115,7 +137,7 @@ fn block_repl(
         if let (Some(eng), Some(peer)) = (wake_engine.upgrade(), wake_peer.upgrade()) {
             if eng.unblock(&wake_waiter) {
                 peer.blocked.lock().take();
-                peer.mailbox.unblocked(reply, None);
+                peer.mailbox.unblocked(reply, None, None);
             }
         }
     });
@@ -130,8 +152,8 @@ fn block_repl(
     };
     *client.peer.repl_wait.lock() = Some(info);
 
-    // Trigger immediate ACKs from all online replicas.
-    engine.replication().request_acks();
+    // Trigger immediate ACKs from all online replicas (throttled per tick).
+    engine.replication().request_acks(target_offset);
 
     // A time too far off to be told is never.
     let deadline = (timeout > 0)

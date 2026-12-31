@@ -597,11 +597,13 @@ pub(crate) fn may_replicate(command: &Command) -> bool {
         || (has_flag(command, "script_runner") && !has_flag(command, "readonly"))
 }
 
-/// Whether `command` mutates keyspace state and must be refused on a read-only
-/// replica (`READONLY`) or when `min-replicas-to-write` is not met (`NOREPLICAS`).
+/// Whether `command` directly mutates keyspace state and must be refused on a
+/// read-only replica (`READONLY`) or when `min-replicas-to-write` is not met
+/// (`NOREPLICAS`). Script runners (`EVAL`/`EVALSHA`/`FCALL`) are allowed to
+/// start on read-only replicas and are checked per command inside the script,
+/// matching Redis.
 pub(crate) fn is_write(command: &Command) -> bool {
     has_flag(command, "write")
-        || (has_flag(command, "script_runner") && !has_flag(command, "readonly"))
 }
 
 /// The row of the command `args` invokes, without any check but that it

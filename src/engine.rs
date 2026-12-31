@@ -125,7 +125,10 @@ impl Default for Engine {
 
 impl Engine {
     pub fn new(mut store: Store) -> Engine {
-        let replication = Arc::new(Replication::new(store.shard_count()));
+        let replication = Arc::new(Replication::new_with_flag(
+            store.shard_count(),
+            Some(store.replica_flag()),
+        ));
         let hooks = Arc::new(EngineHooks {
             journal: OnceLock::new(),
             replication: Arc::clone(&replication),
@@ -274,6 +277,59 @@ impl Engine {
         (reply, ticket)
     }
 
+    /// Apply one replicated command from the primary at `REPLAY_NOW = 0`
+    /// without blocking on WAL fsync (the caller awaits durability once per
+    /// batch). Wraps `FUNCTION` and `PEXPIREAT` in `journal::record_with` so
+    /// the replica's own local WAL persists them as well.
+    pub(crate) fn execute_replicated_in(&self, db: u32, args: &[Bytes]) -> (Resp, Option<Ticket>) {
+        let active = self.store().hooks_active_flag();
+        if args
+            .first()
+            .is_some_and(|n| n.eq_ignore_ascii_case(b"FUNCTION"))
+        {
+            let (reply, ticket, _) = journal::record_with(
+                db,
+                args,
+                journal::REPLAY_NOW,
+                Some(active),
+                || self.replay_function(args),
+            );
+            return (reply, ticket);
+        }
+        if let [name, key, at] = args {
+            if name.eq_ignore_ascii_case(b"PEXPIREAT") {
+                if let Some(at) = std::str::from_utf8(at)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    let (reply, ticket, _) = journal::record_with(
+                        db,
+                        args,
+                        journal::REPLAY_NOW,
+                        Some(active),
+                        || {
+                            let ok = self
+                                .database(db)
+                                .lock(key)
+                                .set_expiry(key, Some(at), journal::REPLAY_NOW);
+                            Resp::Integer(i64::from(ok))
+                        },
+                    );
+                    return (reply, ticket);
+                }
+            }
+        }
+        let (reply, ticket, _) = journal::record_with(
+            db,
+            args,
+            journal::REPLAY_NOW,
+            Some(active),
+            || self.dispatch(db, args, journal::REPLAY_NOW),
+        );
+        self.serve_blocked();
+        (reply, ticket)
+    }
+
     /// Direct-write fast path for `GET key`: writes the RESP2 or RESP3 reply
     /// directly into `output` while holding the shard lock, avoiding the
     /// intermediate `Bytes::copy_from_slice` heap allocation and second copy.
@@ -367,8 +423,12 @@ impl Engine {
         };
         // Enforce `maxmemory` only when configured (> 0) and exceeded. When
         // `maxmemory == 0` (the default), this is a single relaxed load on a
-        // read-only cache line.
-        if store.maxmemory() != 0 && store.used_memory() > store.maxmemory() {
+        // read-only cache line. Commands arriving on a replica's master link
+        // bypass maxmemory enforcement (matching Redis `replica-ignore-maxmemory yes`).
+        if store.maxmemory() != 0
+            && store.used_memory() > store.maxmemory()
+            && !crate::replication::in_master_link()
+        {
             if let Err(oom) = self.enforce_maxmemory(upper, rest, now) {
                 return oom;
             }

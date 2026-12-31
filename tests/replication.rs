@@ -500,16 +500,44 @@ async fn replica_read_only_enforcement_and_dynamic_toggle() {
         rc.cmd(&["DEL", "k"]).await,
         Resp::error("READONLY You can't write against a read only replica.")
     );
-    // Inside MULTI/EXEC, writes are rejected at EXEC time while reads still run.
+    // Inside MULTI/EXEC, writes are rejected at queue time with READONLY so
+    // EXEC aborts with EXECABORT (matching Redis).
     assert_eq!(rc.cmd(&["MULTI"]).await, Resp::ok());
     assert_eq!(rc.cmd(&["GET", "k"]).await, Resp::simple("QUEUED"));
-    assert_eq!(rc.cmd(&["SET", "k", "tx_write"]).await, Resp::simple("QUEUED"));
     assert_eq!(
-        rc.cmd(&["EXEC"]).await,
-        Resp::Array(vec![
-            Resp::bulk("from_primary"),
-            Resp::error("READONLY You can't write against a read only replica."),
-        ])
+        rc.cmd(&["SET", "k", "tx_write"]).await,
+        Resp::error("READONLY You can't write against a read only replica.")
+    );
+    assert!(
+        matches!(rc.cmd(&["EXEC"]).await, Resp::Error(ref e) if e.starts_with(b"EXECABORT")),
+        "expected EXECABORT after READONLY queue error"
+    );
+
+    // Read-only EVAL/FCALL succeed on a read-only replica; writes inside them get READONLY.
+    assert_eq!(
+        rc.cmd(&["EVAL", "return redis.call('GET', KEYS[1])", "1", "k"]).await,
+        Resp::bulk("from_primary")
+    );
+    let lua_write_err = rc
+        .cmd(&["EVAL", "return redis.call('SET', KEYS[1], 'nope')", "1", "k"])
+        .await;
+    assert!(
+        matches!(&lua_write_err, Resp::Error(e) if String::from_utf8_lossy(e).contains("READONLY")),
+        "expected READONLY from write inside EVAL on replica, got {lua_write_err:?}"
+    );
+    let lib = "#!lua name=rolib\n\
+               redis.register_function('ro_get', function(keys, args) return redis.call('GET', keys[1]) end)\n\
+               redis.register_function('ro_set', function(keys, args) return redis.call('SET', keys[1], args[1]) end)";
+    assert_eq!(pc.cmd(&["FUNCTION", "LOAD", lib]).await, Resp::bulk("rolib"));
+    assert_eq!(pc.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+    assert_eq!(
+        rc.cmd(&["FCALL", "ro_get", "1", "k"]).await,
+        Resp::bulk("from_primary")
+    );
+    let fcall_write_err = rc.cmd(&["FCALL", "ro_set", "1", "k", "nope"]).await;
+    assert!(
+        matches!(&fcall_write_err, Resp::Error(e) if String::from_utf8_lossy(e).contains("READONLY")),
+        "expected READONLY from write inside FCALL on replica, got {fcall_write_err:?}"
     );
 
     // Replication stream writes still succeed while replica is read-only.
@@ -798,25 +826,30 @@ async fn legacy_sync_streams_snapshot_and_live_commands() {
     assert_eq!(pc.cmd(&["SET", "pre_sync", "yes"]).await, Resp::ok());
 
     let mut raw = TcpStream::connect(primary.addr).await.unwrap();
-    raw.write_all(b"*1\r\n$4\r\nSYNC\r\n").await.unwrap();
+    raw.write_all(b"*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$13\r\ncachyon-snap1\r\n*1\r\n$4\r\nSYNC\r\n")
+        .await
+        .unwrap();
 
-    // Read `$<len>\r\n<payload>`.
+    // Read `+OK\r\n`, `$CACHYON-STREAM\r\n`, then `$<len>\r\n<chunk>` ... `$0\r\n`.
     let mut buf = BytesMut::with_capacity(4096);
-    let len: usize = loop {
-        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
-            assert_eq!(buf[0], b'$');
-            let n: usize = std::str::from_utf8(&buf[1..pos]).unwrap().parse().unwrap();
-            buf.advance(pos + 2);
-            break n;
+    let ok_line = read_crlf_line(&mut raw, &mut buf).await;
+    assert_eq!(ok_line, b"+OK");
+    let hdr_line = read_crlf_line(&mut raw, &mut buf).await;
+    assert_eq!(hdr_line, b"$CACHYON-STREAM");
+    let mut snapshot = Vec::new();
+    loop {
+        let len_line = read_crlf_line(&mut raw, &mut buf).await;
+        assert_eq!(len_line[0], b'$');
+        let n: usize = std::str::from_utf8(&len_line[1..]).unwrap().parse().unwrap();
+        if n == 0 {
+            break;
         }
-        let n = raw.read_buf(&mut buf).await.unwrap();
-        assert!(n > 0);
-    };
-    while buf.len() < len {
-        let n = raw.read_buf(&mut buf).await.unwrap();
-        assert!(n > 0);
+        while buf.len() < n {
+            let r = raw.read_buf(&mut buf).await.unwrap();
+            assert!(r > 0);
+        }
+        snapshot.extend_from_slice(&buf.split_to(n));
     }
-    let snapshot = buf.split_to(len);
     assert!(
         snapshot.windows(b"pre_sync".len()).any(|w| w == b"pre_sync"),
         "snapshot did not contain pre_sync"
@@ -1000,37 +1033,31 @@ async fn concurrent_writes_during_first_replica_psync_never_diverge() {
 async fn serve_replica_closes_on_malformed_resp() {
     let primary = TestNode::start(Options::default()).await;
     let mut raw = TcpStream::connect(primary.addr).await.unwrap();
-    raw.write_all(b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n")
-        .await
-        .unwrap();
+    raw.write_all(
+        b"*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$13\r\ncachyon-snap1\r\n*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n",
+    )
+    .await
+    .unwrap();
 
-    // Drain `+FULLRESYNC ...\r\n` and `$<len>\r\n<payload>`.
+    // Drain `+OK\r\n`, `+FULLRESYNC ...\r\n`, and `$CACHYON-STREAM\r\n` chunks.
     let mut buf = BytesMut::with_capacity(4096);
-    let line_end = loop {
-        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
-            break pos;
+    assert_eq!(read_crlf_line(&mut raw, &mut buf).await, b"+OK");
+    let full = read_crlf_line(&mut raw, &mut buf).await;
+    assert!(full.starts_with(b"+FULLRESYNC "));
+    assert_eq!(read_crlf_line(&mut raw, &mut buf).await, b"$CACHYON-STREAM");
+    loop {
+        let len_line = read_crlf_line(&mut raw, &mut buf).await;
+        assert_eq!(len_line[0], b'$');
+        let n: usize = std::str::from_utf8(&len_line[1..]).unwrap().parse().unwrap();
+        if n == 0 {
+            break;
         }
-        let n = raw.read_buf(&mut buf).await.unwrap();
-        assert!(n > 0);
-    };
-    assert!(buf[..line_end].starts_with(b"+FULLRESYNC "));
-    buf.advance(line_end + 2);
-
-    let payload_len: usize = loop {
-        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
-            assert_eq!(buf[0], b'$');
-            let n: usize = std::str::from_utf8(&buf[1..pos]).unwrap().parse().unwrap();
-            buf.advance(pos + 2);
-            break n;
+        while buf.len() < n {
+            let r = raw.read_buf(&mut buf).await.unwrap();
+            assert!(r > 0);
         }
-        let n = raw.read_buf(&mut buf).await.unwrap();
-        assert!(n > 0);
-    };
-    while buf.len() < payload_len {
-        let n = raw.read_buf(&mut buf).await.unwrap();
-        assert!(n > 0);
+        buf.advance(n);
     }
-    buf.advance(payload_len);
 
     // Send malformed RESP on the replica feedback stream -> primary must close connection.
     raw.write_all(b"*notanumber\r\n").await.unwrap();
@@ -1163,6 +1190,590 @@ async fn client_unblock_timeout_and_error_on_wait() {
         matches!(&reply2, Resp::Error(e) if e.starts_with(b"UNBLOCKED")),
         "expected UNBLOCKED error, got {reply2:?}"
     );
+
+    replica.shutdown().await;
+    primary.shutdown().await;
+}
+
+async fn read_crlf_line(stream: &mut TcpStream, buf: &mut BytesMut) -> Vec<u8> {
+    loop {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            let line = buf[..pos].to_vec();
+            buf.advance(pos + 2);
+            return line;
+        }
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read_buf(buf))
+            .await
+            .expect("timed out reading CRLF line")
+            .unwrap();
+        assert!(n > 0, "unexpected EOF reading CRLF line");
+    }
+}
+
+#[tokio::test]
+async fn chained_replica_promotion_preserves_offsets_and_replicates_ttl_and_functions() {
+    let a = TestNode::start(Options::default()).await;
+    let b = TestNode::start_journaled("chain-b", Options::default()).await;
+    let c = TestNode::start(Options::default()).await;
+    let mut ca = a.client().await;
+    let mut cb = b.client().await;
+    let mut cc = c.client().await;
+
+    assert_eq!(
+        cb.cmd(&["REPLICAOF", "127.0.0.1", &a.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut cb).await;
+    assert_eq!(
+        cc.cmd(&["REPLICAOF", "127.0.0.1", &b.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut cc).await;
+
+    // WAIT / WAITAOF on a replica must return an error like Redis and never perturb offsets.
+    assert!(
+        matches!(cb.cmd(&["WAIT", "1", "50"]).await, Resp::Error(ref e) if String::from_utf8_lossy(e).contains("replica")),
+        "WAIT on replica must error"
+    );
+    assert!(
+        matches!(cb.cmd(&["WAITAOF", "1", "1", "50"]).await, Resp::Error(ref e) if String::from_utf8_lossy(e).contains("replica")),
+        "WAITAOF on replica must error"
+    );
+
+    // Replicate key + EXPIRE + FUNCTION LOAD through A -> B -> C.
+    assert_eq!(ca.cmd(&["SET", "t", "v"]).await, Resp::ok());
+    assert_eq!(ca.cmd(&["EXPIRE", "t", "1000"]).await, Resp::Integer(1));
+    let lib = "#!lua name=chainlib\nredis.register_function('chainf', function(keys, args) return 42 end)";
+    assert_eq!(ca.cmd(&["FUNCTION", "LOAD", lib]).await, Resp::bulk("chainlib"));
+    assert_eq!(ca.cmd(&["SET", "sentinel", "1"]).await, Resp::ok());
+
+    wait_until(Duration::from_secs(5), || {
+        let addr = c.addr;
+        async move { Client::connect(addr).await.cmd(&["GET", "sentinel"]).await == Resp::bulk("1") }
+    })
+    .await;
+
+    let ttl_c = cc.cmd(&["TTL", "t"]).await;
+    assert!(
+        matches!(ttl_c, Resp::Integer(secs) if secs > 500),
+        "C lost TTL: {ttl_c:?}"
+    );
+    assert_eq!(
+        cc.cmd(&["FCALL", "chainf", "0"]).await,
+        Resp::Integer(42),
+        "C lost function library"
+    );
+
+    // B's master_repl_offset and slave_repl_offset must remain strictly identical.
+    let info_b = as_str(&cb.cmd(&["INFO", "replication"]).await);
+    assert_eq!(
+        info_field(&info_b, "master_repl_offset"),
+        info_field(&info_b, "slave_repl_offset"),
+        "B offsets diverged: {info_b}"
+    );
+
+    // Promote B while C is attached, then write a value containing an embedded RESP command.
+    assert_eq!(cb.cmd(&["REPLICAOF", "NO", "ONE"]).await, Resp::ok());
+    let mut payload = "z".repeat(26);
+    payload.push_str("*3\r\n$3\r\nSET\r\n$6\r\nhacked\r\n$3\r\nyes\r\n");
+    payload.push_str("PING");
+    assert_eq!(cb.cmd(&["SET", "x", &payload]).await, Resp::ok());
+    assert_eq!(cb.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+
+    assert_eq!(cc.cmd(&["GET", "hacked"]).await, Resp::Null);
+    assert_eq!(cc.cmd(&["GET", "x"]).await, Resp::bulk(payload));
+
+    c.shutdown().await;
+    b.shutdown().await;
+    a.shutdown().await;
+}
+
+#[tokio::test]
+async fn psync2_sibling_failover_continues_without_full_resync() {
+    let a = TestNode::start(Options::default()).await;
+    let b = TestNode::start(Options::default()).await;
+    let c = TestNode::start(Options::default()).await;
+    let mut ca = a.client().await;
+    let mut cb = b.client().await;
+    let mut cc = c.client().await;
+
+    let a_port = a.addr.port().to_string();
+    assert_eq!(cb.cmd(&["REPLICAOF", "127.0.0.1", &a_port]).await, Resp::ok());
+    assert_eq!(cc.cmd(&["REPLICAOF", "127.0.0.1", &a_port]).await, Resp::ok());
+    wait_link_up(&mut cb).await;
+    wait_link_up(&mut cc).await;
+
+    assert_eq!(ca.cmd(&["SET", "shared", "from_a"]).await, Resp::ok());
+    assert_eq!(ca.cmd(&["WAIT", "2", "5000"]).await, Resp::Integer(2));
+
+    // Promote B and accept writes on B before C switches over.
+    assert_eq!(cb.cmd(&["REPLICAOF", "NO", "ONE"]).await, Resp::ok());
+    assert_eq!(cb.cmd(&["SET", "post_failover", "from_b"]).await, Resp::ok());
+
+    // Switch C from A to newly promoted B -> must partial-resync via replid2 (+CONTINUE).
+    let b_port = b.addr.port().to_string();
+    assert_eq!(cc.cmd(&["REPLICAOF", "127.0.0.1", &b_port]).await, Resp::ok());
+    wait_link_up(&mut cc).await;
+    assert_eq!(cb.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+
+    assert_eq!(b.engine.replication().partial_sync_count(), 1);
+    assert_eq!(b.engine.replication().full_sync_count(), 0);
+    assert_eq!(cc.cmd(&["GET", "shared"]).await, Resp::bulk("from_a"));
+    assert_eq!(cc.cmd(&["GET", "post_failover"]).await, Resp::bulk("from_b"));
+
+    c.shutdown().await;
+    b.shutdown().await;
+    a.shutdown().await;
+}
+
+#[tokio::test]
+async fn replica_lazy_expiry_does_not_delete_before_primary_ttl_extension() {
+    let primary = TestNode::start(Options {
+        requirepass: Some("pw".into()),
+        ..Options::default()
+    })
+    .await;
+    let replica = TestNode::start(Options {
+        masterauth: Some("pw".into()),
+        ..Options::default()
+    })
+    .await;
+    let mut pc = primary.client().await;
+    assert_eq!(pc.cmd(&["AUTH", "pw"]).await, Resp::ok());
+    let mut rc = replica.client().await;
+    let port = primary.addr.port().to_string();
+    assert_eq!(rc.cmd(&["REPLICAOF", "127.0.0.1", &port]).await, Resp::ok());
+    wait_link_up(&mut rc).await;
+
+    assert_eq!(pc.cmd(&["SET", "sess", "v", "PX", "400"]).await, Resp::ok());
+    assert_eq!(pc.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+
+    // Partition replica, then extend TTL on primary (sliding session).
+    assert_eq!(rc.cmd(&["CONFIG", "SET", "masterauth", "wrong"]).await, Resp::ok());
+    let _ = pc.cmd(&["CLIENT", "KILL", "TYPE", "replica"]).await;
+    assert_eq!(pc.cmd(&["PEXPIRE", "sess", "100000"]).await, Resp::Integer(1));
+    tokio::time::sleep(Duration::from_millis(550)).await;
+
+    // Replica read past old TTL returns Null (logically expired) WITHOUT deleting the key.
+    assert_eq!(rc.cmd(&["GET", "sess"]).await, Resp::Null);
+
+    // Heal partition: partial resync delivers PEXPIREAT and key is live again on replica.
+    assert_eq!(rc.cmd(&["CONFIG", "SET", "masterauth", "pw"]).await, Resp::ok());
+    wait_link_up(&mut rc).await;
+    assert_eq!(pc.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+    assert_eq!(primary.engine.replication().partial_sync_count(), 1);
+    assert_eq!(rc.cmd(&["GET", "sess"]).await, Resp::bulk("v"));
+
+    replica.shutdown().await;
+    primary.shutdown().await;
+}
+
+#[tokio::test]
+async fn replica_ignores_maxmemory_for_replicated_writes() {
+    let primary = TestNode::start(Options::default()).await;
+    let replica = TestNode::start(Options::default()).await;
+    let mut pc = primary.client().await;
+    let mut rc = replica.client().await;
+
+    assert_eq!(rc.cmd(&["CONFIG", "SET", "maxmemory", "100kb"]).await, Resp::ok());
+    let port = primary.addr.port().to_string();
+    assert_eq!(rc.cmd(&["REPLICAOF", "127.0.0.1", &port]).await, Resp::ok());
+    wait_link_up(&mut rc).await;
+
+    let big = "x".repeat(1024);
+    for i in 0..400 {
+        assert_eq!(pc.cmd(&["SET", &format!("k{i}"), &big]).await, Resp::ok());
+    }
+    assert_eq!(pc.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+    assert_eq!(pc.cmd(&["DBSIZE"]).await, Resp::Integer(400));
+    assert_eq!(rc.cmd(&["DBSIZE"]).await, Resp::Integer(400));
+
+    replica.shutdown().await;
+    primary.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejects_non_cachyon_replica_and_detects_redis_rdb_primary() {
+    // 1. Primary rejects PSYNC/SYNC without `REPLCONF capa cachyon-snap1`.
+    let primary = TestNode::start(Options::default()).await;
+    let mut raw = TcpStream::connect(primary.addr).await.unwrap();
+    raw.write_all(b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n")
+        .await
+        .unwrap();
+    let mut buf = BytesMut::with_capacity(512);
+    let reply = read_crlf_line(&mut raw, &mut buf).await;
+    let text = String::from_utf8_lossy(&reply);
+    assert!(
+        text.starts_with("-ERR") && text.contains("cachyon-snap1"),
+        "expected incompatible replica error, got: {text}"
+    );
+    raw.write_all(b"*1\r\n$4\r\nSYNC\r\n").await.unwrap();
+    let sync_reply = read_crlf_line(&mut raw, &mut buf).await;
+    assert!(
+        String::from_utf8_lossy(&sync_reply).starts_with("-ERR"),
+        "expected SYNC error without capability"
+    );
+    assert_eq!(primary.engine.replication().full_sync_count(), 0);
+    drop(raw);
+
+    // 2. Replica with `capa cachyon-snap1` stays `state=send_bulk` until first ACK.
+    let mut raw2 = TcpStream::connect(primary.addr).await.unwrap();
+    raw2.write_all(
+        b"*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$13\r\ncachyon-snap1\r\n*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n",
+    )
+    .await
+    .unwrap();
+    let mut buf2 = BytesMut::with_capacity(4096);
+    assert_eq!(read_crlf_line(&mut raw2, &mut buf2).await, b"+OK");
+    assert!(read_crlf_line(&mut raw2, &mut buf2).await.starts_with(b"+FULLRESYNC "));
+    assert_eq!(read_crlf_line(&mut raw2, &mut buf2).await, b"$CACHYON-STREAM");
+    loop {
+        let l = read_crlf_line(&mut raw2, &mut buf2).await;
+        let n: usize = std::str::from_utf8(&l[1..]).unwrap().parse().unwrap();
+        if n == 0 {
+            break;
+        }
+        while buf2.len() < n {
+            assert!(raw2.read_buf(&mut buf2).await.unwrap() > 0);
+        }
+        buf2.advance(n);
+    }
+    let mut pc = primary.client().await;
+    let info_before_ack = as_str(&pc.cmd(&["INFO", "replication"]).await);
+    assert!(
+        info_before_ack.contains("state=send_bulk"),
+        "replica must remain send_bulk before first ACK: {info_before_ack}"
+    );
+    raw2.write_all(b"*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n")
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(3), || {
+        let addr = primary.addr;
+        async move {
+            as_str(&Client::connect(addr).await.cmd(&["INFO", "replication"]).await)
+                .contains("state=online")
+        }
+    })
+    .await;
+    drop(raw2);
+    primary.shutdown().await;
+
+    // 3. Cachyon replica detects real Redis RDB (`REDIS` magic) and reports reason in INFO.
+    let fake_redis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_port = fake_redis.local_addr().unwrap().port();
+    let fake_task = tokio::spawn(async move {
+        let (mut sock, _) = fake_redis.accept().await.unwrap();
+        let mut rbuf = [0u8; 1024];
+        // PING -> +PONG, REPLCONF x3 -> +OK, PSYNC -> +FULLRESYNC + REDIS RDB
+        for reply in [
+            b"+PONG\r\n".as_slice(),
+            b"+OK\r\n",
+            b"+OK\r\n",
+            b"+OK\r\n",
+            b"+FULLRESYNC 0123456789abcdef0123456789abcdef01234567 0\r\n$12\r\nREDIS0011xxx",
+        ] {
+            let _ = sock.read(&mut rbuf).await;
+            let _ = sock.write_all(reply).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let replica = TestNode::start(Options::default()).await;
+    let mut rc = replica.client().await;
+    assert_eq!(
+        rc.cmd(&["REPLICAOF", "127.0.0.1", &fake_port.to_string()]).await,
+        Resp::ok()
+    );
+    wait_until(Duration::from_secs(3), || {
+        let addr = replica.addr;
+        async move {
+            let info = as_str(&Client::connect(addr).await.cmd(&["INFO", "replication"]).await);
+            info_field(&info, "master_link_down_reason")
+                .is_some_and(|r| r.contains("REDIS magic"))
+        }
+    })
+    .await;
+    replica.shutdown().await;
+    fake_task.abort();
+}
+
+#[tokio::test]
+async fn blmove_served_write_covered_by_wait() {
+    let primary = TestNode::start(Options::default()).await;
+    let replica = TestNode::start(Options::default()).await;
+    let mut pc1 = primary.client().await;
+    let mut pc2 = primary.client().await;
+    let mut rc = replica.client().await;
+
+    assert_eq!(
+        rc.cmd(&["REPLICAOF", "127.0.0.1", &primary.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut rc).await;
+
+    // Client 1 blocks on BLMOVE, then immediately runs WAIT 1 5000 upon waking.
+    let waiter = tokio::spawn(async move {
+        let popped = pc1
+            .cmd(&["BLMOVE", "src", "dst", "LEFT", "RIGHT", "5"])
+            .await;
+        let waited = pc1.cmd(&["WAIT", "1", "5000"]).await;
+        (popped, waited)
+    });
+
+    wait_until(Duration::from_secs(3), || {
+        let addr = primary.addr;
+        async move {
+            as_str(&Client::connect(addr).await.cmd(&["CLIENT", "LIST"]).await)
+                .contains("flags=b")
+        }
+    })
+    .await;
+
+    assert_eq!(pc2.cmd(&["LPUSH", "src", "item"]).await, Resp::Integer(1));
+    let (popped, waited) = waiter.await.unwrap();
+    assert_eq!(popped, Resp::bulk("item"));
+    assert_eq!(waited, Resp::Integer(1));
+
+    // Replica must already reflect the BLMOVE (src empty, dst contains item).
+    assert_eq!(rc.cmd(&["LRANGE", "src", "0", "-1"]).await, Resp::Array(vec![]));
+    assert_eq!(
+        rc.cmd(&["LRANGE", "dst", "0", "-1"]).await,
+        Resp::Array(vec![Resp::bulk("item")])
+    );
+
+    replica.shutdown().await;
+    primary.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_sync_sync_buffer_handles_writes_exceeding_backlog_size() {
+    let primary = TestNode::start(Options::default()).await;
+    let replica = TestNode::start(Options::default()).await;
+    let mut pc = primary.client().await;
+    let mut rc = replica.client().await;
+
+    // Tiny 256-byte backlog, plus seed data so full sync does real work while
+    // concurrent writes far exceed the 256-byte backlog ring.
+    assert_eq!(pc.cmd(&["CONFIG", "SET", "repl-backlog-size", "256"]).await, Resp::ok());
+    for i in 0..200 {
+        assert_eq!(
+            pc.cmd(&["SET", &format!("seed:{i}"), &"v".repeat(128)]).await,
+            Resp::ok()
+        );
+    }
+
+    let p_addr = primary.addr;
+    let writer = tokio::spawn(async move {
+        let mut c = Client::connect(p_addr).await;
+        for i in 0..200 {
+            assert_eq!(
+                c.cmd(&["SET", &format!("live:{i}"), &"w".repeat(128)]).await,
+                Resp::ok()
+            );
+        }
+    });
+
+    assert_eq!(
+        rc.cmd(&["REPLICAOF", "127.0.0.1", &primary.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    writer.await.unwrap();
+    wait_link_up(&mut rc).await;
+    assert_eq!(pc.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+    assert_eq!(rc.cmd(&["DBSIZE"]).await, Resp::Integer(400));
+
+    replica.shutdown().await;
+    primary.shutdown().await;
+}
+
+#[tokio::test]
+async fn keepalive_ping_and_repl_timeout_drop_dead_replica_and_half_open_master() {
+    // 1. Primary drops a replica that never ACKs within repl-timeout.
+    let primary = TestNode::start(Options::default()).await;
+    let mut pc = primary.client().await;
+    assert_eq!(pc.cmd(&["CONFIG", "SET", "repl-timeout", "1"]).await, Resp::ok());
+    let mut silent_replica = TcpStream::connect(primary.addr).await.unwrap();
+    silent_replica
+        .write_all(
+            b"*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$13\r\ncachyon-snap1\r\n*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n",
+        )
+        .await
+        .unwrap();
+    let mut buf = BytesMut::with_capacity(4096);
+    assert_eq!(read_crlf_line(&mut silent_replica, &mut buf).await, b"+OK");
+    assert!(read_crlf_line(&mut silent_replica, &mut buf).await.starts_with(b"+FULLRESYNC "));
+    assert_eq!(read_crlf_line(&mut silent_replica, &mut buf).await, b"$CACHYON-STREAM");
+    loop {
+        let l = read_crlf_line(&mut silent_replica, &mut buf).await;
+        let n: usize = std::str::from_utf8(&l[1..]).unwrap().parse().unwrap();
+        if n == 0 {
+            break;
+        }
+        while buf.len() < n {
+            assert!(silent_replica.read_buf(&mut buf).await.unwrap() > 0);
+        }
+        buf.advance(n);
+    }
+    wait_until(Duration::from_secs(4), || {
+        let addr = primary.addr;
+        async move {
+            let info = as_str(&Client::connect(addr).await.cmd(&["INFO", "replication"]).await);
+            info_field(&info, "connected_slaves").as_deref() == Some("0")
+        }
+    })
+    .await;
+    drop(silent_replica);
+    primary.shutdown().await;
+
+    // 2. Replica drops a half-open primary that stops sending data within repl-timeout.
+    let fake_primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_port = fake_primary.local_addr().unwrap().port();
+    let fake_task = tokio::spawn(async move {
+        let (mut sock, _) = fake_primary.accept().await.unwrap();
+        let mut rbuf = [0u8; 1024];
+        let mut snap = Vec::new();
+        snap.extend_from_slice(b"+FULLRESYNC 0123456789abcdef0123456789abcdef01234567 0\r\n");
+        snap.extend_from_slice(b"$CACHYON-STREAM\r\n");
+        let hdr = b"*2\r\n$16\r\nCACHYON-SNAPSHOT\r\n$1\r\n1\r\n";
+        snap.extend_from_slice(format!("${}\r\n", hdr.len()).as_bytes());
+        snap.extend_from_slice(hdr);
+        snap.extend_from_slice(b"$0\r\n");
+        for reply in [
+            b"+PONG\r\n".as_slice(),
+            b"+OK\r\n",
+            b"+OK\r\n",
+            b"+OK\r\n",
+            snap.as_slice(),
+        ] {
+            let _ = sock.read(&mut rbuf).await;
+            let _ = sock.write_all(reply).await;
+        }
+        // Keep socket open but silent (simulating half-open link).
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+
+    let replica = TestNode::start(Options::default()).await;
+    let mut rc = replica.client().await;
+    assert_eq!(rc.cmd(&["CONFIG", "SET", "repl-timeout", "1"]).await, Resp::ok());
+    assert_eq!(
+        rc.cmd(&["REPLICAOF", "127.0.0.1", &fake_port.to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut rc).await;
+    // Within ~2s the replica must detect the silent link and mark it down.
+    wait_until(Duration::from_secs(4), || {
+        let addr = replica.addr;
+        async move {
+            let info = as_str(&Client::connect(addr).await.cmd(&["INFO", "replication"]).await);
+            info_field(&info, "master_link_status").as_deref() == Some("down")
+        }
+    })
+    .await;
+    replica.shutdown().await;
+    fake_task.abort();
+}
+
+#[tokio::test]
+async fn publish_and_spublish_replicate_to_replica_subscribers() {
+    let primary = TestNode::start(Options::default()).await;
+    let replica = TestNode::start(Options::default()).await;
+    let mut pc = primary.client().await;
+    let mut rc = replica.client().await;
+    let mut sub = replica.client().await;
+
+    assert_eq!(
+        rc.cmd(&["REPLICAOF", "127.0.0.1", &primary.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut rc).await;
+
+    let _ = sub.cmd(&["SUBSCRIBE", "news"]).await;
+    let _ = sub.cmd(&["SSUBSCRIBE", "snews"]).await;
+
+    assert_eq!(pc.cmd(&["PUBLISH", "news", "hello"]).await, Resp::Integer(0));
+    assert_eq!(pc.cmd(&["SPUBLISH", "snews", "world"]).await, Resp::Integer(0));
+    assert_eq!(
+        pc.cmd(&["EVAL", "return redis.call('PUBLISH', 'news', 'from_lua')", "0"])
+            .await,
+        Resp::Integer(0)
+    );
+
+    assert_eq!(
+        sub.read_reply().await,
+        Resp::Array(vec![
+            Resp::bulk("message"),
+            Resp::bulk("news"),
+            Resp::bulk("hello"),
+        ])
+    );
+    assert_eq!(
+        sub.read_reply().await,
+        Resp::Array(vec![
+            Resp::bulk("smessage"),
+            Resp::bulk("snews"),
+            Resp::bulk("world"),
+        ])
+    );
+    assert_eq!(
+        sub.read_reply().await,
+        Resp::Array(vec![
+            Resp::bulk("message"),
+            Resp::bulk("news"),
+            Resp::bulk("from_lua"),
+        ])
+    );
+
+    replica.shutdown().await;
+    primary.shutdown().await;
+}
+
+#[tokio::test]
+async fn replconf_getack_from_normal_client_is_ignored() {
+    let primary = TestNode::start(Options::default()).await;
+    let mut c = primary.client().await;
+    // Send REPLCONF GETACK * pipelined with PING: GETACK emits no reply, so the
+    // first reply read must be PONG.
+    c.stream
+        .write_all(b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n*1\r\n$4\r\nPING\r\n")
+        .await
+        .unwrap();
+    assert_eq!(c.read_reply().await, Resp::simple("PONG"));
+    primary.shutdown().await;
+}
+
+#[tokio::test]
+async fn replica_appendfsync_always_batches_durability_without_blocking() {
+    let dir = std::env::temp_dir().join(format!(
+        "cachyon-repl-always-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut rep_engine = Engine::new(Store::new(4));
+    let (journal, _) = Journal::open(&rep_engine, &dir, FsyncPolicy::Always, 0).unwrap();
+    rep_engine.set_journal(Arc::clone(&journal));
+    let replica = TestNode::start_with_engine(
+        Arc::new(rep_engine),
+        Options::default(),
+        Some(journal),
+        Some(dir),
+    )
+    .await;
+    let primary = TestNode::start(Options::default()).await;
+    let mut pc = primary.client().await;
+    let mut rc = replica.client().await;
+
+    assert_eq!(
+        rc.cmd(&["REPLICAOF", "127.0.0.1", &primary.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut rc).await;
+
+    for i in 0..50 {
+        assert_eq!(pc.cmd(&["SET", &format!("a:{i}"), "ok"]).await, Resp::ok());
+    }
+    assert_eq!(pc.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+    assert_eq!(rc.cmd(&["DBSIZE"]).await, Resp::Integer(50));
 
     replica.shutdown().await;
     primary.shutdown().await;

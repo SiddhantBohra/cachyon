@@ -749,6 +749,11 @@ impl ScriptHost for Held<'_, '_> {
 impl Held<'_, '_> {
     /// Run `args`, which is the command `row` and may be called.
     fn run(&mut self, row: &crate::commands::table::Command, writes: bool, args: &[Bytes], resp3: bool) -> Resp {
+        if writes && self.engine.replication().write_guard_active() {
+            if let Some(refusal) = self.engine.replication().write_refusal_for_write() {
+                return refusal;
+            }
+        }
         if writes && !self.wrote {
             if !self.engine.scripting().writes() {
                 // Killed between two looks: the script hears of it here.

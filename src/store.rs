@@ -1689,12 +1689,25 @@ impl Shard {
         (hash, self.table.find(hash, key))
     }
 
-    /// The slot of `key` if it is live. An expired key is removed.
+    /// Whether this store is currently operating as a replica (lazy expiry on
+    /// reads reports expired keys as missing without deleting them; only
+    /// primary `DEL`/`HDEL`/`SREM` removes them).
+    #[inline]
+    fn is_replica(&self) -> bool {
+        self.counters.mem_config.is_replica.load(Ordering::Relaxed)
+    }
+
+    /// The slot of `key` if it is live. On a primary an expired key is
+    /// removed; on a replica it reads as missing without being deleted
+    /// (matching Redis ≥ 3.2 so a later TTL extension from the primary does
+    /// not land on a missing key).
     fn find_live(&mut self, key: &[u8], now: u64) -> Option<usize> {
         let (_, at) = self.locate(key);
         let at = at?;
         if self.table.block(at).expired(now) {
-            self.remove_expired_at(at);
+            if !self.is_replica() {
+                self.remove_expired_at(at);
+            }
             return None;
         }
         if !self.fields.is_empty() && !self.settle_fields(at, now) {
@@ -1708,6 +1721,9 @@ impl Shard {
     /// went with its last one; otherwise the slot is as it was.
     #[inline(never)]
     fn settle_fields(&mut self, at: usize, now: u64) -> bool {
+        if self.is_replica() {
+            return !self.table.block(at).value().all_parts_expired(now);
+        }
         if self.table.block(at).value().has_expired_part(now) {
             !self.reap_fields(at, now, usize::MAX).1
         } else {
@@ -3159,6 +3175,24 @@ struct MemoryConfig {
     /// Checked on a read-mostly cache line so standalone servers pay zero
     /// hook dispatch overhead.
     hooks_active: AtomicBool,
+    /// Whether this server is currently a replica (suppresses lazy expiry
+    /// deletions on client reads and background sweeps).
+    is_replica: AtomicBool,
+}
+
+/// Handle allowing [`crate::replication::Replication`] to toggle the store's
+/// replica-mode flag directly without holding an `Arc<Engine>`.
+#[derive(Clone)]
+pub(crate) struct ReplicaFlag(Arc<Counters>);
+
+impl ReplicaFlag {
+    #[inline]
+    pub(crate) fn set(&self, is_replica: bool) {
+        self.0
+            .mem_config
+            .is_replica
+            .store(is_replica, Ordering::Release);
+    }
 }
 
 /// Approximate keyspace memory bytes across all shards and databases, isolated
@@ -3294,6 +3328,11 @@ impl Store {
             shard.set_journaled(true);
         }
         self.counters.mem_config.hooks_active.store(true, Ordering::Release);
+    }
+
+    /// Handle to toggle this store's replica-mode flag.
+    pub(crate) fn replica_flag(&self) -> ReplicaFlag {
+        ReplicaFlag(Arc::clone(&self.counters))
     }
 
     /// Toggle whether lazily installed hooks are dispatched. Callers enabling
@@ -3565,6 +3604,9 @@ impl Store {
     /// maxmemory` or no expired keys remain. Returns how many keys/subkeys
     /// were reaped.
     pub(crate) fn reap_expired_for_oom(&self, now: u64) -> usize {
+        if self.counters.mem_config.is_replica.load(Ordering::Relaxed) {
+            return 0;
+        }
         let held = self.evictable_shards();
         let count = held.as_ref().map_or(self.shards.len(), Vec::len);
         let mut garbage = Vec::new();
@@ -3941,7 +3983,7 @@ impl Store {
     /// out the next call resumes with the next shard in line. At least one
     /// batch is swept per call.
     pub fn sweep(&self, now: u64, batch: usize) -> usize {
-        if batch == 0 {
+        if batch == 0 || self.counters.mem_config.is_replica.load(Ordering::Relaxed) {
             return 0;
         }
         let deadline = Instant::now() + SWEEP_TIME_BUDGET;

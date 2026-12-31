@@ -76,6 +76,10 @@ enum Setting {
     ReplicaReadOnly,
     /// Replication backlog ring buffer size in bytes (1 MiB by default).
     ReplBacklogSize,
+    /// Interval in seconds between primary keepalive PINGs to replicas.
+    ReplPingReplicaPeriod,
+    /// Replication link idle timeout in seconds.
+    ReplTimeout,
     /// Minimum online healthy replicas required for a primary to accept writes.
     MinReplicasToWrite,
     /// Maximum replica ACK lag in seconds for `min-replicas-to-write`.
@@ -103,6 +107,8 @@ const PARAMETERS: &[(&str, Setting)] = &[
     ("port", Setting::Port),
     ("proto-max-bulk-len", Setting::Fixed("536870912")),
     ("repl-backlog-size", Setting::ReplBacklogSize),
+    ("repl-ping-replica-period", Setting::ReplPingReplicaPeriod),
+    ("repl-timeout", Setting::ReplTimeout),
     ("replica-read-only", Setting::ReplicaReadOnly),
     ("requirepass", Setting::RequirePass),
     ("save", Setting::Fixed("")),
@@ -148,6 +154,10 @@ fn value(engine: &Engine, acl: Option<&Acl>, setting: Setting) -> Option<Resp> {
             Resp::bulk(if engine.replication().replica_read_only() { "yes" } else { "no" })
         }
         Setting::ReplBacklogSize => Resp::bulk(engine.replication().repl_backlog_size().to_string()),
+        Setting::ReplPingReplicaPeriod => {
+            Resp::bulk(engine.replication().repl_ping_replica_period().to_string())
+        }
+        Setting::ReplTimeout => Resp::bulk(engine.replication().repl_timeout().to_string()),
         Setting::MinReplicasToWrite => {
             Resp::bulk(engine.replication().min_replicas_to_write().to_string())
         }
@@ -274,6 +284,8 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             | Setting::MasterAuth
             | Setting::ReplicaReadOnly
             | Setting::ReplBacklogSize
+            | Setting::ReplPingReplicaPeriod
+            | Setting::ReplTimeout
             | Setting::MinReplicasToWrite
             | Setting::MinReplicasMaxLag
             | Setting::Slowlog(_) => {}
@@ -302,6 +314,8 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
         MasterAuth(String),
         ReplicaReadOnly(bool),
         ReplBacklogSize(u64),
+        ReplPingReplicaPeriod(u64),
+        ReplTimeout(u64),
         MinReplicasToWrite(u64),
         MinReplicasMaxLag(u64),
         Slowlog(diagnostics::Setting),
@@ -366,6 +380,7 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
         }
         let (least, most) = match setting {
             Setting::MaxClients => (1, i64::from(u32::MAX)),
+            Setting::ReplPingReplicaPeriod | Setting::ReplTimeout => (1, i64::from(u32::MAX)),
             _ => (0, i64::MAX),
         };
         let Some(value) = parse_i64(&pair[1]) else {
@@ -376,6 +391,8 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
         }
         changes.push(match setting {
             Setting::MaxClients => Change::MaxClients(value as u64),
+            Setting::ReplPingReplicaPeriod => Change::ReplPingReplicaPeriod(value as u64),
+            Setting::ReplTimeout => Change::ReplTimeout(value as u64),
             Setting::MinReplicasToWrite => Change::MinReplicasToWrite(value as u64),
             Setting::MinReplicasMaxLag => Change::MinReplicasMaxLag(value as u64),
             _ => Change::ScriptTimeLimit(value as u64),
@@ -395,6 +412,10 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             Change::MasterAuth(password) => engine.replication().set_masterauth(password),
             Change::ReplicaReadOnly(enabled) => engine.replication().set_replica_read_only(enabled),
             Change::ReplBacklogSize(bytes) => engine.replication().set_repl_backlog_size(bytes),
+            Change::ReplPingReplicaPeriod(secs) => {
+                engine.replication().set_repl_ping_replica_period(secs)
+            }
+            Change::ReplTimeout(secs) => engine.replication().set_repl_timeout(secs),
             Change::MinReplicasToWrite(n) => engine.replication().set_min_replicas_to_write(n),
             Change::MinReplicasMaxLag(secs) => engine.replication().set_min_replicas_max_lag(secs),
             Change::Slowlog(setting) => engine.diagnostics().set(setting),
@@ -736,6 +757,8 @@ mod tests {
         assert_eq!(run(&e, "CONFIG GET replica-read-only"), bulks(&["replica-read-only", "yes"]));
         assert_eq!(run(&e, "CONFIG GET slave-read-only"), bulks(&["slave-read-only", "yes"]));
         assert_eq!(run(&e, "CONFIG GET repl-backlog-size"), bulks(&["repl-backlog-size", "1048576"]));
+        assert_eq!(run(&e, "CONFIG GET repl-ping-replica-period"), bulks(&["repl-ping-replica-period", "10"]));
+        assert_eq!(run(&e, "CONFIG GET repl-timeout"), bulks(&["repl-timeout", "60"]));
         assert_eq!(run(&e, "CONFIG GET min-replicas-to-write"), bulks(&["min-replicas-to-write", "0"]));
         assert_eq!(run(&e, "CONFIG GET min-replicas-max-lag"), bulks(&["min-replicas-max-lag", "10"]));
 
@@ -753,6 +776,12 @@ mod tests {
         assert_eq!(run(&e, "CONFIG GET repl-backlog-size"), bulks(&["repl-backlog-size", "2097152"]));
         assert!(error(run(&e, "CONFIG SET repl-backlog-size 0")).contains("at least 1"));
         assert!(error(run(&e, "CONFIG SET repl-backlog-size bogus")).contains("memory size"));
+
+        assert_eq!(run(&e, "CONFIG SET repl-ping-replica-period 5 repl-timeout 30"), Resp::ok());
+        assert_eq!(run(&e, "CONFIG GET repl-ping-replica-period"), bulks(&["repl-ping-replica-period", "5"]));
+        assert_eq!(run(&e, "CONFIG GET repl-timeout"), bulks(&["repl-timeout", "30"]));
+        assert!(error(run(&e, "CONFIG SET repl-ping-replica-period 0")).contains("between 1"));
+        assert!(error(run(&e, "CONFIG SET repl-timeout 0")).contains("between 1"));
 
         assert_eq!(run(&e, "CONFIG SET min-replicas-to-write 2 min-replicas-max-lag 5"), Resp::ok());
         assert_eq!(run(&e, "CONFIG GET min-replicas-to-write"), bulks(&["min-replicas-to-write", "2"]));

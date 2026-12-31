@@ -8,66 +8,106 @@
 //! (`streaming == false` and `write_guard == false`), adding zero heap
 //! allocations and zero lock acquisitions.
 //!
-//! Once a replica connects (`PSYNC` / `SYNC`):
+//! Once a Cachyon replica connects (`REPLCONF capa cachyon-snap1` + `PSYNC` / `SYNC`):
 //!
-//! 1. **Consistent snapshot (`+FULLRESYNC`)**: acquires `Store::lock_all`
-//!    briefly to activate the replication backlog, record the exact cut offset
-//!    `snapshot_offset`, reset the stream DB marker, enable shard change hooks,
-//!    and arm per-shard copy-on-write flags (identical to [`crate::journal`]).
-//!    Each shard is dumped losslessly via [`crate::journal::dump_database`]
-//!    covering every data type (strings, lists, hashes with field expiry, sets
-//!    with member expiry, zsets, streams, HLL, geo, arrays, vector sets,
-//!    `BLESS`, Lua function libraries, all 16 databases, and absolute TTLs).
-//! 2. **Live streaming & backlog ring buffer**: mutations extracted in
-//!    `Hooks::unlocking` and `Running::commit` are encoded as standard RESP2
-//!    command arrays (with `SELECT <db>` emitted whenever the database changes,
-//!    and transactions/scripts wrapped in `MULTI`/`EXEC`), appended to the
-//!    in-memory ring buffer, and broadcast to all connected replicas via a
-//!    wait-free `tokio::sync::watch` offset signal.
-//! 3. **Partial resync (`+CONTINUE`)**: when a replica reconnects with a
-//!    matching `master_replid` (or `master_replid2` at `<= second_repl_offset`)
-//!    and its requested offset still lies within the backlog ring buffer, the
-//!    primary streams only the missed bytes without re-snapshotting.
+//! 1. **Streaming consistent snapshot (`+FULLRESYNC`)**: acquires
+//!    `master_apply_lock` and `Store::lock_all` briefly to activate the
+//!    replication backlog, attach a bounded per-replica catchup buffer at the
+//!    exact cut offset `snapshot_offset`, reset the stream DB marker, enable
+//!    shard change hooks, and arm per-shard copy-on-write flags (identical to
+//!    [`crate::journal`]). Each shard is dumped losslessly via
+//!    [`crate::journal::dump_database`] and streamed chunk-by-chunk over
+//!    `$CACHYON-STREAM` as chunks are produced, avoiding 2x snapshot buffering.
+//! 2. **Live streaming & backlog ring buffer**: on a primary, mutations
+//!    extracted in `Hooks::unlocking` and `Running::commit` (plus `PUBLISH` /
+//!    `SPUBLISH`) are encoded as standard RESP2 command arrays (with
+//!    `SELECT <db>` emitted whenever the database changes, and transactions /
+//!    scripts wrapped in `MULTI`/`EXEC`), appended to the in-memory ring
+//!    buffer (and any active per-replica sync catchup buffers), and broadcast
+//!    to connected replicas via a wait-free `tokio::sync::watch` offset signal.
+//!    On a replica, upstream bytes from the master link are copied verbatim
+//!    into the replica's backlog so `master_repl_offset == slave_repl_offset`
+//!    at all times, enabling seamless chained replication (`A -> B -> C`),
+//!    promotion without offset jumps, and PSYNC2 sibling failover.
+//! 3. **Partial resync (`+CONTINUE`)**: when a replica reconnects (or switches
+//!    to a newly promoted sibling) with a matching `master_replid` (or
+//!    `master_replid2` at `<= second_repl_offset`) and its requested offset
+//!    still lies within the backlog ring buffer, the primary streams only the
+//!    missed bytes without re-snapshotting.
 //! 4. **Replica lifecycle**: `REPLICAOF <host> <port>` spawns a background task
 //!    that connects (plaintext TCP or TLS), authenticates with `masterauth`,
-//!    performs the `PING` / `REPLCONF` / `PSYNC` handshake, applies full
-//!    snapshots atomically under a full-store shard hold, streams live commands
-//!    at `REPLAY_NOW` (so expiry is driven solely by primary `DEL`/`HDEL`/`SREM`),
-//!    replies immediately to `REPLCONF GETACK *`, sends periodic 1 s ACKs, and
-//!    reconnects with exponential backoff on transient disconnects.
+//!    performs the `PING` / `REPLCONF` (including `capa cachyon-snap1`) /
+//!    `PSYNC` handshake, validates snapshot framing (detecting incompatible
+//!    Redis RDB / `$EOF:` streams at `error` level with 60 s backoff), applies
+//!    snapshots atomically under a generation-checked full-store hold, streams
+//!    live commands at `REPLAY_NOW` bypassing `maxmemory` and awaiting local
+//!    WAL durability once per batch, replies to `REPLCONF GETACK *`, sends
+//!    periodic 1 s ACKs, enforces `repl-timeout`, and reconnects with backoff.
 
 use crate::commands::command;
 use crate::engine::{parse_i64, wrong_arity, Engine, Reply, NOT_INTEGER, SYNTAX};
 use crate::journal::{self, TransactionLog, LIBRARY, REPLAY_NOW};
-use crate::persist::SnapshotChunk;
-use crate::pubsub::Mailbox;
+use crate::persist::{SnapshotChunk, Ticket};
+use crate::pubsub::{Hub, Kind as PubSubKind, Mailbox};
 use crate::resp::{self, CommandParser, ParseError, Resp};
-use crate::store::Shard;
+use crate::store::{ReplicaFlag, Shard};
 use bytes::{Buf, Bytes, BytesMut};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rustls_pki_types::ServerName;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
 
 /// Default replication backlog size: 1 MiB (matching Redis).
 pub const DEFAULT_REPL_BACKLOG_SIZE: u64 = 1024 * 1024;
 /// Default `min-replicas-max-lag`: 10 seconds (matching Redis).
 pub const DEFAULT_MIN_REPLICAS_MAX_LAG: u64 = 10;
+/// Default `repl-ping-replica-period`: 10 seconds (matching Redis).
+pub const DEFAULT_REPL_PING_REPLICA_PERIOD: u64 = 10;
+/// Default `repl-timeout`: 60 seconds (matching Redis).
+pub const DEFAULT_REPL_TIMEOUT: u64 = 60;
+
+/// Bounded per-replica catchup buffer during an in-flight full resync (64 MiB).
+const DEFAULT_REPL_SYNC_BUFFER_LIMIT: usize = 64 * 1024 * 1024;
+/// Maximum single snapshot chunk accepted off the wire (64 MiB).
+const MAX_SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total snapshot payload accepted off the wire (512 MiB).
+const MAX_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
+/// Maximum in-flight snapshot chunks buffered between shard dumper and socket writer.
+const SNAPSHOT_CHUNK_WINDOW: usize = 8;
+
+/// Full-sync rate limiter: maximum full syncs allowed within `FULL_SYNC_WINDOW`.
+const FULL_SYNC_BURST_LIMIT: usize = 8;
+const FULL_SYNC_WINDOW: Duration = Duration::from_secs(5);
+
+/// Minimum interval between duplicate `REPLCONF GETACK *` broadcasts covering
+/// the same target offset.
+const GETACK_COALESCE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Capability required by Cachyon primaries so real Redis replicas (which
+/// expect RDB snapshots) receive an explicit `-ERR` instead of corrupting
+/// `dump.rdb` in a reconnect storm.
+pub(crate) const REPL_CAPA_SNAP1: &str = "cachyon-snap1";
+/// Leading line of Cachyon's chunk-streamed snapshot format.
+pub(crate) const REPL_STREAM_HEADER: &[u8] = b"$CACHYON-STREAM";
 
 /// Exact Redis error reply for client writes against a read-only replica.
 pub const READONLY_ERROR: &str = "READONLY You can't write against a read only replica.";
 /// Exact Redis error reply when `min-replicas-to-write` is not satisfied.
 pub const NOREPLICAS_ERROR: &str = "NOREPLICAS Not enough good replicas to write.";
+/// Exact Redis error reply when `WAIT` is executed on a replica.
+pub const WAIT_ON_REPLICA_ERROR: &str = "ERR WAIT cannot be used with replica instances. Please also note that since Redis 4.0 if a replica is configured to be writable (which is not the default) writes to replicas are just local and are not propagated.";
+/// Error reply when `WAITAOF` is executed on a replica.
+pub const WAITAOF_ON_REPLICA_ERROR: &str = "ERR WAITAOF cannot be used with replica instances.";
 
 /// Placeholder secondary replication ID before any promotion has occurred.
 const EMPTY_REPLID: &str = "0000000000000000000000000000000000000000";
@@ -82,11 +122,17 @@ const REPLICA_ACK_INTERVAL: Duration = Duration::from_secs(1);
 /// Initial and maximum reconnect backoff on transient disconnect.
 const RECONNECT_INITIAL: Duration = Duration::from_millis(50);
 const RECONNECT_MAX: Duration = Duration::from_secs(2);
+/// Backoff when connected to an incompatible primary (e.g. real Redis RDB).
+const INCOMPATIBLE_BACKOFF: Duration = Duration::from_secs(60);
 
 thread_local! {
     /// Thread-local last replication offset produced by the command currently
     /// executing on this thread (only touched when `is_streaming()` is true).
     static LAST_WRITE_OFFSET: Cell<Option<u64>> = const { Cell::new(None) };
+    /// True while the current thread is applying commands received on a
+    /// replica's upstream master link. Bypasses `maxmemory` enforcement and
+    /// suppresses re-encoding into the replica's backlog.
+    static IN_MASTER_LINK: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Record that the command executing on this thread wrote up to `offset`.
@@ -102,6 +148,31 @@ pub(crate) fn note_last_write_offset(offset: u64) {
 #[inline]
 pub(crate) fn take_last_write_offset() -> Option<u64> {
     LAST_WRITE_OFFSET.with(|cell| cell.replace(None))
+}
+
+/// Whether the current thread is applying commands from a replica's upstream
+/// master link.
+#[inline]
+pub(crate) fn in_master_link() -> bool {
+    IN_MASTER_LINK.with(Cell::get)
+}
+
+/// RAII scope marking the current thread as applying upstream master-link bytes.
+struct MasterLinkGuard(bool);
+
+impl MasterLinkGuard {
+    #[inline]
+    fn enter() -> Self {
+        let prev = IN_MASTER_LINK.with(|c| c.replace(true));
+        MasterLinkGuard(prev)
+    }
+}
+
+impl Drop for MasterLinkGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_MASTER_LINK.with(|c| c.set(self.0));
+    }
 }
 
 /// Generate a 40-character lowercase hexadecimal replication ID.
@@ -123,7 +194,7 @@ pub(crate) fn encode_resp_command<B: AsRef<[u8]>>(out: &mut Vec<u8>, args: &[B])
 }
 
 // ---------------------------------------------------------------------------
-// Replication backlog ring buffer
+// Replication backlog ring buffer & per-replica full-sync catchup buffers
 // ---------------------------------------------------------------------------
 
 /// Result of reading a chunk from the replication backlog at a replica's cursor.
@@ -138,6 +209,52 @@ pub(crate) enum BacklogRead {
     Evicted,
 }
 
+/// Result of draining a syncing replica's catchup buffer before handing off to
+/// the shared backlog ring buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SyncBufferDrain {
+    /// Buffered catchup bytes to write to the replica socket.
+    Bytes(Bytes),
+    /// Sync buffer is drained and detached; resume normal backlog streaming at
+    /// this 0-based stream offset.
+    Done(u64),
+    /// Sync buffer exceeded its configured memory limit; replica must disconnect.
+    Overflowed,
+}
+
+#[derive(Debug)]
+struct SyncBuffer {
+    buf: Vec<u8>,
+    end_offset: u64,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl SyncBuffer {
+    fn new(start_offset: u64, limit: usize) -> SyncBuffer {
+        SyncBuffer {
+            buf: Vec::new(),
+            end_offset: start_offset,
+            limit,
+            overflowed: false,
+        }
+    }
+
+    fn append(&mut self, data: &[u8], new_offset: u64) {
+        if self.overflowed {
+            return;
+        }
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.overflowed = true;
+            self.buf.clear();
+            self.buf.shrink_to_fit();
+            return;
+        }
+        self.buf.extend_from_slice(data);
+        self.end_offset = new_offset;
+    }
+}
+
 #[derive(Debug)]
 struct Backlog {
     buf: Vec<u8>,
@@ -147,6 +264,11 @@ struct Backlog {
     current_offset: u64,
     active: bool,
     stream_db: Option<u32>,
+    /// Per-replica catchup buffers attached at snapshot cut until online.
+    sync_buffers: BTreeMap<u64, SyncBuffer>,
+    /// Offset and timestamp of the last `REPLCONF GETACK *` written into the stream.
+    last_getack_offset: u64,
+    last_getack_at: Option<Instant>,
 }
 
 impl Backlog {
@@ -159,6 +281,9 @@ impl Backlog {
             current_offset: 0,
             active: false,
             stream_db: None,
+            sync_buffers: BTreeMap::new(),
+            last_getack_offset: 0,
+            last_getack_at: None,
         }
     }
 
@@ -186,7 +311,8 @@ impl Backlog {
         self.current_offset - self.histlen as u64
     }
 
-    /// Append raw bytes to the ring buffer and advance `current_offset`.
+    /// Append raw bytes to the ring buffer (and any active sync catchup
+    /// buffers) and advance `current_offset`.
     fn write(&mut self, data: &[u8]) -> u64 {
         if data.is_empty() {
             return self.current_offset;
@@ -196,6 +322,10 @@ impl Backlog {
         }
         let cap = self.capacity;
         self.current_offset = self.current_offset.wrapping_add(data.len() as u64);
+
+        for sb in self.sync_buffers.values_mut() {
+            sb.append(data, self.current_offset);
+        }
 
         // If the write alone is >= capacity, only its trailing `cap` bytes fit.
         if data.len() >= cap {
@@ -283,25 +413,58 @@ impl Backlog {
         self.write_pos = keep % new_capacity;
     }
 
-    /// Reset current offset on promotion so a promoted replica's backlog starts
-    /// seamlessly at its synced offset.
-    fn set_offset(&mut self, offset: u64) {
+    /// Reset current offset while keeping the ring active with empty history.
+    fn reset_active(&mut self, offset: u64) {
+        if !self.active {
+            self.buf = vec![0u8; self.capacity];
+            self.active = true;
+        }
         self.current_offset = offset;
         self.histlen = 0;
         self.write_pos = 0;
         self.stream_db = None;
+        self.sync_buffers.clear();
+        self.last_getack_offset = 0;
+        self.last_getack_at = None;
     }
 
-    /// Discard stale backlog history when this node loads a full resync
-    /// snapshot from a new primary (e.g. a demoted primary becoming a replica).
-    fn reset_inactive(&mut self, offset: u64) {
-        self.buf.clear();
-        self.buf.shrink_to_fit();
-        self.active = false;
-        self.current_offset = offset;
-        self.histlen = 0;
-        self.write_pos = 0;
-        self.stream_db = None;
+    fn attach_sync_buffer(&mut self, replica_id: u64, limit: usize) {
+        self.sync_buffers
+            .insert(replica_id, SyncBuffer::new(self.current_offset, limit));
+    }
+
+    fn remove_sync_buffer(&mut self, replica_id: u64) {
+        self.sync_buffers.remove(&replica_id);
+    }
+
+    fn drain_sync_buffer(&mut self, replica_id: u64) -> SyncBufferDrain {
+        let oldest = self.oldest_offset();
+        let active = self.active;
+        let half_cap = self.capacity / 2;
+        let Some(sb) = self.sync_buffers.get_mut(&replica_id) else {
+            return SyncBufferDrain::Done(self.current_offset);
+        };
+        if sb.overflowed {
+            self.sync_buffers.remove(&replica_id);
+            return SyncBufferDrain::Overflowed;
+        }
+        let rem = sb.buf.len();
+        if rem == 0 {
+            let end = sb.end_offset;
+            self.sync_buffers.remove(&replica_id);
+            return SyncBufferDrain::Done(end);
+        }
+        // If all remaining bytes in `sb` are already safely within the shared
+        // backlog (leaving headroom for concurrent writes), detach and hand off
+        // directly to the backlog cursor so continuous write storms never trap
+        // the replica in the drain loop.
+        let start = sb.end_offset.saturating_sub(rem as u64);
+        if active && rem <= half_cap && start >= oldest {
+            self.sync_buffers.remove(&replica_id);
+            return SyncBufferDrain::Done(start);
+        }
+        let taken = std::mem::take(&mut sb.buf);
+        SyncBufferDrain::Bytes(Bytes::from(taken))
     }
 }
 
@@ -333,6 +496,14 @@ pub(crate) struct ReplicaMeta {
     pub(crate) listening_port: u16,
     pub(crate) ip_address: Option<String>,
     pub(crate) capabilities: Vec<String>,
+}
+
+impl ReplicaMeta {
+    pub(crate) fn has_capability(&self, capa: &str) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(capa))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -379,6 +550,82 @@ struct ReplWaiter {
 }
 
 // ---------------------------------------------------------------------------
+// Streaming snapshot channel with shard-producer backpressure
+// ---------------------------------------------------------------------------
+
+struct ChunkBackpressure {
+    in_flight: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl ChunkBackpressure {
+    fn new() -> Arc<Self> {
+        Arc::new(ChunkBackpressure {
+            in_flight: Mutex::new(0),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn inc(&self) {
+        *self.in_flight.lock() += 1;
+    }
+
+    fn dec(&self) {
+        let mut n = self.in_flight.lock();
+        *n = n.saturating_sub(1);
+        self.ready.notify_one();
+    }
+
+    fn wait_below(&self, limit: usize, is_closed: impl Fn() -> bool) {
+        let mut n = self.in_flight.lock();
+        while *n >= limit && !is_closed() {
+            self.ready.wait_for(&mut n, Duration::from_millis(50));
+        }
+    }
+
+    fn wake_all(&self) {
+        self.ready.notify_all();
+    }
+}
+
+/// Metadata returned once a streaming snapshot's consistent cut is taken.
+pub(crate) type SnapshotInit = (String, u64, Vec<u8>);
+
+/// Async consumer for a streaming `FULLRESYNC` / `SYNC` snapshot.
+pub(crate) struct SnapshotStream {
+    init_rx: Option<oneshot::Receiver<io::Result<SnapshotInit>>>,
+    chunk_rx: mpsc::UnboundedReceiver<io::Result<SnapshotChunk>>,
+    bp: Arc<ChunkBackpressure>,
+}
+
+impl SnapshotStream {
+    pub(crate) async fn wait_init(&mut self) -> io::Result<SnapshotInit> {
+        let Some(rx) = self.init_rx.take() else {
+            return Err(io::Error::other("snapshot init already consumed"));
+        };
+        rx.await
+            .map_err(|_| io::Error::other("snapshot producer ended unexpectedly"))?
+    }
+
+    pub(crate) async fn next_chunk(&mut self) -> io::Result<Option<SnapshotChunk>> {
+        match self.chunk_rx.recv().await {
+            Some(res) => {
+                self.bp.dec();
+                res.map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl Drop for SnapshotStream {
+    fn drop(&mut self) {
+        self.chunk_rx.close();
+        self.bp.wake_all();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Role & Replica Link State
 // ---------------------------------------------------------------------------
 
@@ -416,6 +663,7 @@ struct ReplicaLink {
     link_status: LinkStatus,
     last_io: Option<Instant>,
     link_down_since: Option<Instant>,
+    last_error: Option<String>,
     repl_offset: u64,
     repl_db: u32,
     has_synced: bool,
@@ -439,7 +687,9 @@ struct RoleState {
 /// zero false sharing on `GET`/`SET`.
 #[repr(align(128))]
 struct HotFlags {
-    /// True once the replication backlog is active and mutations must be streamed.
+    /// True once this primary's replication backlog is active and mutations
+    /// must be streamed (false on standalone primaries and on replicas, which
+    /// forward verbatim upstream bytes instead of re-encoding).
     streaming: AtomicBool,
     /// True when client writes must be checked against `READONLY` or `NOREPLICAS`.
     write_guard: AtomicBool,
@@ -449,6 +699,8 @@ struct HotFlags {
     dumping: AtomicBool,
     /// Current primary replication offset (lock-free mirror of `Backlog::current_offset`).
     master_offset: AtomicU64,
+    /// Current replica processed offset (kept equal to `master_offset` on replicas).
+    replica_offset: AtomicU64,
 }
 
 impl Default for HotFlags {
@@ -459,34 +711,57 @@ impl Default for HotFlags {
             is_replica: AtomicBool::new(false),
             dumping: AtomicBool::new(false),
             master_offset: AtomicU64::new(0),
+            replica_offset: AtomicU64::new(0),
         }
     }
+}
+
+struct ActiveDump {
+    tx: mpsc::UnboundedSender<io::Result<SnapshotChunk>>,
+    bp: Arc<ChunkBackpressure>,
 }
 
 /// Replication coordinator owned by an [`Engine`].
 pub struct Replication {
     hot: HotFlags,
+    /// Lock-free mirror of `RoleState::generation` for fast generation checks.
+    generation: AtomicU64,
+    /// Store replica-mode flag so reads on a replica suppress lazy expiry deletes.
+    replica_flag: Option<ReplicaFlag>,
+
     /// Configuration parameters exposed via `CONFIG GET/SET` and CLI flags.
     masterauth: Mutex<String>,
     replica_read_only: AtomicBool,
     repl_backlog_size: AtomicU64,
+    repl_ping_replica_period: AtomicU64,
+    repl_timeout: AtomicU64,
     min_replicas_to_write: AtomicU64,
     min_replicas_max_lag: AtomicU64,
     tls_connector: Mutex<Option<TlsConnector>>,
 
+    /// Serializes master-link command/snapshot application with role
+    /// transitions (`set_replicaof`, `promote_to_master`) and chained-replica
+    /// snapshot cuts so store state and backlog offset stay strictly atomic.
+    master_apply_lock: Mutex<()>,
+
     /// Role, replication IDs, and active replica link state.
     role: Mutex<RoleState>,
-    /// Weak reference back to the owning `Engine` (attached by `serve_until`
-    /// or `Engine::attach_replication`) so `REPLICAOF` can spawn background tasks.
+    /// Weak reference back to the owning `Engine` (attached by `serve_until`)
+    /// so `REPLICAOF` can spawn background tasks and `promote_to_master` can
+    /// activate store hooks.
     engine: Mutex<Option<Weak<Engine>>>,
+    /// Weak reference to the server's pub/sub [`Hub`] so replicated `PUBLISH`
+    /// and `SPUBLISH` commands reach subscribers on replicas.
+    hub: Mutex<Option<Weak<Hub>>>,
 
     /// Replication backlog ring buffer and offset broadcaster.
     backlog: Mutex<Backlog>,
     offset_tx: watch::Sender<u64>,
 
-    /// Connected replicas (when acting as primary).
+    /// Connected replicas (when acting as primary or chained replica).
     replicas: Mutex<BTreeMap<u64, ConnectedReplica>>,
     next_replica_id: AtomicU64,
+    last_ping: Mutex<Instant>,
 
     /// Blocked `WAIT` / `WAITAOF` callers awaiting replica ACKs.
     waiters: Mutex<Vec<ReplWaiter>>,
@@ -495,7 +770,10 @@ pub struct Replication {
     /// Per-shard copy-on-write snapshot state for `FULLRESYNC`.
     snapshotting: Mutex<()>,
     pending: Box<[AtomicBool]>,
-    dumps: Mutex<Option<mpsc::Sender<io::Result<SnapshotChunk>>>>,
+    dumps: Mutex<Option<ActiveDump>>,
+
+    /// Sliding-window timestamps for full-sync rate limiting.
+    full_sync_times: Mutex<VecDeque<Instant>>,
 
     /// Counters for tests and diagnostics.
     full_syncs: AtomicU64,
@@ -504,15 +782,27 @@ pub struct Replication {
 
 impl Replication {
     pub fn new(shard_count: usize) -> Replication {
+        Self::new_with_flag(shard_count, None)
+    }
+
+    pub(crate) fn new_with_flag(
+        shard_count: usize,
+        replica_flag: Option<ReplicaFlag>,
+    ) -> Replication {
         let (offset_tx, _) = watch::channel(0u64);
         Replication {
             hot: HotFlags::default(),
+            generation: AtomicU64::new(0),
+            replica_flag,
             masterauth: Mutex::new(String::new()),
             replica_read_only: AtomicBool::new(true),
             repl_backlog_size: AtomicU64::new(DEFAULT_REPL_BACKLOG_SIZE),
+            repl_ping_replica_period: AtomicU64::new(DEFAULT_REPL_PING_REPLICA_PERIOD),
+            repl_timeout: AtomicU64::new(DEFAULT_REPL_TIMEOUT),
             min_replicas_to_write: AtomicU64::new(0),
             min_replicas_max_lag: AtomicU64::new(DEFAULT_MIN_REPLICAS_MAX_LAG),
             tls_connector: Mutex::new(None),
+            master_apply_lock: Mutex::new(()),
             role: Mutex::new(RoleState {
                 role: Role::Master,
                 master_replid: random_replid(),
@@ -521,10 +811,12 @@ impl Replication {
                 generation: 0,
             }),
             engine: Mutex::new(None),
+            hub: Mutex::new(None),
             backlog: Mutex::new(Backlog::new(DEFAULT_REPL_BACKLOG_SIZE as usize)),
             offset_tx,
             replicas: Mutex::new(BTreeMap::new()),
             next_replica_id: AtomicU64::new(1),
+            last_ping: Mutex::new(Instant::now()),
             waiters: Mutex::new(Vec::new()),
             next_waiter_id: AtomicU64::new(1),
             snapshotting: Mutex::new(()),
@@ -532,6 +824,7 @@ impl Replication {
                 .map(|_| AtomicBool::new(false))
                 .collect(),
             dumps: Mutex::new(None),
+            full_sync_times: Mutex::new(VecDeque::new()),
             full_syncs: AtomicU64::new(0),
             partial_syncs: AtomicU64::new(0),
         }
@@ -543,13 +836,26 @@ impl Replication {
         *self.engine.lock() = Some(Arc::downgrade(engine));
     }
 
+    /// Attach a weak pointer to the server's pub/sub [`Hub`] so replicated
+    /// `PUBLISH` / `SPUBLISH` commands deliver to subscribers on replicas.
+    pub(crate) fn attach_hub(&self, hub: &Arc<Hub>) {
+        *self.hub.lock() = Some(Arc::downgrade(hub));
+    }
+
     /// Weak pointer to the owning `Engine`, if attached by [`attach_engine`].
     pub(crate) fn engine_weak(&self) -> Weak<Engine> {
-        self.engine
-            .lock()
-            .as_ref()
-            .cloned()
-            .unwrap_or_default()
+        self.engine.lock().as_ref().cloned().unwrap_or_default()
+    }
+
+    fn set_store_replica_mode(&self, is_replica: bool) {
+        if let Some(flag) = &self.replica_flag {
+            flag.set(is_replica);
+        }
+    }
+
+    #[inline]
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     // ---- Hot-path lock-free predicates -------------------------------------
@@ -626,6 +932,23 @@ impl Replication {
         self.backlog.lock().resize(size as usize);
     }
 
+    pub fn repl_ping_replica_period(&self) -> u64 {
+        self.repl_ping_replica_period.load(Ordering::Relaxed)
+    }
+
+    pub fn set_repl_ping_replica_period(&self, secs: u64) {
+        self.repl_ping_replica_period
+            .store(secs.max(1), Ordering::Release);
+    }
+
+    pub fn repl_timeout(&self) -> u64 {
+        self.repl_timeout.load(Ordering::Relaxed)
+    }
+
+    pub fn set_repl_timeout(&self, secs: u64) {
+        self.repl_timeout.store(secs.max(1), Ordering::Release);
+    }
+
     pub fn min_replicas_to_write(&self) -> u64 {
         self.min_replicas_to_write.load(Ordering::Relaxed)
     }
@@ -663,6 +986,15 @@ impl Replication {
         if !command::is_write(row) {
             return None;
         }
+        self.write_refusal_for_write()
+    }
+
+    /// Check whether a known write command (e.g. a write called from inside a
+    /// Lua script or function) must be refused due to `replica-read-only` or
+    /// `min-replicas-to-write`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn write_refusal_for_write(&self) -> Option<Resp> {
         if self.is_replica() {
             if self.replica_read_only() {
                 return Some(Resp::error(READONLY_ERROR));
@@ -695,9 +1027,14 @@ impl Replication {
 
     /// Feed a list of `(SELECT db ...)`-tagged effect records into the
     /// replication backlog. Returns the resulting stream offset if any bytes
-    /// were written.
+    /// were written. Never feeds on a replica (replicas forward upstream bytes
+    /// verbatim via [`feed_raw_from_master`]).
     pub(crate) fn feed_records(&self, records: &[Vec<Bytes>]) -> Option<u64> {
-        if records.is_empty() || !self.is_streaming() {
+        if records.is_empty()
+            || !self.is_streaming()
+            || self.is_replica()
+            || in_master_link()
+        {
             return None;
         }
         let mut backlog = self.backlog.lock();
@@ -730,7 +1067,11 @@ impl Replication {
     /// wrapped in `MULTI` / `EXEC` when multiple effects ran so the replica
     /// applies them atomically.
     pub(crate) fn feed_transaction(&self, log: &TransactionLog) -> Option<u64> {
-        if log.is_empty() || !self.is_streaming() {
+        if log.is_empty()
+            || !self.is_streaming()
+            || self.is_replica()
+            || in_master_link()
+        {
             return None;
         }
         let effects = log.effects();
@@ -770,24 +1111,139 @@ impl Replication {
         Some(offset)
     }
 
-    /// Broadcast `REPLCONF GETACK *` through the replication stream so all
-    /// online replicas promptly report their current offset.
-    pub(crate) fn request_acks(&self) {
-        if !self.has_replicas() {
+    /// Propagate a `PUBLISH` or `SPUBLISH` executed on a primary to all
+    /// connected replicas (matching Redis).
+    pub(crate) fn feed_publish(&self, kind: PubSubKind, channel: &[u8], message: &[u8]) {
+        if !self.is_streaming() || self.is_replica() || in_master_link() {
             return;
         }
         let mut backlog = self.backlog.lock();
         if !backlog.active {
             return;
         }
+        let cmd: &[u8] = if kind == PubSubKind::Shard {
+            b"SPUBLISH"
+        } else {
+            b"PUBLISH"
+        };
+        let mut buf = Vec::with_capacity(channel.len() + message.len() + 48);
+        encode_resp_command(&mut buf, &[cmd, channel, message]);
+        let offset = backlog.write(&buf);
+        self.hot.master_offset.store(offset, Ordering::Release);
+        self.offset_tx.send_replace(offset);
+        note_last_write_offset(offset);
+    }
+
+    /// Copy raw upstream bytes received on a replica's master link verbatim
+    /// into its backlog, keeping `master_repl_offset == slave_repl_offset`.
+    fn feed_raw_from_master(&self, raw: &[u8]) -> u64 {
+        let mut backlog = self.backlog.lock();
+        let offset = if backlog.active {
+            backlog.write(raw)
+        } else {
+            backlog.current_offset = backlog.current_offset.wrapping_add(raw.len() as u64);
+            backlog.current_offset
+        };
+        self.hot.master_offset.store(offset, Ordering::Release);
+        self.hot.replica_offset.store(offset, Ordering::Release);
+        self.offset_tx.send_replace(offset);
+        offset
+    }
+
+    /// Deliver a replicated `PUBLISH` or `SPUBLISH` command to subscribers
+    /// connected to this replica.
+    fn deliver_replicated_publish(&self, kind: PubSubKind, channel: &Bytes, message: &Bytes) {
+        let hub = self.hub.lock().as_ref().and_then(Weak::upgrade);
+        if let Some(hub) = hub {
+            match kind {
+                PubSubKind::Shard => {
+                    hub.publish_shard(channel, message);
+                }
+                _ => {
+                    hub.publish(channel, message);
+                }
+            }
+        }
+    }
+
+    /// Broadcast `REPLCONF GETACK *` through the replication stream so all
+    /// online replicas promptly report their current offset. Only emitted by a
+    /// real primary (never a replica), and coalesced when a recent `GETACK`
+    /// already covers `target_offset`.
+    pub(crate) fn request_acks(&self, target_offset: u64) {
+        if self.is_replica() || !self.has_replicas() {
+            return;
+        }
+        let mut backlog = self.backlog.lock();
+        if !backlog.active {
+            return;
+        }
+        if backlog.last_getack_offset >= target_offset
+            && backlog
+                .last_getack_at
+                .is_some_and(|t| t.elapsed() < GETACK_COALESCE_INTERVAL)
+        {
+            return;
+        }
         let mut buf = Vec::with_capacity(48);
         encode_resp_command(&mut buf, &[b"REPLCONF".as_slice(), b"GETACK", b"*"]);
+        let offset = backlog.write(&buf);
+        backlog.last_getack_offset = offset;
+        backlog.last_getack_at = Some(Instant::now());
+        self.hot.master_offset.store(offset, Ordering::Release);
+        self.offset_tx.send_replace(offset);
+    }
+
+    /// Emit a periodic `PING` into the replication stream every
+    /// `repl-ping-replica-period` seconds (primary only).
+    pub(crate) fn maybe_ping_replicas(&self) {
+        if self.is_replica() || !self.has_replicas() {
+            return;
+        }
+        let period = Duration::from_secs(self.repl_ping_replica_period().max(1));
+        {
+            let mut last = self.last_ping.lock();
+            if last.elapsed() < period {
+                return;
+            }
+            *last = Instant::now();
+        }
+        let mut backlog = self.backlog.lock();
+        if !backlog.active {
+            return;
+        }
+        let mut buf = Vec::with_capacity(16);
+        encode_resp_command(&mut buf, &[b"PING".as_slice()]);
         let offset = backlog.write(&buf);
         self.hot.master_offset.store(offset, Ordering::Release);
         self.offset_tx.send_replace(offset);
     }
 
-    // ---- Connected replica management (Primary side) -----------------------
+    // ---- Full-sync rate limiting -------------------------------------------
+
+    /// Check and record whether a new `FULLRESYNC` / `SYNC` snapshot is allowed
+    /// within the sliding rate-limit window.
+    pub(crate) fn try_acquire_full_sync_slot(&self) -> bool {
+        self.try_acquire_full_sync_slot_at(Instant::now())
+    }
+
+    fn try_acquire_full_sync_slot_at(&self, now: Instant) -> bool {
+        let mut times = self.full_sync_times.lock();
+        while let Some(&oldest) = times.front() {
+            if now.saturating_duration_since(oldest) >= FULL_SYNC_WINDOW {
+                times.pop_front();
+            } else {
+                break;
+            }
+        }
+        if times.len() >= FULL_SYNC_BURST_LIMIT {
+            return false;
+        }
+        times.push_back(now);
+        true
+    }
+
+    // ---- Connected replica management (Primary / Chained side) -------------
 
     pub(crate) fn register_replica(
         self: &Arc<Self>,
@@ -805,7 +1261,15 @@ impl Replication {
             last_ack: Instant::now(),
             mailbox,
         };
-        self.replicas.lock().insert(id, replica);
+        let was_empty = {
+            let mut replicas = self.replicas.lock();
+            let empty = replicas.is_empty();
+            replicas.insert(id, replica);
+            empty
+        };
+        if was_empty {
+            *self.last_ping.lock() = Instant::now();
+        }
         ReplicaHandle {
             id,
             replication: Arc::clone(self),
@@ -818,7 +1282,25 @@ impl Replication {
         }
     }
 
+    /// Refresh a syncing replica's last-I/O timestamp during bulk transfer so
+    /// legitimate slow transfers do not trip the idle `repl-timeout` check.
+    pub(crate) fn touch_replica_io(&self, id: u64) {
+        if let Some(r) = self.replicas.lock().get_mut(&id) {
+            r.last_ack = Instant::now();
+        }
+    }
+
+    /// Whether replica `id` has gone longer than `repl-timeout` without an ACK.
+    pub(crate) fn is_replica_timed_out(&self, id: u64) -> bool {
+        let timeout = Duration::from_secs(self.repl_timeout().max(1));
+        self.replicas
+            .lock()
+            .get(&id)
+            .is_some_and(|r| r.last_ack.elapsed() >= timeout)
+    }
+
     fn unregister_replica(&self, id: u64) {
+        self.backlog.lock().remove_sync_buffer(id);
         self.replicas.lock().remove(&id);
     }
 
@@ -855,7 +1337,9 @@ impl Replication {
                     let w = waiters.swap_remove(i);
                     let reply = match w.local {
                         None => Resp::Integer(acked as i64),
-                        Some(local) => Resp::Array(vec![Resp::Integer(local), Resp::Integer(acked as i64)]),
+                        Some(local) => {
+                            Resp::Array(vec![Resp::Integer(local), Resp::Integer(acked as i64)])
+                        }
                     };
                     satisfied.push((w.on_ready, reply));
                 } else {
@@ -891,7 +1375,9 @@ impl Replication {
             if acked >= numreplicas {
                 Some(match local {
                     None => Resp::Integer(acked as i64),
-                    Some(local) => Resp::Array(vec![Resp::Integer(local), Resp::Integer(acked as i64)]),
+                    Some(local) => {
+                        Resp::Array(vec![Resp::Integer(local), Resp::Integer(acked as i64)])
+                    }
                 })
             } else {
                 let id = self.next_waiter_id.fetch_add(1, Ordering::Relaxed);
@@ -919,7 +1405,7 @@ impl Replication {
         }
     }
 
-    // ---- PSYNC & Snapshot capture (Primary side) ---------------------------
+    // ---- PSYNC & Streaming Snapshot capture (Primary / Chained side) -------
 
     /// Subscribe to monotonic backlog offset updates.
     pub(crate) fn subscribe_offset(&self) -> watch::Receiver<u64> {
@@ -929,6 +1415,12 @@ impl Replication {
     /// Read a chunk of bytes from the backlog starting at `cursor`.
     pub(crate) fn read_backlog_chunk(&self, cursor: u64, max_bytes: usize) -> BacklogRead {
         self.backlog.lock().read_chunk(cursor, max_bytes)
+    }
+
+    /// Drain buffered writes captured for syncing replica `replica_id` since
+    /// its snapshot cut.
+    pub(crate) fn drain_sync_buffer(&self, replica_id: u64) -> SyncBufferDrain {
+        self.backlog.lock().drain_sync_buffer(replica_id)
     }
 
     /// Attempt a partial resync for `PSYNC <req_replid> <req_offset>`.
@@ -959,7 +1451,7 @@ impl Replication {
     }
 
     /// Copy-on-write hook called by `EngineHooks::locked` when a shard is
-    /// locked during a `FULLRESYNC` snapshot.
+    /// locked during a `FULLRESYNC` snapshot. Never blocks.
     pub(crate) fn locked(&self, index: usize, shard: &mut Shard) {
         if !self.hot.dumping.load(Ordering::Acquire) {
             return;
@@ -979,74 +1471,110 @@ impl Replication {
             Ok(()) => Ok(chunk),
             Err(error) => Err(error),
         };
-        if let Some(dumps) = &*self.dumps.lock() {
-            let _ = dumps.send(item);
+        if let Some(active) = &*self.dumps.lock() {
+            if active.tx.send(item).is_ok() {
+                active.bp.inc();
+            }
         }
     }
 
-    /// Capture a consistent lossless RESP snapshot of `engine` for `FULLRESYNC`
-    /// or `SYNC`. Returns `(master_replid, snapshot_offset, payload)`.
-    pub(crate) fn capture_snapshot(&self, engine: &Engine) -> io::Result<(String, u64, Vec<u8>)> {
-        let _one = self.snapshotting.lock();
-        let store = engine.store();
-        let (sender, receiver) = mpsc::channel::<io::Result<SnapshotChunk>>();
+    /// Start a streaming lossless RESP snapshot of `engine` for `FULLRESYNC`
+    /// or `SYNC` for `replica_id`. Chunks are streamed as each shard is dumped
+    /// while a bounded per-replica catchup buffer captures all concurrent
+    /// writes from the exact snapshot cut offset.
+    pub(crate) fn start_streaming_snapshot(
+        self: &Arc<Self>,
+        engine: Arc<Engine>,
+        replica_id: u64,
+    ) -> SnapshotStream {
+        let (init_tx, init_rx) = oneshot::channel();
+        let (chunk_tx, chunk_rx) = mpsc::unbounded_channel();
+        let bp = ChunkBackpressure::new();
+        let bp_prod = Arc::clone(&bp);
+        let repl = Arc::clone(self);
 
-        let (replid, snapshot_offset, libraries) = {
-            let mut all = store.lock_all();
-            let offset = {
-                let mut backlog = self.backlog.lock();
-                backlog.activate();
-                backlog.stream_db = None;
-                let off = backlog.current_offset;
-                self.hot.master_offset.store(off, Ordering::Release);
-                self.hot.streaming.store(true, Ordering::Release);
-                off
-            };
-            if !store.hooks_active() {
-                for shard in all.shards_mut() {
-                    shard.set_journaled(true);
+        tokio::task::spawn_blocking(move || {
+            let _one = repl.snapshotting.lock();
+            let store = engine.store();
+
+            let (replid, snapshot_offset, header_chunk) = {
+                // Hold `master_apply_lock` across the cut so a chained replica
+                // is guaranteed to be at a clean command boundary where store
+                // state == backlog.current_offset == replica_offset.
+                let _apply = repl.master_apply_lock.lock();
+                let mut all = store.lock_all();
+                let is_rep = repl.is_replica();
+                let replid = repl.role.lock().master_replid.clone();
+                let offset = {
+                    let mut backlog = repl.backlog.lock();
+                    backlog.activate();
+                    if !is_rep {
+                        backlog.stream_db = None;
+                    }
+                    let off = backlog.current_offset;
+                    backlog.attach_sync_buffer(replica_id, DEFAULT_REPL_SYNC_BUFFER_LIMIT);
+                    repl.hot.master_offset.store(off, Ordering::Release);
+                    if !is_rep {
+                        repl.hot.streaming.store(true, Ordering::Release);
+                    }
+                    off
+                };
+                if !store.hooks_active() {
+                    for shard in all.shards_mut() {
+                        shard.set_journaled(true);
+                    }
+                    store.set_hooks_active(true);
                 }
-                store.set_hooks_active(true);
-            }
-            *self.dumps.lock() = Some(sender);
-            for p in self.pending.iter() {
-                p.store(true, Ordering::Relaxed);
-            }
-            self.hot.dumping.store(true, Ordering::Release);
-            let libs = (engine.scripting().libraries())();
-            let replid = self.role.lock().master_replid.clone();
-            (replid, offset, libs)
-        };
+                *repl.dumps.lock() = Some(ActiveDump {
+                    tx: chunk_tx.clone(),
+                    bp: Arc::clone(&bp_prod),
+                });
+                for p in repl.pending.iter() {
+                    p.store(true, Ordering::Relaxed);
+                }
+                repl.hot.dumping.store(true, Ordering::Release);
+                let libs = (engine.scripting().libraries())();
+                let mut header = Vec::new();
+                encode_resp_command(&mut header, &[REPL_SNAPSHOT_MAGIC, REPL_SNAPSHOT_VERSION]);
+                for code in libs {
+                    encode_resp_command(&mut header, &[LIBRARY, code.as_ref()]);
+                }
+                (replid, offset, header)
+            };
 
-        struct StopReplDumping<'a>(&'a Replication);
-        impl Drop for StopReplDumping<'_> {
-            fn drop(&mut self) {
-                self.0.hot.dumping.store(false, Ordering::Release);
-                *self.0.dumps.lock() = None;
+            struct StopReplDumping<'a>(&'a Replication);
+            impl Drop for StopReplDumping<'_> {
+                fn drop(&mut self) {
+                    self.0.hot.dumping.store(false, Ordering::Release);
+                    *self.0.dumps.lock() = None;
+                }
             }
-        }
-        let _stop = StopReplDumping(self);
+            let _stop = StopReplDumping(&repl);
 
-        let mut payload = Vec::new();
-        encode_resp_command(&mut payload, &[REPL_SNAPSHOT_MAGIC, REPL_SNAPSHOT_VERSION]);
-        for code in libraries {
-            encode_resp_command(&mut payload, &[LIBRARY, code.as_ref()]);
-        }
-        for index in 0..store.shard_count() {
-            drop(store.lock_shard(index));
-            for chunk in receiver.try_iter() {
-                let chunk = chunk?;
-                payload.extend_from_slice(chunk.as_bytes());
+            if init_tx.send(Ok((replid, snapshot_offset, header_chunk))).is_err() {
+                return;
             }
+
+            for index in 0..store.shard_count() {
+                if chunk_tx.is_closed() {
+                    break;
+                }
+                bp_prod.wait_below(SNAPSHOT_CHUNK_WINDOW, || chunk_tx.is_closed());
+                if chunk_tx.is_closed() {
+                    break;
+                }
+                drop(store.lock_shard(index));
+            }
+            repl.hot.dumping.store(false, Ordering::Release);
+            *repl.dumps.lock() = None;
+            repl.full_syncs.fetch_add(1, Ordering::Relaxed);
+        });
+
+        SnapshotStream {
+            init_rx: Some(init_rx),
+            chunk_rx,
+            bp,
         }
-        self.hot.dumping.store(false, Ordering::Release);
-        *self.dumps.lock() = None;
-        for chunk in receiver.try_iter() {
-            let chunk = chunk?;
-            payload.extend_from_slice(chunk.as_bytes());
-        }
-        self.full_syncs.fetch_add(1, Ordering::Relaxed);
-        Ok((replid, snapshot_offset, payload))
     }
 
     // ---- Role transitions (`REPLICAOF`, promotion, shutdown) ---------------
@@ -1054,15 +1582,28 @@ impl Replication {
     /// Configure this server to replicate from `host:port`.
     pub fn set_replicaof(&self, host: String, port: u16) -> &'static str {
         let (generation, cancel_rx) = {
+            let _apply = self.master_apply_lock.lock();
             let mut state = self.role.lock();
-            if let Role::Replica(link) = &state.role {
-                if link.host == host && link.port == port {
-                    return "OK Already connected to specified master";
+            let (prev_offset, prev_db, prev_synced) = match &state.role {
+                Role::Replica(link) => {
+                    if link.host == host && link.port == port {
+                        return "OK Already connected to specified master";
+                    }
+                    let _ = link.cancel.send(true);
+                    // Preserve replid, offset, and db across a master switch so
+                    // PSYNC2 partial resync against a newly promoted sibling works.
+                    let off = if link.has_synced {
+                        self.hot.replica_offset.load(Ordering::Acquire).max(link.repl_offset)
+                    } else {
+                        0
+                    };
+                    (off, link.repl_db, link.has_synced)
                 }
-                let _ = link.cancel.send(true);
-            }
+                Role::Master => (0, 0, false),
+            };
             state.generation += 1;
             let gen = state.generation;
+            self.generation.store(gen, Ordering::Release);
             let (cancel_tx, cancel_rx) = watch::channel(false);
             state.role = Role::Replica(ReplicaLink {
                 host: host.clone(),
@@ -1070,15 +1611,19 @@ impl Replication {
                 link_status: LinkStatus::Down,
                 last_io: None,
                 link_down_since: Some(Instant::now()),
-                repl_offset: 0,
-                repl_db: 0,
-                has_synced: false,
+                last_error: None,
+                repl_offset: prev_offset,
+                repl_db: prev_db,
+                has_synced: prev_synced,
                 cancel: cancel_tx,
             });
+            self.hot.replica_offset.store(prev_offset, Ordering::Release);
+            self.hot.streaming.store(false, Ordering::Release);
+            self.hot.is_replica.store(true, Ordering::Release);
+            self.set_store_replica_mode(true);
+            self.refresh_write_guard();
             (gen, cancel_rx)
         };
-        self.hot.is_replica.store(true, Ordering::Release);
-        self.refresh_write_guard();
 
         let engine = self.engine.lock().as_ref().and_then(Weak::upgrade);
         if let (Some(engine), Ok(handle)) = (engine, tokio::runtime::Handle::try_current()) {
@@ -1089,7 +1634,15 @@ impl Replication {
 
     /// Promote this server to primary (`REPLICAOF NO ONE`).
     pub fn promote_to_master(&self) {
-        let promoted_offset = {
+        let _apply = self.master_apply_lock.lock();
+        // Activate store hooks before flipping role/streaming (respects lock
+        // order: master_apply_lock -> store -> role -> backlog -> replicas).
+        if let Some(engine) = self.engine_weak().upgrade() {
+            if !engine.store().hooks_active() {
+                engine.store().activate_hooks();
+            }
+        }
+        let promoted = {
             let mut state = self.role.lock();
             let old = std::mem::replace(&mut state.role, Role::Master);
             match old {
@@ -1097,23 +1650,57 @@ impl Replication {
                 Role::Replica(link) => {
                     let _ = link.cancel.send(true);
                     state.generation += 1;
+                    self.generation.store(state.generation, Ordering::Release);
+                    let off = self
+                        .hot
+                        .replica_offset
+                        .load(Ordering::Acquire)
+                        .max(link.repl_offset);
                     if link.has_synced {
-                        state.master_replid2 = std::mem::replace(&mut state.master_replid, random_replid());
-                        state.second_repl_offset = link.repl_offset as i64 + 1;
+                        state.master_replid2 =
+                            std::mem::replace(&mut state.master_replid, random_replid());
+                        state.second_repl_offset = off as i64 + 1;
                     } else {
                         state.master_replid = random_replid();
                     }
-                    Some(link.repl_offset)
+                    Some((off, link.has_synced))
                 }
             }
         };
-        if let Some(off) = promoted_offset {
-            let mut backlog = self.backlog.lock();
-            backlog.set_offset(off);
+        if let Some((off, has_synced)) = promoted {
+            let evict_downstream = {
+                let mut backlog = self.backlog.lock();
+                if has_synced && backlog.active && backlog.current_offset == off {
+                    // Seamless promotion: backlog already contains verbatim
+                    // upstream history at the exact offset `off`, so chained
+                    // replicas keep streaming without disconnect and siblings
+                    // can PSYNC2 CONTINUE via `master_replid2`.
+                    backlog.stream_db = None;
+                    false
+                } else {
+                    // Defense-in-depth: if offsets somehow differed (or never
+                    // synced), reset backlog and evict any downstream replicas.
+                    backlog.reset_active(off);
+                    true
+                }
+            };
+            if evict_downstream {
+                let downstream: Vec<Arc<Mailbox>> = self
+                    .replicas
+                    .lock()
+                    .values()
+                    .map(|r| Arc::clone(&r.mailbox))
+                    .collect();
+                for mailbox in downstream {
+                    mailbox.kill();
+                }
+            }
             self.hot.master_offset.store(off, Ordering::Release);
+            self.hot.streaming.store(has_synced, Ordering::Release);
             self.offset_tx.send_replace(off);
         }
         self.hot.is_replica.store(false, Ordering::Release);
+        self.set_store_replica_mode(false);
         self.refresh_write_guard();
     }
 
@@ -1126,9 +1713,15 @@ impl Replication {
     }
 
     /// Evict any downstream replicas and reset the backlog when this node loads
-    /// a fresh full-resync snapshot from a primary (e.g. a demoted primary), so
-    /// downstream replicas never receive mismatched offsets or stale backlog bytes.
+    /// a fresh full-resync snapshot from a primary, keeping the backlog active
+    /// at `new_offset` so verbatim upstream bytes are immediately retained for
+    /// chained replicas and future PSYNC2 failover.
     fn reset_after_full_resync(&self, new_offset: u64) {
+        // Lock order: backlog (5) -> replicas (6).
+        {
+            let mut backlog = self.backlog.lock();
+            backlog.reset_active(new_offset);
+        }
         let downstream: Vec<Arc<Mailbox>> = self
             .replicas
             .lock()
@@ -1138,19 +1731,16 @@ impl Replication {
         for mailbox in downstream {
             mailbox.kill();
         }
-        {
-            let mut backlog = self.backlog.lock();
-            backlog.reset_inactive(new_offset);
-        }
         self.hot.streaming.store(false, Ordering::Release);
         self.hot.master_offset.store(new_offset, Ordering::Release);
+        self.hot.replica_offset.store(new_offset, Ordering::Release);
         self.offset_tx.send_replace(new_offset);
     }
 
     /// Briefly wait for connected online replicas to catch up during graceful
     /// `SHUTDOWN` (unless `SHUTDOWN NOW` was requested).
     pub(crate) fn flush_replicas_for_shutdown(&self) {
-        if self.online_replica_count() == 0 {
+        if self.is_replica() || self.online_replica_count() == 0 {
             return;
         }
         let target = self.master_offset();
@@ -1158,7 +1748,7 @@ impl Replication {
         if self.count_acks(target) >= online {
             return;
         }
-        self.request_acks();
+        self.request_acks(target);
         let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline {
             let current_online = self.online_replica_count();
@@ -1222,12 +1812,9 @@ impl Replication {
                     .and_then(|o| u64::try_from(o).ok())
                     .ok_or_else(|| Resp::error(NOT_INTEGER))?;
             } else if opt.eq_ignore_ascii_case(b"getack") {
-                let offset = self.current_replica_or_master_offset();
-                return Ok(Resp::Array(vec![
-                    Resp::bulk("REPLCONF"),
-                    Resp::bulk("ACK"),
-                    Resp::bulk(offset.to_string()),
-                ]));
+                // Redis ignores `REPLCONF GETACK` from normal clients (replies
+                // with `REPLCONF ACK` only over the master replication link).
+                return Ok(Resp::Several(Vec::new()));
             } else {
                 return Err(Resp::error(format!(
                     "ERR Unrecognized REPLCONF option: {}",
@@ -1236,14 +1823,6 @@ impl Replication {
             }
         }
         Ok(Resp::ok())
-    }
-
-    fn current_replica_or_master_offset(&self) -> u64 {
-        let state = self.role.lock();
-        match &state.role {
-            Role::Master => self.master_offset(),
-            Role::Replica(link) => link.repl_offset,
-        }
     }
 
     // ---- INFO replication & ROLE -------------------------------------------
@@ -1261,6 +1840,7 @@ impl Replication {
             link_status,
             last_io_secs,
             link_down_secs,
+            last_error,
             slave_offset,
             master_replid,
             master_replid2,
@@ -1274,6 +1854,7 @@ impl Replication {
                     0u16,
                     LinkStatus::Down,
                     -1i64,
+                    None,
                     None,
                     0u64,
                     state.master_replid.clone(),
@@ -1291,7 +1872,12 @@ impl Replication {
                     } else {
                         None
                     },
-                    link.repl_offset,
+                    if link.link_status != LinkStatus::Up {
+                        link.last_error.clone()
+                    } else {
+                        None
+                    },
+                    self.hot.replica_offset.load(Ordering::Acquire).max(link.repl_offset),
                     state.master_replid.clone(),
                     state.master_replid2.clone(),
                     state.second_repl_offset,
@@ -1329,6 +1915,9 @@ impl Replication {
             line!("replica_announced:1");
             if let Some(down_secs) = link_down_secs {
                 line!("master_link_down_since_seconds:{down_secs}");
+            }
+            if let Some(reason) = last_error {
+                line!("master_link_down_reason:{reason}");
             }
         } else {
             line!("role:master");
@@ -1380,13 +1969,16 @@ impl Replication {
                     Resp::Array(replicas),
                 ])
             }
-            Role::Replica(link) => Resp::Array(vec![
-                Resp::bulk("slave"),
-                Resp::bulk(link.host.clone()),
-                Resp::Integer(i64::from(link.port)),
-                Resp::bulk(link.link_status.role_str()),
-                Resp::Integer(link.repl_offset as i64),
-            ]),
+            Role::Replica(link) => {
+                let off = self.hot.replica_offset.load(Ordering::Acquire).max(link.repl_offset);
+                Resp::Array(vec![
+                    Resp::bulk("slave"),
+                    Resp::bulk(link.host.clone()),
+                    Resp::Integer(i64::from(link.port)),
+                    Resp::bulk(link.link_status.role_str()),
+                    Resp::Integer(off as i64),
+                ])
+            }
         }
     }
 
@@ -1420,7 +2012,8 @@ impl Replication {
         match &state.role {
             Role::Replica(link) => {
                 if link.has_synced {
-                    Some((state.master_replid.clone(), link.repl_offset as i64 + 1, link.repl_db))
+                    let off = self.hot.replica_offset.load(Ordering::Acquire).max(link.repl_offset);
+                    Some((state.master_replid.clone(), off as i64 + 1, link.repl_db))
                 } else {
                     Some(("?".to_string(), -1, 0))
                 }
@@ -1443,6 +2036,21 @@ fn count_acks_locked(replicas: &BTreeMap<u64, ConnectedReplica>, target_offset: 
 // ---------------------------------------------------------------------------
 // Replica background replication loop
 // ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum SyncError {
+    /// Transient I/O, timeout, or handshake failure (warn + short backoff).
+    Transient(io::Error),
+    /// Primary speaks an incompatible snapshot format such as Redis RDB or
+    /// `$EOF:` diskless RDB (error + 60 s backoff so we never hammer BGSAVE).
+    IncompatiblePrimary(String),
+}
+
+impl From<io::Error> for SyncError {
+    fn from(err: io::Error) -> Self {
+        SyncError::Transient(err)
+    }
+}
 
 async fn run_replica_loop(
     engine: Arc<Engine>,
@@ -1469,11 +2077,21 @@ async fn run_replica_loop(
             }
         };
 
-        let synced = match res {
-            Ok(was_up) => was_up,
-            Err(err) => {
-                tracing::debug!(%host, port, %err, "replica link error");
-                false
+        let (synced, sleep_for, reason) = match res {
+            Ok(was_up) => (was_up, if was_up { RECONNECT_INITIAL } else { backoff }, None),
+            Err(SyncError::IncompatiblePrimary(msg)) => {
+                tracing::error!(
+                    %host,
+                    port,
+                    reason = %msg,
+                    "incompatible replication primary; backing off 60s"
+                );
+                (false, INCOMPATIBLE_BACKOFF, Some(msg))
+            }
+            Err(SyncError::Transient(err)) => {
+                let msg = err.to_string();
+                tracing::warn!(%host, port, %err, "replica link error");
+                (false, backoff, Some(msg))
             }
         };
 
@@ -1485,6 +2103,9 @@ async fn run_replica_loop(
             link.link_status = LinkStatus::Down;
             if link.link_down_since.is_none() {
                 link.link_down_since = Some(Instant::now());
+            }
+            if let Some(msg) = reason {
+                link.last_error = Some(msg);
             }
         }) {
             return;
@@ -1498,9 +2119,11 @@ async fn run_replica_loop(
             biased;
             _ = cancel.changed() => return,
             () = engine.lifecycle().stop_requested() => return,
-            () = tokio::time::sleep(backoff) => {}
+            () = tokio::time::sleep(sleep_for) => {}
         }
-        backoff = (backoff * 2).min(RECONNECT_MAX);
+        if sleep_for < INCOMPATIBLE_BACKOFF {
+            backoff = (backoff * 2).min(RECONNECT_MAX);
+        }
     }
 }
 
@@ -1510,12 +2133,15 @@ async fn connect_and_sync_tcp(
     host: &str,
     port: u16,
     cancel: &mut watch::Receiver<bool>,
-) -> io::Result<bool> {
+) -> Result<bool, SyncError> {
+    let connect_timeout = Duration::from_secs(engine.replication().repl_timeout().max(1));
     let stream = tokio::select! {
         biased;
         _ = cancel.changed() => return Ok(false),
         () = engine.lifecycle().stop_requested() => return Ok(false),
-        res = TcpStream::connect((host, port)) => res?,
+        res = tokio::time::timeout(connect_timeout, TcpStream::connect((host, port))) => {
+            res.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect to primary timed out"))??
+        }
     };
     let _ = stream.set_nodelay(true);
     sync_stream(stream, engine, generation, cancel).await
@@ -1528,12 +2154,15 @@ async fn connect_and_sync_tls(
     port: u16,
     connector: TlsConnector,
     cancel: &mut watch::Receiver<bool>,
-) -> io::Result<bool> {
+) -> Result<bool, SyncError> {
+    let connect_timeout = Duration::from_secs(engine.replication().repl_timeout().max(1));
     let tcp = tokio::select! {
         biased;
         _ = cancel.changed() => return Ok(false),
         () = engine.lifecycle().stop_requested() => return Ok(false),
-        res = TcpStream::connect((host, port)) => res?,
+        res = tokio::time::timeout(connect_timeout, TcpStream::connect((host, port))) => {
+            res.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect to primary timed out"))??
+        }
     };
     let _ = tcp.set_nodelay(true);
     let server_name = match host.parse::<IpAddr>() {
@@ -1545,7 +2174,9 @@ async fn connect_and_sync_tls(
         biased;
         _ = cancel.changed() => return Ok(false),
         () = engine.lifecycle().stop_requested() => return Ok(false),
-        res = connector.connect(server_name, tcp) => res?,
+        res = tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp)) => {
+            res.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake with primary timed out"))??
+        }
     };
     sync_stream(tls, engine, generation, cancel).await
 }
@@ -1555,7 +2186,7 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
     engine: &Arc<Engine>,
     generation: u64,
     cancel: &mut watch::Receiver<bool>,
-) -> io::Result<bool> {
+) -> Result<bool, SyncError> {
     let repl = engine.replication();
     if !repl.update_link(generation, |_, link| {
         link.link_status = LinkStatus::Handshake;
@@ -1576,14 +2207,16 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("primary AUTH failed: {}", String::from_utf8_lossy(&e)),
-                ));
+                )
+                .into());
             }
             None => return Ok(false),
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unexpected AUTH reply: {other:?}"),
-                ));
+                )
+                .into());
             }
         }
     }
@@ -1596,14 +2229,16 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(io::Error::other(format!(
                 "primary PING failed: {}",
                 String::from_utf8_lossy(&e)
-            )));
+            ))
+            .into());
         }
         None => return Ok(false),
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected PING reply: {other:?}"),
-            ));
+            )
+            .into());
         }
     }
 
@@ -1611,7 +2246,11 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let listen_port = engine.stats().listening().map_or(0, |a| a.port()).to_string();
     write_command(
         &mut stream,
-        &[b"REPLCONF".as_slice(), b"listening-port", listen_port.as_bytes()],
+        &[
+            b"REPLCONF".as_slice(),
+            b"listening-port",
+            listen_port.as_bytes(),
+        ],
     )
     .await?;
     match read_resp_reply(&mut stream, &mut input, engine, cancel).await? {
@@ -1620,11 +2259,12 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
         other => {
             return Err(io::Error::other(format!(
                 "REPLCONF listening-port failed: {other:?}"
-            )));
+            ))
+            .into());
         }
     }
 
-    // 4. REPLCONF capa psync2.
+    // 4. REPLCONF capa psync2 + REPLCONF capa cachyon-snap1.
     write_command(&mut stream, &[b"REPLCONF".as_slice(), b"capa", b"psync2"]).await?;
     match read_resp_reply(&mut stream, &mut input, engine, cancel).await? {
         Some(Resp::Simple(_)) => {}
@@ -1632,7 +2272,24 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
         other => {
             return Err(io::Error::other(format!(
                 "REPLCONF capa psync2 failed: {other:?}"
-            )));
+            ))
+            .into());
+        }
+    }
+
+    write_command(
+        &mut stream,
+        &[b"REPLCONF".as_slice(), b"capa", REPL_CAPA_SNAP1.as_bytes()],
+    )
+    .await?;
+    match read_resp_reply(&mut stream, &mut input, engine, cancel).await? {
+        Some(Resp::Simple(_)) => {}
+        None => return Ok(false),
+        other => {
+            return Err(io::Error::other(format!(
+                "REPLCONF capa {REPL_CAPA_SNAP1} failed: {other:?}"
+            ))
+            .into());
         }
     }
 
@@ -1664,101 +2321,121 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
             let mut parts = text.split_ascii_whitespace();
             match parts.next() {
                 Some("FULLRESYNC") => {
-                    let id = parts.next().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "missing replid in FULLRESYNC")
-                    })?;
+                    let id = parts
+                        .next()
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "missing replid in FULLRESYNC")
+                        })?
+                        .to_string();
                     let off: u64 = parts
                         .next()
                         .and_then(|s| s.parse().ok())
                         .ok_or_else(|| {
                             io::Error::new(io::ErrorKind::InvalidData, "bad offset in FULLRESYNC")
                         })?;
-                    let payload = read_snapshot_bulk(&mut stream, &mut input, engine, cancel).await?;
-                    let Some(payload) = payload else {
+                    let parsed =
+                        read_snapshot_stream(&mut stream, &mut input, engine, cancel).await?;
+                    let Some(parsed) = parsed else {
                         return Ok(false);
                     };
-                    // Apply snapshot atomically off async worker threads.
+                    // Apply snapshot atomically off async worker threads, checking
+                    // `generation` under `master_apply_lock` before `clear_all` so
+                    // an intervening `REPLICAOF` or promotion is never overwritten.
                     let eng = Arc::clone(engine);
-                    tokio::task::spawn_blocking(move || apply_snapshot(&eng, &payload))
-                        .await
-                        .map_err(io::Error::other)??;
-                    repl.reset_after_full_resync(off);
-                    repl_db = 0;
-                    if !repl.update_link(generation, |state, link| {
-                        state.master_replid = id.to_string();
-                        link.repl_offset = off;
-                        link.repl_db = 0;
-                        link.has_synced = true;
-                        link.link_status = LinkStatus::Up;
-                        link.last_io = Some(Instant::now());
-                        link.link_down_since = None;
-                    }) {
+                    let applied = tokio::task::spawn_blocking(move || {
+                        apply_parsed_snapshot_for_generation(&eng, generation, id, off, parsed)
+                    })
+                    .await
+                    .map_err(io::Error::other)??;
+                    if !applied {
                         return Ok(false);
                     }
+                    repl_db = 0;
                     off
                 }
                 Some("CONTINUE") => {
                     let new_id = parts.next().map(str::to_string);
                     let current_off = (req_offset - 1).max(0) as u64;
+                    let _apply = repl.master_apply_lock.lock();
                     if !repl.update_link(generation, |state, link| {
                         if let Some(id) = new_id {
                             state.master_replid = id;
                         }
+                        link.repl_offset = current_off;
                         link.link_status = LinkStatus::Up;
                         link.last_io = Some(Instant::now());
                         link.link_down_since = None;
+                        link.last_error = None;
                     }) {
                         return Ok(false);
                     }
+                    // Ensure backlog is active at `current_off` for verbatim forwarding.
+                    {
+                        let mut backlog = repl.backlog.lock();
+                        if !backlog.active || backlog.current_offset != current_off {
+                            backlog.reset_active(current_off);
+                        }
+                    }
+                    repl.hot.master_offset.store(current_off, Ordering::Release);
+                    repl.hot.replica_offset.store(current_off, Ordering::Release);
                     current_off
                 }
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("unexpected PSYNC reply: {text}"),
-                    ));
+                    )
+                    .into());
                 }
             }
         }
         Resp::Error(e) => {
-            return Err(io::Error::other(format!(
-                "primary PSYNC failed: {}",
-                String::from_utf8_lossy(&e)
-            )));
+            let msg = String::from_utf8_lossy(&e).into_owned();
+            if msg.contains("Incompatible replica") {
+                return Err(SyncError::IncompatiblePrimary(msg));
+            }
+            return Err(io::Error::other(format!("primary PSYNC failed: {msg}")).into());
         }
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected PSYNC reply: {other:?}"),
-            ));
+            )
+            .into());
         }
     };
 
-    // Immediately ACK the synced offset so primary marks us caught up right away.
+    // Immediately ACK the synced offset so primary promotes us to `online` and
+    // marks us caught up right away.
     send_ack(&mut stream, repl_offset).await?;
 
     // 6. Live command streaming loop.
     let mut parser = CommandParser::new();
     let mut in_multi: Option<Vec<Vec<Bytes>>> = None;
-    let mut pending_multi_bytes: u64 = 0;
+    let mut pending_multi_raw: Vec<u8> = Vec::new();
+    let mut last_io = Instant::now();
     let mut ack_tick = tokio::time::interval(REPLICA_ACK_INTERVAL);
     ack_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume the immediate first tick since we just sent an ACK above.
     ack_tick.tick().await;
 
     loop {
-        // Process all complete commands buffered in `input`.
+        // Process all complete commands buffered in `input`, collecting the
+        // highest local WAL durability ticket across the whole batch.
         let mut need_ack = false;
+        let mut batch_ticket: Option<Ticket> = None;
         loop {
-            let before = input.len();
-            match parser.next(&mut input) {
-                Ok(Some(args)) => {
-                    let consumed = (before - input.len()) as u64;
+            match parser.next_with_raw(&mut input) {
+                Ok(Some((args, raw))) => {
                     if args.is_empty() {
                         if in_multi.is_some() {
-                            pending_multi_bytes += consumed;
+                            pending_multi_raw.extend_from_slice(&raw);
                         } else {
-                            repl_offset += consumed;
+                            let _apply = repl.master_apply_lock.lock();
+                            if repl.current_generation() != generation {
+                                return Ok(true);
+                            }
+                            repl_offset = repl.feed_raw_from_master(&raw);
                         }
                         continue;
                     }
@@ -1768,79 +2445,119 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
                     if let Some(queue) = in_multi.as_mut() {
                         if name.eq_ignore_ascii_case(b"EXEC") {
                             let queue = in_multi.take().unwrap();
-                            let total_bytes = pending_multi_bytes + consumed;
-                            pending_multi_bytes = 0;
-                            let mut watches = Vec::new();
-                            let _ = engine.exec_with(
-                                &queue,
-                                &mut watches,
-                                repl_db,
-                                |cmd| {
-                                    if let [n, db_arg] = cmd {
-                                        if n.eq_ignore_ascii_case(b"SELECT") {
-                                            if let Ok(db) = crate::commands::keyspace::database_index(db_arg) {
-                                                repl_db = db;
-                                                return crate::transaction::Turn::Answered(Resp::ok());
+                            pending_multi_raw.extend_from_slice(&raw);
+                            let total_raw = std::mem::take(&mut pending_multi_raw);
+                            let ticket = {
+                                let _apply = repl.master_apply_lock.lock();
+                                if repl.current_generation() != generation {
+                                    return Ok(true);
+                                }
+                                let _guard = MasterLinkGuard::enter();
+                                let mut watches = Vec::new();
+                                let (reply, ticket) = engine.exec_with(
+                                    &queue,
+                                    &mut watches,
+                                    repl_db,
+                                    |cmd| {
+                                        if let [n, db_arg] = cmd {
+                                            if n.eq_ignore_ascii_case(b"SELECT") {
+                                                if let Ok(db) =
+                                                    crate::commands::keyspace::database_index(db_arg)
+                                                {
+                                                    repl_db = db;
+                                                    return crate::transaction::Turn::Answered(
+                                                        Resp::ok(),
+                                                    );
+                                                }
                                             }
                                         }
-                                    }
-                                    crate::transaction::Turn::Run(repl_db)
-                                },
-                                REPLAY_NOW,
-                            );
-                            repl_offset += total_bytes;
+                                        crate::transaction::Turn::Run(repl_db)
+                                    },
+                                    REPLAY_NOW,
+                                );
+                                log_replicated_reply(b"EXEC", &reply);
+                                repl_offset = repl.feed_raw_from_master(&total_raw);
+                                ticket
+                            };
+                            batch_ticket = batch_ticket.max(ticket);
                         } else {
                             queue.push(args.iter().map(|a| crate::commands::owned(a)).collect());
-                            pending_multi_bytes += consumed;
+                            pending_multi_raw.extend_from_slice(&raw);
                         }
                         continue;
                     }
 
                     if name.eq_ignore_ascii_case(b"MULTI") && args.len() == 1 {
                         in_multi = Some(Vec::new());
-                        pending_multi_bytes = consumed;
+                        pending_multi_raw.clear();
+                        pending_multi_raw.extend_from_slice(&raw);
                         continue;
                     }
 
-                    if name.eq_ignore_ascii_case(b"REPLCONF")
-                        && args.len() >= 2
-                        && args[1].eq_ignore_ascii_case(b"GETACK")
-                    {
-                        repl_offset += consumed;
-                        need_ack = true;
-                        continue;
-                    }
-
-                    if name.eq_ignore_ascii_case(b"PING") {
-                        repl_offset += consumed;
-                        continue;
-                    }
-
-                    if name.eq_ignore_ascii_case(b"SELECT") && args.len() == 2 {
-                        if let Ok(db) = crate::commands::keyspace::database_index(&args[1]) {
-                            repl_db = db;
+                    let ticket = {
+                        let _apply = repl.master_apply_lock.lock();
+                        if repl.current_generation() != generation {
+                            return Ok(true);
                         }
-                        repl_offset += consumed;
-                        continue;
-                    }
-
-                    apply_replicated_command(engine, repl_db, args);
-                    repl_offset += consumed;
+                        let _guard = MasterLinkGuard::enter();
+                        let ticket = if name.eq_ignore_ascii_case(b"REPLCONF")
+                            && args.len() >= 2
+                            && args[1].eq_ignore_ascii_case(b"GETACK")
+                        {
+                            need_ack = true;
+                            None
+                        } else if name.eq_ignore_ascii_case(b"PING") {
+                            None
+                        } else if name.eq_ignore_ascii_case(b"SELECT") && args.len() == 2 {
+                            if let Ok(db) = crate::commands::keyspace::database_index(&args[1]) {
+                                repl_db = db;
+                            }
+                            None
+                        } else if name.eq_ignore_ascii_case(b"PUBLISH") && args.len() == 3 {
+                            repl.deliver_replicated_publish(
+                                PubSubKind::Channel,
+                                &args[1],
+                                &args[2],
+                            );
+                            None
+                        } else if name.eq_ignore_ascii_case(b"SPUBLISH") && args.len() == 3 {
+                            repl.deliver_replicated_publish(
+                                PubSubKind::Shard,
+                                &args[1],
+                                &args[2],
+                            );
+                            None
+                        } else {
+                            let (reply, ticket) = engine.execute_replicated_in(repl_db, args);
+                            log_replicated_reply(name, &reply);
+                            ticket
+                        };
+                        repl_offset = repl.feed_raw_from_master(&raw);
+                        ticket
+                    };
+                    batch_ticket = batch_ticket.max(ticket);
                 }
                 Ok(None) | Err(ParseError::Incomplete) => break,
                 Err(ParseError::Invalid(reason)) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid command on replication stream: {reason}"),
-                    ));
+                    )
+                    .into());
                 }
             }
+        }
+
+        // Await local WAL durability once per batch off the tokio worker thread
+        // before acknowledging the new offset to the primary.
+        if batch_ticket.is_some() {
+            engine.durable(batch_ticket).await;
         }
 
         if !repl.update_link(generation, |_, link| {
             link.repl_offset = repl_offset;
             link.repl_db = repl_db;
-            link.last_io = Some(Instant::now());
+            link.last_io = Some(last_io);
         }) {
             return Ok(true);
         }
@@ -1853,10 +2570,27 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
             input.reserve(16 * 1024);
         }
 
+        let timeout = Duration::from_secs(repl.repl_timeout().max(1));
+        if last_io.elapsed() >= timeout {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "primary link timed out (repl-timeout)",
+            )
+            .into());
+        }
+        let remaining = timeout.saturating_sub(last_io.elapsed());
+
         tokio::select! {
             biased;
             _ = cancel.changed() => return Ok(true),
             () = engine.lifecycle().stop_requested() => return Ok(true),
+            () = tokio::time::sleep(remaining) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "primary link timed out (repl-timeout)",
+                )
+                .into());
+            }
             _ = ack_tick.tick() => {
                 send_ack(&mut stream, repl_offset).await?;
             }
@@ -1865,109 +2599,208 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 if n == 0 {
                     return Ok(true);
                 }
+                last_io = Instant::now();
             }
         }
     }
 }
 
-/// Apply one replicated command on a replica at `REPLAY_NOW = 0`.
-fn apply_replicated_command(engine: &Engine, db: u32, args: &[Bytes]) {
-    if args.first().is_some_and(|n| n.eq_ignore_ascii_case(b"FUNCTION")) {
-        let _ = engine.replay_function(args);
-        return;
-    }
-    if let [name, key, at] = args {
-        if name.eq_ignore_ascii_case(b"PEXPIREAT") {
-            if let Some(at) = std::str::from_utf8(at).ok().and_then(|s| s.parse::<u64>().ok()) {
-                engine.database(db).lock(key).set_expiry(key, Some(at), REPLAY_NOW);
-                return;
+fn log_replicated_reply(cmd: &[u8], reply: &Resp) {
+    match reply {
+        Resp::Error(e) => {
+            tracing::warn!(
+                command = %String::from_utf8_lossy(cmd),
+                error = %String::from_utf8_lossy(e),
+                "replicated command returned error on replica"
+            );
+        }
+        Resp::Array(items) => {
+            for item in items {
+                if let Resp::Error(e) = item {
+                    tracing::warn!(
+                        command = %String::from_utf8_lossy(cmd),
+                        error = %String::from_utf8_lossy(e),
+                        "replicated transaction subcommand returned error on replica"
+                    );
+                }
             }
         }
+        _ => {}
     }
-    let _ = engine.execute_in(db, args, REPLAY_NOW);
 }
 
-/// Apply a lossless Cachyon snapshot payload atomically onto `engine`,
-/// flushing all stale keys and libraries first.
-pub(crate) fn apply_snapshot(engine: &Engine, payload: &[u8]) -> io::Result<()> {
-    let mut buf = BytesMut::from(payload);
-    let mut parser = CommandParser::new();
+// ---------------------------------------------------------------------------
+// Incremental snapshot parser & atomic generation-checked applier
+// ---------------------------------------------------------------------------
 
-    // Expect leading header record: `CACHYON-SNAPSHOT 1`.
-    let header = parser
-        .next(&mut buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty replication snapshot"))?;
-    if header.len() != 2
-        || header[0].as_ref() != REPL_SNAPSHOT_MAGIC
-        || header[1].as_ref() != REPL_SNAPSHOT_VERSION
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid replication snapshot header",
-        ));
+struct ParsedSnapshot {
+    store_records: Vec<Vec<Bytes>>,
+    library_records: Vec<Bytes>,
+}
+
+struct SnapshotStreamParser {
+    parser: CommandParser,
+    buf: BytesMut,
+    header_checked: bool,
+    store_records: Vec<Vec<Bytes>>,
+    library_records: Vec<Bytes>,
+}
+
+impl SnapshotStreamParser {
+    fn new() -> Self {
+        SnapshotStreamParser {
+            parser: CommandParser::new(),
+            buf: BytesMut::with_capacity(64 * 1024),
+            header_checked: false,
+            store_records: Vec::new(),
+            library_records: Vec::new(),
+        }
     }
 
-    let mut store_records: Vec<Vec<Bytes>> = Vec::new();
-    let mut library_records: Vec<Bytes> = Vec::new();
+    fn feed(&mut self, bytes: &[u8]) -> Result<(), SyncError> {
+        self.buf.extend_from_slice(bytes);
+        if !self.header_checked && self.buf.len() >= 5 && self.buf.starts_with(b"REDIS") {
+            return Err(SyncError::IncompatiblePrimary(
+                "primary sent a Redis RDB snapshot (REDIS magic), which is incompatible with Cachyon replication"
+                    .to_string(),
+            ));
+        }
+        loop {
+            match self.parser.next(&mut self.buf) {
+                Ok(Some(raw)) => {
+                    if !self.header_checked {
+                        if raw.len() != 2
+                            || raw[0].as_ref() != REPL_SNAPSHOT_MAGIC
+                            || raw[1].as_ref() != REPL_SNAPSHOT_VERSION
+                        {
+                            return Err(SyncError::IncompatiblePrimary(
+                                "invalid replication snapshot header (not a Cachyon snapshot)"
+                                    .to_string(),
+                            ));
+                        }
+                        self.header_checked = true;
+                        continue;
+                    }
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let record = if raw[0].as_ref() == REPL_SNAPSHOT_ESCAPE {
+                        &raw[1..]
+                    } else {
+                        raw
+                    };
+                    if let [kind, code] = record {
+                        if kind.as_ref() == LIBRARY {
+                            self.library_records.push(crate::commands::owned(code));
+                            continue;
+                        }
+                    }
+                    self.store_records
+                        .push(record.iter().map(|b| crate::commands::owned(b)).collect());
+                }
+                Ok(None) | Err(ParseError::Incomplete) => break,
+                Err(ParseError::Invalid(reason)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid snapshot record: {reason}"),
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
 
-    while !buf.is_empty() {
-        let Some(raw) = parser
-            .next(&mut buf)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
-        else {
+    fn finish(self) -> Result<ParsedSnapshot, SyncError> {
+        if !self.header_checked {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty replication snapshot",
+            )
+            .into());
+        }
+        if !self.buf.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "truncated replication snapshot",
-            ));
-        };
-        if raw.is_empty() {
-            continue;
+            )
+            .into());
         }
-        let record = if raw[0].as_ref() == REPL_SNAPSHOT_ESCAPE {
-            &raw[1..]
-        } else {
-            raw
-        };
-        if let [kind, code] = record {
-            if kind.as_ref() == LIBRARY {
-                library_records.push(crate::commands::owned(code));
-                continue;
+        Ok(ParsedSnapshot {
+            store_records: self.store_records,
+            library_records: self.library_records,
+        })
+    }
+}
+
+/// Apply a parsed lossless Cachyon snapshot payload atomically onto `engine`
+/// only if `generation` is still active, flushing stale keys and libraries and
+/// updating backlog/link state under `master_apply_lock`.
+fn apply_parsed_snapshot_for_generation(
+    engine: &Engine,
+    expected_generation: u64,
+    master_replid: String,
+    snapshot_offset: u64,
+    parsed: ParsedSnapshot,
+) -> io::Result<bool> {
+    let repl = engine.replication();
+    {
+        let _apply = repl.master_apply_lock.lock();
+        if repl.current_generation() != expected_generation {
+            return Ok(false);
+        }
+
+        // Flush and load every shard under one full-store hold so concurrent
+        // readers never see a half-loaded state.
+        {
+            let store = engine.store();
+            let all_shards: Vec<usize> = (0..store.shard_count()).collect();
+            let mut hold = store.hold(all_shards);
+            hold.each(|_, shard| shard.clear_all());
+            for record in &parsed.store_records {
+                journal::load_record(engine, record)?;
+            }
+            // Discard change/expiry flags accumulated during snapshot load.
+            hold.each(|_, shard| {
+                shard.take_changed();
+                shard.take_expired();
+                shard.take_expired_fields();
+            });
+        }
+
+        // Flush existing Lua function libraries and restore those from the snapshot.
+        {
+            let _guard = MasterLinkGuard::enter();
+            let _ = engine.execute_at(
+                &[Bytes::from_static(b"FUNCTION"), Bytes::from_static(b"FLUSH")],
+                REPLAY_NOW,
+            );
+            for code in &parsed.library_records {
+                engine.restore_library(code).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("cannot restore function library from snapshot: {e:?}"),
+                    )
+                })?;
             }
         }
-        store_records.push(record.iter().map(|b| crate::commands::owned(b)).collect());
-    }
 
-    // Flush and load every shard under one full-store hold so concurrent
-    // readers never see a half-loaded state.
-    {
-        let store = engine.store();
-        let all_shards: Vec<usize> = (0..store.shard_count()).collect();
-        let mut hold = store.hold(all_shards);
-        hold.each(|_, shard| shard.clear_all());
-        for record in &store_records {
-            journal::load_record(engine, record)?;
+        // Reset backlog at `snapshot_offset`, evict any stale downstream
+        // replicas, and mark link `Up` atomically before releasing
+        // `master_apply_lock`.
+        repl.reset_after_full_resync(snapshot_offset);
+        if !repl.update_link(expected_generation, |state, link| {
+            state.master_replid = master_replid;
+            link.repl_offset = snapshot_offset;
+            link.repl_db = 0;
+            link.has_synced = true;
+            link.link_status = LinkStatus::Up;
+            link.last_io = Some(Instant::now());
+            link.link_down_since = None;
+            link.last_error = None;
+        }) {
+            return Ok(false);
         }
-        // Discard change/expiry flags accumulated during snapshot load.
-        hold.each(|_, shard| {
-            shard.take_changed();
-            shard.take_expired();
-            shard.take_expired_fields();
-        });
-    }
-
-    // Flush existing Lua function libraries and restore those from the snapshot.
-    let _ = engine.execute_at(
-        &[Bytes::from_static(b"FUNCTION"), Bytes::from_static(b"FLUSH")],
-        REPLAY_NOW,
-    );
-    for code in &library_records {
-        engine.restore_library(code).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("cannot restore function library from snapshot: {e:?}"),
-            )
-        })?;
     }
 
     // If the replica has local persistence enabled, compact a fresh snapshot so
@@ -1976,7 +2809,7 @@ pub(crate) fn apply_snapshot(engine: &Engine, payload: &[u8]) -> io::Result<()> 
         let _ = j.snapshot(engine.store());
     }
 
-    Ok(())
+    Ok(true)
 }
 
 async fn write_command<S: AsyncWrite + Unpin>(stream: &mut S, args: &[&[u8]]) -> io::Result<()> {
@@ -1989,6 +2822,31 @@ async fn write_command<S: AsyncWrite + Unpin>(stream: &mut S, args: &[&[u8]]) ->
 async fn send_ack<S: AsyncWrite + Unpin>(stream: &mut S, offset: u64) -> io::Result<()> {
     let off = offset.to_string();
     write_command(stream, &[b"REPLCONF", b"ACK", off.as_bytes()]).await
+}
+
+async fn read_more<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    input: &mut BytesMut,
+    engine: &Engine,
+    cancel: &mut watch::Receiver<bool>,
+    eof_msg: &'static str,
+) -> io::Result<Option<usize>> {
+    if input.capacity() - input.len() < 4096 {
+        input.reserve(16 * 1024);
+    }
+    let timeout = Duration::from_secs(engine.replication().repl_timeout().max(1));
+    let n = tokio::select! {
+        biased;
+        _ = cancel.changed() => return Ok(None),
+        () = engine.lifecycle().stop_requested() => return Ok(None),
+        res = tokio::time::timeout(timeout, stream.read_buf(input)) => {
+            res.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "primary read timed out (repl-timeout)"))??
+        }
+    };
+    if n == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, eof_msg));
+    }
+    Ok(Some(n))
 }
 
 async fn read_resp_reply<S: AsyncRead + Unpin>(
@@ -2004,20 +2862,17 @@ async fn read_resp_reply<S: AsyncRead + Unpin>(
                 return Ok(Some(val));
             }
             Err(ParseError::Incomplete) => {
-                if input.capacity() - input.len() < 4096 {
-                    input.reserve(16 * 1024);
-                }
-                let n = tokio::select! {
-                    biased;
-                    _ = cancel.changed() => return Ok(None),
-                    () = engine.lifecycle().stop_requested() => return Ok(None),
-                    res = stream.read_buf(input) => res?,
-                };
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "primary closed connection during handshake",
-                    ));
+                if read_more(
+                    stream,
+                    input,
+                    engine,
+                    cancel,
+                    "primary closed connection during handshake",
+                )
+                .await?
+                .is_none()
+                {
+                    return Ok(None);
                 }
             }
             Err(ParseError::Invalid(reason)) => {
@@ -2027,82 +2882,203 @@ async fn read_resp_reply<S: AsyncRead + Unpin>(
     }
 }
 
-/// Read Redis's `$<len>\r\n<raw payload>` bulk payload (with NO trailing CRLF),
-/// ignoring any leading `\n` keepalive bytes before `$`.
-async fn read_snapshot_bulk<S: AsyncRead + Unpin>(
+/// Read one CRLF-terminated header line from `input`/`stream` (ignoring
+/// leading `\n` keepalive bytes).
+async fn read_header_line<S: AsyncRead + Unpin>(
     stream: &mut S,
     input: &mut BytesMut,
     engine: &Engine,
     cancel: &mut watch::Receiver<bool>,
 ) -> io::Result<Option<Vec<u8>>> {
-    // 1. Read `$<len>\r\n`.
-    let len: usize = loop {
+    loop {
         while input.first() == Some(&b'\n') {
             input.advance(1);
         }
         if let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
-            let line = &input[..pos];
-            if line.first() != Some(&b'$') {
+            let line = input[..pos].to_vec();
+            input.advance(pos + 2);
+            return Ok(Some(line));
+        }
+        if input.len() > 128 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot header line too long",
+            ));
+        }
+        if read_more(
+            stream,
+            input,
+            engine,
+            cancel,
+            "EOF while reading snapshot header",
+        )
+        .await?
+        .is_none()
+        {
+            return Ok(None);
+        }
+    }
+}
+
+/// Read exact `len` bytes from `input`/`stream` in bounded slices, feeding
+/// each slice into `on_bytes` without ever pre-allocating `len` bytes.
+async fn read_exact_streaming<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    input: &mut BytesMut,
+    engine: &Engine,
+    cancel: &mut watch::Receiver<bool>,
+    mut remaining: usize,
+    mut on_bytes: impl FnMut(&[u8]) -> Result<(), SyncError>,
+) -> Result<bool, SyncError> {
+    while remaining > 0 {
+        if !input.is_empty() {
+            let take = input.len().min(remaining);
+            on_bytes(&input[..take])?;
+            input.advance(take);
+            remaining -= take;
+            continue;
+        }
+        if read_more(
+            stream,
+            input,
+            engine,
+            cancel,
+            "EOF while reading snapshot payload",
+        )
+        .await?
+        .is_none()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Read either Cachyon's chunk-streamed snapshot (`$CACHYON-STREAM\r\n` +
+/// `$<chunk_len>\r\n<bytes>` ... `$0\r\n`) or a length-prefixed snapshot
+/// (`$<len>\r\n<bytes>`), rejecting Redis RDB (`REDIS` magic) and Redis
+/// diskless (`$EOF:...`) immediately without trusting untrusted lengths.
+async fn read_snapshot_stream<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    input: &mut BytesMut,
+    engine: &Engine,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<Option<ParsedSnapshot>, SyncError> {
+    let Some(line) = read_header_line(stream, input, engine, cancel).await? else {
+        return Ok(None);
+    };
+
+    if line.starts_with(b"$EOF:") {
+        return Err(SyncError::IncompatiblePrimary(
+            "primary sent Redis diskless RDB stream ($EOF:...), which is incompatible with Cachyon replication"
+                .to_string(),
+        ));
+    }
+
+    let mut parser = SnapshotStreamParser::new();
+
+    if line == REPL_STREAM_HEADER {
+        let mut total_bytes: usize = 0;
+        loop {
+            let Some(chunk_hdr) = read_header_line(stream, input, engine, cancel).await? else {
+                return Ok(None);
+            };
+            if chunk_hdr.first() != Some(&b'$') {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "expected bulk length header after FULLRESYNC, got {:?}",
-                        String::from_utf8_lossy(line)
+                        "expected snapshot chunk length header, got {:?}",
+                        String::from_utf8_lossy(&chunk_hdr)
                     ),
-                ));
+                )
+                .into());
             }
-            let len_str = std::str::from_utf8(&line[1..])
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid bulk length"))?;
-            let len: usize = len_str
-                .parse()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid bulk length"))?;
-            input.advance(pos + 2);
-            break len;
+            let chunk_len: usize = std::str::from_utf8(&chunk_hdr[1..])
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid snapshot chunk length")
+                })?;
+            if chunk_len == 0 {
+                break;
+            }
+            if chunk_len > MAX_SNAPSHOT_CHUNK_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("snapshot chunk length {chunk_len} exceeds cap {MAX_SNAPSHOT_CHUNK_BYTES}"),
+                )
+                .into());
+            }
+            total_bytes = total_bytes.checked_add(chunk_len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "snapshot size overflow")
+            })?;
+            if total_bytes > MAX_SNAPSHOT_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("snapshot size exceeds cap {MAX_SNAPSHOT_BYTES}"),
+                )
+                .into());
+            }
+            let ok = read_exact_streaming(stream, input, engine, cancel, chunk_len, |slice| {
+                parser.feed(slice)
+            })
+            .await?;
+            if !ok {
+                return Ok(None);
+            }
         }
-        if input.len() > 64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "snapshot bulk header too long",
-            ));
-        }
-        let n = tokio::select! {
-            biased;
-            _ = cancel.changed() => return Ok(None),
-            () = engine.lifecycle().stop_requested() => return Ok(None),
-            res = stream.read_buf(input) => res?,
-        };
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "EOF while reading snapshot header",
-            ));
-        }
-    };
+        return Ok(Some(parser.finish()?));
+    }
 
-    // 2. Read exact `len` bytes without discarding trailing live commands in `input`.
-    if input.len() >= len {
-        return Ok(Some(input.split_to(len).to_vec()));
+    if line.first() != Some(&b'$') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "expected bulk length header after FULLRESYNC, got {:?}",
+                String::from_utf8_lossy(&line)
+            ),
+        )
+        .into());
     }
-    let mut payload = vec![0u8; len];
-    let have = input.len();
-    payload[..have].copy_from_slice(&input.split_to(have));
-    let mut pos = have;
-    while pos < len {
-        let n = tokio::select! {
-            biased;
-            _ = cancel.changed() => return Ok(None),
-            () = engine.lifecycle().stop_requested() => return Ok(None),
-            res = stream.read(&mut payload[pos..]) => res?,
-        };
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "EOF while reading snapshot payload",
-            ));
-        }
-        pos += n;
+    let len: usize = std::str::from_utf8(&line[1..])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid bulk length"))?;
+
+    // Inspect the leading 5 bytes first (without allocating `len`) so a real
+    // Redis RDB payload (`REDIS...`) is detected immediately even if huge.
+    let probe_len = len.min(5);
+    let mut probe = Vec::with_capacity(probe_len);
+    let ok = read_exact_streaming(stream, input, engine, cancel, probe_len, |slice| {
+        probe.extend_from_slice(slice);
+        Ok(())
+    })
+    .await?;
+    if !ok {
+        return Ok(None);
     }
-    Ok(Some(payload))
+    if probe.starts_with(b"REDIS") {
+        return Err(SyncError::IncompatiblePrimary(
+            "primary sent a Redis RDB snapshot (REDIS magic), which is incompatible with Cachyon replication"
+                .to_string(),
+        ));
+    }
+    if len > MAX_SNAPSHOT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("snapshot bulk length {len} exceeds cap {MAX_SNAPSHOT_BYTES}"),
+        )
+        .into());
+    }
+    parser.feed(&probe)?;
+    let ok = read_exact_streaming(stream, input, engine, cancel, len - probe_len, |slice| {
+        parser.feed(slice)
+    })
+    .await?;
+    if !ok {
+        return Ok(None);
+    }
+    Ok(Some(parser.finish()?))
 }
 
 #[cfg(test)]
@@ -2128,8 +3104,14 @@ mod tests {
         assert_eq!(b.can_partial_resync(1), Some(0));
         assert_eq!(b.can_partial_resync(7), Some(6));
         assert_eq!(b.can_partial_resync(8), None);
-        assert_eq!(b.read_chunk(0, 100), BacklogRead::Data(Bytes::from_static(b"abcdef"), 6));
-        assert_eq!(b.read_chunk(2, 3), BacklogRead::Data(Bytes::from_static(b"cde"), 5));
+        assert_eq!(
+            b.read_chunk(0, 100),
+            BacklogRead::Data(Bytes::from_static(b"abcdef"), 6)
+        );
+        assert_eq!(
+            b.read_chunk(2, 3),
+            BacklogRead::Data(Bytes::from_static(b"cde"), 5)
+        );
         assert_eq!(b.read_chunk(6, 10), BacklogRead::UpToDate);
 
         // Wrap around: write 7 more bytes "ghijklm" -> total 13, last 10 kept: "defghijklm" (offsets 3..13).
@@ -2140,21 +3122,33 @@ mod tests {
         assert_eq!(b.can_partial_resync(4), Some(3));
         assert_eq!(b.can_partial_resync(14), Some(13));
         assert_eq!(b.read_chunk(2, 10), BacklogRead::Evicted);
-        assert_eq!(b.read_chunk(3, 100), BacklogRead::Data(Bytes::from_static(b"defghijklm"), 13));
-        assert_eq!(b.read_chunk(5, 4), BacklogRead::Data(Bytes::from_static(b"fghi"), 9));
+        assert_eq!(
+            b.read_chunk(3, 100),
+            BacklogRead::Data(Bytes::from_static(b"defghijklm"), 13)
+        );
+        assert_eq!(
+            b.read_chunk(5, 4),
+            BacklogRead::Data(Bytes::from_static(b"fghi"), 9)
+        );
 
         // Resize smaller (5 bytes) preserves trailing "ijklm" (offsets 8..13).
         b.resize(5);
         assert_eq!(b.first_byte_offset(), 9);
         assert_eq!(b.histlen, 5);
         assert_eq!(b.read_chunk(7, 10), BacklogRead::Evicted);
-        assert_eq!(b.read_chunk(8, 10), BacklogRead::Data(Bytes::from_static(b"ijklm"), 13));
+        assert_eq!(
+            b.read_chunk(8, 10),
+            BacklogRead::Data(Bytes::from_static(b"ijklm"), 13)
+        );
 
         // Resize larger (20 bytes) preserves existing 5 bytes.
         b.resize(20);
         assert_eq!(b.first_byte_offset(), 9);
         assert_eq!(b.histlen, 5);
-        assert_eq!(b.read_chunk(8, 10), BacklogRead::Data(Bytes::from_static(b"ijklm"), 13));
+        assert_eq!(
+            b.read_chunk(8, 10),
+            BacklogRead::Data(Bytes::from_static(b"ijklm"), 13)
+        );
 
         // Single write larger than capacity keeps trailing `capacity` bytes.
         let big: Vec<u8> = (b'A'..=b'Z').collect(); // 26 bytes
@@ -2165,6 +3159,42 @@ mod tests {
             b.read_chunk(19, 100),
             BacklogRead::Data(Bytes::copy_from_slice(&big[6..]), 39)
         );
+    }
+
+    #[test]
+    fn backlog_sync_buffer_captures_writes_beyond_ring_capacity() {
+        let mut b = Backlog::new(8);
+        b.activate();
+        b.attach_sync_buffer(1, 64);
+
+        // Write 26 bytes (> ring capacity of 8, so offset 0 is evicted from ring).
+        let data: Vec<u8> = (b'a'..=b'z').collect();
+        assert_eq!(b.write(&data), 26);
+        assert_eq!(b.read_chunk(0, 100), BacklogRead::Evicted);
+
+        // Sync buffer retained all 26 bytes and hands off cleanly at offset 26.
+        assert_eq!(
+            b.drain_sync_buffer(1),
+            SyncBufferDrain::Bytes(Bytes::from(data))
+        );
+        assert_eq!(b.drain_sync_buffer(1), SyncBufferDrain::Done(26));
+        assert_eq!(b.read_chunk(26, 100), BacklogRead::UpToDate);
+
+        // Overflowing the sync buffer limit returns Overflowed.
+        b.attach_sync_buffer(2, 4);
+        assert_eq!(b.write(b"12345"), 31);
+        assert_eq!(b.drain_sync_buffer(2), SyncBufferDrain::Overflowed);
+    }
+
+    #[test]
+    fn full_sync_rate_limiter_enforces_burst_and_refills() {
+        let repl = Replication::new(4);
+        let t0 = Instant::now();
+        for _ in 0..FULL_SYNC_BURST_LIMIT {
+            assert!(repl.try_acquire_full_sync_slot_at(t0));
+        }
+        assert!(!repl.try_acquire_full_sync_slot_at(t0 + Duration::from_secs(1)));
+        assert!(repl.try_acquire_full_sync_slot_at(t0 + FULL_SYNC_WINDOW));
     }
 
     #[test]
@@ -2180,6 +3210,7 @@ mod tests {
         assert!(repl.write_guard_active());
         let gen = repl.role.lock().generation;
         let primary_id = random_replid();
+        repl.reset_after_full_resync(420);
         repl.update_link(gen, |state, link| {
             state.master_replid = primary_id.clone();
             link.repl_offset = 420;
@@ -2191,11 +3222,66 @@ mod tests {
         repl.promote_to_master();
         assert!(!repl.is_replica());
         assert!(!repl.write_guard_active());
+        assert!(repl.is_streaming());
         let state = repl.role.lock();
         assert_eq!(state.master_replid2, primary_id);
         assert_eq!(state.second_repl_offset, 421);
         assert_ne!(state.master_replid, primary_id);
         assert_eq!(state.master_replid.len(), 40);
         assert_eq!(repl.master_offset(), 420);
+    }
+
+    #[test]
+    fn stale_generation_snapshot_does_not_overwrite_promoted_master() {
+        let engine = Engine::new(crate::store::Store::new(4));
+        let repl = engine.replication();
+
+        // Start as a replica (gen 1), then promote to master (gen 2) and write a key.
+        repl.set_replicaof("127.0.0.1".into(), 6379);
+        let stale_gen = repl.current_generation();
+        repl.promote_to_master();
+        assert_eq!(
+            engine.execute(&[
+                Bytes::from_static(b"SET"),
+                Bytes::from_static(b"promoted_key"),
+                Bytes::from_static(b"keep_me"),
+            ]),
+            Resp::ok()
+        );
+
+        // An in-flight snapshot belonging to `stale_gen` must be ignored without clearing data.
+        let mut parser = SnapshotStreamParser::new();
+        let mut raw = Vec::new();
+        encode_resp_command(&mut raw, &[REPL_SNAPSHOT_MAGIC, REPL_SNAPSHOT_VERSION]);
+        encode_resp_command(
+            &mut raw,
+            &[b"SET".as_slice(), b"old_master_key", b"stale"],
+        );
+        parser.feed(&raw).unwrap();
+        let parsed = parser.finish().unwrap();
+
+        let applied = apply_parsed_snapshot_for_generation(
+            &engine,
+            stale_gen,
+            random_replid(),
+            100,
+            parsed,
+        )
+        .unwrap();
+        assert!(!applied);
+        assert_eq!(
+            engine.execute(&[
+                Bytes::from_static(b"GET"),
+                Bytes::from_static(b"promoted_key"),
+            ]),
+            Resp::bulk("keep_me")
+        );
+        assert_eq!(
+            engine.execute(&[
+                Bytes::from_static(b"GET"),
+                Bytes::from_static(b"old_master_key"),
+            ]),
+            Resp::Null
+        );
     }
 }

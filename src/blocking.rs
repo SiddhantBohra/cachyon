@@ -112,7 +112,7 @@ use std::sync::Arc;
 /// What a served connection is handed: the reply to its command, and the
 /// journal ticket to wait for before sending it. Called with no lock held;
 /// must not block.
-pub(crate) type Wake = Box<dyn Fn(Resp, Option<Ticket>) + Send + Sync>;
+pub(crate) type Wake = Box<dyn Fn(Resp, Option<Ticket>, Option<u64>) + Send + Sync>;
 
 /// The type a key must hold for a waiter on it to be tried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,7 +464,7 @@ impl Engine {
             request: Mutex::new(None),
             done: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
-            wake: Box::new(|_, _| {}),
+            wake: Box::new(|_, _, _| {}),
             nothing: Some(nothing),
         });
         // Counted as every waiter is, since `unblock` counts it out.
@@ -567,10 +567,10 @@ impl Engine {
             }
         }
         waiter.done.store(true, Ordering::Release);
-        let ticket = running.commit();
+        let (ticket, repl_offset) = running.commit_with_offset();
         drop(running);
         self.store().count_blocked(false);
-        (waiter.wake)(reply, ticket);
+        (waiter.wake)(reply, ticket, repl_offset);
         true
     }
 

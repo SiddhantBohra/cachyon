@@ -186,14 +186,20 @@ pub(crate) fn dispatch(engine: &Engine, name: &[u8], args: &[Bytes], now: u64) -
         b"BGSAVE" => bgsave(engine, args, Sent::Queued),
         b"BGREWRITEAOF" => bgrewriteaof(engine, args, Sent::Queued),
         b"LASTSAVE" => lastsave(engine, args),
-        b"WAIT" => Wait::parse(args, now).map(|_| {
+        b"WAIT" => Wait::parse(args, now).and_then(|_| {
+            if engine.replication().is_replica() {
+                return Err(Resp::error(crate::replication::WAIT_ON_REPLICA_ERROR));
+            }
             let off = engine.replication().master_offset();
-            Resp::Integer(engine.replication().count_acks(off) as i64)
+            Ok(Resp::Integer(engine.replication().count_acks(off) as i64))
         }),
-        b"WAITAOF" => WaitAof::parse(engine, args, now).map(|wait| {
+        b"WAITAOF" => WaitAof::parse(engine, args, now).and_then(|wait| {
+            if engine.replication().is_replica() {
+                return Err(Resp::error(crate::replication::WAITAOF_ON_REPLICA_ERROR));
+            }
             let off = engine.replication().master_offset();
             let acked = engine.replication().count_acks(off) as i64;
-            wait.reply_with_replicas(engine, acked)
+            Ok(wait.reply_with_replicas(engine, acked))
         }),
         // There is no connection to close: the answer says it was heard.
         b"SHUTDOWN" => shutdown(engine, args).map(|()| Resp::ok()),

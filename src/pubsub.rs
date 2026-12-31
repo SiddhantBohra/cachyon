@@ -46,8 +46,10 @@ pub(crate) enum Event {
     Kill,
     /// The command the connection is blocked in has its reply: it was
     /// served, or `CLIENT UNBLOCK` ended its wait. The reply may be sent
-    /// once the ticket, if any, is durable. See [`crate::blocking`].
-    Unblocked(Resp, Option<Ticket>),
+    /// once the ticket, if any, is durable, and `repl_offset` carries the
+    /// replication offset produced by the served write (if any) so `WAIT`
+    /// covers served blocking pops (`BLPOP`, `BLMOVE`, `BZPOP*`).
+    Unblocked(Resp, Option<Ticket>, Option<u64>),
     /// Keys the connection, or one that redirects its invalidations here
     /// (`true`), may have cached were changed: their names as the frame of
     /// a RESP array, or `None` for all of them (`FLUSHALL`). The receiver
@@ -157,9 +159,14 @@ impl Mailbox {
     }
 
     /// Hand a blocked connection the reply to its command. Never blocks.
-    pub(crate) fn unblocked(&self, reply: Resp, ticket: Option<Ticket>) {
+    pub(crate) fn unblocked(
+        &self,
+        reply: Resp,
+        ticket: Option<Ticket>,
+        repl_offset: Option<u64>,
+    ) {
         // An error means the connection is gone; so is the need to tell it.
-        let _ = self.sender.send(Event::Unblocked(reply, ticket));
+        let _ = self.sender.send(Event::Unblocked(reply, ticket, repl_offset));
     }
 
     /// Tell the connection to close. Nothing is queued after this.
