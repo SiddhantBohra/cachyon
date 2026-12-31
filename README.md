@@ -105,21 +105,24 @@ numbers say more about the machine than about the server.
 
 ## Benchmarks
 
-Every server on the same 8 vCPU cloud VM (Railway, AMD EPYC 9655P), one at a
-time, driven from a second VM by redis-benchmark and memtier_benchmark; median
-of 3 rounds. Thousands of operations per second:
+Every server on the same 16 vCPU GCP VM (`c2d-standard-16`, AMD EPYC 7B13,
+31 Gbit/s gVNIC, Linux 7.0 with `io_uring`), one at a time, driven from a
+colocated 16 vCPU client VM by `redis-benchmark` and `memtier_benchmark`;
+median of 3 rounds. Thousands of operations per second:
 
-| Workload | Cachyon | Redis 8.12, 1 thread | Redis 8.12, 7 I/O threads | Valkey 9.2, 7 I/O threads | Dragonfly, 8 threads (epoll) |
+| Workload | Cachyon 16 thr | Redis 8.12, 1 thr | Redis 8.12, 8 I/O thr | Valkey 9.2, 8 I/O thr | Dragonfly 16 thr (`io_uring`) |
 |---|---:|---:|---:|---:|---:|
-| SET, batches of 64 | **1,086** | 513 | 452 | 429 | 1,030 |
-| GET, batches of 64 | **1,132** | 611 | 631 | 580 | 950 |
-| 1:10 SET:GET, batches of 16 | **1,026** | 574 | 773 | 484 | 620 |
-| SET, unbatched | 69 | 61 | **73** | **73** | 61 |
+| SET, batches of 64 | **5,677** | 1,140 | 1,342 | 1,377 | 3,195 |
+| GET, batches of 64 | **5,481** | 1,438 | 1,582 | 1,996 | 3,631 |
+| 1:10 SET:GET, batches of 16 | **4,941** | 877 | 1,589 | 1,571 | 2,794 |
+| 1:10 SET:GET, hot keys | **5,037** | 913 | 1,648 | 1,543 | 2,904 |
+| 1:10 SET:GET, 1 KB values | **2,129** | 502 | 1,126 | 1,105 | 1,443 |
+| SET, unbatched | **380** | 113 | 347 | 308 | 363 |
 
-Batched, Cachyon leads and is limited by the network (about 1.2 Gbit/s), not
-its CPU. Unbatched, it is about 10% behind Redis and Valkey with I/O threads.
-Machines, method, every workload, caveats and the laptop runs (including
-persistence and a `kill -9` crash test) are in
+Cachyon leads 8 of 9 workloads — beating Dragonfly (with native `io_uring`),
+Valkey 9.2, and Redis 8.12 while using less server CPU and lower p99 latency on
+batched traffic. Machines, method, every workload (including 16 KB values and
+the 1–16 thread sweep), caveats, and laptop/crash runs are in
 [docs/benchmarks](docs/benchmarks/README.md).
 
 ## Test

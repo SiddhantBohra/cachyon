@@ -1,24 +1,27 @@
-"""Fair benchmark driver: every server on one VM, two load generators.
+"""Fair benchmark driver for GCP: every server on one VM, two load generators.
 
-The server VM runs bench/railway/fair/server/control.py, which starts one
-server at a time on port 6379. For each round (order alternates: forward,
-reverse, forward, ...) and each server, this script:
+The server VM runs bench/gcp/server/control.py, which starts one server at a
+time on port 6379. For each round (order alternates: forward, reverse,
+forward, ...) and each server, this script:
 
-  1. asks the control program to start the server,
+  1. asks the control program to start the server (and records its startup log
+     on round 1 so we can verify Dragonfly's io_uring mode and Cachyon's shards),
   2. runs every workload, flushing the data set first and prefilling it for
      reads, and records client and server CPU use during each measurement,
   3. writes known values and reads them back to check replies.
 
 Output, one JSON object per line on stdout:
-  MACHINE {...}  client and server machine descriptions
-  RESULT {...}   one measurement: server, round, workload, ops/sec, latency,
-                 client and server CPU in vCPUs
-  VERIFY {...}   reply check per server and round
-  BENCH DONE     end; the container then idles so Railway does not restart it.
+  MACHINE {...}      client and server machine descriptions
+  SERVER_LOG {...}   startup log excerpt on round 1 per server
+  RESULT {...}       one measurement: server, round, workload, ops/sec, latency,
+                     client and server CPU in vCPUs
+  VERIFY {...}       reply check per server and round
+  BENCH DONE         end.
 
 Settings (environment): SERVER_HOST, ROUNDS, DURATION (seconds per memtier
 run), MAIN and SWEEP (space-separated server names), ONLY (workload names to
-run, for testing), RB_P1 and RB_P64 (redis-benchmark requests per run).
+run, for testing), RB_P1 and RB_P64 (redis-benchmark requests per run),
+CLIENT_THREADS, CONNS_PER_THREAD.
 """
 import json
 import os
@@ -28,19 +31,19 @@ import tempfile
 import time
 import urllib.request
 
-HOST = os.environ.get("SERVER_HOST", "server.railway.internal")
+HOST = os.environ.get("SERVER_HOST", "127.0.0.1")
 CONTROL = f"http://[{HOST}]:7000" if ":" in HOST else f"http://{HOST}:7000"
 ROUNDS = int(os.environ.get("ROUNDS", "3"))
 DURATION = int(os.environ.get("DURATION", "20"))
 CPUS = os.cpu_count() or 1
 MAIN = os.environ.get(
-    "MAIN", "cachyon-t8 redis-1t redis-io7 valkey-io7 dragonfly-t8").split()
-SWEEP = os.environ.get("SWEEP", "cachyon-t1 cachyon-t2 cachyon-t4").split()
+    "MAIN", "cachyon-t16 redis-1t redis-io8 valkey-io8 dragonfly-t16").split()
+SWEEP = os.environ.get("SWEEP", "cachyon-t1 cachyon-t2 cachyon-t4 cachyon-t8").split()
 ONLY = set(os.environ.get("ONLY", "").split())
-RB_P1 = int(os.environ.get("RB_P1", "2000000"))  # requests per unbatched run
+RB_P1 = int(os.environ.get("RB_P1", "2000000"))    # requests per unbatched run
 RB_P64 = int(os.environ.get("RB_P64", "40000000"))  # requests per batched run
-THREADS = int(os.environ.get("CLIENT_THREADS", CPUS))  # load-generator threads
-CONNS_PER_THREAD = 50  # 400 connections on an 8 vCPU client
+THREADS = int(os.environ.get("CLIENT_THREADS", CPUS))
+CONNS_PER_THREAD = int(os.environ.get("CONNS_PER_THREAD", "25"))  # 400 conns on 16 vCPU
 
 
 def emit(kind, obj):
@@ -199,6 +202,11 @@ def run_server(name, round_no, workloads, server_cpus):
     if not reply.startswith("ok"):
         emit("ERROR", {"server": name, "round": round_no, "reply": reply})
         return
+    if round_no == 1:
+        try:
+            emit("SERVER_LOG", {"server": name, "log": control("/log")[-1500:]})
+        except Exception:
+            pass
     rtt = ping_ms()
     for wl in workloads:
         tool, desc, fn, _ = WORKLOADS[wl]
@@ -229,6 +237,8 @@ def main():
                       if l.startswith("model name")), "unknown")
     emit("MACHINE", {"role": "client", "cpus": CPUS, "model": model,
                      "kernel": os.uname().release,
+                     "client_threads": THREADS,
+                     "connections": THREADS * CONNS_PER_THREAD,
                      "memtier": subprocess.run(["memtier_benchmark", "--version"],
                                                capture_output=True, text=True).stdout.split("\n")[0],
                      "redis_benchmark": subprocess.run(["redis-benchmark", "--version"],
@@ -250,5 +260,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    if os.environ.get("NO_IDLE") != "1":
-        os.execvp("sleep", ["sleep", "infinity"])

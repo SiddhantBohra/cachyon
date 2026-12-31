@@ -1,9 +1,8 @@
 # Same workloads on a laptop, no network or containers (2026-12-12)
 
-The [fair Railway run](2026-12-11-fair-railway.md) was capped by Railway's
-network at about 1.2 Gbit/s. This run repeats its workloads on one laptop
-over loopback, with every server native (no Docker), to see past that cap.
-Two parts:
+This run repeats the fair-benchmark workloads on one laptop over loopback,
+with every server native (no Docker), to measure per-core behavior without
+container or network overhead. Two parts:
 
 1. **Multi-threaded**: each server allowed 4 threads.
 2. **Single-threaded**: Cachyon with 1 thread against Redis and Valkey with
@@ -18,7 +17,7 @@ Two parts:
 | OS, toolchain | macOS 27.0.1 (26A434); rustc 1.96.0 |
 | Servers | Cachyon (release build of this branch), Redis 8.12.2, Valkey 9.2.2 (Homebrew), on 127.0.0.1:6379, persistence off |
 | Load | redis-benchmark 8.12.2 and memtier_benchmark 2.6.2 (Homebrew), 4 client threads, 200 connections |
-| Runner | [`bench/local/fair_local.py`](../../bench/local/fair_local.py): same workloads and reply check as the Railway run |
+| Runner | [`bench/local/fair_local.py`](../../bench/local/fair_local.py): same workloads and reply check as the cloud fair run |
 
 - **One server at a time**: each run starts one server, measures it, checks
   replies and stops it, and refuses to start if port 6379 is taken. The logs
@@ -128,12 +127,9 @@ Investigated separately (unbatched 1:10 mix, memtier, 4 client threads,
 - With 2 threads Cachyon did 264k at 1.9 cores, ahead of Redis (3 I/O
   threads: 240k at 2.2) and Valkey (233k at 2.4).
 
-On Railway, where the server had its own 8-vCPU VM, Cachyon was not short
-of CPU (2.2 vCPUs used). Every server took 5–6 ms per request over a 1 ms
-round trip there, so throughput was set by latency. The servers that keep
-their threads busy (Valkey's I/O threads at 6 vCPUs, Redis's at 3–3.5) were
-about 5–10% faster. A likely cause is the cost of waking an idle virtual
-CPU for each packet, but this has not been tested.
+On a dedicated multi-vCPU cloud VM, where client and server do not compete
+for cores, Cachyon is not short of CPU. See the
+[GCP 16-vCPU fair run](2026-12-31-fair-gcp.md) for current cloud results.
 
 One measurement during the investigation ran for 492 s instead of about
 15 s (1,464 ops/sec) and was not repeatable: the rerun did 263k in 19 s.

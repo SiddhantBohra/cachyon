@@ -3,7 +3,7 @@
 Usage: python3 bench/local/fair_local.py SERVER ROUND
 
 Starts SERVER natively on 127.0.0.1:6379, runs the workloads from
-bench/railway/fair/client/fair.py (the full set, or the quick set for the
+bench/gcp/client/fair.py (the full set, or the quick set for the
 Cachyon sweep), checks replies, stops the server, and appends MACHINE /
 RESULT / VERIFY lines to bench-out/local-fair.log (and prints them).
 
@@ -29,10 +29,11 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("SERVER_HOST", "127.0.0.1")
 os.environ.setdefault("CLIENT_THREADS", "4")
+os.environ.setdefault("CONNS_PER_THREAD", "50")
 LOG = os.path.join(ROOT, "bench-out", os.environ.get("LOG_NAME", "local-fair.log"))
 
 spec = importlib.util.spec_from_file_location(
-    "fair", os.path.join(ROOT, "bench/railway/fair/client/fair.py"))
+    "fair", os.path.join(ROOT, "bench/gcp/client/fair.py"))
 fair = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fair)
 
