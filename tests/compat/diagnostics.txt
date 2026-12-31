@@ -336,6 +336,7 @@ UNSUBSCRIBE dg:c
 @conn=2 @type CLIENT LIST
 # Its feed is replies like any other, which CLIENT REPLY turns off.
 @conn=2 @replies=0 CLIENT REPLY OFF
+@sleep 50
 SET dg:k 1
 SET dg:k 2
 @conn=2 @replies=2 @type CLIENT REPLY ON
