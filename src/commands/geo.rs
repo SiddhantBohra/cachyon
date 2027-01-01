@@ -587,7 +587,7 @@ fn geoadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
         // Nothing can be added, so do not create the key.
         return Ok(Resp::Integer(0));
     }
-    let Value::ZSet(zset) = shard.get_or_insert_with(key, now, || Value::ZSet(ZSet::new())) else {
+    let Value::ZSet(zset) = shard.get_or_insert_with(key, now, || Value::ZSet(Box::new(ZSet::new()))) else {
         return Err(Resp::error(WRONG_TYPE));
     };
     let (mut added, mut updated) = (0i64, 0i64);
@@ -903,7 +903,7 @@ fn search(store: &Store, args: &[Bytes], now: u64, variant: &Variant) -> Reply {
             result.insert(point.member, score);
         }
         shard.settle_expired(store_key, now);
-        shard.set(store_key, Value::ZSet(result), None);
+        shard.set(store_key, Value::ZSet(Box::new(result)), None);
     }
     Ok(Resp::Integer(stored))
 }

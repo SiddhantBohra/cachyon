@@ -732,8 +732,9 @@ fn encoding(key: &[u8], value: ValueRef<'_>) -> &'static str {
             }
         }
         ValueRef::Hash(hash) => {
-            let packed = hash.len() <= HASH_LISTPACK_ENTRIES
-                && hash.iter().all(|(field, value)| short(field) && short(value));
+            let packed = hash.is_small()
+                || (hash.len() <= HASH_LISTPACK_ENTRIES
+                    && hash.iter().all(|(field, value)| short(&field) && short(&value)));
             // A small hash that has held a field with an expiry stays
             // `listpackex` when the last expiry is gone.
             if hash.tracks_expiry() {
@@ -748,19 +749,25 @@ fn encoding(key: &[u8], value: ValueRef<'_>) -> &'static str {
             }
         }
         ValueRef::Set(set) => {
-            let packed = set.len() <= SET_LISTPACK_ENTRIES && set.iter().all(|member| short(member));
-            // A set that has held a member with an expiry is no intset any
-            // more, and stays `listpackex` when the last expiry is gone.
-            if set.tracks_expiry() {
-                if packed { "listpackex" } else { "hashtable" }
-            } else if set.len() <= SET_INTSET_ENTRIES
-                && set.iter().all(|member| parse_i64(member).is_some())
-            {
+            if set.is_intset() {
                 "intset"
-            } else if packed {
-                "listpack"
             } else {
-                "hashtable"
+                let packed = set.is_small()
+                    || (set.len() <= SET_LISTPACK_ENTRIES
+                        && set.iter().all(|member| short(&member)));
+                // A set that has held a member with an expiry is no intset any
+                // more, and stays `listpackex` when the last expiry is gone.
+                if set.tracks_expiry() {
+                    if packed { "listpackex" } else { "hashtable" }
+                } else if set.len() <= SET_INTSET_ENTRIES
+                    && set.iter().all(|member| parse_i64(&member).is_some())
+                {
+                    "intset"
+                } else if packed {
+                    "listpack"
+                } else {
+                    "hashtable"
+                }
             }
         }
         ValueRef::ZSet(zset) => {
@@ -2085,7 +2092,7 @@ mod tests {
         store.lock(b"t").set(b"t", Value::Set([member()].into()), None);
         let mut zset = crate::value::ZSet::new();
         zset.insert(member(), 1.0);
-        store.lock(b"z").set(b"z", Value::ZSet(zset), None);
+        store.lock(b"z").set(b"z", Value::ZSet(Box::new(zset)), None);
         assert_eq!(run(&e, "TYPE l"), Resp::simple("list"));
         assert_eq!(run(&e, "TYPE h"), Resp::simple("hash"));
         assert_eq!(run(&e, "TYPE t"), Resp::simple("set"));

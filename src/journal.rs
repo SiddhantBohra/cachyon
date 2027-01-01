@@ -1846,8 +1846,8 @@ fn dump_entry(
                 let mut triples: Vec<(&[u8], &[u8], Decimal)> =
                     Vec::with_capacity(hash.len().min(CHUNK / 3));
                 for (field, value) in hash {
-                    let at = hash.expiry_of(field).map_or_else(Decimal::empty, Decimal::from_u64);
-                    triples.push((field.as_ref(), value.as_ref(), at));
+                    let at = hash.expiry_of(&field).map_or_else(Decimal::empty, Decimal::from_u64);
+                    triples.push((field.as_bytes(), value.as_bytes(), at));
                     if triples.len() * 3 + 3 > CHUNK {
                         let mut tail: Vec<&[u8]> = Vec::with_capacity(triples.len() * 3);
                         for (f, v, at) in &triples {
@@ -1873,8 +1873,8 @@ fn dump_entry(
                 let (prefix, plen) = make_prefix(b"HASH");
                 let mut tail: Vec<&[u8]> = Vec::with_capacity((hash.len() * 2).min(CHUNK));
                 for (f, v) in hash {
-                    tail.push(f.as_ref());
-                    tail.push(v.as_ref());
+                    tail.push(f.as_bytes());
+                    tail.push(v.as_bytes());
                     if tail.len() >= CHUNK {
                         chunk.push_prefixed(&prefix[..plen], &tail)?;
                         tail.clear();
@@ -1887,15 +1887,15 @@ fn dump_entry(
             ValueRef::Set(set) if set.tracks_expiry() => {
                 // In pairs, so no record is cut inside one.
                 let (prefix, plen) = make_prefix(b"SETX");
-                let mut pairs: Vec<(&[u8], Decimal)> =
+                let mut pairs: Vec<(crate::value::SetMember<'_>, Decimal)> =
                     Vec::with_capacity(set.len().min(CHUNK / 2));
                 for member in set {
-                    let at = set.expiry_of(member).map_or_else(Decimal::empty, Decimal::from_u64);
-                    pairs.push((member.as_ref(), at));
+                    let at = set.expiry_of(&member).map_or_else(Decimal::empty, Decimal::from_u64);
+                    pairs.push((member, at));
                     if pairs.len() * 2 + 2 > CHUNK {
                         let mut tail: Vec<&[u8]> = Vec::with_capacity(pairs.len() * 2);
                         for (m, at) in &pairs {
-                            tail.push(m);
+                            tail.push(m.as_bytes());
                             tail.push(at.as_bytes());
                         }
                         chunk.push_prefixed(&prefix[..plen], &tail)?;
@@ -1905,7 +1905,7 @@ fn dump_entry(
                 if !pairs.is_empty() {
                     let mut tail: Vec<&[u8]> = Vec::with_capacity(pairs.len() * 2);
                     for (m, at) in &pairs {
-                        tail.push(m);
+                        tail.push(m.as_bytes());
                         tail.push(at.as_bytes());
                     }
                     chunk.push_prefixed(&prefix[..plen], &tail)?;
@@ -1913,15 +1913,18 @@ fn dump_entry(
             }
             ValueRef::Set(set) => {
                 let (prefix, plen) = make_prefix(b"SET");
-                let mut tail: Vec<&[u8]> = Vec::with_capacity(set.len().min(CHUNK));
+                let mut members: Vec<crate::value::SetMember<'_>> =
+                    Vec::with_capacity(set.len().min(CHUNK));
                 for member in set {
-                    tail.push(member.as_ref());
-                    if tail.len() >= CHUNK {
+                    members.push(member);
+                    if members.len() >= CHUNK {
+                        let tail: Vec<&[u8]> = members.iter().map(|m| m.as_bytes()).collect();
                         chunk.push_prefixed(&prefix[..plen], &tail)?;
-                        tail.clear();
+                        members.clear();
                     }
                 }
-                if !tail.is_empty() {
+                if !members.is_empty() {
+                    let tail: Vec<&[u8]> = members.iter().map(|m| m.as_bytes()).collect();
                     chunk.push_prefixed(&prefix[..plen], &tail)?;
                 }
             }
@@ -2139,7 +2142,7 @@ pub(crate) fn load_record(engine: &Engine, record: &[Bytes]) -> io::Result<()> {
                 zset.insert(owned(&pair[0]), f64::from_bits(bits));
             }
             if !fresh.is_empty() {
-                shard.set(key, Value::ZSet(fresh), expiry);
+                shard.set(key, Value::ZSet(Box::new(fresh)), expiry);
             }
         }
         (b"STREAM", existing) => {
