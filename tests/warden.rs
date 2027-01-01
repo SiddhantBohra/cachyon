@@ -977,3 +977,90 @@ async fn sentinel_cli_binary_flag_and_conf_startup() {
     primary.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ----------------------------------------------------------------- Test 6
+
+#[tokio::test]
+async fn warden_cli_flag_warden_conf_and_warden_commands() {
+    let dir = temp_dir("warden-cli");
+    let conf_path = dir.join("warden.conf");
+    let primary = DataNode::start(Options::default()).await;
+
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let warden_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    std::fs::write(
+        &conf_path,
+        format!(
+            "bind 127.0.0.1\n\
+             port 26379\n\
+             warden monitor primary-a 127.0.0.1 {} 1\n\
+             warden down-after-milliseconds primary-a 1000\n",
+            primary.addr.port()
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_cachyon");
+    let mut child = Command::new(bin)
+        .arg("--warden")
+        .arg(&conf_path)
+        .arg("--port")
+        .arg(warden_port.to_string())
+        .arg("--bind")
+        .arg("127.0.0.1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn cachyon --warden");
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], warden_port));
+    let connect_deadline = Instant::now() + Duration::from_secs(5);
+    let mut client = loop {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => {
+                break Client {
+                    stream,
+                    buf: BytesMut::with_capacity(4096),
+                };
+            }
+            Err(_) => {
+                assert!(
+                    Instant::now() < connect_deadline,
+                    "timed out connecting to cachyon --warden on {addr}"
+                );
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }
+    };
+
+    assert_eq!(client.send(&["PING"]).await, Resp::simple("PONG"));
+    // Both WARDEN and SENTINEL wire commands work seamlessly.
+    assert_eq!(
+        parse_master_addr(
+            client
+                .send(&["WARDEN", "GET-MASTER-ADDR-BY-NAME", "primary-a"])
+                .await
+        ),
+        Some(("127.0.0.1".to_string(), primary.addr.port()))
+    );
+    assert_eq!(
+        parse_master_addr(
+            client
+                .send(&["SENTINEL", "GET-MASTER-ADDR-BY-NAME", "primary-a"])
+                .await
+        ),
+        Some(("127.0.0.1".to_string(), primary.addr.port()))
+    );
+
+    let _ = client.send(&["SHUTDOWN"]).await;
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "warden binary did not exit cleanly: {status}");
+
+    primary.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

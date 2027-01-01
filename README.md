@@ -28,14 +28,14 @@ and RESP3:
   blocking commands (`BLPOP`, `BZPOPMIN`, `XREAD BLOCK`, `CLIENT UNBLOCK`),
   pub/sub (including sharded channels), Lua scripting (`EVAL`, `EVALSHA`,
   `SCRIPT`) and `FUNCTION`/`FCALL`.
-- **Primary-replica replication, Sentinel HA & multi-node clustering:**
+- **Primary-replica replication, Warden HA & multi-node clustering:**
   streaming sliced-COW `PSYNC`/`SYNC` replication (`REPLICAOF`/`SLAVEOF`,
   `REPLCONF`, `WAIT`, `WAITAOF`, PSYNC2 partial resync, chained replicas, TLS
-  replication), native **Redis Sentinel HA** (`cachyon --sentinel
-  [sentinel.conf]`, `SENTINEL` commands, `__sentinel__:hello` discovery,
-  quorum SDOWN/ODOWN + leader election + automatic failover + `+switch-master`
-  Pub/Sub + split-brain old-primary demotion), and Redis-compatible **Cluster
-  Mode** (all 31 `CLUSTER` subcommands, `ASKING`, `READONLY`, `READWRITE`,
+  replication), **Cachyon Warden** HA (`cachyon --warden [warden.conf]`,
+  Redis Sentinel-compatible with `--sentinel` alias, `WARDEN`/`SENTINEL`
+  commands, `__sentinel__:hello` discovery, quorum SDOWN/ODOWN + leader
+  election + automatic failover + `+switch-master` Pub/Sub + split-brain
+  old-primary demotion), and Redis-compatible **Cluster Mode** (all 31 `CLUSTER` subcommands, `ASKING`, `READONLY`, `READWRITE`,
   CRC16-XMODEM hash slots with `{hash_tag}`, TCP cluster bus gossip,
   heartbeats & cross-node `PUBLISH`/`SPUBLISH` propagation,
   `MOVED`/`ASK`/`TRYAGAIN`/`CROSSSLOT`/`CLUSTERDOWN` routing, live online slot

@@ -9,7 +9,7 @@ use cachyon::metrics;
 use cachyon::persist::FsyncPolicy;
 use cachyon::rdb;
 use cachyon::scripting;
-use cachyon::sentinel::{self, SentinelConfig};
+use cachyon::warden::{self, WardenConfig};
 use cachyon::server::{self, Listeners, Options};
 use cachyon::store::{now_ms, EvictionPolicy, Store};
 use cachyon::tls::{self, ClientAuth, TlsConfig};
@@ -41,10 +41,11 @@ Usage: cachyon [PATH/TO/cachyon.conf] [--config PATH]
                [--rdb-import PATH] [--export-rdb PATH]
                [--maxmemory SIZE] [--maxmemory-policy POLICY]
                [--metrics-port PORT [--metrics-bind ADDR]]
-       cachyon --sentinel [PATH/TO/sentinel.conf] [--port PORT] [--bind ADDR]
+       cachyon --warden [PATH/TO/warden.conf] [--port PORT] [--bind ADDR]
 
-  --sentinel        start in Redis Sentinel HA monitoring/failover mode
-                    (default port 26379)
+  --warden          start Cachyon Warden HA monitoring/failover mode (Redis
+                    Sentinel-compatible; `--sentinel` accepted as alias,
+                    default port 26379)
 
   PATH/TO/cachyon.conf, --config PATH
                     load configuration from a Redis-style config file; any CLI
@@ -260,10 +261,10 @@ fn merge_file_and_cli(file: FileConfig, cli: FileConfig) -> FileConfig {
 
 enum LaunchMode {
     Server(Box<Config>),
-    Sentinel(SentinelConfig),
+    Warden(WardenConfig),
 }
 
-fn parse_sentinel_args(raw_args: &[String]) -> Result<SentinelConfig> {
+fn parse_warden_args(raw_args: &[String]) -> Result<WardenConfig> {
     let mut config_path: Option<PathBuf> = None;
     let mut cli_port: Option<u16> = None;
     let mut cli_bind: Option<String> = None;
@@ -273,7 +274,7 @@ fn parse_sentinel_args(raw_args: &[String]) -> Result<SentinelConfig> {
     let mut iter = raw_args.iter().peekable();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--sentinel" => {}
+            "--warden" | "--sentinel" => {}
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -307,13 +308,13 @@ fn parse_sentinel_args(raw_args: &[String]) -> Result<SentinelConfig> {
                 }
                 config_path = Some(PathBuf::from(other));
             }
-            other => bail!("unknown sentinel argument '{other}'\n{USAGE}"),
+            other => bail!("unknown warden argument '{other}'\n{USAGE}"),
         }
     }
 
     let mut cfg = match config_path {
-        Some(path) => sentinel::parse_sentinel_conf(&path)?,
-        None => SentinelConfig::default(),
+        Some(path) => warden::parse_warden_conf(&path)?,
+        None => WardenConfig::default(),
     };
     if let Some(port) = cli_port {
         cfg.port = port;
@@ -332,8 +333,8 @@ fn parse_sentinel_args(raw_args: &[String]) -> Result<SentinelConfig> {
 
 fn parse_args() -> Result<LaunchMode> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if raw_args.iter().any(|a| a == "--sentinel") {
-        return Ok(LaunchMode::Sentinel(parse_sentinel_args(&raw_args)?));
+    if raw_args.iter().any(|a| a == "--warden" || a == "--sentinel") {
+        return Ok(LaunchMode::Warden(parse_warden_args(&raw_args)?));
     }
     let mut config_path: Option<PathBuf> = None;
     let mut cli = FileConfig::default();
@@ -817,24 +818,24 @@ async fn run() -> Result<()> {
         .init();
 
     let config = match parse_args()? {
-        LaunchMode::Sentinel(sentinel_cfg) => {
+        LaunchMode::Warden(warden_cfg) => {
             let shutdown = shutdown_signals()?;
-            let listener = TcpListener::bind((sentinel_cfg.bind.as_str(), sentinel_cfg.port))
+            let listener = TcpListener::bind((warden_cfg.bind.as_str(), warden_cfg.port))
                 .await
                 .with_context(|| {
                     format!(
-                        "cannot listen for Sentinel on {}:{}",
-                        sentinel_cfg.bind, sentinel_cfg.port
+                        "cannot listen for Warden on {}:{}",
+                        warden_cfg.bind, warden_cfg.port
                     )
                 })?;
             tracing::info!(
                 addr = %listener.local_addr()?,
-                myid = %sentinel_cfg.myid,
-                masters = sentinel_cfg.masters.len(),
-                "cachyon sentinel listening"
+                myid = %warden_cfg.myid,
+                masters = warden_cfg.masters.len(),
+                "cachyon warden listening"
             );
-            sentinel::serve_sentinel(listener, sentinel_cfg, shutdown).await?;
-            tracing::info!("cachyon sentinel stopped");
+            warden::serve_warden(listener, warden_cfg, shutdown).await?;
+            tracing::info!("cachyon warden stopped");
             return Ok(());
         }
         LaunchMode::Server(cfg) => cfg,

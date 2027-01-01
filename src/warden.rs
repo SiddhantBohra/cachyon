@@ -1,13 +1,14 @@
-//! Redis-compatible Sentinel High Availability (HA) coordinator.
+//! Cachyon Warden — Redis Sentinel-compatible High Availability (HA) coordinator.
 //!
-//! Runs as a standalone RESP2/RESP3 server (`cachyon --sentinel [sentinel.conf]`)
-//! implementing:
-//! - Standard `sentinel.conf` parsing and crash-safe atomic rewriting
-//! - Full Redis Sentinel RESP command protocol compatible with `redis-py`,
-//!   `ioredis`, `go-redis`, and `redis-cli`
+//! Runs as a standalone RESP2/RESP3 server (`cachyon --warden [warden.conf]`,
+//! with `--sentinel` accepted as a Redis-compatible alias) implementing:
+//! - `warden.conf` / `sentinel.conf` parsing (`warden ...` and `sentinel ...`
+//!   directives) and crash-safe atomic rewriting
+//! - Full `WARDEN` / `SENTINEL` RESP command protocol compatible with
+//!   unmodified `redis-py`, `ioredis`, `go-redis`, and `redis-cli` clients
 //! - Autonomous `PING` + `INFO` health & topology monitoring for primaries and
 //!   discovered replicas
-//! - `__sentinel__:hello` Pub/Sub peer discovery and cross-Sentinel failover
+//! - `__sentinel__:hello` Pub/Sub peer discovery and cross-Warden failover
 //!   gossip
 //! - Quorum-based SDOWN -> ODOWN detection, Raft-style one-vote-per-epoch leader
 //!   election (`SENTINEL IS-MASTER-DOWN-BY-ADDR`), replica selection, automated
@@ -36,8 +37,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify};
 
-/// Default TCP port for Sentinel mode (matches Redis Sentinel).
-pub const DEFAULT_SENTINEL_PORT: u16 = 26379;
+/// Default TCP port for Warden / Sentinel mode (matches Redis Sentinel).
+pub const DEFAULT_WARDEN_PORT: u16 = 26379;
+/// Alias for [`DEFAULT_WARDEN_PORT`].
+pub const DEFAULT_SENTINEL_PORT: u16 = DEFAULT_WARDEN_PORT;
+/// Primary Cachyon Warden configuration type.
+pub type WardenConfig = SentinelConfig;
+pub use parse_sentinel_conf as parse_warden_conf;
+pub use parse_sentinel_conf_str as parse_warden_conf_str;
+pub use serve_sentinel as serve_warden;
+pub use write_sentinel_conf as write_warden_conf;
 /// Default `down-after-milliseconds` for a monitored master.
 pub const DEFAULT_DOWN_AFTER_MS: u64 = 30_000;
 /// Default `failover-timeout` in milliseconds.
@@ -182,11 +191,11 @@ pub fn parse_sentinel_conf_str(source_name: &str, text: &str) -> Result<Sentinel
                     Some(args[0].clone())
                 };
             }
-            // Standard Redis directives tolerated in sentinel.conf.
+            // Standard Redis directives tolerated in warden.conf / sentinel.conf.
             "protected-mode" | "daemonize" | "pidfile" | "logfile" | "loglevel" => {}
-            "sentinel" => {
+            "warden" | "sentinel" => {
                 if args.is_empty() {
-                    bail!("{source_name}:{line_no}: 'sentinel' directive requires a subcommand");
+                    bail!("{source_name}:{line_no}: '{directive}' directive requires a subcommand");
                 }
                 let sub = args[0].to_ascii_lowercase();
                 let sub_args = &args[1..];
@@ -1407,7 +1416,7 @@ fn dispatch_command(sentinel: &Arc<Sentinel>, client: &mut ClientState, args: &[
             let _ = sentinel.shutdown_tx.send(true);
             (Resp::ok(), true)
         }
-        b"SENTINEL" => (cmd_sentinel(sentinel, rest), false),
+        b"WARDEN" | b"SENTINEL" => (cmd_sentinel(sentinel, rest), false),
         _ => {
             let name = String::from_utf8_lossy(&args[0]);
             (Resp::error(format!("ERR unknown command '{name}'")), false)
