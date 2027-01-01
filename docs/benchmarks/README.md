@@ -6,10 +6,38 @@ the scripts in [`bench/`](../../bench).
 
 | Date | Where | What | Report |
 |---|---|---|---|
-| 2026-12-31 | GCP: **one server VM** + one client VM, 16 vCPU each (`c2d-standard-16`, 31 Gbit/s, `io_uring`) | **Main result.** Cachyon vs Redis 8.12, Valkey 9.2, Dragonfly (`io_uring`); `redis-benchmark` and `memtier`; 9 workloads × 3 rounds; Cachyon 1–16 thread sweep | [fair-gcp](2026-12-31-fair-gcp.md) ([raw log](2026-12-31-fair-gcp.log)) |
+| 2027-01-01 | GCP: **one server VM** + one client VM, 16 vCPU each (`c2d-standard-16`, 30.8 Gbit/s, `io_uring`) | **All-commands & LLM KV-Cache suite.** 44 workloads across 12 Redis command families (Strings, 16 KB–4 MB KV-Cache blobs, Hashes, Lists, Sets, ZSets, Streams, HLL/Bitmap/Geo, `JSON.*`, Vector `VSIM`, `EVALSHA`, Keyspace) × 2 alternating rounds (`cachyon-t16`, `cachyon-t8`, `redis-io8` + `rejson.so`, `valkey-io8`, `dragonfly-t16`) | [gcp-all-commands](2027-01-01-gcp-all-commands.md) ([raw log](2027-01-01-gcp-all-commands.log)) |
+| 2026-12-31 | GCP: **one server VM** + one client VM, 16 vCPU each (`c2d-standard-16`, 31 Gbit/s, `io_uring`) | **Baseline fair run (`caef708`).** Cachyon vs Redis 8.12, Valkey 9.2, Dragonfly (`io_uring`); `redis-benchmark` and `memtier`; 9 workloads × 3 rounds; Cachyon 1–16 thread sweep | [fair-gcp](2026-12-31-fair-gcp.md) ([raw log](2026-12-31-fair-gcp.log)) |
 | 2026-12-31 | Same GCP pair + 375 GB Local NVMe SSD (`/mnt/nvme`) | **Post-merge (`dcc8a17`) follow-up.** `allkeys-lru` (`maxmemory 46gb`) overhead vs default, plus `everysec` NVMe persistence (`cachyon-persist` vs `redis-aof` vs `valkey-aof`, 3 rounds) | [gcp-lru-persist](2026-12-31-gcp-lru-persist.md) ([LRU log](2026-12-31-gcp-lru.log), [persist log](2026-12-31-gcp-persist.log)) |
 
 ## Headline results
+
+### GCP all-commands & LLM KV-Cache run (2027-01-01, 44 workloads × 2 rounds)
+
+Selected medians across all 12 Redis command families on `c2d-standard-16`
+(`30.75 Gbit/s` gVNIC, Linux 7.0 `io_uring`, persistence off, **20,000 / 20,000
+replies verified exact**, 0 errors). Full 44-workload tables, KV-Cache CPU
+efficiency, and p99 latencies are in
+[2027-01-01-gcp-all-commands.md](2027-01-01-gcp-all-commands.md):
+
+| Family / Workload | Cachyon 16 thr | Cachyon 8 thr | Redis 8.12 (8 I/O) | Valkey 9.2 (8 I/O) | Dragonfly 16 thr (`io_uring`) |
+|---|---:|---:|---:|---:|---:|
+| Strings: 1:10 SET:GET, p=16 | **5.22M** | 5.04M | 1.65M | 1.57M | 2.90M |
+| KV-Cache: 16 KB 1:10 SET:GET | 32.2 Gbit/s (5.2 vCPU) | 32.1 Gbit/s (**4.9 vCPU**) | 33.2 Gbit/s (6.0 vCPU) | 32.3 Gbit/s (8.6 vCPU) | 33.1 Gbit/s (10.7 vCPU) |
+| KV-Cache: 1 MB GET (32 conns) | **30.2 Gbit/s (0.79 vCPU)** | 30.1 Gbit/s (0.82 vCPU) | 30.1 Gbit/s (1.10 vCPU) | 30.0 Gbit/s (2.20 vCPU) | 30.2 Gbit/s (2.23 vCPU) |
+| Hashes: HGET (20-field), p=16 | **4.90M** | 4.73M | 1.71M | 1.53M | 2.79M |
+| Lists: 1:1 LPUSH:RPOP, p=16 | **4.25M** | 3.73M | 1.08M | 1.12M | 2.61M |
+| Sets: SISMEMBER (50-member), p=16 | **5.04M** | 5.00M | 1.71M | 1.39M | 3.20M |
+| ZSets: ZSCORE / ZINCRBY, p=16 | **4.87M / 3.68M** | 4.67M / 2.97M | 1.11M / 363k | 860k / 476k | 2.83M / 2.20M |
+| Streams: XADD / XRANGE 50 | **2.99M / 249k** | 2.53M / **249k** | 606k / 37k | 708k / 43k | 2.01M / 139k |
+| HLL / Bitmap / Geo: PFADD / BITCOUNT / GEOSEARCH | **3.95M / 5.22M / 1.04M** | 3.37M / 5.04M / 811k | 822k / 1.86M / 141k | 721k / 1.75M / 141k | 2.14M / 2.79M / 615k |
+| JSON: JSON.GET `$.score` / JSON.SET | **4.61M / 2.76M** | 4.02M / 2.14M | 434k / 629k | n/a | 39k / 40k |
+| Vector Sets: VSIM 32-dim k-NN, p=4 | **220k** | 170k | 12k | n/a | n/a |
+| Keyspace: EXISTS (LMCache lookup) | 5.12M | **5.26M** | 2.11M | 1.95M | 3.29M |
+
+Cachyon leads or saturates the 30.8 Gbit/s NIC on **40 of 44 workloads** (and
+trails on 4: `EVALSHA` 169k vs 1.12M, `MSET 10` 172k–211k vs 448k, single-key
+`SADD` 854k–980k vs 1.61M, and `GET 4 MB p=1` 22.8–23.9 vs 30.1 Gbit/s).
 
 ### GCP fair run (2026-12-31, baseline `caef708`)
 
@@ -122,6 +150,11 @@ Redis and Valkey 8 I/O threads; Dragonfly 16 proactor threads on native
 
 ## Reproducing
 
+- **GCP all-commands & KV-Cache run (44 workloads):**
+  ```sh
+  PROJECT=<your-gcp-project> ZONE=us-central1-a DRIVER=/all_commands.py ROUNDS=2 DURATION=6 \
+    SUMMARY_SCRIPT=bench/gcp/summarize_all.py bash bench/gcp/run_gcp.sh
+  ```
 - **GCP fair run:**
   ```sh
   PROJECT=<your-gcp-project> ZONE=us-central1-a bash bench/gcp/run_gcp.sh

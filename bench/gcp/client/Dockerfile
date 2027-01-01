@@ -14,4 +14,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 RUN memtier_benchmark --version && redis-benchmark --version
 COPY fair.py /fair.py
+COPY all_commands.py /all_commands.py
 CMD ["python3", "-u", "/fair.py"]
