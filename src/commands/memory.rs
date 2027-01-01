@@ -182,15 +182,38 @@ pub(crate) fn usage(key: &[u8], value: ValueRef<'_>, expiring: bool, samples: us
         ValueRef::String(string) => string.len() as u64,
         ValueRef::List(list) => 32 + scaled(list.len(), &mut list.iter().map(|element| of(element))),
         ValueRef::Hash(hash) => {
-            let fields = scaled(hash.len(), &mut hash.iter().map(|(field, value)| of(field) + of(value) + TABLE_SLOT));
-            // A field with an expiry is in two indexes more.
-            48 + fields + hash.expiring_len() as u64 * (2 * 40 + TABLE_SLOT)
+            if let Some(buf_len) = hash.small_buf_len() {
+                // Boxed Value (40 B) + contiguous flat buffer.
+                40 + buf_len as u64
+            } else {
+                let fields = scaled(
+                    hash.len(),
+                    &mut hash
+                        .iter()
+                        .map(|(field, value)| of(&field) + of(&value) + TABLE_SLOT),
+                );
+                // Boxed Value (40 B) + boxed TableHash (56 B) + entries + expiry indexes.
+                40 + 56 + fields + hash.expiring_len() as u64 * (2 * 40 + TABLE_SLOT)
+            }
         }
         ValueRef::Set(set) => {
-            // A member is held once, and named in the list of members and
-            // in the table of their positions.
-            let members = scaled(set.len(), &mut set.iter().map(|member| of(member) + 2 * 32 + 8 + TABLE_SLOT));
-            72 + members + set.expiring_len() as u64 * (2 * 40 + TABLE_SLOT)
+            if set.is_intset() {
+                // Boxed Value (40 B) + sorted Vec<i64> (8 B per integer).
+                40 + set.len() as u64 * 8
+            } else if let Some(buf_len) = set.small_buf_len() {
+                // Boxed Value (40 B) + contiguous flat buffer.
+                40 + buf_len as u64
+            } else {
+                // Boxed Value (40 B) + boxed TableSet (80 B) + member vec and
+                // table of positions.
+                let members = scaled(
+                    set.len(),
+                    &mut set
+                        .iter()
+                        .map(|member| of(&member) + 2 * 32 + 8 + TABLE_SLOT),
+                );
+                40 + 80 + members + set.expiring_len() as u64 * (2 * 40 + TABLE_SLOT)
+            }
         }
         // A member is held once, and named with its score in the table of
         // scores and in a node of the ordered tree.

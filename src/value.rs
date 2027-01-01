@@ -15,7 +15,7 @@ pub enum Value {
     List(VecDeque<Bytes>),
     Hash(Hash),
     Set(Set),
-    ZSet(ZSet),
+    ZSet(Box<ZSet>),
     Stream(Box<Stream>),
     Array(Box<Array>),
     VectorSet(Box<VectorSet>),
@@ -134,7 +134,7 @@ impl ValueRef<'_> {
             ValueRef::List(l) => Value::List(l.clone()),
             ValueRef::Hash(h) => Value::Hash(h.clone()),
             ValueRef::Set(s) => Value::Set(s.clone()),
-            ValueRef::ZSet(z) => Value::ZSet(z.clone()),
+            ValueRef::ZSet(z) => Value::ZSet(Box::new(z.clone())),
             ValueRef::Stream(s) => Value::Stream(Box::new(s.clone())),
             ValueRef::Array(a) => Value::Array(Box::new(a.clone())),
             ValueRef::VectorSet(v) => Value::VectorSet(Box::new(v.clone())),
@@ -150,6 +150,219 @@ fn should_shrink(len: usize, capacity: usize) -> bool {
     capacity > 64 && len * 4 < capacity
 }
 
+/// Format `bytes` identically to `bytes::Bytes`'s `Debug` implementation
+/// (`b"..."`) so debug output does not depend on internal compact encoding.
+fn fmt_bytes_debug(bytes: &[u8], f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("b\"")?;
+    for &b in bytes {
+        match b {
+            b'\t' => f.write_str("\\t")?,
+            b'\r' => f.write_str("\\r")?,
+            b'\n' => f.write_str("\\n")?,
+            b'\\' => f.write_str("\\\\")?,
+            b'"' => f.write_str("\\\"")?,
+            0x20..=0x7e => f.write_str(std::str::from_utf8(&[b]).unwrap())?,
+            _ => write!(f, "\\x{b:02x}")?,
+        }
+    }
+    f.write_str("\"")
+}
+
+/// Stack-allocated canonical base-10 formatting of an `i64` (at most 20 bytes,
+/// zero heap allocation).
+#[derive(Clone, Copy)]
+pub(crate) struct IntBuf {
+    buf: [u8; 20],
+    start: u8,
+}
+
+impl IntBuf {
+    #[inline]
+    pub(crate) fn format(n: i64) -> IntBuf {
+        let mut buf = [0u8; 20];
+        let mut pos = 20usize;
+        let negative = n < 0;
+        let mut v = n.unsigned_abs();
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        if negative {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        IntBuf { buf, start: pos as u8 }
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf[usize::from(self.start)..]
+    }
+}
+
+/// A borrowed byte view yielded while iterating a [`Hash`].
+///
+/// For compact [`SmallHash`] entries this borrows directly from the contiguous
+/// flat buffer; for [`TableHash`] entries this borrows the stored `Bytes` so
+/// [`BorrowedBytes::to_bytes`] is an O(1) refcount clone with zero copy.
+#[derive(Clone, Copy)]
+pub enum BorrowedBytes<'a> {
+    Slice(&'a [u8]),
+    Bytes(&'a Bytes),
+}
+
+impl<'a> BorrowedBytes<'a> {
+    #[inline]
+    pub fn as_bytes(self) -> &'a [u8] {
+        match self {
+            BorrowedBytes::Slice(s) => s,
+            BorrowedBytes::Bytes(b) => b.as_ref(),
+        }
+    }
+
+    #[inline]
+    pub fn to_bytes(self) -> Bytes {
+        match self {
+            BorrowedBytes::Slice(s) => Bytes::copy_from_slice(s),
+            BorrowedBytes::Bytes(b) => b.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for BorrowedBytes<'_> {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl AsRef<[u8]> for BorrowedBytes<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl PartialEq for BorrowedBytes<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for BorrowedBytes<'_> {}
+
+impl PartialOrd for BorrowedBytes<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BorrowedBytes<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+impl std::fmt::Debug for BorrowedBytes<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_bytes_debug(self.as_bytes(), f)
+    }
+}
+
+/// A member view yielded while iterating a [`Set`].
+///
+/// Zero heap allocation across all three tiers: `Int` formats on the stack,
+/// `Borrowed` borrows from the flat `SmallSet` buffer, and `Bytes` borrows
+/// from `TableSet` so [`SetMember::to_bytes`] is an O(1) refcount clone.
+#[derive(Clone, Copy)]
+pub struct SetMember<'a>(SetMemberInner<'a>);
+
+#[derive(Clone, Copy)]
+enum SetMemberInner<'a> {
+    Borrowed(&'a [u8]),
+    Bytes(&'a Bytes),
+    Int(IntBuf),
+}
+
+impl<'a> SetMember<'a> {
+    #[inline]
+    pub(crate) fn from_bytes(b: &'a Bytes) -> SetMember<'a> {
+        SetMember(SetMemberInner::Bytes(b))
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match &self.0 {
+            SetMemberInner::Borrowed(s) => s,
+            SetMemberInner::Bytes(b) => b.as_ref(),
+            SetMemberInner::Int(buf) => buf.as_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn to_bytes(&self) -> Bytes {
+        match &self.0 {
+            SetMemberInner::Borrowed(s) => Bytes::copy_from_slice(s),
+            SetMemberInner::Bytes(b) => (*b).clone(),
+            SetMemberInner::Int(buf) => Bytes::copy_from_slice(buf.as_bytes()),
+        }
+    }
+}
+
+impl std::ops::Deref for SetMember<'_> {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl AsRef<[u8]> for SetMember<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl PartialEq for SetMember<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for SetMember<'_> {}
+
+impl PartialOrd for SetMember<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SetMember<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+impl std::fmt::Debug for SetMember<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_bytes_debug(self.as_bytes(), f)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Hashes
 // ---------------------------------------------------------------------------
@@ -157,11 +370,10 @@ fn should_shrink(len: usize, capacity: usize) -> bool {
 /// A hash: fields with their values, and for the fields that have one, the
 /// time they expire at (absolute milliseconds, as a key's expiry).
 ///
-/// The fields are a plain map, read through `Deref`, and everything about
-/// expiry hangs off one pointer that stays null until a field of this hash
-/// is first given an expiry: a hash that never uses field expiry pays for
-/// that pointer (8 bytes a hash, nothing a field) and for testing it when a
-/// field is overwritten or removed, and nothing else.
+/// Small hashes (`len <= 64`, every field and value `<= 64` bytes, no field
+/// expiry) are packed into a single contiguous flat byte buffer (`SmallHash`,
+/// zero per-entry `Bytes` allocations). Exceeding any limit or enabling field
+/// expiry transparently promotes the hash to a boxed `HashMap` (`TableHash`).
 ///
 /// A field whose time has come is still here until someone takes it out
 /// with [`Hash::take_expired`]. The store does that before it lends a hash
@@ -181,13 +393,157 @@ enum HashExtra {
     Expiring(Expiring),
 }
 
+const HASH_LISTPACK_MAX_ENTRIES: usize = 512;
+const HASH_LISTPACK_MAX_VALUE: usize = 64;
+const SMALL_HASH_MAX_ENTRIES: usize = 64;
+const SMALL_HASH_MAX_VALUE: usize = 64;
+
+/// Contiguous length-prefixed flat buffer of `(field_len: u8, field_bytes,
+/// val_len: u8, val_bytes)` pairs. Every field and value is `<= 64` bytes so
+/// each length fits in a single `u8`.
 #[derive(Clone, Default)]
-pub struct Hash {
+struct SmallHash {
+    buf: Vec<u8>,
+    len: u16,
+    template: TemplateEncoding,
+}
+
+impl SmallHash {
+    #[inline]
+    fn find(&self, field: &[u8]) -> Option<(usize, usize, usize)> {
+        if field.len() > SMALL_HASH_MAX_VALUE {
+            return None;
+        }
+        let bytes = self.buf.as_slice();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let flen = usize::from(bytes[pos]);
+            let fstart = pos + 1;
+            let fend = fstart + flen;
+            let vlen = usize::from(bytes[fend]);
+            let vstart = fend + 1;
+            let vend = vstart + vlen;
+            if flen == field.len() && &bytes[fstart..fend] == field {
+                return Some((pos, vstart, vend));
+            }
+            pos = vend;
+        }
+        None
+    }
+
+    #[inline]
+    fn get(&self, field: &[u8]) -> Option<&[u8]> {
+        let (_, vstart, vend) = self.find(field)?;
+        Some(&self.buf[vstart..vend])
+    }
+
+    #[inline]
+    fn push_unchecked(&mut self, field: &[u8], value: &[u8]) {
+        debug_assert!(field.len() <= SMALL_HASH_MAX_VALUE);
+        debug_assert!(value.len() <= SMALL_HASH_MAX_VALUE);
+        debug_assert!(usize::from(self.len) < SMALL_HASH_MAX_ENTRIES);
+        self.buf.reserve(2 + field.len() + value.len());
+        self.buf.push(field.len() as u8);
+        self.buf.extend_from_slice(field);
+        self.buf.push(value.len() as u8);
+        self.buf.extend_from_slice(value);
+        self.len += 1;
+    }
+
+    fn update_at(&mut self, vstart: usize, vend: usize, new_val: &[u8]) {
+        debug_assert!(new_val.len() <= SMALL_HASH_MAX_VALUE);
+        let vlen_pos = vstart - 1;
+        let old_vlen = vend - vstart;
+        let new_vlen = new_val.len();
+        match new_vlen.cmp(&old_vlen) {
+            Ordering::Equal => {
+                self.buf[vstart..vend].copy_from_slice(new_val);
+            }
+            Ordering::Less => {
+                let diff = old_vlen - new_vlen;
+                self.buf[vlen_pos] = new_vlen as u8;
+                self.buf[vstart..vstart + new_vlen].copy_from_slice(new_val);
+                let total = self.buf.len();
+                self.buf.copy_within(vend..total, vstart + new_vlen);
+                self.buf.truncate(total - diff);
+                if should_shrink(self.buf.len(), self.buf.capacity()) {
+                    self.buf.shrink_to(self.buf.len() * 2);
+                }
+            }
+            Ordering::Greater => {
+                let diff = new_vlen - old_vlen;
+                let old_total = self.buf.len();
+                self.buf.resize(old_total + diff, 0);
+                self.buf.copy_within(vend..old_total, vstart + new_vlen);
+                self.buf[vlen_pos] = new_vlen as u8;
+                self.buf[vstart..vstart + new_vlen].copy_from_slice(new_val);
+            }
+        }
+    }
+
+    fn remove(&mut self, field: &[u8]) -> Option<Bytes> {
+        let (pos, vstart, vend) = self.find(field)?;
+        let old = Bytes::copy_from_slice(&self.buf[vstart..vend]);
+        let total = self.buf.len();
+        self.buf.copy_within(vend..total, pos);
+        self.buf.truncate(total - (vend - pos));
+        self.len -= 1;
+        if should_shrink(self.buf.len(), self.buf.capacity()) {
+            self.buf.shrink_to(self.buf.len() * 2);
+        }
+        Some(old)
+    }
+
+    fn into_table(self, extra_cap: usize) -> Box<TableHash> {
+        let mut fields = HashMap::with_capacity(usize::from(self.len) + extra_cap);
+        let bytes = self.buf.as_slice();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let flen = usize::from(bytes[pos]);
+            let fstart = pos + 1;
+            let fend = fstart + flen;
+            let vlen = usize::from(bytes[fend]);
+            let vstart = fend + 1;
+            let vend = vstart + vlen;
+            fields.insert(
+                Bytes::copy_from_slice(&bytes[fstart..fend]),
+                Bytes::copy_from_slice(&bytes[vstart..vend]),
+            );
+            pos = vend;
+        }
+        let extra = match self.template {
+            TemplateEncoding::None => None,
+            template => Some(HashExtra::Template(template)),
+        };
+        Box::new(TableHash { fields, extra })
+    }
+}
+
+#[derive(Clone, Default)]
+struct TableHash {
     fields: HashMap<Bytes, Bytes>,
     /// `None` until a field is first given an expiry (kept from then on,
     /// even when no field has one any more, as Redis's `listpackex` does) or
     /// the hash was created by `HIMPORT SET` ([`HashExtra::Template`]).
-    extra: Option<Box<HashExtra>>,
+    extra: Option<HashExtra>,
+}
+
+#[derive(Clone)]
+enum HashRepr {
+    Small(SmallHash),
+    Table(Box<TableHash>),
+}
+
+impl Default for HashRepr {
+    #[inline]
+    fn default() -> HashRepr {
+        HashRepr::Small(SmallHash::default())
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Hash {
+    repr: HashRepr,
 }
 
 /// The fields of a hash, or the members of a set, that have an expiry.
@@ -196,8 +552,8 @@ struct Expiring {
     /// Name -> the time it expires at.
     times: HashMap<Bytes, u64>,
     /// The same pairs, soonest first. Each name here and in `times` is a
-    /// handle on the allocation of the name in `Hash::fields` or
-    /// `Set::positions`.
+    /// handle on the allocation of the name in `TableHash::fields` or
+    /// `TableSet::positions`.
     order: BTreeSet<(u64, Bytes)>,
 }
 
@@ -250,8 +606,33 @@ impl Expiring {
     }
 }
 
-const HASH_LISTPACK_MAX_ENTRIES: usize = 512;
-const HASH_LISTPACK_MAX_VALUE: usize = 64;
+impl TableHash {
+    fn update_template_for_write(&mut self, field_len: usize, value_len: usize, is_new: bool) {
+        match self.extra.as_ref() {
+            Some(HashExtra::Template(TemplateEncoding::Array)) if is_new => {
+                self.extra = None;
+            }
+            Some(HashExtra::Template(TemplateEncoding::Listpack))
+                if field_len > HASH_LISTPACK_MAX_VALUE
+                    || value_len > HASH_LISTPACK_MAX_VALUE
+                    || (is_new && self.fields.len() >= HASH_LISTPACK_MAX_ENTRIES) =>
+            {
+                self.extra = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_expiring(&mut self) -> &mut Expiring {
+        if !matches!(self.extra, Some(HashExtra::Expiring(_))) {
+            self.extra = Some(HashExtra::Expiring(Expiring::default()));
+        }
+        match self.extra.as_mut() {
+            Some(HashExtra::Expiring(expiring)) => expiring,
+            _ => unreachable!("just set to Expiring"),
+        }
+    }
+}
 
 impl Hash {
     pub fn new() -> Hash {
@@ -260,12 +641,31 @@ impl Hash {
 
     /// Build a hash for `HIMPORT SET` from `fields` and `values` (same length).
     pub fn from_template(fields: &[Bytes], values: &[Bytes], copy_value: fn(&[u8]) -> Bytes) -> Hash {
-        let mut map = HashMap::with_capacity(fields.len());
         let mut fits_listpack = fields.len() <= HASH_LISTPACK_MAX_ENTRIES;
+        let mut total_bytes = 0usize;
         for (field, value) in fields.iter().zip(values) {
             if fits_listpack && (field.len() > HASH_LISTPACK_MAX_VALUE || value.len() > HASH_LISTPACK_MAX_VALUE) {
                 fits_listpack = false;
             }
+            total_bytes += 2 + field.len() + value.len();
+        }
+        if fits_listpack && fields.len() <= SMALL_HASH_MAX_ENTRIES {
+            let mut small = SmallHash {
+                buf: Vec::with_capacity(total_bytes),
+                len: 0,
+                template: TemplateEncoding::Listpack,
+            };
+            for (field, value) in fields.iter().zip(values) {
+                if let Some((_, vstart, vend)) = small.find(field) {
+                    small.update_at(vstart, vend, value);
+                } else {
+                    small.push_unchecked(field, value);
+                }
+            }
+            return Hash { repr: HashRepr::Small(small) };
+        }
+        let mut map = HashMap::with_capacity(fields.len());
+        for (field, value) in fields.iter().zip(values) {
             map.insert(field.clone(), copy_value(value));
         }
         let template = if fits_listpack {
@@ -274,49 +674,153 @@ impl Hash {
             TemplateEncoding::Array
         };
         Hash {
-            fields: map,
-            extra: Some(Box::new(HashExtra::Template(template))),
+            repr: HashRepr::Table(Box::new(TableHash {
+                fields: map,
+                extra: Some(HashExtra::Template(template)),
+            })),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.repr {
+            HashRepr::Small(small) => usize::from(small.len),
+            HashRepr::Table(table) => table.fields.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn is_small(&self) -> bool {
+        matches!(self.repr, HashRepr::Small(_))
+    }
+
+    #[inline]
+    pub fn is_table(&self) -> bool {
+        matches!(self.repr, HashRepr::Table(_))
+    }
+
+    #[inline]
+    pub(crate) fn small_buf_len(&self) -> Option<usize> {
+        match &self.repr {
+            HashRepr::Small(small) => Some(small.buf.len()),
+            HashRepr::Table(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn contains_key(&self, field: &[u8]) -> bool {
+        match &self.repr {
+            HashRepr::Small(small) => small.find(field).is_some(),
+            HashRepr::Table(table) => table.fields.contains_key(field),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, field: &[u8]) -> Option<&[u8]> {
+        match &self.repr {
+            HashRepr::Small(small) => small.get(field),
+            HashRepr::Table(table) => table.fields.get(field).map(Bytes::as_ref),
+        }
+    }
+
+    #[inline]
+    pub fn get_bytes(&self, field: &[u8]) -> Option<Bytes> {
+        match &self.repr {
+            HashRepr::Small(small) => small.get(field).map(Bytes::copy_from_slice),
+            HashRepr::Table(table) => table.fields.get(field).cloned(),
         }
     }
 
     /// The templated encoding of this hash, if it still has one.
     pub fn template_encoding(&self) -> TemplateEncoding {
-        match self.extra.as_deref() {
-            Some(HashExtra::Template(template)) => *template,
-            _ => TemplateEncoding::None,
-        }
-    }
-
-    /// Note that an existing field's value was replaced with one of `len` bytes.
-    pub fn note_updated_value(&mut self, len: usize) {
-        if len > HASH_LISTPACK_MAX_VALUE
-            && matches!(self.extra.as_deref(), Some(HashExtra::Template(TemplateEncoding::Listpack)))
-        {
-            self.extra = None;
+        match &self.repr {
+            HashRepr::Small(small) => small.template,
+            HashRepr::Table(table) => match table.extra.as_ref() {
+                Some(HashExtra::Template(template)) => *template,
+                _ => TemplateEncoding::None,
+            },
         }
     }
 
     fn expiring(&self) -> Option<&Expiring> {
-        match self.extra.as_deref() {
-            Some(HashExtra::Expiring(expiring)) => Some(expiring),
-            _ => None,
+        match &self.repr {
+            HashRepr::Small(_) => None,
+            HashRepr::Table(table) => match table.extra.as_ref() {
+                Some(HashExtra::Expiring(expiring)) => Some(expiring),
+                _ => None,
+            },
         }
     }
 
     fn expiring_mut(&mut self) -> Option<&mut Expiring> {
-        match self.extra.as_deref_mut() {
-            Some(HashExtra::Expiring(expiring)) => Some(expiring),
-            _ => None,
+        match &mut self.repr {
+            HashRepr::Small(_) => None,
+            HashRepr::Table(table) => match table.extra.as_mut() {
+                Some(HashExtra::Expiring(expiring)) => Some(expiring),
+                _ => None,
+            },
         }
     }
 
-    fn ensure_expiring(&mut self) -> &mut Expiring {
-        if !self.tracks_expiry() {
-            self.extra = Some(Box::new(HashExtra::Expiring(Expiring::default())));
+    fn promote_to_table(&mut self, extra_cap: usize) -> &mut TableHash {
+        if matches!(self.repr, HashRepr::Small(_)) {
+            let HashRepr::Small(small) = std::mem::take(&mut self.repr) else {
+                unreachable!()
+            };
+            self.repr = HashRepr::Table(small.into_table(extra_cap));
         }
-        match self.extra.as_deref_mut() {
-            Some(HashExtra::Expiring(expiring)) => expiring,
-            _ => unreachable!("just set to Expiring"),
+        match &mut self.repr {
+            HashRepr::Table(table) => table,
+            HashRepr::Small(_) => unreachable!(),
+        }
+    }
+
+    /// Set `field` to `value` from borrowed slices without allocating `Bytes`
+    /// while the hash remains compact. Returns `true` if `field` was new and
+    /// `false` if an existing field was overwritten.
+    ///
+    /// An existing field keeps its stored name and its expiry: a caller that
+    /// overwrites as `HSET` does clears it with [`Hash::persist`].
+    pub fn set_slice(&mut self, field: &[u8], value: &[u8]) -> bool {
+        if let HashRepr::Small(small) = &mut self.repr {
+            if let Some((_, vstart, vend)) = small.find(field) {
+                if value.len() <= SMALL_HASH_MAX_VALUE {
+                    small.update_at(vstart, vend, value);
+                    return false;
+                }
+            } else if usize::from(small.len) < SMALL_HASH_MAX_ENTRIES
+                && field.len() <= SMALL_HASH_MAX_VALUE
+                && value.len() <= SMALL_HASH_MAX_VALUE
+            {
+                small.push_unchecked(field, value);
+                return true;
+            }
+            // Exceeds compact limits: promote to Table.
+            let table = self.promote_to_table(1);
+            return Self::table_set_slice(table, field, value);
+        }
+        match &mut self.repr {
+            HashRepr::Table(table) => Self::table_set_slice(table, field, value),
+            HashRepr::Small(_) => unreachable!(),
+        }
+    }
+
+    fn table_set_slice(table: &mut TableHash, field: &[u8], value: &[u8]) -> bool {
+        if let Some(slot) = table.fields.get_mut(field) {
+            *slot = Bytes::copy_from_slice(value);
+            table.update_template_for_write(field.len(), value.len(), false);
+            false
+        } else {
+            table.update_template_for_write(field.len(), value.len(), true);
+            table
+                .fields
+                .insert(Bytes::copy_from_slice(field), Bytes::copy_from_slice(value));
+            true
         }
     }
 
@@ -324,40 +828,71 @@ impl Hash {
     /// field keeps the name it was stored with and its expiry: a caller
     /// that overwrites as `HSET` does clears it with [`Hash::persist`].
     pub fn insert(&mut self, field: Bytes, value: Bytes) -> Option<Bytes> {
-        match self.extra.as_deref() {
-            Some(HashExtra::Template(TemplateEncoding::Array)) => {
-                if !self.fields.contains_key(&field) {
-                    self.extra = None;
+        if let HashRepr::Small(small) = &mut self.repr {
+            if let Some((_, vstart, vend)) = small.find(&field) {
+                if value.len() <= SMALL_HASH_MAX_VALUE {
+                    let old = Bytes::copy_from_slice(&small.buf[vstart..vend]);
+                    small.update_at(vstart, vend, &value);
+                    return Some(old);
                 }
+            } else if usize::from(small.len) < SMALL_HASH_MAX_ENTRIES
+                && field.len() <= SMALL_HASH_MAX_VALUE
+                && value.len() <= SMALL_HASH_MAX_VALUE
+            {
+                small.push_unchecked(&field, &value);
+                return None;
             }
-            Some(HashExtra::Template(TemplateEncoding::Listpack)) => {
-                let new_field = !self.fields.contains_key(&field);
-                if field.len() > HASH_LISTPACK_MAX_VALUE
-                    || value.len() > HASH_LISTPACK_MAX_VALUE
-                    || (new_field && self.fields.len() >= HASH_LISTPACK_MAX_ENTRIES)
-                {
-                    self.extra = None;
-                }
-            }
-            _ => {}
+            let table = self.promote_to_table(1);
+            return Self::table_insert(table, field, value);
         }
-        self.fields.insert(field, value)
+        match &mut self.repr {
+            HashRepr::Table(table) => Self::table_insert(table, field, value),
+            HashRepr::Small(_) => unreachable!(),
+        }
     }
 
-    /// The value of `field`, for changing it in place. Its expiry stays.
-    pub fn value_mut(&mut self, field: &[u8]) -> Option<&mut Bytes> {
-        self.fields.get_mut(field)
+    fn table_insert(table: &mut TableHash, field: Bytes, value: Bytes) -> Option<Bytes> {
+        let is_new = !table.fields.contains_key(&field);
+        table.update_template_for_write(field.len(), value.len(), is_new);
+        table.fields.insert(field, value)
     }
 
     /// Remove `field`, and its expiry with it. Returns its value.
     pub fn remove(&mut self, field: &[u8]) -> Option<Bytes> {
-        let value = self.fields.remove(field)?;
-        if self.tracks_expiry() {
-            self.persist(field);
-        } else if matches!(self.extra.as_deref(), Some(HashExtra::Template(TemplateEncoding::Array))) {
-            self.extra = None;
+        match &mut self.repr {
+            HashRepr::Small(small) => small.remove(field),
+            HashRepr::Table(table) => {
+                let value = table.fields.remove(field)?;
+                if should_shrink(table.fields.len(), table.fields.capacity()) {
+                    table.fields.shrink_to(table.fields.len() * 2);
+                }
+                match table.extra.as_mut() {
+                    Some(HashExtra::Expiring(expiring)) => {
+                        expiring.clear(field);
+                    }
+                    Some(HashExtra::Template(TemplateEncoding::Array)) => {
+                        table.extra = None;
+                    }
+                    _ => {}
+                }
+                Some(value)
+            }
         }
-        Some(value)
+    }
+
+    pub fn iter(&self) -> HashIter<'_> {
+        match &self.repr {
+            HashRepr::Small(small) => HashIter::Small { buf: &small.buf, pos: 0 },
+            HashRepr::Table(table) => HashIter::Table(table.fields.iter()),
+        }
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = BorrowedBytes<'_>> {
+        self.iter().map(|(field, _)| field)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = BorrowedBytes<'_>> {
+        self.iter().map(|(_, value)| value)
     }
 
     /// Whether a field of this hash was ever given an expiry, whether or
@@ -369,7 +904,8 @@ impl Hash {
     /// Note that this hash has held a field with an expiry, without giving
     /// one to any field: what `RESTORE` and a snapshot bring back.
     pub fn track_expiry(&mut self) {
-        let _ = self.ensure_expiring();
+        let table = self.promote_to_table(0);
+        let _ = table.ensure_expiring();
     }
 
     /// The time `field` expires at, if it has one.
@@ -380,11 +916,15 @@ impl Hash {
     /// Make `field` expire at `at`. Returns false, and does nothing, if
     /// there is no such field.
     pub fn set_expiry(&mut self, field: &[u8], at: u64) -> bool {
-        let Some((name, _)) = self.fields.get_key_value(field) else {
+        if !self.contains_key(field) {
+            return false;
+        }
+        let table = self.promote_to_table(0);
+        let Some((name, _)) = table.fields.get_key_value(field) else {
             return false;
         };
         let name = name.clone();
-        self.ensure_expiring().set(&name, at);
+        table.ensure_expiring().set(&name, at);
         true
     }
 
@@ -406,7 +946,7 @@ impl Hash {
     /// Whether every field has expired by `now`: the hash is as good as
     /// gone.
     pub fn all_expired(&self, now: u64) -> bool {
-        let len = self.fields.len();
+        let len = self.len();
         self.expiring().is_some_and(|expiring| expiring.all_expired(len, now))
     }
 
@@ -414,15 +954,21 @@ impl Hash {
     /// soonest first, and return their names.
     pub fn take_expired(&mut self, now: u64, limit: usize) -> Vec<Bytes> {
         let mut taken = Vec::new();
-        let Some(HashExtra::Expiring(expiring)) = self.extra.as_deref_mut() else {
+        let HashRepr::Table(table) = &mut self.repr else {
+            return taken;
+        };
+        let Some(HashExtra::Expiring(expiring)) = table.extra.as_mut() else {
             return taken;
         };
         while taken.len() < limit {
             let Some(name) = expiring.pop_expired(now) else {
                 break;
             };
-            self.fields.remove(&name);
+            table.fields.remove(&name);
             taken.push(name);
+        }
+        if should_shrink(table.fields.len(), table.fields.capacity()) {
+            table.fields.shrink_to(table.fields.len() * 2);
         }
         taken
     }
@@ -438,11 +984,37 @@ impl Hash {
     }
 }
 
-impl std::ops::Deref for Hash {
-    type Target = HashMap<Bytes, Bytes>;
+pub enum HashIter<'a> {
+    Small { buf: &'a [u8], pos: usize },
+    Table(std::collections::hash_map::Iter<'a, Bytes, Bytes>),
+}
 
-    fn deref(&self) -> &HashMap<Bytes, Bytes> {
-        &self.fields
+impl<'a> Iterator for HashIter<'a> {
+    type Item = (BorrowedBytes<'a>, BorrowedBytes<'a>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            HashIter::Small { buf, pos } => {
+                if *pos >= buf.len() {
+                    return None;
+                }
+                let flen = usize::from(buf[*pos]);
+                let fstart = *pos + 1;
+                let fend = fstart + flen;
+                let vlen = usize::from(buf[fend]);
+                let vstart = fend + 1;
+                let vend = vstart + vlen;
+                *pos = vend;
+                Some((
+                    BorrowedBytes::Slice(&buf[fstart..fend]),
+                    BorrowedBytes::Slice(&buf[vstart..vend]),
+                ))
+            }
+            HashIter::Table(iter) => iter
+                .next()
+                .map(|(k, v)| (BorrowedBytes::Bytes(k), BorrowedBytes::Bytes(v))),
+        }
     }
 }
 
@@ -450,20 +1022,27 @@ impl std::ops::Deref for Hash {
 /// [`Hash::tracks_expiry`].
 impl PartialEq for Hash {
     fn eq(&self, other: &Hash) -> bool {
-        self.fields == other.fields
+        self.len() == other.len()
             && self.tracks_expiry() == other.tracks_expiry()
             && self.expiring().map(|expiring| &expiring.times)
                 == other.expiring().map(|expiring| &expiring.times)
+            && self.iter().all(|(field, value)| other.get(&field) == Some(value.as_bytes()))
     }
 }
 
 impl std::fmt::Debug for Hash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Fields<'a>(&'a Hash);
+        impl std::fmt::Debug for Fields<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_map().entries(self.0.iter()).finish()
+            }
+        }
         match self.expiring() {
-            None => self.fields.fmt(f),
+            None => Fields(self).fmt(f),
             Some(expiring) => f
                 .debug_struct("Hash")
-                .field("fields", &self.fields)
+                .field("fields", &Fields(self))
                 .field("expiring", &expiring.times)
                 .finish(),
         }
@@ -472,34 +1051,56 @@ impl std::fmt::Debug for Hash {
 
 impl From<HashMap<Bytes, Bytes>> for Hash {
     fn from(fields: HashMap<Bytes, Bytes>) -> Hash {
-        Hash { fields, extra: None }
+        if fields.len() <= SMALL_HASH_MAX_ENTRIES
+            && fields
+                .iter()
+                .all(|(k, v)| k.len() <= SMALL_HASH_MAX_VALUE && v.len() <= SMALL_HASH_MAX_VALUE)
+        {
+            let total: usize = fields.iter().map(|(k, v)| 2 + k.len() + v.len()).sum();
+            let mut small = SmallHash {
+                buf: Vec::with_capacity(total),
+                len: 0,
+                template: TemplateEncoding::None,
+            };
+            for (k, v) in &fields {
+                small.push_unchecked(k, v);
+            }
+            return Hash { repr: HashRepr::Small(small) };
+        }
+        Hash {
+            repr: HashRepr::Table(Box::new(TableHash { fields, extra: None })),
+        }
     }
 }
 
 impl<const N: usize> From<[(Bytes, Bytes); N]> for Hash {
     fn from(fields: [(Bytes, Bytes); N]) -> Hash {
-        HashMap::from(fields).into()
+        fields.into_iter().collect()
     }
 }
 
 impl FromIterator<(Bytes, Bytes)> for Hash {
     fn from_iter<I: IntoIterator<Item = (Bytes, Bytes)>>(fields: I) -> Hash {
-        fields.into_iter().collect::<HashMap<_, _>>().into()
+        let mut hash = Hash::new();
+        hash.extend(fields);
+        hash
     }
 }
 
 impl Extend<(Bytes, Bytes)> for Hash {
     fn extend<I: IntoIterator<Item = (Bytes, Bytes)>>(&mut self, fields: I) {
-        self.fields.extend(fields);
+        for (field, value) in fields {
+            self.insert(field, value);
+        }
     }
 }
 
 impl<'a> IntoIterator for &'a Hash {
-    type Item = (&'a Bytes, &'a Bytes);
-    type IntoIter = std::collections::hash_map::Iter<'a, Bytes, Bytes>;
+    type Item = (BorrowedBytes<'a>, BorrowedBytes<'a>);
+    type IntoIter = HashIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.fields.iter()
+        self.iter()
     }
 }
 
@@ -507,20 +1108,15 @@ impl<'a> IntoIterator for &'a Hash {
 // Sets
 // ---------------------------------------------------------------------------
 
-/// An unordered set of distinct members. The members sit in a dense vector,
-/// with a map from member to position, so a uniformly random member is one
-/// index away and removal swaps the last member into the hole: SPOP and
-/// SRANDMEMBER cost O(1) per member picked, not O(set size).
-///
-/// A member can have an expiry of its own (absolute milliseconds, as a
-/// key's). As in a [`Hash`], everything about that hangs off one pointer
-/// that stays null until a member of this set is first given an expiry, so
-/// a set that never uses it pays for the pointer and for testing it when a
-/// member is removed, and nothing else. A member whose time has come is
-/// still here until [`Set::take_expired`] takes it out, which the store
-/// does before it lends a set.
+const SET_INTSET_MAX_ENTRIES: usize = 512;
+const SMALL_SET_MAX_ENTRIES: usize = 64;
+const SMALL_SET_MAX_VALUE: usize = 64;
+
+/// Boxed full hash-table representation of a [`Set`]: dense vector of members
+/// paired with a map from member to position so `SPOP` and `SRANDMEMBER` stay
+/// O(1), plus optional per-member expiry tracking.
 #[derive(Clone, Default)]
-pub struct Set {
+struct TableSet {
     members: Vec<Bytes>,
     positions: HashMap<Bytes, usize, crate::xxh3::RandomXxh3>,
     /// `None` until a member is first given an expiry, and kept from then
@@ -529,36 +1125,19 @@ pub struct Set {
     expiring: Option<Box<Expiring>>,
 }
 
-impl Set {
-    pub fn new() -> Set {
-        Set::default()
-    }
-
-    pub fn with_capacity(capacity: usize) -> Set {
-        Set {
+impl TableSet {
+    fn with_capacity(capacity: usize) -> Box<TableSet> {
+        Box::new(TableSet {
             members: Vec::with_capacity(capacity),
             positions: HashMap::with_capacity_and_hasher(
                 capacity,
                 crate::xxh3::RandomXxh3::default(),
             ),
             expiring: None,
-        }
+        })
     }
 
-    pub fn len(&self) -> usize {
-        self.members.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.members.is_empty()
-    }
-
-    pub fn contains(&self, member: &[u8]) -> bool {
-        self.positions.contains_key(member)
-    }
-
-    /// Add `member`. Returns true if it was not already present.
-    pub fn insert(&mut self, member: Bytes) -> bool {
+    fn insert(&mut self, member: Bytes) -> bool {
         match self.positions.entry(member) {
             std::collections::hash_map::Entry::Occupied(_) => false,
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -569,9 +1148,7 @@ impl Set {
         }
     }
 
-    /// Add `member` from a borrowed slice, allocating a `Bytes` only when it
-    /// is not already present. Returns true if it was not already present.
-    pub fn insert_slice(&mut self, member: &[u8]) -> bool {
+    fn insert_slice(&mut self, member: &[u8]) -> bool {
         if self.positions.contains_key(member) {
             return false;
         }
@@ -582,41 +1159,6 @@ impl Set {
         true
     }
 
-    /// Remove `member`, and its expiry with it. Returns true if it was
-    /// present.
-    pub fn remove(&mut self, member: &[u8]) -> bool {
-        match self.positions.remove(member) {
-            Some(position) => {
-                self.detach(position);
-                if let Some(expiring) = self.expiring.as_mut() {
-                    expiring.clear(member);
-                }
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// The member at `position` (0 ≤ position < len). Positions are dense but
-    /// carry no meaning, and change as members are removed.
-    pub fn get(&self, position: usize) -> Option<&Bytes> {
-        self.members.get(position)
-    }
-
-    /// Remove and return the member at `position`, moving the last member
-    /// into its place. Panics if `position` is out of range.
-    pub fn swap_remove(&mut self, position: usize) -> Bytes {
-        let member = self.detach(position);
-        self.positions.remove(&member);
-        if let Some(expiring) = self.expiring.as_mut() {
-            expiring.clear(&member);
-        }
-        member
-    }
-
-    /// Take the member at `position` out of the vector and fix the position
-    /// of the member moved into its place. Leaves `positions` alone for the
-    /// member taken.
     fn detach(&mut self, position: usize) -> Bytes {
         let member = self.members.swap_remove(position);
         if let Some(moved) = self.members.get(position) {
@@ -632,65 +1174,488 @@ impl Set {
         }
         member
     }
+}
+
+#[inline]
+fn small_set_find(buf: &[u8], member: &[u8]) -> Option<(usize, usize)> {
+    if member.len() > SMALL_SET_MAX_VALUE {
+        return None;
+    }
+    let mut pos = 0;
+    while pos < buf.len() {
+        let mlen = usize::from(buf[pos]);
+        let start = pos + 1;
+        let end = start + mlen;
+        if mlen == member.len() && &buf[start..end] == member {
+            return Some((pos, end));
+        }
+        pos = end;
+    }
+    None
+}
+
+#[inline]
+fn small_set_nth(buf: &[u8], len: u16, position: usize) -> Option<(usize, usize)> {
+    if position >= usize::from(len) {
+        return None;
+    }
+    let mut pos = 0;
+    for _ in 0..position {
+        let mlen = usize::from(buf[pos]);
+        pos += 1 + mlen;
+    }
+    let mlen = usize::from(buf[pos]);
+    Some((pos, pos + 1 + mlen))
+}
+
+#[inline]
+fn small_set_push(buf: &mut Vec<u8>, len: &mut u16, member: &[u8]) {
+    debug_assert!(member.len() <= SMALL_SET_MAX_VALUE);
+    debug_assert!(usize::from(*len) < SMALL_SET_MAX_ENTRIES);
+    buf.reserve(1 + member.len());
+    buf.push(member.len() as u8);
+    buf.extend_from_slice(member);
+    *len += 1;
+}
+
+/// 3-tier compact internal representation of [`Set`].
+///
+/// Inline fields on `Small` allow rustc to place the enum discriminant into
+/// the padding next to `len`, keeping `size_of::<Set>() == 32`.
+#[derive(Clone)]
+enum SetRepr {
+    /// Sorted unique canonical base-10 `i64` members (`len <= 512`, no expiry).
+    IntSet(Vec<i64>),
+    /// Contiguous length-prefixed `(len: u8, bytes)` flat buffer (`len <= 64`,
+    /// every member `<= 64` bytes, no expiry).
+    Small { buf: Vec<u8>, len: u16 },
+    /// Full hash-table representation (boxed).
+    Table(Box<TableSet>),
+}
+
+impl Default for SetRepr {
+    #[inline]
+    fn default() -> SetRepr {
+        SetRepr::IntSet(Vec::new())
+    }
+}
+
+/// An unordered set of distinct members.
+///
+/// Stored in three compact tiers that promote transparently:
+/// 1. `IntSet`: sorted `Vec<i64>` (`len <= 512`, all canonical base-10 `i64`,
+///    no member expiry) — 8 bytes/element, zero `Bytes` heap allocations.
+/// 2. `Small`: single flat length-prefixed `Vec<u8>` (`len <= 64`, every
+///    member `<= 64` bytes, no member expiry) — zero per-member allocations.
+/// 3. `Table`: boxed dense `Vec<Bytes>` + `HashMap<Bytes, usize, RandomXxh3>`
+///    with optional per-member expiry tracking (`SPOP`/`SRANDMEMBER` O(1)).
+#[derive(Clone, Default)]
+pub struct Set {
+    repr: SetRepr,
+}
+
+impl Set {
+    pub fn new() -> Set {
+        Set::default()
+    }
+
+    pub fn with_capacity(_capacity: usize) -> Set {
+        Set::default()
+    }
+
+    /// Build a set directly from strictly ascending, unique integers (as read
+    /// from an RDB `intset` payload).
+    pub(crate) fn from_sorted_ints(ints: Vec<i64>) -> Set {
+        if ints.len() <= SET_INTSET_MAX_ENTRIES {
+            return Set { repr: SetRepr::IntSet(ints) };
+        }
+        let mut table = TableSet::with_capacity(ints.len());
+        for n in ints {
+            let formatted = IntBuf::format(n);
+            table.insert_slice(formatted.as_bytes());
+        }
+        Set { repr: SetRepr::Table(table) }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.repr {
+            SetRepr::IntSet(ints) => ints.len(),
+            SetRepr::Small { len, .. } => usize::from(*len),
+            SetRepr::Table(table) => table.members.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn is_intset(&self) -> bool {
+        matches!(self.repr, SetRepr::IntSet(_))
+    }
+
+    #[inline]
+    pub fn is_small(&self) -> bool {
+        matches!(self.repr, SetRepr::Small { .. })
+    }
+
+    #[inline]
+    pub fn is_table(&self) -> bool {
+        matches!(self.repr, SetRepr::Table(_))
+    }
+
+    #[inline]
+    pub(crate) fn as_intset(&self) -> Option<&[i64]> {
+        match &self.repr {
+            SetRepr::IntSet(ints) => Some(ints.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn small_buf_len(&self) -> Option<usize> {
+        match &self.repr {
+            SetRepr::Small { buf, .. } => Some(buf.len()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, member: &[u8]) -> bool {
+        match &self.repr {
+            SetRepr::IntSet(ints) => {
+                crate::engine::parse_i64(member).is_some_and(|n| ints.binary_search(&n).is_ok())
+            }
+            SetRepr::Small { buf, .. } => small_set_find(buf, member).is_some(),
+            SetRepr::Table(table) => table.positions.contains_key(member),
+        }
+    }
+
+    fn promote_to_table(&mut self, extra_cap: usize) -> &mut TableSet {
+        match std::mem::take(&mut self.repr) {
+            SetRepr::IntSet(ints) => {
+                let mut table = TableSet::with_capacity(ints.len() + extra_cap);
+                for n in ints {
+                    let formatted = IntBuf::format(n);
+                    let owned = Bytes::copy_from_slice(formatted.as_bytes());
+                    let idx = table.members.len();
+                    table.members.push(owned.clone());
+                    table.positions.insert(owned, idx);
+                }
+                self.repr = SetRepr::Table(table);
+            }
+            SetRepr::Small { buf, len } => {
+                let mut table = TableSet::with_capacity(usize::from(len) + extra_cap);
+                let mut pos = 0;
+                while pos < buf.len() {
+                    let mlen = usize::from(buf[pos]);
+                    let start = pos + 1;
+                    let end = start + mlen;
+                    let owned = Bytes::copy_from_slice(&buf[start..end]);
+                    let idx = table.members.len();
+                    table.members.push(owned.clone());
+                    table.positions.insert(owned, idx);
+                    pos = end;
+                }
+                self.repr = SetRepr::Table(table);
+            }
+            SetRepr::Table(table) => {
+                self.repr = SetRepr::Table(table);
+            }
+        }
+        match &mut self.repr {
+            SetRepr::Table(table) => table,
+            _ => unreachable!(),
+        }
+    }
+
+    fn promote_intset_to_small(&mut self, new_member: &[u8]) {
+        let SetRepr::IntSet(ints) = std::mem::take(&mut self.repr) else {
+            unreachable!()
+        };
+        let mut buf = Vec::with_capacity(ints.len() * 8 + 1 + new_member.len());
+        let mut len = 0u16;
+        for n in ints {
+            let formatted = IntBuf::format(n);
+            small_set_push(&mut buf, &mut len, formatted.as_bytes());
+        }
+        small_set_push(&mut buf, &mut len, new_member);
+        self.repr = SetRepr::Small { buf, len };
+    }
+
+    /// Add `member`. Returns true if it was not already present.
+    pub fn insert(&mut self, member: Bytes) -> bool {
+        match &mut self.repr {
+            SetRepr::IntSet(ints) => {
+                if let Some(n) = crate::engine::parse_i64(&member) {
+                    match ints.binary_search(&n) {
+                        Ok(_) => return false,
+                        Err(pos) => {
+                            if ints.len() < SET_INTSET_MAX_ENTRIES {
+                                ints.insert(pos, n);
+                                return true;
+                            }
+                            let table = self.promote_to_table(1);
+                            return table.insert(member);
+                        }
+                    }
+                }
+                if ints.len() < SMALL_SET_MAX_ENTRIES && member.len() <= SMALL_SET_MAX_VALUE {
+                    self.promote_intset_to_small(&member);
+                    true
+                } else {
+                    let table = self.promote_to_table(1);
+                    table.insert(member)
+                }
+            }
+            SetRepr::Small { buf, len } => {
+                if small_set_find(buf, &member).is_some() {
+                    return false;
+                }
+                if usize::from(*len) < SMALL_SET_MAX_ENTRIES && member.len() <= SMALL_SET_MAX_VALUE
+                {
+                    small_set_push(buf, len, &member);
+                    true
+                } else {
+                    let table = self.promote_to_table(1);
+                    table.insert(member)
+                }
+            }
+            SetRepr::Table(table) => table.insert(member),
+        }
+    }
+
+    /// Add `member` from a borrowed slice, allocating a `Bytes` only when
+    /// stored in `Table` and not already present. Returns true if it was not
+    /// already present.
+    pub fn insert_slice(&mut self, member: &[u8]) -> bool {
+        match &mut self.repr {
+            SetRepr::IntSet(ints) => {
+                if let Some(n) = crate::engine::parse_i64(member) {
+                    match ints.binary_search(&n) {
+                        Ok(_) => return false,
+                        Err(pos) => {
+                            if ints.len() < SET_INTSET_MAX_ENTRIES {
+                                ints.insert(pos, n);
+                                return true;
+                            }
+                            let table = self.promote_to_table(1);
+                            return table.insert_slice(member);
+                        }
+                    }
+                }
+                if ints.len() < SMALL_SET_MAX_ENTRIES && member.len() <= SMALL_SET_MAX_VALUE {
+                    self.promote_intset_to_small(member);
+                    true
+                } else {
+                    let table = self.promote_to_table(1);
+                    table.insert_slice(member)
+                }
+            }
+            SetRepr::Small { buf, len } => {
+                if small_set_find(buf, member).is_some() {
+                    return false;
+                }
+                if usize::from(*len) < SMALL_SET_MAX_ENTRIES && member.len() <= SMALL_SET_MAX_VALUE
+                {
+                    small_set_push(buf, len, member);
+                    true
+                } else {
+                    let table = self.promote_to_table(1);
+                    table.insert_slice(member)
+                }
+            }
+            SetRepr::Table(table) => table.insert_slice(member),
+        }
+    }
+
+    /// Remove `member`, and its expiry with it. Returns true if it was
+    /// present.
+    pub fn remove(&mut self, member: &[u8]) -> bool {
+        match &mut self.repr {
+            SetRepr::IntSet(ints) => {
+                let Some(n) = crate::engine::parse_i64(member) else {
+                    return false;
+                };
+                let Ok(pos) = ints.binary_search(&n) else {
+                    return false;
+                };
+                ints.remove(pos);
+                if should_shrink(ints.len(), ints.capacity()) {
+                    ints.shrink_to(ints.len() * 2);
+                }
+                true
+            }
+            SetRepr::Small { buf, len } => {
+                let Some((pos, end)) = small_set_find(buf, member) else {
+                    return false;
+                };
+                let total = buf.len();
+                buf.copy_within(end..total, pos);
+                buf.truncate(total - (end - pos));
+                *len -= 1;
+                if should_shrink(buf.len(), buf.capacity()) {
+                    buf.shrink_to(buf.len() * 2);
+                }
+                true
+            }
+            SetRepr::Table(table) => match table.positions.remove(member) {
+                Some(position) => {
+                    table.detach(position);
+                    if let Some(expiring) = table.expiring.as_mut() {
+                        expiring.clear(member);
+                    }
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
+    /// The member at `position` (0 <= position < len). Positions are dense but
+    /// carry no meaning, and change as members are removed.
+    pub fn get(&self, position: usize) -> Option<Bytes> {
+        match &self.repr {
+            SetRepr::IntSet(ints) => ints
+                .get(position)
+                .map(|&n| Bytes::copy_from_slice(IntBuf::format(n).as_bytes())),
+            SetRepr::Small { buf, len } => {
+                let (pos, end) = small_set_nth(buf, *len, position)?;
+                Some(Bytes::copy_from_slice(&buf[pos + 1..end]))
+            }
+            SetRepr::Table(table) => table.members.get(position).cloned(),
+        }
+    }
+
+    /// Remove and return the member at `position`. Panics if `position` is out
+    /// of range.
+    pub fn swap_remove(&mut self, position: usize) -> Bytes {
+        match &mut self.repr {
+            SetRepr::IntSet(ints) => {
+                let n = ints.remove(position);
+                if should_shrink(ints.len(), ints.capacity()) {
+                    ints.shrink_to(ints.len() * 2);
+                }
+                Bytes::copy_from_slice(IntBuf::format(n).as_bytes())
+            }
+            SetRepr::Small { buf, len } => {
+                let (pos, end) = small_set_nth(buf, *len, position)
+                    .expect("set swap_remove position out of range");
+                let member = Bytes::copy_from_slice(&buf[pos + 1..end]);
+                let total = buf.len();
+                buf.copy_within(end..total, pos);
+                buf.truncate(total - (end - pos));
+                *len -= 1;
+                if should_shrink(buf.len(), buf.capacity()) {
+                    buf.shrink_to(buf.len() * 2);
+                }
+                member
+            }
+            SetRepr::Table(table) => {
+                let member = table.detach(position);
+                table.positions.remove(&member);
+                if let Some(expiring) = table.expiring.as_mut() {
+                    expiring.clear(&member);
+                }
+                member
+            }
+        }
+    }
 
     /// The members, in no particular order.
-    pub fn iter(&self) -> std::slice::Iter<'_, Bytes> {
-        self.members.iter()
+    pub fn iter(&self) -> SetIter<'_> {
+        match &self.repr {
+            SetRepr::IntSet(ints) => SetIter::IntSet(ints.iter()),
+            SetRepr::Small { buf, .. } => SetIter::Small { buf, pos: 0 },
+            SetRepr::Table(table) => SetIter::Table(table.members.iter()),
+        }
     }
 
     /// Whether a member of this set was ever given an expiry, whether or
     /// not any has one now.
     pub fn tracks_expiry(&self) -> bool {
-        self.expiring.is_some()
+        matches!(&self.repr, SetRepr::Table(table) if table.expiring.is_some())
     }
 
     /// Note that this set has held a member with an expiry, without giving
     /// one to any member: what `RESTORE` and a snapshot bring back.
     pub fn track_expiry(&mut self) {
-        self.expiring.get_or_insert_with(Box::default);
+        let table = self.promote_to_table(0);
+        table.expiring.get_or_insert_with(Box::default);
     }
 
     /// The time `member` expires at, if it has one.
     pub fn expiry_of(&self, member: &[u8]) -> Option<u64> {
-        self.expiring.as_ref()?.times.get(member).copied()
+        match &self.repr {
+            SetRepr::Table(table) => table.expiring.as_ref()?.times.get(member).copied(),
+            _ => None,
+        }
     }
 
     /// Make `member` expire at `at`. Returns false, and does nothing, if
     /// there is no such member.
     pub fn set_expiry(&mut self, member: &[u8], at: u64) -> bool {
-        let Some((name, _)) = self.positions.get_key_value(member) else {
+        if !self.contains(member) {
+            return false;
+        }
+        let table = self.promote_to_table(0);
+        let Some((name, _)) = table.positions.get_key_value(member) else {
             return false;
         };
-        self.expiring.get_or_insert_with(Box::default).set(name, at);
+        table.expiring.get_or_insert_with(Box::default).set(name, at);
         true
     }
 
     /// Take away `member`'s expiry. Returns whether it had one.
     pub fn persist(&mut self, member: &[u8]) -> bool {
-        self.expiring.as_mut().is_some_and(|expiring| expiring.clear(member))
+        match &mut self.repr {
+            SetRepr::Table(table) => table
+                .expiring
+                .as_mut()
+                .is_some_and(|expiring| expiring.clear(member)),
+            _ => false,
+        }
     }
 
     /// The soonest time a member expires at, if any member has an expiry.
     pub fn soonest_expiry(&self) -> Option<u64> {
-        self.expiring.as_ref()?.soonest()
+        match &self.repr {
+            SetRepr::Table(table) => table.expiring.as_ref()?.soonest(),
+            _ => None,
+        }
     }
 
     /// Whether every member has expired by `now`: the set is as good as
     /// gone.
     pub fn all_expired(&self, now: u64) -> bool {
-        self.expiring.as_ref().is_some_and(|expiring| expiring.all_expired(self.members.len(), now))
+        match &self.repr {
+            SetRepr::Table(table) => table
+                .expiring
+                .as_ref()
+                .is_some_and(|expiring| expiring.all_expired(table.members.len(), now)),
+            _ => false,
+        }
     }
 
     /// Remove up to `limit` of the members that have expired by `now`,
     /// soonest first, and return them.
     pub fn take_expired(&mut self, now: u64, limit: usize) -> Vec<Bytes> {
         let mut taken = Vec::new();
+        let SetRepr::Table(table) = &mut self.repr else {
+            return taken;
+        };
         while taken.len() < limit {
-            let Some(member) = self.expiring.as_mut().and_then(|expiring| expiring.pop_expired(now)) else {
+            let Some(member) = table
+                .expiring
+                .as_mut()
+                .and_then(|expiring| expiring.pop_expired(now))
+            else {
                 break;
             };
-            if let Some(position) = self.positions.remove(&member) {
-                self.detach(position);
+            if let Some(position) = table.positions.remove(&member) {
+                table.detach(position);
             }
             taken.push(member);
         }
@@ -699,12 +1664,88 @@ impl Set {
 
     /// The members that have an expiry, with it, soonest first.
     pub fn expiries(&self) -> impl Iterator<Item = (&Bytes, u64)> {
-        self.expiring.iter().flat_map(|expiring| expiring.order.iter().map(|(at, name)| (name, *at)))
+        let expiring = match &self.repr {
+            SetRepr::Table(table) => table.expiring.as_deref(),
+            _ => None,
+        };
+        expiring
+            .into_iter()
+            .flat_map(|expiring| expiring.order.iter().map(|(at, name)| (name, *at)))
     }
 
     /// Number of members that have an expiry.
     pub fn expiring_len(&self) -> usize {
-        self.expiring.as_ref().map_or(0, |expiring| expiring.times.len())
+        match &self.repr {
+            SetRepr::Table(table) => table.expiring.as_ref().map_or(0, |e| e.times.len()),
+            _ => 0,
+        }
+    }
+
+    fn expiring_times(&self) -> Option<&HashMap<Bytes, u64>> {
+        match &self.repr {
+            SetRepr::Table(table) => table.expiring.as_ref().map(|e| &e.times),
+            _ => None,
+        }
+    }
+}
+
+pub enum SetIter<'a> {
+    IntSet(std::slice::Iter<'a, i64>),
+    Small { buf: &'a [u8], pos: usize },
+    Table(std::slice::Iter<'a, Bytes>),
+}
+
+impl<'a> Iterator for SetIter<'a> {
+    type Item = SetMember<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            SetIter::IntSet(iter) => iter
+                .next()
+                .map(|&n| SetMember(SetMemberInner::Int(IntBuf::format(n)))),
+            SetIter::Small { buf, pos } => {
+                if *pos >= buf.len() {
+                    return None;
+                }
+                let mlen = usize::from(buf[*pos]);
+                let start = *pos + 1;
+                let end = start + mlen;
+                *pos = end;
+                Some(SetMember(SetMemberInner::Borrowed(&buf[start..end])))
+            }
+            SetIter::Table(iter) => iter.next().map(SetMember::from_bytes),
+        }
+    }
+}
+
+pub enum SetIntoIter {
+    IntSet(std::vec::IntoIter<i64>),
+    Small { buf: Vec<u8>, pos: usize },
+    Table(std::vec::IntoIter<Bytes>),
+}
+
+impl Iterator for SetIntoIter {
+    type Item = Bytes;
+
+    #[inline]
+    fn next(&mut self) -> Option<Bytes> {
+        match self {
+            SetIntoIter::IntSet(iter) => iter
+                .next()
+                .map(|n| Bytes::copy_from_slice(IntBuf::format(n).as_bytes())),
+            SetIntoIter::Small { buf, pos } => {
+                if *pos >= buf.len() {
+                    return None;
+                }
+                let mlen = usize::from(buf[*pos]);
+                let start = *pos + 1;
+                let end = start + mlen;
+                *pos = end;
+                Some(Bytes::copy_from_slice(&buf[start..end]))
+            }
+            SetIntoIter::Table(iter) => iter.next(),
+        }
     }
 }
 
@@ -713,21 +1754,26 @@ impl Set {
 impl PartialEq for Set {
     fn eq(&self, other: &Set) -> bool {
         self.len() == other.len()
-            && self.iter().all(|member| other.contains(member))
             && self.tracks_expiry() == other.tracks_expiry()
-            && self.expiring.as_ref().map(|expiring| &expiring.times)
-                == other.expiring.as_ref().map(|expiring| &expiring.times)
+            && self.expiring_times() == other.expiring_times()
+            && self.iter().all(|member| other.contains(&member))
     }
 }
 
 impl std::fmt::Debug for Set {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.expiring {
-            None => f.debug_set().entries(self.iter()).finish(),
-            Some(expiring) => f
+        struct Members<'a>(&'a Set);
+        impl std::fmt::Debug for Members<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_set().entries(self.0.iter()).finish()
+            }
+        }
+        match self.expiring_times() {
+            None => Members(self).fmt(f),
+            Some(times) => f
                 .debug_struct("Set")
-                .field("members", &self.members)
-                .field("expiring", &expiring.times)
+                .field("members", &Members(self))
+                .field("expiring", times)
                 .finish(),
         }
     }
@@ -757,21 +1803,30 @@ impl<const N: usize> From<[Bytes; N]> for Set {
 
 impl IntoIterator for Set {
     type Item = Bytes;
-    type IntoIter = std::vec::IntoIter<Bytes>;
+    type IntoIter = SetIntoIter;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.members.into_iter()
+        match self.repr {
+            SetRepr::IntSet(ints) => SetIntoIter::IntSet(ints.into_iter()),
+            SetRepr::Small { buf, .. } => SetIntoIter::Small { buf, pos: 0 },
+            SetRepr::Table(table) => SetIntoIter::Table(table.members.into_iter()),
+        }
     }
 }
 
 impl<'a> IntoIterator for &'a Set {
-    type Item = &'a Bytes;
-    type IntoIter = std::slice::Iter<'a, Bytes>;
+    type Item = SetMember<'a>;
+    type IntoIter = SetIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.members.iter()
+        self.iter()
     }
 }
+
+// Compile-time guarantees that compact encodings keep collection handles small.
+const _: () = assert!(std::mem::size_of::<Hash>() <= 32);
+const _: () = assert!(std::mem::size_of::<Set>() <= 32);
+const _: () = assert!(std::mem::size_of::<Value>() <= 40);
 
 // ---------------------------------------------------------------------------
 // Sorted sets
@@ -1497,8 +2552,11 @@ mod tests {
             assert!(big.remove(i.to_string().as_bytes()));
         }
         assert_eq!(big.len(), 10);
-        assert!(big.members.capacity() < 1_000);
-        assert!(big.iter().all(|member| big.contains(member)));
+        let SetRepr::Table(ref table) = big.repr else {
+            panic!("expected Table after 10_000 inserts");
+        };
+        assert!(table.members.capacity() < 1_000);
+        assert!(big.iter().all(|member| big.contains(&member)));
     }
 
     #[test]
@@ -1548,9 +2606,9 @@ mod tests {
     #[test]
     fn type_names_and_emptiness() {
         assert_eq!(Value::String(b("x")).type_name(), "string");
-        assert_eq!(Value::ZSet(ZSet::new()).type_name(), "zset");
+        assert_eq!(Value::ZSet(Box::new(ZSet::new())).type_name(), "zset");
         assert!(!Value::String(Bytes::new()).is_empty_collection());
         assert!(Value::List(VecDeque::new()).is_empty_collection());
-        assert!(Value::ZSet(ZSet::new()).is_empty_collection());
+        assert!(Value::ZSet(Box::new(ZSet::new())).is_empty_collection());
     }
 }

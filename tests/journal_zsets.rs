@@ -74,7 +74,7 @@ fn contents(engine: &Engine) -> BTreeMap<Vec<u8>, (String, Option<u64>)> {
                     format!("zset {items:?}")
                 }
                 ValueRef::Set(set) => {
-                    let mut members: Vec<_> = set.iter().map(|member| (member, set.expiry_of(member))).collect();
+                    let mut members: Vec<_> = set.iter().map(|member| (member, set.expiry_of(&member))).collect();
                     members.sort();
                     format!("set {members:?} {}", set.tracks_expiry())
                 }

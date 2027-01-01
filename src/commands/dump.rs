@@ -818,7 +818,7 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
         }
         ValueRef::Set(set) if set.tracks_expiry() => {
             let soonest = set.soonest_expiry();
-            if set.len() <= SET_LISTPACK_ENTRIES && set.iter().all(|member| short(member)) {
+            if set.len() <= SET_LISTPACK_ENTRIES && set.iter().all(|member| short(&member)) {
                 out.push(TYPE_SET_LISTPACK_EX);
                 out.extend_from_slice(&soonest.unwrap_or(0).to_le_bytes());
                 let mut pack = Listpack::new();
@@ -827,7 +827,7 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
                     pack.push(at.to_string().as_bytes());
                 }
                 for member in set.iter().filter(|member| set.expiry_of(member).is_none()) {
-                    pack.push(member);
+                    pack.push(&member);
                     pack.push(b"0");
                 }
                 write_string(&mut out, &pack.finish());
@@ -837,36 +837,48 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
                 write_len(&mut out, set.len() as u64);
                 for member in set {
                     // Counted from the soonest, plus one: zero is "none".
-                    write_len(&mut out, set.expiry_of(member).map_or(0, |at| at - soonest + 1));
-                    write_string(&mut out, member);
+                    write_len(&mut out, set.expiry_of(&member).map_or(0, |at| at - soonest + 1));
+                    write_string(&mut out, &member);
                 }
             } else {
                 out.push(TYPE_SET);
                 write_len(&mut out, set.len() as u64);
-                set.iter().for_each(|member| write_string(&mut out, member));
+                set.iter().for_each(|member| write_string(&mut out, &member));
             }
         }
         ValueRef::Set(set) => {
-            let integers = (set.len() <= SET_INTSET_ENTRIES)
-                .then(|| set.iter().map(|member| parse_i64(member)).collect::<Option<Vec<i64>>>())
-                .flatten();
-            if let Some(integers) = integers {
+            if let Some(ints) = set.as_intset() {
                 out.push(TYPE_SET_INTSET);
-                write_string(&mut out, &intset(integers));
-            } else if set.len() <= SET_LISTPACK_ENTRIES && set.iter().all(|member| short(member)) {
-                out.push(TYPE_SET_LISTPACK);
-                let mut pack = Listpack::new();
-                set.iter().for_each(|member| pack.push(member));
-                write_string(&mut out, &pack.finish());
+                write_string(&mut out, &intset(ints.to_vec()));
             } else {
-                out.push(TYPE_SET);
-                write_len(&mut out, set.len() as u64);
-                set.iter().for_each(|member| write_string(&mut out, member));
+                let integers = (set.len() <= SET_INTSET_ENTRIES)
+                    .then(|| {
+                        set.iter()
+                            .map(|member| parse_i64(&member))
+                            .collect::<Option<Vec<i64>>>()
+                    })
+                    .flatten();
+                if let Some(integers) = integers {
+                    out.push(TYPE_SET_INTSET);
+                    write_string(&mut out, &intset(integers));
+                } else if set.is_small()
+                    || (set.len() <= SET_LISTPACK_ENTRIES && set.iter().all(|member| short(&member)))
+                {
+                    out.push(TYPE_SET_LISTPACK);
+                    let mut pack = Listpack::new();
+                    set.iter().for_each(|member| pack.push(&member));
+                    write_string(&mut out, &pack.finish());
+                } else {
+                    out.push(TYPE_SET);
+                    write_len(&mut out, set.len() as u64);
+                    set.iter().for_each(|member| write_string(&mut out, &member));
+                }
             }
         }
         ValueRef::Hash(hash) => {
-            let packed = hash.len() <= HASH_LISTPACK_ENTRIES
-                && hash.iter().all(|(field, value)| short(field) && short(value));
+            let packed = hash.is_small()
+                || (hash.len() <= HASH_LISTPACK_ENTRIES
+                    && hash.iter().all(|(field, value)| short(&field) && short(&value)));
             let soonest = hash.soonest_expiry();
             if packed && hash.tracks_expiry() {
                 out.push(TYPE_HASH_LISTPACK_EX);
@@ -874,13 +886,13 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
                 let mut pack = Listpack::new();
                 for (field, at) in hash.expiries() {
                     pack.push(field);
-                    pack.push(&hash[field]);
+                    pack.push(hash.get(field).expect("expiring field exists"));
                     pack.push(at.to_string().as_bytes());
                 }
                 for (field, value) in hash {
-                    if hash.expiry_of(field).is_none() {
-                        pack.push(field);
-                        pack.push(value);
+                    if hash.expiry_of(&field).is_none() {
+                        pack.push(&field);
+                        pack.push(&value);
                         pack.push(b"0");
                     }
                 }
@@ -889,8 +901,8 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
                 out.push(TYPE_HASH_LISTPACK);
                 let mut pack = Listpack::new();
                 for (field, value) in hash {
-                    pack.push(field);
-                    pack.push(value);
+                    pack.push(&field);
+                    pack.push(&value);
                 }
                 write_string(&mut out, &pack.finish());
             } else if let Some(soonest) = soonest {
@@ -899,16 +911,16 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
                 write_len(&mut out, hash.len() as u64);
                 for (field, value) in hash {
                     // Counted from the soonest, plus one: zero is "none".
-                    write_len(&mut out, hash.expiry_of(field).map_or(0, |at| at - soonest + 1));
-                    write_string(&mut out, field);
-                    write_string(&mut out, value);
+                    write_len(&mut out, hash.expiry_of(&field).map_or(0, |at| at - soonest + 1));
+                    write_string(&mut out, &field);
+                    write_string(&mut out, &value);
                 }
             } else {
                 out.push(TYPE_HASH);
                 write_len(&mut out, hash.len() as u64);
                 for (field, value) in hash {
-                    write_string(&mut out, field);
-                    write_string(&mut out, value);
+                    write_string(&mut out, &field);
+                    write_string(&mut out, &value);
                 }
             }
         }
@@ -1523,7 +1535,7 @@ fn decode(payload: &[u8], now: u64) -> Decoded<Value> {
         }
         TYPE_SET_INTSET => {
             let members = read_intset(&reader.string()?)?;
-            Value::Set(members.into_iter().map(|member| stored(member.to_string().as_bytes())).collect())
+            Value::Set(Set::from_sorted_ints(members))
         }
         TYPE_SET_LISTPACK => {
             let mut set = Set::new();
@@ -1661,7 +1673,7 @@ fn decode(payload: &[u8], now: u64) -> Decoded<Value> {
                     zset.insert(member, score);
                 }
             }
-            Value::ZSet(zset)
+            Value::ZSet(Box::new(zset))
         }
         TYPE_ZSET_LISTPACK => {
             let mut zset = ZSet::new();
@@ -1670,7 +1682,7 @@ fn decode(payload: &[u8], now: u64) -> Decoded<Value> {
                 let score = elements.next().and_then(|score| parse_score(&score)).ok_or(Malformed)?;
                 unique(zset.insert(member, score))?;
             }
-            Value::ZSet(zset)
+            Value::ZSet(Box::new(zset))
         }
         kind @ (TYPE_STREAM | TYPE_STREAM_2 | TYPE_STREAM_3 | TYPE_STREAM_IDMP | TYPE_STREAM_NACK) => {
             Value::Stream(Box::new(read_stream(kind, &mut reader, now)?))

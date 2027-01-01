@@ -28,7 +28,7 @@ use crate::commands::owned;
 use crate::journal;
 use crate::resp::Resp;
 use crate::store::{Shard, Store};
-use crate::value::{Hash, Value, ValueRef};
+use crate::value::{BorrowedBytes, Hash, IntBuf, Value, ValueRef};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use rand::RngExt;
@@ -141,22 +141,11 @@ fn hset(store: &Store, name: &str, args: &[Bytes], now: u64) -> Result<usize, Re
     let mut added = 0;
     let mut persisted = false;
     for pair in pairs.chunks_exact(2) {
-        let value = owned(&pair[1]);
-        // An existing field keeps its stored name; only a new one is copied.
-        match hash.value_mut(&pair[0]) {
-            Some(slot) => {
-                let len = value.len();
-                *slot = value;
-                hash.note_updated_value(len);
-                // Writing a field takes its expiry away.
-                if hash.tracks_expiry() {
-                    persisted |= hash.persist(&pair[0]);
-                }
-            }
-            None => {
-                hash.insert(owned(&pair[0]), value);
-                added += 1;
-            }
+        if hash.set_slice(&pair[0], &pair[1]) {
+            added += 1;
+        } else if hash.tracks_expiry() {
+            // Writing a field takes its expiry away.
+            persisted |= hash.persist(&pair[0]);
         }
     }
     shard.mark_changed();
@@ -178,7 +167,7 @@ fn hsetnx(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Ok(Resp::Integer(0));
     }
     let hash = write_hash(&mut shard, key, now)?;
-    hash.insert(owned(field), owned(value));
+    hash.set_slice(field, value);
     shard.mark_changed();
     Ok(Resp::Integer(1))
 }
@@ -188,8 +177,8 @@ fn hget(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Err(wrong_arity("hget"));
     };
     let mut shard = store.lock(key);
-    let value = read_hash(&mut shard, key, now)?.and_then(|hash| hash.get(field));
-    Ok(value.map_or(Resp::Null, |value| Resp::Bulk(value.clone())))
+    let value = read_hash(&mut shard, key, now)?.and_then(|hash| hash.get_bytes(field));
+    Ok(value.map_or(Resp::Null, Resp::Bulk))
 }
 
 fn hmget(store: &Store, args: &[Bytes], now: u64) -> Reply {
@@ -199,8 +188,8 @@ fn hmget(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let mut shard = store.lock(key);
     let hash = read_hash(&mut shard, key, now)?;
     let values = fields.iter().map(|field| {
-        hash.and_then(|hash| hash.get(field))
-            .map_or(Resp::Null, |value| Resp::Bulk(value.clone()))
+        hash.and_then(|hash| hash.get_bytes(field))
+            .map_or(Resp::Null, Resp::Bulk)
     });
     Ok(Resp::Array(values.collect()))
 }
@@ -770,7 +759,7 @@ fn hgetex(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let clause = ex_clause("hgetex", options, now)?;
     let fields = clause.named;
     let value_of = |hash: &Hash, field: &Bytes| {
-        hash.get(field).map_or(Resp::Null, |value| Resp::Bulk(value.clone()))
+        hash.get_bytes(field).map_or(Resp::Null, Resp::Bulk)
     };
     let (Some(_), Some(expire)) = (hash, clause.expire) else {
         // Only read: the hash is not borrowed to be changed.
@@ -866,17 +855,7 @@ fn hsetex(store: &Store, args: &[Bytes], now: u64) -> Reply {
             hash.remove(field);
             continue;
         }
-        let value = owned(&pair[1]);
-        match hash.value_mut(field) {
-            Some(slot) => {
-                let len = value.len();
-                *slot = value;
-                hash.note_updated_value(len);
-            }
-            None => {
-                hash.insert(owned(field), value);
-            }
-        }
+        hash.set_slice(field, &pair[1]);
         match clause.expire {
             Some(FieldExpire::At(at)) => {
                 hash.set_expiry(field, at);
@@ -953,7 +932,7 @@ fn hgetall(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let pairs = hash
         .into_iter()
         .flatten()
-        .flat_map(|(field, value)| [Resp::Bulk(field.clone()), Resp::Bulk(value.clone())]);
+        .flat_map(|(field, value)| [Resp::Bulk(field.to_bytes()), Resp::Bulk(value.to_bytes())]);
     Ok(Resp::Map(pairs.collect()))
 }
 
@@ -974,7 +953,7 @@ fn hstrlen(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let mut shard = store.lock(key);
     let len = read_hash(&mut shard, key, now)?
         .and_then(|hash| hash.get(field))
-        .map_or(0, Bytes::len);
+        .map_or(0, <[u8]>::len);
     Ok(Resp::Integer(len as i64))
 }
 
@@ -1004,19 +983,10 @@ fn hincrby(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let next = current
         .checked_add(amount)
         .ok_or_else(|| Resp::error("ERR increment or decrement would overflow"))?;
-    let value = Bytes::from(next.to_string());
+    let formatted = IntBuf::format(next);
     let hash = write_hash(&mut shard, key, now)?;
     // An existing field keeps its expiry.
-    match hash.value_mut(field) {
-        Some(slot) => {
-            let len = value.len();
-            *slot = value;
-            hash.note_updated_value(len);
-        }
-        None => {
-            hash.insert(owned(field), value);
-        }
-    }
+    hash.set_slice(field, formatted.as_bytes());
     shard.mark_changed();
     Ok(Resp::Integer(next))
 }
@@ -1044,21 +1014,12 @@ fn hincrbyfloat(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if value.is_infinite() {
         return Err(Resp::error(INCREMENT_NAN_OR_INFINITY));
     }
-    let text = Bytes::from(format_float(value));
+    let formatted = format_float(value);
     let hash = write_hash(&mut shard, key, now)?;
     // An existing field keeps its expiry.
-    match hash.value_mut(field) {
-        Some(slot) => {
-            let len = text.len();
-            *slot = text.clone();
-            hash.note_updated_value(len);
-        }
-        None => {
-            hash.insert(owned(field), text.clone());
-        }
-    }
+    hash.set_slice(field, formatted.as_bytes());
     shard.mark_changed();
-    Ok(Resp::Bulk(text))
+    Ok(Resp::Bulk(Bytes::from(formatted)))
 }
 
 fn hkeys(store: &Store, args: &[Bytes], now: u64) -> Reply {
@@ -1067,7 +1028,10 @@ fn hkeys(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut shard = store.lock(key);
     let hash = read_hash(&mut shard, key, now)?;
-    Ok(Resp::bulk_array(hash.into_iter().flat_map(|hash| hash.keys()).cloned()))
+    Ok(Resp::bulk_array(
+        hash.into_iter()
+            .flat_map(|hash| hash.keys().map(BorrowedBytes::to_bytes)),
+    ))
 }
 
 fn hvals(store: &Store, args: &[Bytes], now: u64) -> Reply {
@@ -1076,7 +1040,10 @@ fn hvals(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut shard = store.lock(key);
     let hash = read_hash(&mut shard, key, now)?;
-    Ok(Resp::bulk_array(hash.into_iter().flat_map(|hash| hash.values()).cloned()))
+    Ok(Resp::bulk_array(
+        hash.into_iter()
+            .flat_map(|hash| hash.values().map(BorrowedBytes::to_bytes)),
+    ))
 }
 
 /// `HSCAN key cursor [MATCH pattern] [COUNT count] [NOVALUES]`
@@ -1143,9 +1110,9 @@ fn hscan(store: &Store, args: &[Bytes], now: u64) -> Reply {
         }
     }
 
-    let mut candidates: Vec<(u64, &Bytes, &Bytes)> = hash
+    let mut candidates: Vec<(u64, BorrowedBytes<'_>, BorrowedBytes<'_>)> = hash
         .iter()
-        .map(|(field, value)| (field_position(field), field, value))
+        .map(|(field, value)| (field_position(&field), field, value))
         .filter(|(position, ..)| *position >= cursor)
         .collect();
     candidates.sort_unstable_by_key(|&(position, ..)| position);
@@ -1163,10 +1130,10 @@ fn hscan(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut items = Vec::with_capacity(end);
     for &(_, field, value) in &candidates[..end] {
-        if pattern.is_none_or(|pattern| glob_match(pattern, field)) {
-            items.push(field.clone());
+        if pattern.is_none_or(|pattern| glob_match(pattern, &field)) {
+            items.push(field.to_bytes());
             if !novalues {
-                items.push(value.clone());
+                items.push(value.to_bytes());
             }
         }
     }
@@ -1210,16 +1177,16 @@ fn hrandfield(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let Some(hash) = read_hash(&mut shard, key, now)? else {
         return Ok(empty());
     };
-    let entries: Vec<(&Bytes, &Bytes)> = hash.iter().collect();
+    let entries: Vec<(BorrowedBytes<'_>, BorrowedBytes<'_>)> = hash.iter().collect();
     if entries.is_empty() {
         return Ok(empty());
     }
     let mut rng = rand::rng();
     let Some(count) = count else {
         let (field, _) = entries[rng.random_range(0..entries.len())];
-        return Ok(Resp::Bulk(field.clone()));
+        return Ok(Resp::Bulk(field.to_bytes()));
     };
-    let picked: Vec<(&Bytes, &Bytes)> = if count >= 0 {
+    let picked: Vec<(BorrowedBytes<'_>, BorrowedBytes<'_>)> = if count >= 0 {
         let wanted = usize::try_from(count).unwrap_or(usize::MAX);
         if wanted >= entries.len() {
             entries
@@ -1243,9 +1210,9 @@ fn hrandfield(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut items = Vec::with_capacity(picked.len() * if with_values { 2 } else { 1 });
     for (field, value) in picked {
-        items.push(Resp::Bulk(field.clone()));
+        items.push(Resp::Bulk(field.to_bytes()));
         if with_values {
-            items.push(Resp::Bulk(value.clone()));
+            items.push(Resp::Bulk(value.to_bytes()));
         }
     }
     Ok(if with_values { Resp::Pairs(items) } else { Resp::Array(items) })
@@ -2519,9 +2486,14 @@ mod tests {
     fn a_hash_without_field_expiry_keeps_nothing_for_it() {
         use crate::value::{Hash, Value};
         use std::collections::HashMap;
-        assert_eq!(
-            std::mem::size_of::<Hash>(),
-            std::mem::size_of::<HashMap<bytes::Bytes, bytes::Bytes>>() + std::mem::size_of::<usize>()
+        assert!(
+            std::mem::size_of::<Hash>() <= 32,
+            "compact Hash handle should be <= 32 bytes, got {}",
+            std::mem::size_of::<Hash>()
+        );
+        assert!(
+            std::mem::size_of::<Hash>() < std::mem::size_of::<HashMap<bytes::Bytes, bytes::Bytes>>(),
+            "compact Hash should be smaller than an inline HashMap"
         );
         let e = engine();
         for line in [
