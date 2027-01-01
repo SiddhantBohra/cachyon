@@ -52,7 +52,7 @@ use crate::pubsub::{Event, Hub, Kind, Mailbox};
 use crate::replication::{
     BacklogRead, ReplicaMeta, ReplicaState, SyncBufferDrain, REPL_CAPA_SNAP1, REPL_STREAM_HEADER,
 };
-use crate::resp::{CommandParser, ParseError, Resp};
+use crate::resp::{CommandParser, LargeOut, ParseError, Resp};
 use crate::scripting;
 use crate::store::{now_ms, Watch};
 use crate::tracking::{self, Tracker};
@@ -77,6 +77,17 @@ mod lifecycle;
 /// Replies are flushed once this many bytes are waiting, so a long pipeline
 /// cannot grow the reply buffer without bound.
 const FLUSH_AT: usize = 64 * 1024;
+/// Deferred zero-copy bulk payloads are flushed once this many bytes (or
+/// [`FLUSH_LARGE_CHUNKS`] chunks) are queued, letting pipelined 16–32 KiB
+/// reads coalesce into one `writev` while bounding in-flight memory on
+/// multi-megabyte reads.
+const FLUSH_LARGE_AT: usize = 256 * 1024;
+const FLUSH_LARGE_CHUNKS: usize = 24;
+/// Initial read-ahead cap for a bulk body before enough bytes have arrived
+/// from the peer to justify larger reservations.
+const INITIAL_READ_AHEAD: usize = 64 * 1024;
+/// Maximum additional room reserved at once while reading a large bulk body.
+const MAX_READ_AHEAD: usize = 2 * 1024 * 1024;
 
 /// Starting size of a connection's read buffer.
 const READ_BUFFER: usize = 16 * 1024;
@@ -384,6 +395,21 @@ pub async fn serve_until(
     Ok(())
 }
 
+/// Return segment `idx` of the interleaved `(buf, chunks)` byte stream:
+/// even indices are slices of `buf` between chunk offsets; odd indices are
+/// the deferred `Bytes` payloads themselves.
+#[inline]
+fn vectored_segment<'a>(buf: &'a [u8], chunks: &'a [(usize, Bytes)], idx: usize) -> &'a [u8] {
+    if idx.is_multiple_of(2) {
+        let i = idx / 2;
+        let start = if i == 0 { 0 } else { chunks[i - 1].0 };
+        let end = if i < chunks.len() { chunks[i].0 } else { buf.len() };
+        &buf[start..end]
+    } else {
+        &chunks[idx / 2].1
+    }
+}
+
 /// Static transport abstraction for [`handle`], [`Blocking`], [`refuse`], and
 /// [`close`]. Monomorphized separately for [`TcpStream`] (zero overhead on
 /// plaintext) and [`tokio_rustls::server::TlsStream<TcpStream>`].
@@ -393,6 +419,12 @@ trait ConnectionStream: AsyncRead + AsyncWrite + Unpin {
     fn write_reply<'a>(
         &'a mut self,
         buf: &'a [u8],
+    ) -> impl Future<Output = io::Result<()>> + Send + 'a;
+
+    fn write_vectored_reply<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+        large: &'a LargeOut,
     ) -> impl Future<Output = io::Result<()>> + Send + 'a;
 
     fn discard_ready(&self, sink: &mut [u8]) {
@@ -420,6 +452,56 @@ impl ConnectionStream for TcpStream {
     ) -> impl Future<Output = io::Result<()>> + Send + 'a {
         self.write_all(buf)
     }
+
+    async fn write_vectored_reply(&mut self, buf: &[u8], large: &LargeOut) -> io::Result<()> {
+        if large.is_empty() {
+            return self.write_all(buf).await;
+        }
+        const MAX_IOV: usize = 64;
+        let chunks = large.chunks();
+        let total_segs = chunks.len() * 2 + 1;
+        let mut seg_idx = 0usize;
+        let mut seg_off = 0usize;
+        while seg_idx < total_segs {
+            let mut slices = [io::IoSlice::new(&[]); MAX_IOV];
+            let mut count = 0usize;
+            let mut scan_idx = seg_idx;
+            let mut scan_off = seg_off;
+            while scan_idx < total_segs && count < MAX_IOV {
+                let s = vectored_segment(buf, chunks, scan_idx);
+                if scan_off < s.len() {
+                    slices[count] = io::IoSlice::new(&s[scan_off..]);
+                    count += 1;
+                }
+                scan_idx += 1;
+                scan_off = 0;
+            }
+            if count == 0 {
+                break;
+            }
+            let n = self.write_vectored(&slices[..count]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "write zero byte into vectored writer",
+                ));
+            }
+            let mut rem = n;
+            while rem > 0 && seg_idx < total_segs {
+                let s = vectored_segment(buf, chunks, seg_idx);
+                let avail = s.len() - seg_off;
+                if rem >= avail {
+                    rem -= avail;
+                    seg_idx += 1;
+                    seg_off = 0;
+                } else {
+                    seg_off += rem;
+                    rem = 0;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ConnectionStream for tokio_rustls::server::TlsStream<TcpStream> {
@@ -431,6 +513,22 @@ impl ConnectionStream for tokio_rustls::server::TlsStream<TcpStream> {
     #[inline]
     async fn write_reply(&mut self, buf: &[u8]) -> io::Result<()> {
         self.write_all(buf).await?;
+        self.flush().await
+    }
+
+    async fn write_vectored_reply(&mut self, buf: &[u8], large: &LargeOut) -> io::Result<()> {
+        if large.is_empty() {
+            self.write_all(buf).await?;
+            return self.flush().await;
+        }
+        let chunks = large.chunks();
+        let total_segs = chunks.len() * 2 + 1;
+        for idx in 0..total_segs {
+            let s = vectored_segment(buf, chunks, idx);
+            if !s.is_empty() {
+                self.write_all(s).await?;
+            }
+        }
         self.flush().await
     }
 }
@@ -525,9 +623,18 @@ async fn close<S: ConnectionStream + Send>(mut socket: S, how: Close) {
 /// exceeds [`MAX_IDLE_READ_BUFFER`]; right after growing that room is at
 /// least half the new buffer, so a buffer over twice the limit is always
 /// noticed.
-fn make_room(input: &mut BytesMut, grown: &mut bool) {
-    if input.capacity() - input.len() < MIN_READ {
-        input.reserve(MIN_READ);
+fn make_room(input: &mut BytesMut, grown: &mut bool, needed: usize) {
+    let want = if needed > MIN_READ {
+        // Bound read-ahead proportionally to bytes already received (floor
+        // 64 KiB, ceiling 2 MiB) so large bulk SETs read in big syscalls while
+        // a forged `$536870912` header cannot trigger a huge allocation.
+        let limit = input.len().clamp(INITIAL_READ_AHEAD, MAX_READ_AHEAD);
+        needed.min(limit)
+    } else {
+        MIN_READ
+    };
+    if input.capacity() - input.len() < want {
+        input.reserve(want);
     }
     if input.capacity() > MAX_IDLE_READ_BUFFER {
         *grown = true;
@@ -600,6 +707,7 @@ async fn handle<S: ConnectionStream + Send + 'static>(
     let mut input = BytesMut::with_capacity(READ_BUFFER);
     let mut input_grown = false;
     let mut output = BytesMut::with_capacity(WRITE_BUFFER);
+    let mut large = LargeOut::new();
     // The latest log record behind a reply in `output`: replies may only be
     // sent once it is durable (always `None` without persistence).
     let mut unsynced = None;
@@ -632,10 +740,10 @@ async fn handle<S: ConnectionStream + Send + 'static>(
                 // Only linger if this connection had unread input or queued
                 // replies (stopped mid-batch); an idle connection that never
                 // sent anything closes at once instead of waiting `LINGER`.
-                let had_data = !input.is_empty() || !output.is_empty();
+                let had_data = !input.is_empty() || !output.is_empty() || !large.is_empty();
                 engine.durable(unsynced.take()).await;
-                if !output.is_empty() {
-                    socket.write_reply(&output).await?;
+                if !output.is_empty() || !large.is_empty() {
+                    socket.write_vectored_reply(&output, &large).await?;
                 }
                 let how = if had_data { Close::Linger } else { Close::Now };
                 return Ok(Some((socket, how)));
@@ -648,8 +756,8 @@ async fn handle<S: ConnectionStream + Send + 'static>(
                     // the replies before it are sent.
                     if shared.pause.active() && session.client.paused(args) {
                         engine.durable(unsynced.take()).await;
-                        socket.write_reply(&output).await?;
-                        session.client.wrote(&mut output);
+                        socket.write_vectored_reply(&output, &large).await?;
+                        session.client.wrote(&mut output, &mut large);
                         session.client.publish();
                         if while_paused(&mut session.client, args, &mut output, &mut stopping).await {
                             socket.write_reply(&output).await?;
@@ -665,7 +773,7 @@ async fn handle<S: ConnectionStream + Send + 'static>(
                         // connection quit no longer finds it subscribed.
                         session.client.leave_all();
                         engine.durable(unsynced.take()).await;
-                        socket.write_reply(&output).await?;
+                        socket.write_vectored_reply(&output, &large).await?;
                         return Ok(Some((socket, Close::Linger)));
                     }
                     // `PSYNC <replid> <offset>` or legacy `SYNC` outside MULTI:
@@ -702,18 +810,18 @@ async fn handle<S: ConnectionStream + Send + 'static>(
                             ));
                         }
                         if let Some(err) = refused {
-                            let next = session.client.answered(&err, &mut output);
+                            let next = session.client.answered(&err, &mut output, &mut large);
                             if next == Next::Close {
                                 engine.durable(unsynced.take()).await;
-                                socket.write_reply(&output).await?;
+                                socket.write_vectored_reply(&output, &large).await?;
                                 return Ok(Some((socket, Close::Linger)));
                             }
                             continue;
                         }
-                        if !output.is_empty() {
+                        if !output.is_empty() || !large.is_empty() {
                             engine.durable(unsynced.take()).await;
-                            socket.write_reply(&output).await?;
-                            session.client.wrote(&mut output);
+                            socket.write_vectored_reply(&output, &large).await?;
+                            session.client.wrote(&mut output, &mut large);
                         }
                         serve_replica(
                             socket,
@@ -735,13 +843,19 @@ async fn handle<S: ConnectionStream + Send + 'static>(
                     } else {
                         None
                     };
-                    let (queueing, answered) = (session.client.multi.is_some(), output.len());
+                    let (queueing, answered, large_before) =
+                        (session.client.multi.is_some(), output.len(), large.bytes());
                     counted.begin();
                     let (ticket, next) = match refusal {
-                        None => answer(engine, &mut session.client, args, &mut output),
-                        Some(refusal) => (None, session.client.answered(&refusal, &mut output)),
+                        None => answer(engine, &mut session.client, args, &mut output, &mut large),
+                        Some(refusal) => (None, session.client.answered(&refusal, &mut output, &mut large)),
                     };
-                    counted.end(args, output.get(answered..).unwrap_or_default(), queueing);
+                    counted.end(
+                        args,
+                        output.get(answered..).unwrap_or_default(),
+                        large.bytes() - large_before,
+                        queueing,
+                    );
                     unsynced = unsynced.max(ticket);
                     if next != Next::Go {
                         // It killed itself (CLIENT KILL), or was killed
@@ -751,11 +865,11 @@ async fn handle<S: ConnectionStream + Send + 'static>(
                         // sent, and nothing after it is run until it is
                         // answered.
                         engine.durable(unsynced.take()).await;
-                        socket.write_reply(&output).await?;
+                        socket.write_vectored_reply(&output, &large).await?;
                         if next == Next::Close {
                             return Ok(Some((socket, Close::Linger)));
                         }
-                        session.client.wrote(&mut output);
+                        session.client.wrote(&mut output, &mut large);
                         session.client.publish();
                         let blocked = Blocking {
                             socket: &mut socket,
@@ -769,10 +883,13 @@ async fn handle<S: ConnectionStream + Send + 'static>(
                             return Ok(Some((socket, how)));
                         }
                     }
-                    if output.len() >= FLUSH_AT {
+                    if output.len() >= FLUSH_AT
+                        || large.bytes() >= FLUSH_LARGE_AT
+                        || large.len() >= FLUSH_LARGE_CHUNKS
+                    {
                         engine.durable(unsynced.take()).await;
-                        socket.write_reply(&output).await?;
-                        session.client.wrote(&mut output);
+                        socket.write_vectored_reply(&output, &large).await?;
+                        session.client.wrote(&mut output, &mut large);
                     }
                 }
                 Ok(None) => break,
@@ -782,21 +899,22 @@ async fn handle<S: ConnectionStream + Send + 'static>(
                 Err(ParseError::Invalid(reason)) => {
                     Resp::error(format!("ERR Protocol error: {reason}")).encode(&mut output);
                     engine.durable(unsynced.take()).await;
-                    socket.write_reply(&output).await?;
+                    socket.write_vectored_reply(&output, &large).await?;
                     return Ok(Some((socket, Close::Linger)));
                 }
             }
         }
-        if !output.is_empty() {
+        if !output.is_empty() || !large.is_empty() {
             engine.durable(unsynced.take()).await;
-            socket.write_reply(&output).await?;
-            session.client.wrote(&mut output);
+            socket.write_vectored_reply(&output, &large).await?;
+            session.client.wrote(&mut output, &mut large);
         }
         // What CLIENT LIST says of this connection to the others: once for
         // all the commands that came together.
         session.client.publish();
         shrink_input(&mut input, &mut input_grown);
-        make_room(&mut input, &mut input_grown);
+        let needed = parser.needed_bytes(input.len());
+        make_room(&mut input, &mut input_grown, needed);
         // In this order, so that the arms are polled without drawing a
         // random number first. Mail is rare and soon emptied; it cannot
         // keep input from being read.
@@ -836,7 +954,7 @@ async fn handle<S: ConnectionStream + Send + 'static>(
                     written = socket.write_reply(&output) => written?,
                     () = mailbox.killed() => break Close::Now,
                 }
-                session.client.wrote(&mut output);
+                session.client.wrote(&mut output, &mut large);
             }
         }
     };
@@ -1084,7 +1202,8 @@ async fn serve_replica<S: ConnectionStream + Send + 'static>(
                 }
             }
             shrink_input(&mut input, &mut input_grown);
-            make_room(&mut input, &mut input_grown);
+            let needed = parser.needed_bytes(input.len());
+            make_room(&mut input, &mut input_grown, needed);
             let n = reader.read_buf(&mut input).await?;
             if n == 0 {
                 return Ok::<(), io::Error>(());
@@ -1168,7 +1287,7 @@ impl<S: ConnectionStream + Send> Blocking<'_, S> {
         let mut deadline = blocked.deadline;
         let repl_wait = blocked.repl_wait;
         let reply = loop {
-            make_room(input, input_grown);
+            make_room(input, input_grown, 0);
             let timeout = async {
                 match deadline {
                     Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -1207,7 +1326,8 @@ impl<S: ConnectionStream + Send> Blocking<'_, S> {
                             return Ok(Some(Close::Now));
                         }
                     }
-                    client.wrote(output);
+                    let mut empty_large = LargeOut::new();
+                    client.wrote(output, &mut empty_large);
                 }
                 Woken::Timeout => {
                     // If it has just been served instead, the reply is on
@@ -1245,9 +1365,14 @@ impl<S: ConnectionStream + Send> Blocking<'_, S> {
             }
         };
         client.unblocked();
-        if client.reply(&reply, output) {
-            socket.write_reply(output).await?;
+        let mut large = LargeOut::new();
+        if client.reply(&reply, output, &mut large) {
+            socket.write_vectored_reply(output, &large).await?;
             return Ok(Some(Close::Linger));
+        }
+        if !large.is_empty() {
+            socket.write_vectored_reply(output, &large).await?;
+            client.wrote(output, &mut large);
         }
         Ok(None)
     }
@@ -1420,6 +1545,7 @@ fn run_direct_get(
     client: &mut Client,
     args: &[Bytes],
     output: &mut BytesMut,
+    large: &mut LargeOut,
 ) -> Result<Option<Ticket>, Resp> {
     if !client.access.free() {
         if let Some(refusal) = access::gate(engine, client, args) {
@@ -1429,7 +1555,7 @@ fn run_direct_get(
     let started = Instant::now();
     let resp3 = client.mode & RESP3 != 0;
     let write = client.replies == Replies::On;
-    let ticket = engine.execute_get_into(client.db, args, resp3, write, output);
+    let ticket = engine.execute_get_into(client.db, args, resp3, write, output, large);
     engine.diagnostics().ran(
         &mut client.seen,
         args,
@@ -1452,13 +1578,14 @@ fn answer(
     client: &mut Client,
     args: &[Bytes],
     output: &mut BytesMut,
+    large: &mut LargeOut,
 ) -> (Option<Ticket>, Next) {
     // (And nobody tracks keys, which is one load to learn: a write would
     // have to say whose it is, see `crate::tracking`.)
     client.traffic.command(args);
     if client.mode == PLAIN && !engine.store().tracking().active() {
         if is_direct_get(client, args) {
-            return match run_direct_get(engine, client, args, output) {
+            return match run_direct_get(engine, client, args, output, large) {
                 Ok(ticket) => (ticket, Next::Go),
                 Err(refusal) => {
                     if let Resp::Error(message) = &refusal {
@@ -1468,7 +1595,7 @@ fn answer(
                         refusal.encode(output);
                         (None, Next::Go)
                     } else {
-                        (None, client.answered(&refusal, output))
+                        (None, client.answered(&refusal, output, large))
                     }
                 }
             };
@@ -1478,12 +1605,12 @@ fn answer(
             client.traffic.refused(refusal);
         }
         if client.mode == PLAIN {
-            reply.encode(output);
+            reply.encode_vectored(output, large);
             return (ticket, Next::Go);
         }
-        return (ticket, client.answered(&reply, output));
+        return (ticket, client.answered(&reply, output, large));
     }
-    answer_special(engine, client, args, output)
+    answer_special(engine, client, args, output, large)
 }
 
 /// [`answer`] for a connection that is not a plain one.
@@ -1493,6 +1620,7 @@ fn answer_special(
     client: &mut Client,
     args: &[Bytes],
     output: &mut BytesMut,
+    large: &mut LargeOut,
 ) -> (Option<Ticket>, Next) {
     if client.mode & (SUBSCRIBED | MONITOR | TRACKING) != 0 {
         // What was published before this command was read goes out before
@@ -1506,13 +1634,13 @@ fn answer_special(
         // As on the reference, what the user may not do is told first.
         if !client.access.free() {
             if let Some(reply) = access::gate(engine, client, args) {
-                return (None, client.answered(&reply, output));
+                return (None, client.answered(&reply, output, large));
             }
         }
         // (As on the reference, a DEBUG that may not be sent is told that
         // before it is told that this is no place for it.)
         if let Some(refusal) = diagnostics::debug_refused(engine, args, client.peer.local) {
-            return (None, client.answered(&refusal, output));
+            return (None, client.answered(&refusal, output, large));
         }
         if let Some(mut reply) = subscribed_command(args) {
             if args.first().is_some_and(|name| name.eq_ignore_ascii_case(b"EXEC")) {
@@ -1524,7 +1652,7 @@ fn answer_special(
                 reply = exec_abort(&reply);
                 client.show(engine, args);
             }
-            return (None, client.answered(&reply, output));
+            return (None, client.answered(&reply, output, large));
         }
     }
     if client.mode & MONITOR != 0 {
@@ -1533,7 +1661,7 @@ fn answer_special(
             if let Some(multi) = client.multi.as_mut() {
                 multi.failed = true;
             }
-            return (None, client.answered(&refusal, output));
+            return (None, client.answered(&refusal, output, large));
         }
     }
     // The few commands whose work depends on the protocol are told it here;
@@ -1542,13 +1670,13 @@ fn answer_special(
     let table = engine.store().tracking();
     if !table.active() {
         if is_direct_get(client, args) {
-            return match run_direct_get(engine, client, args, output) {
+            return match run_direct_get(engine, client, args, output, large) {
                 Ok(ticket) => (ticket, client.answered_direct(output)),
                 Err(refusal) => {
                     if let Resp::Error(message) = &refusal {
                         client.traffic.refused(message);
                     }
-                    (None, client.answered(&refusal, output))
+                    (None, client.answered(&refusal, output, large))
                 }
             };
         }
@@ -1556,7 +1684,7 @@ fn answer_special(
         if let Resp::Error(refusal) = &reply {
             client.traffic.refused(refusal);
         }
-        return (ticket, client.answered(&reply, output));
+        return (ticket, client.answered(&reply, output, large));
     }
     // Some connection tracks keys: the writes of this command are this
     // connection's, and its reads are remembered if it is one that tracks
@@ -1570,7 +1698,7 @@ fn answer_special(
         tracking::remember(engine.store(), reader, args);
     }
     let (reply, ticket) = if is_direct_get(client, args) {
-        match run_direct_get(engine, client, args, output) {
+        match run_direct_get(engine, client, args, output, large) {
             Ok(ticket) => (None, ticket),
             Err(refusal) => {
                 if let Resp::Error(message) = &refusal {
@@ -1608,7 +1736,7 @@ fn answer_special(
         client.deliver(output);
     }
     match reply {
-        Some(reply) => (ticket, client.answered(&reply, output)),
+        Some(reply) => (ticket, client.answered(&reply, output, large)),
         None => (ticket, client.answered_direct(output)),
     }
 }
@@ -2126,7 +2254,7 @@ fn transaction_step(
                 }
                 written.resize(replies.len(), start);
                 for (at, (reply, written)) in replies.iter().zip(&written).enumerate() {
-                    write_reply(reply, written & RESP3 != 0, written & SILENT == 0, &mut wire);
+                    write_reply_inline(reply, written & RESP3 != 0, written & SILENT == 0, &mut wire);
                     if let Some(lines) = shown.get(at) {
                         wire.put_slice(lines);
                     }
@@ -2752,8 +2880,8 @@ impl Client {
     /// protocol, or not at all if `CLIENT REPLY` says so. Then what the
     /// command published to its own connection. Returns whether the
     /// connection is to be closed.
-    fn reply(&mut self, reply: &Resp, output: &mut BytesMut) -> bool {
-        write_reply(reply, self.mode & RESP3 != 0, self.replies == Replies::On, output);
+    fn reply(&mut self, reply: &Resp, output: &mut BytesMut, large: &mut LargeOut) -> bool {
+        write_reply(reply, self.mode & RESP3 != 0, self.replies == Replies::On, output, large);
         self.finish_reply(output)
     }
 
@@ -2814,12 +2942,12 @@ impl Client {
 
     /// [`Client::reply`] to a command of the connection's own, and what the
     /// connection does next.
-    fn answered(&mut self, reply: &Resp, output: &mut BytesMut) -> Next {
+    fn answered(&mut self, reply: &Resp, output: &mut BytesMut, large: &mut LargeOut) -> Next {
         if self.mode & BLOCKED != 0 {
             // The command waits; its reply comes later.
             return Next::Block;
         }
-        if self.reply(reply, output) {
+        if self.reply(reply, output, large) {
             Next::Close
         } else {
             Next::Go
@@ -2952,10 +3080,12 @@ impl Client {
         self.peer.line(&self.status(), &seen, out);
     }
 
-    /// `output` was written to the socket: count it, and empty it.
-    fn wrote(&mut self, output: &mut BytesMut) {
-        self.traffic.net_out += output.len() as u64;
+    /// `output` (plus any deferred `large` chunks) was written to the socket:
+    /// count it, and empty both.
+    fn wrote(&mut self, output: &mut BytesMut, large: &mut LargeOut) {
+        self.traffic.net_out += (output.len() + large.bytes()) as u64;
         clear_output(output);
+        large.clear();
     }
 
     /// Tell the connection's [`Peer`] what it has read, written and run,
@@ -2970,7 +3100,35 @@ impl Client {
 /// (`CLIENT REPLY` is not `ON`) only what is not a reply is written: messages
 /// and the confirmations of subscriptions, which are sent whatever CLIENT
 /// REPLY says, and what was written beforehand.
-fn write_reply(reply: &Resp, resp3: bool, replies: bool, output: &mut BytesMut) {
+fn write_reply(
+    reply: &Resp,
+    resp3: bool,
+    replies: bool,
+    output: &mut BytesMut,
+    large: &mut LargeOut,
+) {
+    let encode = |reply: &Resp, output: &mut BytesMut, large: &mut LargeOut| {
+        if resp3 {
+            reply.encode3_vectored(output, large);
+        } else {
+            reply.encode_vectored(output, large);
+        }
+    };
+    match reply {
+        reply if replies => encode(reply, output, large),
+        Resp::Push(_) => encode(reply, output, large),
+        Resp::Several(parts) => {
+            for part in parts.iter().filter(|part| matches!(part, Resp::Push(_) | Resp::Wire(_))) {
+                encode(part, output, large);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Non-vectored variant of [`write_reply`] for building a single contiguous
+/// `Resp::Wire` frame (used by non-plain `EXEC` replies).
+fn write_reply_inline(reply: &Resp, resp3: bool, replies: bool, output: &mut BytesMut) {
     let encode = |reply: &Resp, output: &mut BytesMut| {
         if resp3 {
             reply.encode3(output);
@@ -4031,6 +4189,7 @@ mod tests {
         input: BytesMut,
         input_grown: bool,
         output: BytesMut,
+        large: LargeOut,
         client: Client,
         commands: usize,
     }
@@ -4042,6 +4201,7 @@ mod tests {
                 input: BytesMut::with_capacity(READ_BUFFER),
                 input_grown: false,
                 output: BytesMut::with_capacity(WRITE_BUFFER),
+                large: LargeOut::new(),
                 client: Client::new(),
                 commands: 0,
             }
@@ -4051,18 +4211,24 @@ mod tests {
         /// command that completes and "write" the replies; returns the
         /// bytes read.
         fn step(&mut self, engine: &Engine, wire: &[u8], read: usize) -> usize {
-            make_room(&mut self.input, &mut self.input_grown);
+            let needed = self.parser.needed_bytes(self.input.len());
+            make_room(&mut self.input, &mut self.input_grown, needed);
             let room = self.input.capacity() - self.input.len();
             let n = room.min(read).min(wire.len());
             self.input.extend_from_slice(&wire[..n]);
             while let Some(args) = self.parser.next(&mut self.input).unwrap() {
-                answer(engine, &mut self.client, args, &mut self.output);
+                answer(engine, &mut self.client, args, &mut self.output, &mut self.large);
                 self.commands += 1;
-                if self.output.len() >= FLUSH_AT {
+                if self.output.len() >= FLUSH_AT
+                    || self.large.bytes() >= FLUSH_LARGE_AT
+                    || self.large.len() >= FLUSH_LARGE_CHUNKS
+                {
                     clear_output(&mut self.output);
+                    self.large.clear();
                 }
             }
             clear_output(&mut self.output);
+            self.large.clear();
             shrink_input(&mut self.input, &mut self.input_grown);
             n
         }
@@ -4219,14 +4385,17 @@ mod tests {
         );
         {
             let mut out = BytesMut::new();
+            let mut large = LargeOut::new();
             let args = [Bytes::from_static(b"GET"), Bytes::from_static(b"bin16k")];
-            let (_, next) = answer(&engine, &mut client, &args, &mut out);
+            let (_, next) = answer(&engine, &mut client, &args, &mut out, &mut large);
             assert_eq!(next, Next::Go);
-            let mut expected = BytesMut::new();
-            expected.put_slice(b"$16384\r\n");
-            expected.put_slice(&binary_16k);
-            expected.put_slice(b"\r\n");
-            assert_eq!(out, expected);
+            assert_eq!(large.len(), 1);
+            assert_eq!(large.bytes(), binary_16k.len());
+            let mut expected = Vec::new();
+            expected.extend_from_slice(b"$16384\r\n");
+            expected.extend_from_slice(&binary_16k);
+            expected.extend_from_slice(b"\r\n");
+            assert_eq!(flatten_vectored(&out, &large), expected);
         }
 
         // Case-insensitive GET and wrong arity (falls back to normal error).
@@ -4258,15 +4427,17 @@ mod tests {
         );
         {
             let get_big = [Bytes::from_static(b"GET"), Bytes::from_static(b"bin16k")];
-            let mut out = BytesMut::with_capacity(32 * 1024);
-            // Warm up latency histogram / seen cache on this thread.
-            answer(&engine, &mut resp3, &get_big, &mut out);
+            let mut out = BytesMut::with_capacity(64);
+            let mut large = LargeOut::new();
+            // Warm up latency histogram / seen cache / large vec on this thread.
+            answer(&engine, &mut resp3, &get_big, &mut out, &mut large);
             out.clear();
+            large.clear();
             let allocs = crate::resp::alloc_probe::allocations_during(|| {
-                answer(&engine, &mut resp3, &get_big, &mut out);
+                answer(&engine, &mut resp3, &get_big, &mut out, &mut large);
             });
             assert_eq!(allocs, 0, "RESP3 direct GET should allocate 0 times");
-            assert_eq!(out.len(), "$16384\r\n".len() + binary_16k.len() + 2);
+            assert_eq!(out.len() + large.bytes(), "$16384\r\n".len() + binary_16k.len() + 2);
         }
 
         // Database selection (`SELECT 2`).
@@ -4409,8 +4580,9 @@ mod tests {
 
         let mut client = Client::new();
         let mut out = BytesMut::new();
+        let mut large = LargeOut::new();
         let args = [Bytes::from_static(b"GET"), Bytes::from_static(b"exp")];
-        let (ticket, next) = answer(&engine, &mut client, &args, &mut out);
+        let (ticket, next) = answer(&engine, &mut client, &args, &mut out, &mut large);
         assert_eq!(next, Next::Go);
         assert_eq!(&out[..], b"$-1\r\n");
         let ticket = ticket.expect("lazy expiry on direct GET must return a WAL ticket");
@@ -4739,14 +4911,25 @@ mod tests {
         reply
     }
 
+    fn flatten_vectored(out: &[u8], large: &LargeOut) -> Vec<u8> {
+        let mut flat = Vec::with_capacity(out.len() + large.bytes());
+        let chunks = large.chunks();
+        for idx in 0..(chunks.len() * 2 + 1) {
+            flat.extend_from_slice(vectored_segment(out, chunks, idx));
+        }
+        flat
+    }
+
     /// Run a command as [`handle`] does and return what the connection is
     /// sent for it, with a space for each CRLF.
     fn wire(engine: &Engine, client: &mut Client, line: &str) -> String {
         let args: Vec<Bytes> =
             line.split_whitespace().map(|part| Bytes::copy_from_slice(part.as_bytes())).collect();
         let mut output = BytesMut::new();
-        answer(engine, client, &args, &mut output);
-        String::from_utf8_lossy(&output).replace("\r\n", " ")
+        let mut large = LargeOut::new();
+        answer(engine, client, &args, &mut output, &mut large);
+        let flat = flatten_vectored(&output, &large);
+        String::from_utf8_lossy(&flat).replace("\r\n", " ")
     }
 
     fn queued() -> Resp {
@@ -6195,7 +6378,8 @@ mod tests {
         let args = [Bytes::from("CLIENT"), Bytes::from("KILL"), Bytes::from("TYPE"),
             Bytes::from("normal"), Bytes::from("SKIPME"), Bytes::from("no")];
         let mut output = BytesMut::new();
-        let (_, next) = answer(&engine, &mut bob, &args, &mut output);
+        let mut large = LargeOut::new();
+        let (_, next) = answer(&engine, &mut bob, &args, &mut output, &mut large);
         assert_eq!(next, Next::Close);
         assert_eq!(&output[..], b":2\r\n");
     }
@@ -6306,12 +6490,14 @@ mod tests {
 
         let mut parser = CommandParser::new();
         let mut output = BytesMut::new();
+        let mut large = LargeOut::new();
         while let Some(args) = parser.next(&mut admin_input).unwrap() {
             for arg in args {
                 assert!(range.contains(&(arg.as_ptr() as usize)));
             }
-            answer(&engine, &mut admin, args, &mut output);
+            answer(&engine, &mut admin, args, &mut output, &mut large);
             output.clear();
+            large.clear();
         }
         drop(parser);
         drop(admin_input);
@@ -6321,8 +6507,9 @@ mod tests {
             for arg in args {
                 assert!(range.contains(&(arg.as_ptr() as usize)));
             }
-            answer(&engine, &mut restricted, args, &mut output);
+            answer(&engine, &mut restricted, args, &mut output, &mut large);
             output.clear();
+            large.clear();
         }
         drop(parser);
         drop(restricted_input);

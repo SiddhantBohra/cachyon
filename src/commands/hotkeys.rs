@@ -250,8 +250,8 @@ impl Session {
 
 impl Hotkeys {
     /// A connection's command `args` ran for `elapsed` and was answered
-    /// with `written`, while the session was tracking.
-    pub(crate) fn ran(&self, args: &[Bytes], elapsed: Duration, written: &[u8]) {
+    /// with `written_len` bytes, while the session was tracking.
+    pub(crate) fn ran(&self, args: &[Bytes], elapsed: Duration, written_len: usize) {
         let Ok(row) = command::describe(args) else {
             return;
         };
@@ -276,7 +276,7 @@ impl Hotkeys {
             self.active.store(false, Ordering::Relaxed);
             return;
         }
-        session.record(&keys, elapsed.as_micros() as u64, (sent + written.len()) as u64);
+        session.record(&keys, elapsed.as_micros() as u64, (sent + written_len) as u64);
     }
 
     /// Whether there is a session, and whether it is tracking: what `INFO`
@@ -529,10 +529,10 @@ mod tests {
         let hotkeys = &e.stats().hotkeys;
         // `SET a 1` is 27 bytes and `+OK` 5; `MSET x 1 y 2` is 42 and 5,
         // shared by two keys; PING names no key.
-        hotkeys.ran(&command("SET a 1"), Duration::from_micros(10), b"+OK\r\n");
-        hotkeys.ran(&command("SET a 1"), Duration::from_micros(10), b"+OK\r\n");
-        hotkeys.ran(&command("MSET x 1 y 2"), Duration::from_micros(9), b"+OK\r\n");
-        hotkeys.ran(&command("PING"), Duration::from_micros(100), b"+PONG\r\n");
+        hotkeys.ran(&command("SET a 1"), Duration::from_micros(10), b"+OK\r\n".len());
+        hotkeys.ran(&command("SET a 1"), Duration::from_micros(10), b"+OK\r\n".len());
+        hotkeys.ran(&command("MSET x 1 y 2"), Duration::from_micros(9), b"+OK\r\n".len());
+        hotkeys.ran(&command("PING"), Duration::from_micros(100), b"+PONG\r\n".len());
         let fields = fields(&e);
         assert_eq!(field(&fields, "tracking-active"), Resp::Integer(1));
         assert_eq!(field(&fields, "sample-ratio"), Resp::Integer(1));
@@ -549,7 +549,7 @@ mod tests {
         );
         // Nothing is counted once the session has stopped.
         run(&e, "HOTKEYS STOP");
-        hotkeys.ran(&command("SET a 1"), Duration::from_micros(10), b"+OK\r\n");
+        hotkeys.ran(&command("SET a 1"), Duration::from_micros(10), b"+OK\r\n".len());
         let fields = self::fields(&e);
         assert_eq!(field(&fields, "tracking-active"), Resp::Integer(0));
         assert_eq!(field(&fields, "all-commands-all-slots-us"), Resp::Integer(29));

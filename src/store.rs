@@ -61,7 +61,12 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, A
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use packed::Packed;
-use table::{table_hash, BitSet, Block, BlockAddr, Payload, Table, TableCursor, INLINE_MAX};
+use table::{table_hash, BitSet, Block, BlockAddr, Payload, Table, TableCursor};
+pub(crate) use table::{StringView, INLINE_MAX};
+
+/// Opaque handle holding a [`Block`] replaced by [`Shard::set_boxed`] so the
+/// caller can drop (and free) a large old value after releasing the shard lock.
+pub(crate) struct Replaced(#[allow(dead_code)] Option<Block>);
 
 /// Number of candidate keys sampled per eviction pass (matching Redis's
 /// default `maxmemory-samples 5`).
@@ -1911,6 +1916,23 @@ impl Shard {
         Some(self.table.block(at).value())
     }
 
+    /// Look up `key` expecting a string, returning an inline slice for short
+    /// strings or an O(1)-cloned [`Bytes`] for boxed strings. Returns `Err(())`
+    /// if the live key holds a non-string value.
+    #[inline]
+    pub(crate) fn get_string_view(
+        &mut self,
+        key: &[u8],
+        now: u64,
+    ) -> Result<Option<StringView<'_>>, ()> {
+        let at = self.find_live(key, now);
+        let Some(at) = self.looked_up(at) else {
+            return Ok(None);
+        };
+        self.touch_lru(at);
+        self.table.block(at).string_or_bytes().map(Some)
+    }
+
     /// Count a lookup as a hit or a miss for `INFO`, if the command this
     /// thread is running is one whose lookups count ([`count_lookups`]),
     /// and hand it back.
@@ -1986,7 +2008,28 @@ impl Shard {
         }
     }
 
+    /// Store a pre-allocated boxed [`Value`] under `key`, returning any
+    /// replaced [`Block`] so the caller may drop it outside the shard lock.
+    pub(crate) fn set_boxed(
+        &mut self,
+        key: &[u8],
+        value: Box<Value>,
+        expires_at: Option<u64>,
+    ) -> Replaced {
+        let tracked = estimate_usage(key, value.view(), expires_at.is_some());
+        Replaced(self.store_returning(key, Payload::Boxed(value, tracked), expires_at))
+    }
+
     fn store(&mut self, key: &[u8], payload: Payload<'_>, expires_at: Option<u64>) {
+        let _ = self.store_returning(key, payload, expires_at);
+    }
+
+    fn store_returning(
+        &mut self,
+        key: &[u8],
+        payload: Payload<'_>,
+        expires_at: Option<u64>,
+    ) -> Option<Block> {
         self.reconcile_dirty_boxed();
         self.changed = true;
         self.touch(key);
@@ -2014,11 +2057,12 @@ impl Shard {
                         let new = expiry_entry(block);
                         self.expiries.replace(old, new);
                         self.touch_lru(at);
-                        return;
+                        return None;
                     }
                 }
                 let lru = self.next_lru_if_active();
                 let block = Block::new(key, payload, expires_at, lru);
+                let mut replaced = None;
                 if self.cow_active && !self.cow_is_slot_emitted(at) {
                     let was_blessed = self.is_blessed(key);
                     let mut old_block = None;
@@ -2031,12 +2075,15 @@ impl Shard {
                     }
                     self.cow_mark_slot_emitted(at);
                 } else {
-                    // The old block is freed here, under the lock, as before.
-                    self.rebuild(at, |_| block);
+                    self.rebuild(at, |old| {
+                        replaced = Some(old);
+                        block
+                    });
                 }
                 if fielded || !self.fields.is_empty() {
                     self.refile(at);
                 }
+                replaced
             }
             (hash, None) => {
                 self.cow_before_insert(key);
@@ -2049,6 +2096,7 @@ impl Shard {
                 if fielded {
                     self.refile(at);
                 }
+                None
             }
         }
     }
