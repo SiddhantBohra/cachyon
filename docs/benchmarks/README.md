@@ -11,7 +11,7 @@ values**, **0 errors**).
 |---|---|---|---|
 | **16-vCPU All-Commands & LLM KV-Cache** | `2 × c2d-standard-16` (16 vCPU, 64 GB RAM, `30.6–30.8 Gbit/s` gVNIC) | **44 workloads across 12 Redis command families** (Strings, 16 KB–4 MB KV-Cache blobs, Hashes, Lists, Sets, ZSets, Streams, HLL/Bitmap/Geo, `JSON.*`, Vector `VSIM`, `EVALSHA`, Keyspace) × 2 alternating rounds across `cachyon-t16`, `cachyon-t8`, `redis-io8` (+ `rejson.so`), `valkey-io8`, `dragonfly-t16` | [gcp-all-commands](2027-01-01-gcp-all-commands.md) ([log 1](2027-01-01-gcp-all-commands.log), [log 2](2027-01-01-gcp-all-commands-v2.log)) |
 | **4-vCPU Small-Instance & Thread Scaling** | `2 × c2d-standard-4` (4 vCPU, 16 GB RAM, `9.68 Gbit/s` gVNIC) | **16 workloads across 9 families** × 2 alternating rounds comparing `cachyon-t4`, `cachyon-t2`, `cachyon-t1` (1 core) vs `redis-1t`, `redis-io4`, `valkey-io4`, `dragonfly-t4` (`io_uring`) | [gcp-small-vm](2027-01-01-gcp-small-vm.md) ([raw log](2027-01-01-gcp-small-vm.log)) |
-| **Eviction (`allkeys-lru`) & NVMe Persistence** | `2 × c2d-standard-16` + 375 GB Local NVMe SSD (`/mnt/nvme`) | `maxmemory 46gb` + `allkeys-lru` overhead vs default, plus `--appendfsync everysec` durability (`cachyon-persist` vs `redis-aof` vs `valkey-aof`, 3 rounds) | [gcp-lru-persist](2026-12-31-gcp-lru-persist.md) ([LRU log](2026-12-31-gcp-lru.log), [persist log](2026-12-31-gcp-persist.log)) |
+| **Eviction (`allkeys-lru`) & NVMe Persistence** | `2 × c2d-standard-16` + 375 GB Local NVMe SSD (`/mnt/nvme`) | `maxmemory 46gb` + `allkeys-lru` overhead vs default, plus checksummed `--appendfsync everysec` durability (`cachyon-persist` vs `redis-aof` vs `valkey-aof`, 3 rounds) | [gcp-lru-persist](2026-12-31-gcp-lru-persist.md) ([LRU log](2026-12-31-gcp-lru.log), [persist log](2027-01-01-gcp-persist.log)) |
 
 ---
 
@@ -81,20 +81,19 @@ alternating rounds). Full tables are in
   overhead** (`-0.7%` to `+0.5%`) across all sustained 20 s `memtier` workloads
   (`5,044k` vs `5,078k` uniform, `5,039k` vs `5,029k` hot keys, `2,167k` vs
   `2,175k` 1 KB; `12,000 / 12,000` reply checks exact).
-- **Local NVMe persistence (`--appendfsync everysec`, 3-round medians, ops/s):**
+- **Local NVMe persistence (`--appendfsync everysec`, per-record XXH3-64 checksums, 3-round medians, ops/s):**
 
 | Workload | Cachyon 16 thr (`everysec`) | Redis 8.12 AOF (8 I/O) | Valkey 9.2 AOF (8 I/O) | Cachyon p99 vs Redis / Valkey |
 |---|---:|---:|---:|---|
-| SET, unbatched, 64 B (`redis-benchmark`) | **348k** | 307k | 266k | **1.86 ms** vs 3.42 / 5.21 ms |
-| SET, batches of 64, 64 B (`redis-benchmark`) | **2.07M** | 768k | 726k | 379 ms* vs 145 / 282 ms |
-| 1:10 SET:GET, batches of 16 (`memtier`) | **4.53M** | 1.38M | 1.20M | **4.89 ms** vs 8.26 / 19.7 ms |
-| 1:1 SET:GET, batches of 16 (`memtier`) | **2.65M** | 890k | 782k | **4.22 ms** vs 31.2 / 69.1 ms |
+| SET, unbatched, 64 B (`redis-benchmark`) | **363k** | 320k | 258k | **1.92 ms** vs 3.22 / 5.29 ms |
+| SET, batches of 64, 64 B (`redis-benchmark`) | **3.19M** | 768k | 706k | **9.33 ms** vs 137.3 / 314.1 ms |
+| 1:10 SET:GET, batches of 16 (`memtier`) | **4.62M** | 1.39M | 1.28M | **4.16 ms** vs 8.38 / 19.1 ms (`5.57 ms` p99.9) |
+| 1:1 SET:GET, batches of 16 (`memtier`) | **3.67M** | 888k | 781k | **3.92 ms** vs 30.2 / 68.6 ms (`5.18 ms` p99.9) |
 
-Cachyon retains **89%** of its no-persistence speed on 1:10 mixed (`4.53M`
-ops/s) and leads Redis/Valkey AOF by **2.7×–3.8×** on batched workloads
-(`18,000 / 18,000` reply checks exact). *Under sustained pure-write storms,
-background snapshot compaction adds brief tail-latency spikes (`379 ms` p99 on
-`rb-set-p64`, `307 ms` p99.9 on 1:1 mixed).
+Cachyon retains **91%** of its no-persistence speed on 1:10 mixed (`4.62M`
+ops/s) and leads Redis/Valkey AOF by **3.3×–4.7×** on batched workloads while
+keeping `p99` under `10 ms` and `p99.9` under `6 ms` across every workload
+(`18,000 / 18,000` reply checks exact).
 
 ---
 

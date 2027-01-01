@@ -1,0 +1,10 @@
+{
+  "name": "cachyon-ecosystem-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Unmodified Node.js ecosystem SDK & framework E2E tests for Cachyon",
+  "dependencies": {
+    "bullmq": "^5.0.0",
+    "ioredis": "^5.4.0"
+  }
+}

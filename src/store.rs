@@ -53,7 +53,7 @@ use crate::value::{Value, ValueRef};
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -2303,7 +2303,8 @@ impl Shard {
         self.sub_memory(cleared_mem);
         self.changed = true;
         if self.tracking.active {
-            self.tracking.clear();
+            let cleared = self.tracking.clear();
+            self.counters.tracking.sub_keys(cleared);
         }
         if !self.watched.is_empty() {
             self.touch_all_present();
@@ -2542,8 +2543,8 @@ impl Shard {
         if !self.watched.is_empty() {
             self.touch_watched(key);
         }
-        if self.tracking.active {
-            self.tracking.touched(key);
+        if self.tracking.active && self.tracking.touched(key) {
+            self.counters.tracking.sub_keys(1);
         }
     }
 
@@ -2577,8 +2578,8 @@ impl Shard {
     fn touch_lent(&mut self) {
         for key in std::mem::take(&mut self.lent) {
             self.touch_watched(&key);
-            if self.tracking.active {
-                self.tracking.touched(&key);
+            if self.tracking.active && self.tracking.touched(&key) {
+                self.counters.tracking.sub_keys(1);
             }
         }
     }
@@ -3836,11 +3837,138 @@ impl Store {
         &self.counters.tracking
     }
 
+    /// Configured `tracking-table-max-keys` (`0` = unlimited).
+    #[inline]
+    pub fn tracking_table_max_keys(&self) -> u64 {
+        self.counters.tracking.max_keys()
+    }
+
+    /// Total distinct keys currently remembered for `CLIENT TRACKING` across
+    /// all shards.
+    #[inline]
+    pub fn tracking_total_keys(&self) -> usize {
+        self.counters.tracking.total_keys()
+    }
+
+    /// Update `tracking-table-max-keys` (`0` = unlimited). When the new cap
+    /// is non-zero and lower than the current number of remembered keys,
+    /// excess keys are evicted immediately and standard invalidations are
+    /// sent to affected clients.
+    pub fn set_tracking_table_max_keys(&self, max: u64) {
+        self.counters.tracking.set_max_keys(max);
+        if max > 0 {
+            let max_usize = usize::try_from(max).unwrap_or(usize::MAX);
+            if self.counters.tracking.total_keys() > max_usize {
+                self.evict_tracking_keys(max, None);
+            }
+        }
+    }
+
     /// Remember that the connection of `tracker` read `key` (in whichever
     /// database): see [`crate::tracking`]. Locks the key's shard, or uses
-    /// it if this thread holds it.
+    /// it if this thread holds it. Enforces `tracking-table-max-keys` if
+    /// inserting `key` exceeds the configured cap.
     pub(crate) fn remember(&self, key: &[u8], tracker: &Arc<crate::tracking::Tracker>) {
-        self.read_shard(self.shard_index(key)).tracking.remember(key, tracker);
+        let idx = self.shard_index(key);
+        let needs_evict = {
+            let mut shard = self.read_shard(idx);
+            if !shard.tracking.remember(key, tracker) {
+                return;
+            }
+            // Increment `total_keys` while holding the shard lock so no
+            // concurrent `touched`/`clear`/`evict` can remove `key` and
+            // subtract before this add is visible.
+            let total = self.counters.tracking.add_key();
+            let max = self.counters.tracking.max_keys();
+            let max_usize = usize::try_from(max).unwrap_or(usize::MAX);
+            if max == 0 || total <= max_usize {
+                return;
+            }
+            let excess = total - max_usize;
+            // Fast path: evict other keys from the shard we already hold.
+            if shard.tracking.len() > 1 {
+                let evicted = shard.tracking.evict_up_to(excess, Some(key));
+                self.counters.tracking.sub_keys(evicted);
+                if self.counters.tracking.total_keys() <= max_usize {
+                    return;
+                }
+            }
+            max
+        };
+        self.evict_tracking_keys(needs_evict, Some(key));
+    }
+
+    /// Evict remembered tracking keys across shards until `total_keys <= max`
+    /// (when `max > 0`), preferring not to evict `avoid` on the first pass.
+    #[cold]
+    fn evict_tracking_keys(&self, max: u64, avoid: Option<&[u8]>) {
+        if max == 0 {
+            return;
+        }
+        let max_usize = usize::try_from(max).unwrap_or(usize::MAX);
+        self.evict_tracking_pass(max_usize, avoid);
+        if avoid.is_some() && self.counters.tracking.total_keys() > max_usize {
+            self.evict_tracking_pass(max_usize, None);
+        }
+    }
+
+    fn evict_tracking_pass(&self, max: usize, avoid: Option<&[u8]>) {
+        let n = self.shards.len();
+        let start = self.counters.tracking.next_evict_shard(n);
+        if HOLDING.get() {
+            // While holding a transaction/script shard lock set, never block
+            // on unheld shard mutexes (which could invert lock ordering).
+            // First evict from any unborrowed shards already in this thread's
+            // hold, then try_lock remaining shards without blocking.
+            let held_indices: Vec<usize> = HELD.with(|held| {
+                let held = held.borrow();
+                if !std::ptr::eq(held.store, self.identity()) {
+                    return Vec::new();
+                }
+                held.shards
+                    .iter()
+                    .filter(|s| !s.borrowed)
+                    .map(|s| s.index)
+                    .collect()
+            });
+            for idx in held_indices {
+                let total = self.counters.tracking.total_keys();
+                if total <= max {
+                    return;
+                }
+                let mut shard = self.read_shard(idx);
+                if shard.tracking.len() > 0 {
+                    let evicted = shard.tracking.evict_up_to(total - max, avoid);
+                    self.counters.tracking.sub_keys(evicted);
+                }
+            }
+            for step in 0..n {
+                let total = self.counters.tracking.total_keys();
+                if total <= max {
+                    return;
+                }
+                let idx = (start + step) % n;
+                if let Some(mut shard) = self.shards[idx].0.try_lock() {
+                    if shard.tracking.len() > 0 {
+                        let evicted = shard.tracking.evict_up_to(total - max, avoid);
+                        self.counters.tracking.sub_keys(evicted);
+                    }
+                }
+            }
+            return;
+        }
+        for step in 0..n {
+            let total = self.counters.tracking.total_keys();
+            if total <= max {
+                return;
+            }
+            let idx = (start + step) % n;
+            let mut shard = patiently(&self.shards[idx].0);
+            if shard.tracking.len() > 0 {
+                let evicted = shard.tracking.evict_up_to(total - max, avoid);
+                self.counters.tracking.sub_keys(evicted);
+            }
+        }
     }
 
     /// Tell every shard whether any connection is in `BCAST` mode, after
@@ -4320,13 +4448,15 @@ impl Store {
     ///
     /// # Weaknesses
     ///
-    /// - A shard keeps no index by position, so each call reads the whole
-    ///   hash array of the shard it resumes in (and the entries at or after
-    ///   the cursor): a call costs O(keys in that shard) while holding that
-    ///   shard's lock, and a complete walk costs
-    ///   O(n²/(budget·shards)) rather than Redis's O(n). An ordered
-    ///   per-shard index would fix this but means changing how `Shard`
-    ///   stores its keys.
+    /// - Each step jumps directly to the Robin Hood home slot of the cursor's
+    ///   minimum 32-bit hash (`Table::scan_from`) and stops early once more
+    ///   than `budget` live keys have been seen and a non-wrapped barrier past
+    ///   the `budget`-th key's home is reached: a call on a dense shard costs
+    ///   O(budget) slots and a full walk is O(n). However, if a shard's table
+    ///   is very sparse (many keys deleted without emptying the shard) or
+    ///   contains long runs of expired keys or keys rejected by `keep`, a step
+    ///   may inspect more than O(budget) slots until `budget` live keys are
+    ///   found (just like Redis's dict scan).
     /// - The walk is not a snapshot. A key added, deleted or expiring during
     ///   the walk may or may not be returned. A key deleted and re-created
     ///   during the walk, or renamed, may be returned twice or (for a rename,
@@ -4339,18 +4469,23 @@ impl Store {
         cursor: u64,
         budget: usize,
         now: u64,
-        mut keep: impl FnMut(&[u8], ValueRef<'_>) -> bool,
+        keep: impl FnMut(&[u8], ValueRef<'_>) -> bool,
     ) -> (u64, Vec<Bytes>) {
+        let (next, found, _) = self.scan_inner(cursor, budget, now, keep);
+        (next, found)
+    }
+
+    fn scan_inner(
+        &self,
+        cursor: u64,
+        budget: usize,
+        now: u64,
+        mut keep: impl FnMut(&[u8], ValueRef<'_>) -> bool,
+    ) -> (u64, Vec<Bytes>, usize) {
         let position_bits = self.scan_position_bits();
         // With a single shard the position is the whole hash, and shifting a
         // u64 by 64 is not allowed, hence the checked shifts.
         let max_position = u64::MAX.checked_shr(u64::BITS - position_bits).unwrap_or(0);
-        // A key's table hash, at the top of the position bits (of which
-        // there are at least 32 unless there are over 2^32 shards).
-        let position_of = |hash: u32| match position_bits.checked_sub(u32::BITS) {
-            Some(shift) => u64::from(hash) << shift,
-            None => u64::from(hash >> (u32::BITS - position_bits)),
-        };
         let encode = |shard: usize, position: u64| {
             (shard as u64).checked_shl(position_bits).unwrap_or(0) | position
         };
@@ -4359,27 +4494,80 @@ impl Store {
         let mut from = cursor & max_position;
         let mut budget = budget.max(1);
         let mut found = Vec::new();
+        let mut slots_inspected = 0usize;
+
         while index < self.shards.len() as u64 {
+            let Some(min_hash) = scan_min_hash(from, position_bits) else {
+                index += 1;
+                from = 0;
+                continue;
+            };
             let shard = self.read_shard(index as usize);
-            let mut candidates: Vec<(u64, &Block)> = shard
-                .table
-                .iter()
-                .map(|(hash, block)| (position_of(hash), block))
-                .filter(|(position, block)| {
-                    *position >= from && !block.expired(now) && !shard.all_fields_expired(block, now)
-                })
-                .collect();
-            // If the rest of this shard is more than the budget allows, stop
-            // after the position of the budget-th key (taking the whole group
-            // of keys at that position).
-            let stop_after = if candidates.len() > budget {
-                let (_, nth, _) = candidates.select_nth_unstable_by_key(budget - 1, |c| c.0);
-                Some(nth.0)
+            if shard.table.len() == 0 {
+                index += 1;
+                from = 0;
+                continue;
+            }
+
+            let initial_cap = budget.min(shard.table.len()).min(256);
+            let mut top: BinaryHeap<u64> = BinaryHeap::with_capacity(initial_cap);
+            let mut kept: Vec<(u64, &Block)> = Vec::with_capacity(initial_cap);
+            let mut prune_at = budget.saturating_mul(2).max(16);
+            let mut more_than_budget = false;
+
+            slots_inspected += shard.table.scan_from(
+                min_hash,
+                |hash| scan_position_of(hash, position_bits) >= from,
+                |hash, block| {
+                    if block.expired(now) || shard.all_fields_expired(block, now) {
+                        return None;
+                    }
+                    let pos = scan_position_of(hash, position_bits);
+                    if top.len() < budget {
+                        top.push(pos);
+                        kept.push((pos, block));
+                        None
+                    } else {
+                        more_than_budget = true;
+                        let cur_stop = *top.peek().expect("budget >= 1");
+                        if pos < cur_stop {
+                            top.pop();
+                            top.push(pos);
+                            kept.push((pos, block));
+                            let new_stop = *top.peek().expect("budget >= 1");
+                            if kept.len() >= prune_at {
+                                kept.retain(|(p, _)| *p <= new_stop);
+                                prune_at = kept
+                                    .len()
+                                    .saturating_mul(2)
+                                    .max(budget.saturating_mul(2))
+                                    .max(16);
+                            }
+                            Some(scan_max_hash_for_position(new_stop, position_bits))
+                        } else if pos == cur_stop {
+                            kept.push((pos, block));
+                            Some(scan_max_hash_for_position(cur_stop, position_bits))
+                        } else {
+                            Some(scan_max_hash_for_position(cur_stop, position_bits))
+                        }
+                    }
+                },
+            );
+
+            // If the rest of this shard had more live keys than the budget
+            // allows, stop after the position of the budget-th key (taking
+            // the whole group of keys sharing that position).
+            let stop_after = if more_than_budget {
+                top.peek().copied()
             } else {
                 None
             };
-            budget = budget.saturating_sub(candidates.len());
-            for (position, block) in candidates {
+            if more_than_budget {
+                budget = 0;
+            } else {
+                budget = budget.saturating_sub(kept.len());
+            }
+            for (position, block) in kept {
                 if stop_after.is_none_or(|last| position <= last)
                     && keep(block.key(), block.value())
                 {
@@ -4388,7 +4576,7 @@ impl Store {
             }
             match stop_after {
                 Some(last) if last < max_position => {
-                    return (encode(index as usize, last + 1), found);
+                    return (encode(index as usize, last + 1), found, slots_inspected);
                 }
                 _ => {
                     index += 1;
@@ -4401,9 +4589,9 @@ impl Store {
         }
         if index < self.shards.len() as u64 {
             // `index` is at least 1 here, so this cursor is never 0.
-            (encode(index as usize, 0), found)
+            (encode(index as usize, 0), found, slots_inspected)
         } else {
-            (0, found)
+            (0, found, slots_inspected)
         }
     }
 
@@ -4476,6 +4664,59 @@ impl Store {
             (encode(index as usize, 0), found)
         } else {
             (0, found)
+        }
+    }
+}
+
+/// Map a 32-bit table hash (`>= 1`) to its scan position within the low
+/// `position_bits` of a cursor.
+#[inline]
+fn scan_position_of(hash: u32, position_bits: u32) -> u64 {
+    match position_bits.checked_sub(u32::BITS) {
+        Some(shift) => u64::from(hash) << shift,
+        None => u64::from(hash >> (u32::BITS - position_bits)),
+    }
+}
+
+/// Minimum 32-bit table hash (`>= 1`) whose `scan_position_of(hash, position_bits) >= from`,
+/// or `None` if no valid 32-bit hash reaches `from`.
+#[inline]
+fn scan_min_hash(from: u64, position_bits: u32) -> Option<u32> {
+    if from == 0 {
+        return Some(1);
+    }
+    match position_bits.checked_sub(u32::BITS) {
+        Some(shift) => {
+            let base = from >> shift;
+            let rem = if shift == 0 {
+                0
+            } else {
+                from & ((1u64 << shift) - 1)
+            };
+            let ceil = base.checked_add(u64::from(rem != 0))?;
+            u32::try_from(ceil).ok().map(|h| h.max(1))
+        }
+        None => {
+            let rshift = u32::BITS - position_bits;
+            let shifted = from.checked_shl(rshift)?;
+            u32::try_from(shifted).ok().map(|h| h.max(1))
+        }
+    }
+}
+
+/// Largest 32-bit table hash whose `scan_position_of(hash, position_bits) <= pos`,
+/// given a `pos` returned by `scan_position_of`.
+#[inline]
+fn scan_max_hash_for_position(pos: u64, position_bits: u32) -> u32 {
+    match position_bits.checked_sub(u32::BITS) {
+        Some(shift) => (pos >> shift).min(u64::from(u32::MAX)) as u32,
+        None => {
+            let rshift = u32::BITS - position_bits;
+            if rshift >= u32::BITS {
+                u32::MAX
+            } else {
+                ((pos << rshift) | ((1u64 << rshift) - 1)).min(u64::from(u32::MAX)) as u32
+            }
         }
     }
 }
@@ -6062,6 +6303,351 @@ mod tests {
         for writer in writers {
             writer.join().unwrap();
         }
+    }
+
+    /// Reference O(keys_in_shard) full-table scan matching the original
+    /// `Store::scan` specification verbatim, for step-by-step differential tests.
+    fn reference_scan(
+        store: &Store,
+        cursor: u64,
+        budget: usize,
+        now: u64,
+        mut keep: impl FnMut(&[u8], ValueRef<'_>) -> bool,
+    ) -> (u64, Vec<Bytes>) {
+        let position_bits = store.scan_position_bits();
+        let max_position = u64::MAX.checked_shr(u64::BITS - position_bits).unwrap_or(0);
+        let encode = |shard: usize, position: u64| {
+            (shard as u64).checked_shl(position_bits).unwrap_or(0) | position
+        };
+        let mut index = cursor.checked_shr(position_bits).unwrap_or(0);
+        let mut from = cursor & max_position;
+        let mut budget = budget.max(1);
+        let mut found = Vec::new();
+        while index < store.shards.len() as u64 {
+            let shard = store.read_shard(index as usize);
+            let mut candidates: Vec<(u64, &Block)> = shard
+                .table
+                .iter()
+                .map(|(hash, block)| (scan_position_of(hash, position_bits), block))
+                .filter(|(position, block)| {
+                    *position >= from && !block.expired(now) && !shard.all_fields_expired(block, now)
+                })
+                .collect();
+            let stop_after = if candidates.len() > budget {
+                let (_, nth, _) = candidates.select_nth_unstable_by_key(budget - 1, |c| c.0);
+                Some(nth.0)
+            } else {
+                None
+            };
+            budget = budget.saturating_sub(candidates.len());
+            for (position, block) in candidates {
+                if stop_after.is_none_or(|last| position <= last)
+                    && keep(block.key(), block.value())
+                {
+                    found.push(Bytes::copy_from_slice(block.key()));
+                }
+            }
+            match stop_after {
+                Some(last) if last < max_position => {
+                    return (encode(index as usize, last + 1), found);
+                }
+                _ => {
+                    index += 1;
+                    from = 0;
+                }
+            }
+            if budget == 0 {
+                break;
+            }
+        }
+        if index < store.shards.len() as u64 {
+            (encode(index as usize, 0), found)
+        } else {
+            (0, found)
+        }
+    }
+
+    fn assert_scan_step_matches_reference(
+        store: &Store,
+        cursor: u64,
+        budget: usize,
+        now: u64,
+        mut keep: impl FnMut(&[u8], ValueRef<'_>) -> bool,
+    ) -> u64 {
+        let (got_next, mut got_keys) = store.scan(cursor, budget, now, |k, v| keep(k, v));
+        let (ref_next, mut ref_keys) = reference_scan(store, cursor, budget, now, |k, v| keep(k, v));
+        got_keys.sort();
+        ref_keys.sort();
+        assert_eq!(
+            got_next, ref_next,
+            "cursor mismatch at cursor={cursor:#x} budget={budget}"
+        );
+        assert_eq!(
+            got_keys, ref_keys,
+            "keys mismatch at cursor={cursor:#x} budget={budget}"
+        );
+        got_next
+    }
+
+    #[test]
+    fn scan_math_boundaries() {
+        for position_bits in [1u32, 16, 24, 31, 32, 33, 56, 63, 64] {
+            let max_pos = u64::MAX.checked_shr(u64::BITS - position_bits).unwrap_or(0);
+            assert_eq!(scan_min_hash(0, position_bits), Some(1));
+            assert!(scan_position_of(1, position_bits) <= max_pos);
+
+            let max_hash_pos = scan_position_of(u32::MAX, position_bits);
+            assert!(max_hash_pos <= max_pos);
+            let min_for_max = scan_min_hash(max_hash_pos, position_bits).unwrap();
+            assert_eq!(scan_position_of(min_for_max, position_bits), max_hash_pos);
+            if min_for_max > 1 {
+                assert!(scan_position_of(min_for_max - 1, position_bits) < max_hash_pos);
+            }
+            if max_hash_pos < max_pos {
+                assert_eq!(scan_min_hash(max_hash_pos + 1, position_bits), None);
+                assert_eq!(scan_min_hash(max_pos, position_bits), None);
+            }
+            assert_eq!(scan_max_hash_for_position(max_hash_pos, position_bits), u32::MAX);
+
+            // Spot-check monotonicity and exact boundary around arbitrary hashes.
+            for h in [1u32, 2, 17, 255, 256, 0x1234_5678, u32::MAX - 1, u32::MAX] {
+                let p = scan_position_of(h, position_bits);
+                let mh = scan_min_hash(p, position_bits).unwrap();
+                assert!(mh <= h);
+                assert_eq!(scan_position_of(mh, position_bits), p);
+                if mh > 1 {
+                    assert!(scan_position_of(mh - 1, position_bits) < p);
+                }
+                let max_h = scan_max_hash_for_position(p, position_bits);
+                assert!(max_h >= h);
+                assert_eq!(scan_position_of(max_h, position_bits), p);
+                if max_h < u32::MAX {
+                    assert!(scan_position_of(max_h + 1, position_bits) > p);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_matches_reference_step_by_step_across_sizes_resizes_and_expiries() {
+        for shards in [1usize, 2, 3, 4, 7, 16] {
+            for count in [0usize, 1, 7, 8, 9, 12, 18, 40, 120] {
+                let store = Store::new(shards);
+                for i in 0..count {
+                    let key = format!("k:{i}");
+                    let exp = if i % 5 == 0 { Some(50) } else { None };
+                    store.lock(key.as_bytes()).set(key.as_bytes(), s("v"), exp);
+                }
+                // Add hashes with all-expired fields and sets with all-expired members.
+                if count > 0 {
+                    let mut h = crate::value::Hash::default();
+                    h.insert(Bytes::from("f1"), Bytes::from("v1"));
+                    h.set_expiry(b"f1", 50);
+                    store.lock(b"h_exp").set(b"h_exp", Value::Hash(h), None);
+
+                    let mut h2 = crate::value::Hash::default();
+                    h2.insert(Bytes::from("f1"), Bytes::from("v1"));
+                    h2.set_expiry(b"f1", 50);
+                    h2.insert(Bytes::from("f2"), Bytes::from("v2"));
+                    store.lock(b"h_live").set(b"h_live", Value::Hash(h2), None);
+
+                    let mut set = crate::value::Set::default();
+                    set.insert(Bytes::from("m1"));
+                    set.set_expiry(b"m1", 50);
+                    store.lock(b"s_exp").set(b"s_exp", Value::Set(set), None);
+
+                    let mut set2 = crate::value::Set::default();
+                    set2.insert(Bytes::from("m1"));
+                    set2.set_expiry(b"m1", 50);
+                    set2.insert(Bytes::from("m2"));
+                    store.lock(b"s_live").set(b"s_live", Value::Set(set2), None);
+                }
+
+                for budget in [0usize, 1, 2, 3, 7, 15, 200] {
+                    let mut cursor = 0;
+                    loop {
+                        cursor = assert_scan_step_matches_reference(
+                            &store,
+                            cursor,
+                            budget,
+                            100,
+                            |_, _| true,
+                        );
+                        if cursor == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mid-walk resizes: mutate between steps and check every step against reference.
+        for shards in [1usize, 4] {
+            let store = Store::new(shards);
+            fill(&store, "base-", 80);
+            let mut cursor = 0u64;
+            let mut step = 0usize;
+            loop {
+                cursor = assert_scan_step_matches_reference(&store, cursor, 3, 0, |_, _| true);
+                if cursor == 0 {
+                    break;
+                }
+                fill(&store, &format!("mid-{step}-"), 17);
+                if step >= 2 {
+                    for j in 0..17 {
+                        let k = format!("mid-{}-{j}", step - 2);
+                        store.lock(k.as_bytes()).remove(k.as_bytes(), 0);
+                    }
+                }
+                step += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn scan_handles_wrapped_u32_max_and_hash_collisions() {
+        for shards in [1usize, 2, 4] {
+            let store = Store::new(shards);
+            // Directly populate shard 0's Table with wrapped u32::MAX collisions,
+            // u32::MAX - 1 collisions, hash == 1 collisions, expired collisions,
+            // and ordinary entries so every Robin Hood wrap & collision case runs.
+            {
+                let mut shard = store.lock_shard(0);
+                let entries: &[(u32, &[u8], Option<u64>)] = &[
+                    (u32::MAX, b"max-0", None),
+                    (u32::MAX, b"max-1", None),
+                    (u32::MAX, b"max-2", None),
+                    (u32::MAX, b"max-3", None),
+                    (u32::MAX, b"max-4", Some(10)), // expired
+                    (u32::MAX - 1, b"near-0", None),
+                    (u32::MAX - 1, b"near-1", None),
+                    (u32::MAX - 1, b"near-2", None),
+                    (1, b"min-0", None),
+                    (1, b"min-1", None),
+                    (1, b"min-2", None),
+                    (0x8000_0000, b"mid-0", None),
+                    (0x8000_0000, b"mid-1", None),
+                    (0x8000_0000, b"mid-2", None),
+                    (0x8000_0000, b"mid-3", None),
+                    (0x8000_0001, b"mid-4", None),
+                ];
+                for &(hash, key, exp) in entries {
+                    shard
+                        .table
+                        .insert(hash, Block::new(key, Payload::Inline(b"v"), exp, 1));
+                }
+            }
+            for budget in [1usize, 2, 3, 4, 5, 10, 50] {
+                let mut cursor = 0u64;
+                let mut seen = Vec::new();
+                loop {
+                    let next =
+                        assert_scan_step_matches_reference(&store, cursor, budget, 100, |_, _| true);
+                    let (_, keys) = store.scan(cursor, budget, 100, |_, _| true);
+                    seen.extend(keys);
+                    cursor = next;
+                    if cursor == 0 {
+                        break;
+                    }
+                }
+                seen.sort();
+                assert_eq!(seen.len(), 15, "shards={shards} budget={budget}");
+                // No duplicates and no expired key.
+                seen.dedup();
+                assert_eq!(seen.len(), 15);
+                assert!(!seen.contains(&k("max-4")));
+            }
+        }
+    }
+
+    #[test]
+    fn scan_200k_shard_inspects_o_budget_slots() {
+        let store = Store::new(1);
+        {
+            let mut shard = store.lock_shard(0);
+            for i in 0..200_000u32 {
+                let key = format!("k:{i:06}");
+                let hash = table_hash(shard.hasher.hash_one(key.as_bytes()));
+                shard
+                    .table
+                    .insert(hash, Block::new(key.as_bytes(), Payload::Inline(b"v"), None, 1));
+            }
+            assert!(shard.table.slots() >= 200_000);
+        }
+
+        // SCAN 0 COUNT 10 must inspect O(COUNT) slots, NOT O(200,000)!
+        let mut cursor = 0u64;
+        for step in 0..20 {
+            let (next, mut keys, inspected) = store.scan_inner(cursor, 10, 0, |_, _| true);
+            assert!(next != 0, "walk ended unexpectedly on step {step}");
+            assert!(keys.len() >= 10, "step {step} returned only {} keys", keys.len());
+            assert!(
+                inspected < 200,
+                "step {step} inspected {inspected} slots on 200k shard (expected O(COUNT))"
+            );
+            // Cross-check the first 3 steps against the reference full-table scan.
+            if step < 3 {
+                let (ref_next, mut ref_keys) = reference_scan(&store, cursor, 10, 0, |_, _| true);
+                keys.sort();
+                ref_keys.sort();
+                assert_eq!(next, ref_next);
+                assert_eq!(keys, ref_keys);
+            }
+            cursor = next;
+        }
+    }
+
+    #[test]
+    fn tracking_table_max_keys_bounds_remember_dynamic_lower_and_hold() {
+        use crate::pubsub::Mailbox;
+        use crate::tracking::{Tracker, NOLOOP};
+
+        let store = Store::new(8);
+        assert_eq!(
+            store.tracking_table_max_keys(),
+            crate::tracking::DEFAULT_TRACKING_TABLE_MAX_KEYS
+        );
+        assert_eq!(store.tracking_total_keys(), 0);
+
+        let (mb, mut rx) = Mailbox::new(1);
+        let tracker = Tracker::new(&mb);
+        store.tracking().enable(&tracker, NOLOOP, None, &[]);
+
+        store.set_tracking_table_max_keys(5);
+        for i in 0..12 {
+            let key = format!("tk:{i}");
+            store.remember(key.as_bytes(), &tracker);
+        }
+        assert_eq!(store.tracking_total_keys(), 5);
+        let mut evicted = 0usize;
+        while rx.try_recv().is_ok() {
+            evicted += 1;
+        }
+        assert_eq!(evicted, 7);
+
+        // Dynamic lowering evicts immediately.
+        store.set_tracking_table_max_keys(2);
+        assert_eq!(store.tracking_total_keys(), 2);
+        let mut lowered = 0usize;
+        while rx.try_recv().is_ok() {
+            lowered += 1;
+        }
+        assert_eq!(lowered, 3);
+
+        // Remembering under a multi-shard Hold never deadlocks or panics.
+        let keys: Vec<Bytes> = (0..10).map(|i| Bytes::from(format!("hold:{i}"))).collect();
+        {
+            let _hold = store.hold_keys(&keys);
+            for key in &keys {
+                store.remember(key, &tracker);
+            }
+        }
+        assert!(store.tracking_total_keys() <= 2);
+
+        // Clearing zeroes tracking_total_keys.
+        store.clear_all();
+        assert_eq!(store.tracking_total_keys(), 0);
+        store.tracking().disable(&tracker);
     }
 
     // ---- databases ----------------------------------------------------------

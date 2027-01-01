@@ -15,7 +15,7 @@ on the same 16-vCPU GCP VM:
    alternating rounds across write and mixed workloads.
 
 Raw JSONL logs: [2026-12-31-gcp-lru.log](2026-12-31-gcp-lru.log) and
-[2026-12-31-gcp-persist.log](2026-12-31-gcp-persist.log).
+[2027-01-01-gcp-persist.log](2027-01-01-gcp-persist.log).
 
 ## Setup & Methodology
 
@@ -71,9 +71,10 @@ Reply check: 6 checks of 2,000 keys (12,000 total), 0 wrong values, 0 errors.
 
 ## Suite 2: NVMe persistence (`--appendfsync everysec`)
 
-Servers configured on `/mnt/nvme`:
+Servers configured on `/mnt/nvme` (`30.75 Gbit/s` inter-VM `iperf3`):
 - **Cachyon (`cachyon-persist`):** `cachyon --dir /mnt/nvme/cachyon --appendfsync everysec`
-  (`TOKIO_WORKER_THREADS=16`, default `--snapshot-threshold 64m` with growth-based retrigger)
+  (`TOKIO_WORKER_THREADS=16`, per-record XXH3-64 checksummed WAL + paced
+  growth-based V2 snapshots with Linux `sync_file_range` writeback bounding)
 - **Redis (`redis-aof`):** `redis-server --save "" --appendonly yes --appendfsync everysec --io-threads 8 --dir /mnt/nvme/redis`
 - **Valkey (`valkey-aof`):** `valkey-server --save "" --appendonly yes --appendfsync everysec --io-threads 8 --dir /mnt/nvme/valkey`
 
@@ -81,43 +82,41 @@ Servers configured on `/mnt/nvme`:
 
 | Workload | Cachyon (`everysec`) | Redis 8.12 AOF (`everysec`, 8 I/O) | Valkey 9.2 AOF (`everysec`, 8 I/O) | Cachyon vs Redis / Valkey |
 |---|---:|---:|---:|---:|
-| SET, unbatched, 64 B (`redis-benchmark`) | **347.5k ±2.3%** | 307.3k ±5.6% | 266.4k ±8.1% | 1.13× / 1.30× |
-| SET, batches of 64, 64 B (`redis-benchmark`) | **2,070.4k ±2.0%** | 767.8k ±0.7% | 725.7k ±0.9% | **2.70× / 2.85×** |
-| 1:10 SET:GET, batches of 16, 64 B (`memtier`) | **4,531.7k ±1.2%** | 1,380.0k ±2.8% | 1,203.1k ±5.6% | **3.28× / 3.77×** |
-| 1:1 SET:GET, batches of 16, 64 B (`memtier`) | **2,648.7k ±2.2%** | 889.5k ±1.0% | 782.1k ±4.1% | **2.98× / 3.39×** |
+| SET, unbatched, 64 B (`redis-benchmark`) | **363.2k ±0.0%** | 319.7k ±4.0% | 257.8k ±7.4% | 1.14× / 1.41× |
+| SET, batches of 64, 64 B (`redis-benchmark`) | **3,189.5k ±1.1%** | 767.8k ±1.4% | 706.5k ±4.6% | **4.15× / 4.51×** |
+| 1:10 SET:GET, batches of 16, 64 B (`memtier`) | **4,615.6k ±0.4%** | 1,392.0k ±1.5% | 1,278.3k ±0.9% | **3.32× / 3.61×** |
+| 1:1 SET:GET, batches of 16, 64 B (`memtier`) | **3,666.8k ±0.5%** | 887.6k ±1.3% | 780.9k ±7.4% | **4.13× / 4.70×** |
 
 ### Latency (ms, median of 3 rounds: p50 / p99 / p99.9)
 
 | Workload | Cachyon (`everysec`) | Redis 8.12 AOF | Valkey 9.2 AOF |
 |---|---:|---:|---:|
-| SET, unbatched, 64 B (`redis-benchmark`) | **0.65 / 1.86** / – | 0.95 / 3.42 / – | 1.04 / 5.21 / – |
-| SET, batches of 64, 64 B (`redis-benchmark`) | **2.67** / 379.4 / – | 29.42 / **144.8** / – | 25.18 / 281.9 / – |
-| 1:10 SET:GET, batches of 16, 64 B (`memtier`) | **1.07 / 4.89 / 24.8** | 4.45 / 8.26 / 44.3 | 4.74 / 19.71 / 33.8 |
-| 1:1 SET:GET, batches of 16, 64 B (`memtier`) | **1.45 / 4.22** / 307.2 | 6.30 / 31.23 / **70.7** | 5.66 / 69.12 / 97.8 |
+| SET, unbatched, 64 B (`redis-benchmark`) | **0.70 / 1.92** / – | 0.86 / 3.22 / – | 1.13 / 5.29 / – |
+| SET, batches of 64, 64 B (`redis-benchmark`) | **3.03 / 9.33** / – | 29.47 / 137.34 / – | 26.48 / 314.11 / – |
+| 1:10 SET:GET, batches of 16, 64 B (`memtier`) | **1.21 / 4.16 / 5.57** | 4.42 / 8.38 / 45.82 | 4.35 / 19.07 / 29.82 |
+| 1:1 SET:GET, batches of 16, 64 B (`memtier`) | **1.64 / 3.92 / 5.18** | 6.40 / 30.21 / 70.66 | 5.76 / 68.61 / 94.72 |
 
 ### Server / Client CPU (vCPUs of 16, median)
 
 | Workload | Cachyon (srv / cli) | Redis AOF (srv / cli) | Valkey AOF (srv / cli) |
 |---|---:|---:|---:|
-| SET, unbatched, 64 B | 9.7 / 11.7 | 7.0 / 10.9 | 7.4 / 8.9 |
-| SET, batches of 64, 64 B | 5.0 / 5.0 | 2.0 / 0.6 | 6.9 / 0.5 |
-| 1:10 SET:GET, batches of 16, 64 B | 12.8 / 12.5 | 3.7 / 4.8 | 8.0 / 4.1 |
-| 1:1 SET:GET, batches of 16, 64 B | 9.6 / 8.0 | 3.4 / 3.5 | 7.3 / 3.0 |
+| SET, unbatched, 64 B | 10.7 / 11.8 | 7.2 / 11.0 | 6.7 / 8.5 |
+| SET, batches of 64, 64 B | 8.2 / 7.4 | 2.0 / 0.6 | 8.4 / 0.5 |
+| 1:10 SET:GET, batches of 16, 64 B | 13.4 / 12.3 | 3.9 / 4.7 | 8.1 / 4.3 |
+| 1:1 SET:GET, batches of 16, 64 B | 13.8 / 10.6 | 3.4 / 3.4 | 7.5 / 2.9 |
 
 Reply check: 9 checks of 2,000 keys (18,000 total), 0 wrong values, 0 errors.
 
 **Takeaways:**
-- **2.7×–3.8× higher persisted throughput:** On 1:10 mixed (`mt-1to10-p16`),
-  Cachyon retains **89.2% of its no-persistence speed** (`4,532k` vs `5,078k`),
-  staying **3.28×** ahead of Redis AOF (`1,380k`) and **3.77×** ahead of Valkey
-  AOF (`1,203k`) with lower p50, p99, and p99.9 latency.
-- **Heavy write workloads (50%–100% SET):** Cachyon sustains **2.65M ops/s** on
-  1:1 SET:GET (**2.98×** Redis / **3.39×** Valkey, p99 **4.22 ms** vs 31.2 ms
-  Redis / 69.1 ms Valkey) and **2.07M writes/s** on 100% batched SET
-  (**2.70×** Redis / **2.85×** Valkey).
-- **Compaction tail-latency caveat:** During sustained multi-million-write/sec
-  storms (`rb-set-p64` and `mt-1to1-p16`), background snapshot compaction
-  (default `--snapshot-threshold 64m`) causes brief write pauses visible at
-  extreme tail percentiles (`rb-set-p64` p99 `379 ms`, `mt-1to1-p16` p99.9
-  `307 ms`), even while median and 1:1 p99 latency stay 4×–16× lower than
-  Redis/Valkey.
+- **3.3×–4.7× higher persisted throughput with per-record XXH3-64 checksums:**
+  On 1:10 mixed (`mt-1to10-p16`), Cachyon retains **90.9% of its no-persistence
+  speed** (`4,616k` vs `5,078k`), staying **3.32×** ahead of Redis AOF
+  (`1,392k`) and **3.61×** ahead of Valkey AOF (`1,278k`).
+- **Heavy write storms (50%–100% SET) with single-digit-millisecond tail
+  latency:** Cachyon sustains **3.67M ops/s** on 1:1 SET:GET (**4.13×** Redis /
+  **4.70×** Valkey) at **`3.92 ms` p99 / `5.18 ms` p99.9** (vs `30.2 / 70.7 ms`
+  Redis and `68.6 / 94.7 ms` Valkey), and **3.19M writes/s** on 100% batched
+  SET (**4.15×** Redis / **4.51×** Valkey) at **`9.33 ms` p99** (vs `137.3 ms`
+  Redis and `314.1 ms` Valkey). Bounding dirty pages in the WAL and pacing
+  background snapshot writes eliminates compaction tail spikes even under
+  multi-million-write/sec bursts.

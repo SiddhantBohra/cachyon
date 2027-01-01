@@ -68,6 +68,15 @@ fn encode(record: &Record) -> Vec<u8> {
     Resp::bulk_array(record.iter().cloned()).to_bytes().to_vec()
 }
 
+fn encode_v2(record: &Record) -> Vec<u8> {
+    let resp = encode(record);
+    let hash = cachyon::xxh3::xxh3_64_with_seed(&resp, 0);
+    let mut framed = Vec::with_capacity(19 + resp.len());
+    framed.extend_from_slice(format!("!{hash:016x}\r\n").as_bytes());
+    framed.extend_from_slice(&resp);
+    framed
+}
+
 /// Open `dir`, returning the handle and everything recovery replayed
 /// (snapshot records first).
 fn open(dir: &Path, policy: FsyncPolicy) -> io::Result<(DataDir, Vec<Record>)> {
@@ -477,9 +486,10 @@ fn truncated_snapshot_ending_in_a_footer_like_record_is_rejected() {
     writer.commit().unwrap();
     let bytes = fs::read(snapshot_path(dir)).unwrap();
     let header_len = bytes.len()
-        - records.iter().map(|r| encode(r).len()).sum::<usize>()
-        - encode(&rec(&["CACHYON-SNAPSHOT-END", "4"])).len();
-    let cut = header_len + encode(&records[0]).len() + encode(&records[1]).len();
+        - records.iter().map(|r| encode_v2(r).len()).sum::<usize>()
+        - encode_v2(&rec(&["CACHYON-SNAPSHOT-END", "4"])).len();
+    let cut = header_len + encode_v2(&records[0]).len() + encode_v2(&records[1]).len();
+    assert_eq!(bytes[cut], b'!', "cut must land cleanly on the next record boundary");
     fs::write(snapshot_path(dir), &bytes[..cut]).unwrap();
 
     match open(dir, FsyncPolicy::Always) {

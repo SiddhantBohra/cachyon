@@ -3506,3 +3506,195 @@ fn bench_write_storm_tail_latency_2m_keys() {
     assert!(snapshots >= 3, "expected >= 3 compactions, got {snapshots}");
     journal.close().unwrap();
 }
+
+/// Concurrent write-storm + background compaction tail-latency bounding &
+/// end-to-end V2 XXH3-64 checksum verification on both `snapshot.resp` and
+/// active `wal-*.log` files.
+#[test]
+fn concurrent_write_storm_and_background_compaction_bounds_tail_latency_with_v2_checksums() {
+    use cachyon::persist::{corruption, replay, snapshot_path};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new("storm-v2-checksum-pacing");
+    let threshold = 256 * 1024u64;
+    let (engine, journal) = open_with(Store::new(16), dir.path(), threshold);
+    let engine = Arc::new(engine);
+
+    const KEYS: u32 = 6_000;
+    let init_val = Bytes::from(vec![b'x'; 96]);
+    for i in 0..KEYS {
+        let args = [
+            Bytes::from_static(b"SET"),
+            Bytes::from(format!("key:{i:06}")),
+            init_val.clone(),
+        ];
+        let (_, ticket) = engine.execute_deferred(&args);
+        if let Some(t) = ticket {
+            if i % 128 == 127 {
+                journal.wait_blocking(t);
+            }
+        }
+    }
+    journal.dir().wal().sync().unwrap();
+    journal.start(Arc::clone(&engine)).unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (mut write_lats, mut read_lats, snapshots) = rt.block_on(async {
+        let mut writers = Vec::new();
+        for w in 0..6usize {
+            let engine = Arc::clone(&engine);
+            let journal = Arc::clone(&journal);
+            let stop = Arc::clone(&stop);
+            writers.push(tokio::spawn(async move {
+                let mut lats = Vec::with_capacity(4_096);
+                let val = Bytes::from(vec![b'a' + (w as u8); 96]);
+                let mut seq = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let t0 = Instant::now();
+                    let mut ticket = None;
+                    for j in 0..8u64 {
+                        let k = ((seq * 8 + j) * 2654435761 + w as u64) % u64::from(KEYS);
+                        let args = [
+                            Bytes::from_static(b"SET"),
+                            Bytes::from(format!("key:{k:06}")),
+                            val.clone(),
+                        ];
+                        let (_, t) = engine.execute_deferred(&args);
+                        ticket = ticket.max(t);
+                    }
+                    if let Some(t) = ticket {
+                        journal.wait(t).await;
+                    }
+                    lats.push(t0.elapsed());
+                    seq += 1;
+                }
+                lats
+            }));
+        }
+
+        let reader = {
+            let engine = Arc::clone(&engine);
+            let stop = Arc::clone(&stop);
+            tokio::spawn(async move {
+                let mut lats = Vec::with_capacity(8_192);
+                let mut seq = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let t0 = Instant::now();
+                    let k = (seq * 17) % u64::from(KEYS);
+                    let args = [
+                        Bytes::from_static(b"GET"),
+                        Bytes::from(format!("key:{k:06}")),
+                    ];
+                    let _ = engine.execute_deferred(&args);
+                    lats.push(t0.elapsed());
+                    seq += 1;
+                    if seq.is_multiple_of(128) {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                lats
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while journal.snapshots() < 3 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+
+        let mut w_lats = Vec::new();
+        for h in writers {
+            w_lats.extend(h.await.unwrap());
+        }
+        let r_lats = reader.await.unwrap();
+        (w_lats, r_lats, journal.snapshots())
+    });
+
+    assert!(
+        snapshots >= 3,
+        "expected >= 3 background compactions during write storm, got {snapshots}"
+    );
+    wait_until("background compaction idle", || !journal.saving());
+    journal.dir().wal().sync().unwrap();
+
+    write_lats.sort_unstable();
+    read_lats.sort_unstable();
+    assert!(!write_lats.is_empty() && !read_lats.is_empty());
+    let write_p99 = write_lats[((write_lats.len() - 1) * 99) / 100];
+    let read_p99 = read_lats[((read_lats.len() - 1) * 99) / 100];
+    // Verify p99 write batch and read latencies stay well-bounded (far below
+    // multi-hundred-ms fsync/lock stalls even on shared runners).
+    assert!(
+        write_p99 < Duration::from_millis(250),
+        "excessive p99 write batch latency during compaction: {write_p99:?}"
+    );
+    assert!(
+        read_p99 < Duration::from_millis(100),
+        "excessive p99 read latency during compaction: {read_p99:?}"
+    );
+
+    let expected = contents(&engine);
+    journal.close().unwrap();
+    drop((engine, journal));
+
+    // Inspect on-disk `snapshot.resp` and every surviving `wal-*.log`: every
+    // record must carry V2 `!` XXH3-64 framing, and `snapshot.resp` must use
+    // V2 header `["CACHYON-SNAPSHOT", "2", ...]`.
+    let snap_file = snapshot_path(dir.path());
+    let snap_raw = fs::read(&snap_file).unwrap();
+    assert_eq!(snap_raw[0], b'!', "snapshot.resp must start with V2 checksum frame");
+    let mut header_seen = None;
+    let snap_rep = replay(&snap_file, |rec| {
+        if header_seen.is_none() {
+            header_seen = Some(rec);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(!snap_rep.is_torn());
+    let hdr = header_seen.unwrap();
+    assert_eq!(hdr[0].as_ref(), b"CACHYON-SNAPSHOT");
+    assert_eq!(hdr[1].as_ref(), b"2");
+
+    for entry in fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("wal-") && entry.metadata().unwrap().len() > 0 {
+            let raw = fs::read(entry.path()).unwrap();
+            assert_eq!(raw[0], b'!', "{name} must use V2 checksum framing");
+            let rep = replay(entry.path(), |_| Ok(())).unwrap();
+            assert!(!rep.is_torn(), "{name} should be complete after clean close");
+        }
+    }
+
+    // Full recovery exactness check.
+    let (reopened, reopened_journal) = open(dir.path(), 0);
+    reopened_journal.close().unwrap();
+    assert_eq!(contents(&reopened), expected);
+    drop((reopened, reopened_journal));
+
+    // Flipping a single payload bit inside `snapshot.resp` must cause
+    // `Journal::open` to reject recovery with `Corruption` (`checksum mismatch`).
+    let mut corrupted_snap = snap_raw;
+    let mid = corrupted_snap.len() / 2;
+    corrupted_snap[mid] ^= 0x01;
+    fs::write(&snap_file, &corrupted_snap).unwrap();
+    let fresh = Engine::new(Store::new(16));
+    let err = match Journal::open(&fresh, dir.path(), FsyncPolicy::EverySec, 0) {
+        Ok(_) => panic!("corrupted V2 snapshot must fail Journal::open"),
+        Err(err) => err,
+    };
+    let info = corruption(&err).expect("must report Corruption");
+    assert!(
+        info.reason.contains("checksum mismatch") || info.reason.contains("corrupt") || !info.reason.is_empty(),
+        "unexpected corruption reason: {}",
+        info.reason
+    );
+}

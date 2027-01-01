@@ -95,7 +95,7 @@ wait "$PID_S" "$PID_C"
 
 echo "Uploading workspace to $SERVER_VM and client harness to $CLIENT_VM..."
 TARBALL="$(mktemp /tmp/cachyon-src-XXXXXX.tgz)"
-tar -C "$ROOT" --exclude=target --exclude=bench-out --exclude=.git --exclude=.claude -czf "$TARBALL" .
+tar -C "$ROOT" --exclude=target --exclude=bench-out --exclude=.git --exclude=.claude --exclude=tests/ecosystem/node_modules --exclude=tests/ecosystem/.venv -czf "$TARBALL" .
 gcloud compute scp "$TARBALL" "$SERVER_VM:/tmp/cachyon-src.tgz" --project="$PROJECT" --zone="$ZONE" --quiet &
 PID_S=$!
 gcloud compute scp --recurse "$ROOT/bench/gcp/client" "$CLIENT_VM:/tmp/bench-client" --project="$PROJECT" --zone="$ZONE" --quiet &

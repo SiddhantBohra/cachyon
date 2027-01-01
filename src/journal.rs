@@ -236,6 +236,73 @@ const CHECK_EVERY: Duration = Duration::from_millis(100);
 /// Default size the log may reach before it is compacted into a snapshot.
 pub const DEFAULT_SNAPSHOT_THRESHOLD: u64 = 64 * 1024 * 1024;
 
+/// Initial unthrottled burst (`4 MiB`) for background compaction so small
+/// snapshots in unit and integration tests pay `0 ms` pacing sleep.
+const SNAPSHOT_PACE_BURST_BYTES: u64 = 4 * 1024 * 1024;
+/// Byte cadence (`256 KiB`) between pacing checks once past the initial burst.
+const SNAPSHOT_PACE_WINDOW_BYTES: u64 = 256 * 1024;
+/// Steady background snapshot write rate (`128 MiB/s`) after the initial burst,
+/// leaving ample NVMe bandwidth for concurrent WAL appends and `fdatasync`.
+const SNAPSHOT_PACE_BYTES_PER_SEC: u64 = 128 * 1024 * 1024;
+/// Cap (`2 ms`) on any single pacing sleep between `256 KiB` chunks.
+const SNAPSHOT_PACE_MAX_SLEEP: Duration = Duration::from_millis(2);
+
+/// Smooth I/O rate pacer for background snapshot compaction (`run_snapshots`).
+struct SnapshotPacer {
+    enabled: bool,
+    written_bytes: u64,
+    burst_base_bytes: u64,
+    last_check_bytes: u64,
+    burst_ended_at: Option<Instant>,
+}
+
+impl SnapshotPacer {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            written_bytes: 0,
+            burst_base_bytes: 0,
+            last_check_bytes: 0,
+            burst_ended_at: None,
+        }
+    }
+
+    /// Record `chunk_bytes` written to the snapshot file and return a brief
+    /// (`<= 2 ms`) sleep duration when ahead of the `128 MiB/s` steady pace
+    /// after the initial `4 MiB` burst. Always called outside all shard locks.
+    fn on_write(&mut self, chunk_bytes: u64, now: Instant) -> Option<Duration> {
+        if !self.enabled || chunk_bytes == 0 {
+            return None;
+        }
+        self.written_bytes = self.written_bytes.saturating_add(chunk_bytes);
+        if self.written_bytes <= SNAPSHOT_PACE_BURST_BYTES {
+            return None;
+        }
+        let Some(started) = self.burst_ended_at else {
+            self.burst_ended_at = Some(now);
+            self.burst_base_bytes = self.written_bytes;
+            self.last_check_bytes = self.written_bytes;
+            return None;
+        };
+        if self.written_bytes.saturating_sub(self.last_check_bytes) < SNAPSHOT_PACE_WINDOW_BYTES {
+            return None;
+        }
+        self.last_check_bytes = self.written_bytes;
+        let throttled_bytes = self.written_bytes.saturating_sub(self.burst_base_bytes);
+        let target_ns = (u128::from(throttled_bytes) * 1_000_000_000u128)
+            / u128::from(SNAPSHOT_PACE_BYTES_PER_SEC);
+        let target = Duration::from_nanos(target_ns.min(u128::from(u64::MAX)) as u64);
+        let elapsed = now.saturating_duration_since(started);
+        if target > elapsed {
+            let ahead = (target - elapsed).min(SNAPSHOT_PACE_MAX_SLEEP);
+            if !ahead.is_zero() {
+                return Some(ahead);
+            }
+        }
+        None
+    }
+}
+
 /// The clock replay runs at: before every expiry, so replay never expires a
 /// key itself (the log says when keys were removed).
 pub(crate) const REPLAY_NOW: u64 = 0;
@@ -855,7 +922,7 @@ impl Journal {
             if !asked && (trigger == 0 || size < trigger) {
                 continue;
             }
-            let taken = self.snapshot(engine.store());
+            let taken = self.snapshot_inner(engine.store(), true);
             // Only now: until the snapshot is written it is in progress.
             if asked {
                 self.requested.store(false, Ordering::Release);
@@ -879,6 +946,10 @@ impl Journal {
     /// Write a snapshot of `store` (which must be the store this journal is
     /// installed on) and drop the log it covers. See the module docs.
     pub fn snapshot(&self, store: &Store) -> io::Result<SnapshotStats> {
+        self.snapshot_inner(store, false)
+    }
+
+    fn snapshot_inner(&self, store: &Store, pace_io: bool) -> io::Result<SnapshotStats> {
         let _one = self.snapshotting.lock();
         let started = Instant::now();
         // Pre-create and directory-sync the next WAL generation and the
@@ -919,11 +990,18 @@ impl Journal {
         let mut stop_cow = StopCow::new(store);
 
         let mut snapshot = cut_snapshot.finish()?;
+        let mut pacer = SnapshotPacer::new(pace_io);
+        let mut prev_bytes = snapshot.bytes();
         let mut records = 0u64;
         let mut longest_copy = Duration::ZERO;
         for code in libraries {
             snapshot.write(&[Bytes::from_static(LIBRARY), code])?;
             records += 1;
+            let cur_bytes = snapshot.bytes();
+            if let Some(sleep_for) = pacer.on_write(cur_bytes.saturating_sub(prev_bytes), Instant::now()) {
+                std::thread::sleep(sleep_for);
+            }
+            prev_bytes = cur_bytes;
         }
         let mut chunk = SnapshotChunk::with_capacity(256 * 1024);
         for index in 0..store.shard_count() {
@@ -934,8 +1012,13 @@ impl Journal {
                 &mut chunk,
                 || true,
                 |chunk| {
+                    // Called outside every shard lock.
+                    let chunk_bytes = chunk.bytes_len() as u64;
                     snapshot.write_chunk(chunk)?;
                     records += chunk.records();
+                    if let Some(sleep_for) = pacer.on_write(chunk_bytes, Instant::now()) {
+                        std::thread::sleep(sleep_for);
+                    }
                     Ok(true)
                 },
             )?;
@@ -2472,5 +2555,53 @@ mod tests {
             journal.close().unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_pacer_skips_initial_4mb_burst_and_paces_at_128mb_per_sec() {
+        let t0 = Instant::now();
+
+        // Disabled pacer (foreground `SAVE`) never sleeps regardless of volume.
+        let mut off = SnapshotPacer::new(false);
+        for step in 0..200u64 {
+            assert_eq!(off.on_write(256 * 1024, t0 + Duration::from_micros(step)), None);
+        }
+
+        // Enabled pacer (background compaction): first 4 MiB burst pays 0 ms sleep.
+        let mut pacer = SnapshotPacer::new(true);
+        for _ in 0..64 {
+            assert_eq!(pacer.on_write(64 * 1024, t0), None);
+        }
+        assert_eq!(pacer.written_bytes, SNAPSHOT_PACE_BURST_BYTES);
+
+        // First chunk crossing 4 MiB arms `burst_ended_at` with 0 ms sleep.
+        assert_eq!(pacer.on_write(64 * 1024, t0), None);
+
+        // Next three 64 KiB slices (< 256 KiB window) pay 0 ms sleep.
+        for _ in 0..3 {
+            assert_eq!(pacer.on_write(64 * 1024, t0), None);
+        }
+
+        // 4th 64 KiB slice reaches 256 KiB past burst_base_bytes at t0 -> sleeps ~1.953 ms (<= 2 ms).
+        let sleep1 = pacer
+            .on_write(64 * 1024, t0)
+            .expect("ahead of 128 MiB/s pace must sleep");
+        assert!(
+            sleep1 >= Duration::from_micros(1_900) && sleep1 <= SNAPSHOT_PACE_MAX_SLEEP,
+            "unexpected pacing sleep: {sleep1:?}"
+        );
+
+        // If 256 KiB more is written after 3 ms have already elapsed (slower than 128 MiB/s),
+        // no sleep is needed.
+        assert_eq!(
+            pacer.on_write(256 * 1024, t0 + Duration::from_millis(5)),
+            None
+        );
+
+        // Even an oversized single chunk caps individual sleep at SNAPSHOT_PACE_MAX_SLEEP (2 ms).
+        let capped = pacer
+            .on_write(8 * 1024 * 1024, t0 + Duration::from_millis(5))
+            .expect("oversized burst past 4 MiB must pace");
+        assert_eq!(capped, SNAPSHOT_PACE_MAX_SLEEP);
     }
 }
