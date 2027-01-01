@@ -86,7 +86,10 @@ fn print(engine: &Engine, section: Section, now: u64) -> String {
         Section::Server => {
             line!("# Server");
             line!("redis_version:{REDIS_VERSION}");
-            line!("redis_mode:standalone");
+            line!(
+                "redis_mode:{}",
+                if engine.cluster().is_enabled() { "cluster" } else { "standalone" }
+            );
             line!("cachyon_version:{}", env!("CARGO_PKG_VERSION"));
             line!("os:{} {}", std::env::consts::OS, std::env::consts::ARCH);
             line!("arch_bits:{}", usize::BITS);
@@ -108,7 +111,7 @@ fn print(engine: &Engine, section: Section, now: u64) -> String {
         Section::Clients => {
             line!("# Clients");
             line!("connected_clients:{}", stats.connected());
-            line!("cluster_connections:0");
+            line!("cluster_connections:{}", engine.cluster().active_connections());
             line!("maxclients:{}", stats.max_clients());
             line!("blocked_clients:{}", engine.store().blocked());
         }
@@ -185,7 +188,7 @@ fn print(engine: &Engine, section: Section, now: u64) -> String {
         }
         Section::Cluster => {
             line!("# Cluster");
-            line!("cluster_enabled:0");
+            line!("cluster_enabled:{}", u8::from(engine.cluster().is_enabled()));
         }
         Section::Keyspace => {
             // A line for each database that holds a key.

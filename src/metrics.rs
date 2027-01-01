@@ -249,6 +249,42 @@ pub fn render_prometheus(engine: &Engine) -> String {
         u8::from(repl.is_replica && repl.master_link_up)
     );
 
+    let cluster = engine.cluster();
+    let cluster_enabled = cluster.is_enabled();
+    let (cluster_state, cluster_slots_assigned, cluster_known_nodes) = if cluster_enabled {
+        let req_full = cluster.require_full_coverage();
+        let st = cluster.state_read();
+        let (assigned, _ok, _pfail, _fail, state_ok) = st.slot_health(req_full);
+        let known = st.nodes.values().filter(|n| !n.handshake).count();
+        (u8::from(state_ok), assigned, known)
+    } else {
+        (0, 0, 0)
+    };
+    metric!(
+        "cachyon_cluster_enabled",
+        "gauge",
+        "Whether Redis Cluster mode is enabled (1 = enabled, 0 = standalone).",
+        u8::from(cluster_enabled)
+    );
+    metric!(
+        "cachyon_cluster_state",
+        "gauge",
+        "Cluster health state (1 = ok, 0 = fail or standalone).",
+        cluster_state
+    );
+    metric!(
+        "cachyon_cluster_slots_assigned",
+        "gauge",
+        "Number of hash slots currently assigned across the cluster (0..16384).",
+        cluster_slots_assigned
+    );
+    metric!(
+        "cachyon_cluster_known_nodes",
+        "gauge",
+        "Number of known nodes in the cluster topology.",
+        cluster_known_nodes
+    );
+
     out
 }
 

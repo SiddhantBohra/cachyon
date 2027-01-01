@@ -4111,6 +4111,83 @@ impl Store {
         keys
     }
 
+    /// Whether `key` exists and is live at `now` (does not count as a hit/miss).
+    pub fn contains_key(&self, key: &[u8], now: u64) -> bool {
+        let mut shard = self.lock(key);
+        shard.contains(key, now)
+    }
+
+    /// Count live keys whose Redis Cluster hash slot equals `slot`.
+    pub fn count_keys_in_slot(&self, slot: u16, now: u64) -> usize {
+        let mut all = self.lock_all_to_read();
+        let mut count = 0usize;
+        for shard in all.shards_mut() {
+            for (key, _) in shard.iter_live(now) {
+                if crate::cluster::key_hash_slot(key) == slot {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Return up to `count` live keys whose Redis Cluster hash slot equals `slot`.
+    pub fn get_keys_in_slot(&self, slot: u16, count: usize, now: u64) -> Vec<Bytes> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut all = self.lock_all_to_read();
+        let mut out = Vec::with_capacity(count.min(256));
+        'outer: for shard in all.shards_mut() {
+            for (key, _) in shard.iter_live(now) {
+                if crate::cluster::key_hash_slot(key) == slot {
+                    out.push(Bytes::copy_from_slice(key));
+                    if out.len() >= count {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Tally live key counts per hash slot (for `CLUSTER SLOT-STATS`).
+    pub fn slot_key_counts(&self, now: u64) -> HashMap<u16, usize> {
+        let mut all = self.lock_all_to_read();
+        let mut counts = HashMap::new();
+        for shard in all.shards_mut() {
+            for (key, _) in shard.iter_live(now) {
+                *counts.entry(crate::cluster::key_hash_slot(key)).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    /// Delete all live keys in this database whose hash slot lies in any of
+    /// `ranges` (inclusive `(start, end)` pairs), returning the deleted keys.
+    pub fn trim_slots(&self, ranges: &[(u16, u16)], now: u64) -> Vec<Bytes> {
+        let mut all = self.lock_all();
+        let mut deleted = Vec::new();
+        for shard in all.shards_mut() {
+            let matching: Vec<Bytes> = shard
+                .iter_live(now)
+                .filter_map(|(key, _)| {
+                    let slot = crate::cluster::key_hash_slot(key);
+                    ranges
+                        .iter()
+                        .any(|&(s, e)| slot >= s && slot <= e)
+                        .then(|| Bytes::copy_from_slice(key))
+                })
+                .collect();
+            for key in matching {
+                if shard.delete(&key, now) {
+                    deleted.push(key);
+                }
+            }
+        }
+        deleted
+    }
+
     /// `(live keys, live keys with an expiry)` as one point-in-time snapshot.
     /// Unlike [`Store::len`], expired keys awaiting reclamation do not count.
     pub fn key_counts(&self, now: u64) -> (usize, usize) {

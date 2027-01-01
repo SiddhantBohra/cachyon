@@ -8,6 +8,7 @@ use bytes::Bytes;
 
 pub mod arrays;
 pub mod bitmaps;
+pub mod cluster;
 pub mod command;
 pub mod config;
 pub mod dump;

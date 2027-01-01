@@ -11,6 +11,7 @@
 //! - Fail-fast `path:line: ...` error reporting on unknown directives or
 //!   invalid values
 
+use crate::cluster::DEFAULT_NODE_TIMEOUT_MS;
 use crate::diagnostics::DebugCommand;
 use crate::persist::FsyncPolicy;
 use crate::replication::{
@@ -93,6 +94,14 @@ pub struct FileConfig {
     pub min_replicas_max_lag: Option<u64>,
     pub metrics_port: Option<u16>,
     pub metrics_bind: Option<String>,
+    pub cluster_enabled: Option<bool>,
+    pub cluster_config_file: Option<PathBuf>,
+    pub cluster_node_timeout: Option<u64>,
+    pub cluster_port: Option<u16>,
+    pub cluster_announce_ip: Option<String>,
+    pub cluster_announce_port: Option<u16>,
+    pub cluster_announce_bus_port: Option<u16>,
+    pub cluster_require_full_coverage: Option<bool>,
 }
 
 /// Parse a Redis memory size (`memtoll`): non-negative decimal bytes with an
@@ -721,6 +730,63 @@ fn apply_directive(
             }
             config.metrics_bind = Some(val.to_string());
         }
+        "cluster-enabled" => {
+            let val = expect_one()?;
+            let enabled = parse_yes_no(val)
+                .ok_or_else(|| err(format!("cluster-enabled must be yes or no, not '{val}'")))?;
+            config.cluster_enabled = Some(enabled);
+        }
+        "cluster-config-file" => {
+            let val = expect_one()?;
+            if val.is_empty() {
+                return Err(err("directive 'cluster-config-file' cannot be empty".into()));
+            }
+            config.cluster_config_file = Some(PathBuf::from(val));
+        }
+        "cluster-node-timeout" => {
+            let val = expect_one()?;
+            let ms: u64 = val
+                .parse()
+                .map_err(|_| err(format!("invalid cluster-node-timeout '{val}'")))?;
+            if ms == 0 {
+                return Err(err("cluster-node-timeout must be at least 1".into()));
+            }
+            config.cluster_node_timeout = Some(ms);
+        }
+        "cluster-port" => {
+            let val = expect_one()?;
+            let port: u16 = val
+                .parse()
+                .map_err(|_| err(format!("invalid cluster-port '{val}'")))?;
+            config.cluster_port = Some(port);
+        }
+        "cluster-announce-ip" => {
+            let val = expect_one()?;
+            config.cluster_announce_ip = Some(val.to_string());
+        }
+        "cluster-announce-port" => {
+            let val = expect_one()?;
+            let port: u16 = val
+                .parse()
+                .map_err(|_| err(format!("invalid cluster-announce-port '{val}'")))?;
+            config.cluster_announce_port = Some(port);
+        }
+        "cluster-announce-bus-port" => {
+            let val = expect_one()?;
+            let port: u16 = val
+                .parse()
+                .map_err(|_| err(format!("invalid cluster-announce-bus-port '{val}'")))?;
+            config.cluster_announce_bus_port = Some(port);
+        }
+        "cluster-require-full-coverage" => {
+            let val = expect_one()?;
+            let yes = parse_yes_no(val).ok_or_else(|| {
+                err(format!(
+                    "cluster-require-full-coverage must be yes or no, not '{val}'"
+                ))
+            })?;
+            config.cluster_require_full_coverage = Some(yes);
+        }
         other => {
             return Err(err(format!("unknown directive '{other}'")));
         }
@@ -752,6 +818,8 @@ pub struct RewriteState {
     pub slowlog_entry_max_argc: u64,
     pub slowlog_entry_max_string_len: u64,
     pub replicaof: Option<(String, u16)>,
+    pub cluster_node_timeout: u64,
+    pub cluster_require_full_coverage: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -773,9 +841,11 @@ enum MutableKey {
     SlowlogEntryMaxArgc,
     SlowlogEntryMaxStringLen,
     ReplicaOf,
+    ClusterNodeTimeout,
+    ClusterRequireFullCoverage,
 }
 
-const ALL_MUTABLE_KEYS: [MutableKey; 17] = [
+const ALL_MUTABLE_KEYS: [MutableKey; 19] = [
     MutableKey::MaxClients,
     MutableKey::MaxMemory,
     MutableKey::MaxMemoryPolicy,
@@ -793,6 +863,8 @@ const ALL_MUTABLE_KEYS: [MutableKey; 17] = [
     MutableKey::SlowlogEntryMaxArgc,
     MutableKey::SlowlogEntryMaxStringLen,
     MutableKey::ReplicaOf,
+    MutableKey::ClusterNodeTimeout,
+    MutableKey::ClusterRequireFullCoverage,
 ];
 
 impl MutableKey {
@@ -815,6 +887,8 @@ impl MutableKey {
             "slowlog-entry-max-argc" => Some(MutableKey::SlowlogEntryMaxArgc),
             "slowlog-entry-max-string-len" => Some(MutableKey::SlowlogEntryMaxStringLen),
             "replicaof" | "slaveof" => Some(MutableKey::ReplicaOf),
+            "cluster-node-timeout" => Some(MutableKey::ClusterNodeTimeout),
+            "cluster-require-full-coverage" => Some(MutableKey::ClusterRequireFullCoverage),
             _ => None,
         }
     }
@@ -848,6 +922,10 @@ impl MutableKey {
                 state.slowlog_entry_max_string_len == DEFAULT_SLOWLOG_ENTRY_MAX_STRING_LEN
             }
             MutableKey::ReplicaOf => state.replicaof.is_none(),
+            MutableKey::ClusterNodeTimeout => {
+                state.cluster_node_timeout == DEFAULT_NODE_TIMEOUT_MS
+            }
+            MutableKey::ClusterRequireFullCoverage => state.cluster_require_full_coverage,
         }
     }
 
@@ -939,6 +1017,14 @@ impl MutableKey {
                     }
                 }
             }
+            MutableKey::ClusterNodeTimeout => args
+                .first()
+                .and_then(|v| v.parse::<u64>().ok())
+                .is_some_and(|v| v == state.cluster_node_timeout && args.len() == 1),
+            MutableKey::ClusterRequireFullCoverage => args
+                .first()
+                .and_then(|v| parse_yes_no(v))
+                .is_some_and(|v| v == state.cluster_require_full_coverage && args.len() == 1),
         }
     }
 
@@ -992,6 +1078,17 @@ impl MutableKey {
                 .replicaof
                 .as_ref()
                 .map(|(host, port)| format!("replicaof {} {port}", format_config_token(host))),
+            MutableKey::ClusterNodeTimeout => {
+                Some(format!("cluster-node-timeout {}", state.cluster_node_timeout))
+            }
+            MutableKey::ClusterRequireFullCoverage => Some(format!(
+                "cluster-require-full-coverage {}",
+                if state.cluster_require_full_coverage {
+                    "yes"
+                } else {
+                    "no"
+                }
+            )),
         }
     }
 }
@@ -1324,6 +1421,8 @@ slaveof 10.0.0.1 6379
             slowlog_entry_max_argc: DEFAULT_SLOWLOG_ENTRY_MAX_ARGC,
             slowlog_entry_max_string_len: DEFAULT_SLOWLOG_ENTRY_MAX_STRING_LEN,
             replicaof: None,
+            cluster_node_timeout: DEFAULT_NODE_TIMEOUT_MS,
+            cluster_require_full_coverage: true,
         };
         let out = rewrite_config_text(orig, &state);
         assert!(out.contains("# Leading comment\nport 6379\n\n# Memory settings\n"));

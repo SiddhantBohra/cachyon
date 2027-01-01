@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use cachyon::cluster::{ClusterConfig, DEFAULT_CONFIG_FILE, DEFAULT_NODE_TIMEOUT_MS};
 use cachyon::commands::config::apply_slowlog_settings;
 use cachyon::config_file::{self, parse_memory_bytes, FileConfig, MAX_SHARDS};
 use cachyon::diagnostics::DebugCommand;
@@ -28,6 +29,11 @@ Usage: cachyon [PATH/TO/cachyon.conf] [--config PATH]
                [--tls-port PORT --tls-cert-file PATH --tls-key-file PATH
                  [--tls-ca-cert-file PATH] [--tls-auth-clients yes|optional|no]]
                [--tls-replication yes|no]
+               [--cluster-enabled yes|no [--cluster-config-file PATH]
+                 [--cluster-node-timeout MS] [--cluster-port PORT]
+                 [--cluster-announce-ip IP] [--cluster-announce-port PORT]
+                 [--cluster-announce-bus-port PORT]
+                 [--cluster-require-full-coverage yes|no]]
                [--dir PATH [--appendonly yes|no] [--appendfsync always|everysec]
                  [--snapshot-threshold SIZE]]
                [--maxmemory SIZE] [--maxmemory-policy POLICY]
@@ -138,6 +144,7 @@ struct Config {
     min_replicas_max_lag: Option<u64>,
     metrics_port: u16,
     metrics_bind: Option<String>,
+    cluster: ClusterConfig,
 }
 
 fn parse_yes_no_flag(flag: &str, text: &str) -> Result<bool> {
@@ -193,6 +200,18 @@ fn merge_file_and_cli(file: FileConfig, cli: FileConfig) -> FileConfig {
         min_replicas_max_lag: cli.min_replicas_max_lag.or(file.min_replicas_max_lag),
         metrics_port: cli.metrics_port.or(file.metrics_port),
         metrics_bind: cli.metrics_bind.or(file.metrics_bind),
+        cluster_enabled: cli.cluster_enabled.or(file.cluster_enabled),
+        cluster_config_file: cli.cluster_config_file.or(file.cluster_config_file),
+        cluster_node_timeout: cli.cluster_node_timeout.or(file.cluster_node_timeout),
+        cluster_port: cli.cluster_port.or(file.cluster_port),
+        cluster_announce_ip: cli.cluster_announce_ip.or(file.cluster_announce_ip),
+        cluster_announce_port: cli.cluster_announce_port.or(file.cluster_announce_port),
+        cluster_announce_bus_port: cli
+            .cluster_announce_bus_port
+            .or(file.cluster_announce_bus_port),
+        cluster_require_full_coverage: cli
+            .cluster_require_full_coverage
+            .or(file.cluster_require_full_coverage),
     }
 }
 
@@ -212,7 +231,6 @@ fn parse_args() -> Result<Config> {
             config_path = Some(PathBuf::from(args.next().unwrap()));
         }
     }
-
     while let Some(flag) = args.next() {
         let mut value = || args.next().with_context(|| format!("{flag} needs a value"));
         match flag.as_str() {
@@ -407,6 +425,38 @@ fn parse_args() -> Result<Config> {
             "--metrics-bind" => {
                 cli.metrics_bind = Some(value()?);
             }
+            "--cluster-enabled" => {
+                cli.cluster_enabled = Some(parse_yes_no_flag("--cluster-enabled", &value()?)?);
+            }
+            "--cluster-config-file" => {
+                cli.cluster_config_file = Some(PathBuf::from(value()?));
+            }
+            "--cluster-node-timeout" => {
+                let ms: u64 = value()?.parse().context("invalid --cluster-node-timeout")?;
+                if ms == 0 {
+                    bail!("--cluster-node-timeout must be at least 1");
+                }
+                cli.cluster_node_timeout = Some(ms);
+            }
+            "--cluster-port" => {
+                let p: u16 = value()?.parse().context("invalid --cluster-port")?;
+                cli.cluster_port = Some(p);
+            }
+            "--cluster-announce-ip" => {
+                cli.cluster_announce_ip = Some(value()?);
+            }
+            "--cluster-announce-port" => {
+                cli.cluster_announce_port =
+                    Some(value()?.parse().context("invalid --cluster-announce-port")?);
+            }
+            "--cluster-announce-bus-port" => {
+                cli.cluster_announce_bus_port =
+                    Some(value()?.parse().context("invalid --cluster-announce-bus-port")?);
+            }
+            "--cluster-require-full-coverage" => {
+                cli.cluster_require_full_coverage =
+                    Some(parse_yes_no_flag("--cluster-require-full-coverage", &value()?)?);
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -545,6 +595,20 @@ fn parse_args() -> Result<Config> {
         min_replicas_max_lag: merged.min_replicas_max_lag,
         metrics_port: merged.metrics_port.unwrap_or(0),
         metrics_bind: merged.metrics_bind,
+        cluster: ClusterConfig {
+            enabled: merged.cluster_enabled.unwrap_or(false),
+            config_file: merged
+                .cluster_config_file
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_FILE)),
+            node_timeout_ms: merged
+                .cluster_node_timeout
+                .unwrap_or(DEFAULT_NODE_TIMEOUT_MS),
+            cluster_port: merged.cluster_port.filter(|&p| p != 0),
+            announce_ip: merged.cluster_announce_ip.filter(|s| !s.is_empty()),
+            announce_port: merged.cluster_announce_port.filter(|&p| p != 0),
+            announce_bus_port: merged.cluster_announce_bus_port.filter(|&p| p != 0),
+            require_full_coverage: merged.cluster_require_full_coverage.unwrap_or(true),
+        },
     })
 }
 
@@ -808,6 +872,7 @@ async fn run() -> Result<()> {
         replicaof: config.replicaof.clone(),
         masterauth: config.masterauth.clone(),
         tls_connector,
+        cluster: config.cluster.enabled.then_some(config.cluster.clone()),
         ..Options::default()
     };
     let listeners = Listeners {

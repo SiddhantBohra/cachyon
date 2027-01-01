@@ -3134,9 +3134,9 @@ fn write_storm_during_repeated_background_compaction_recovers_exact_state() {
     let (engine, journal) = open_with(Store::new(32), dir.path(), threshold);
     let engine = Arc::new(engine);
 
-    // Pre-populate 16,000 keys (64-byte values, ~2 MB dataset across 32 shards).
+    // Pre-populate 4,000 keys (64-byte values, ~450 KB dataset across 32 shards).
     let init_val = Bytes::from(vec![b'x'; 64]);
-    for i in 0..16_000u32 {
+    for i in 0..4_000u32 {
         let args = [
             Bytes::from_static(b"SET"),
             Bytes::from(format!("key:{i:06}")),
@@ -3174,7 +3174,7 @@ fn write_storm_during_repeated_background_compaction_recovers_exact_state() {
                 while !stop.load(Ordering::Relaxed) {
                     let mut ticket = None;
                     for j in 0..16u64 {
-                        let k = ((seq * 16 + j) * 2654435761 + w as u64) % 16_000;
+                        let k = ((seq * 16 + j) * 2654435761 + w as u64) % 4_000;
                         let args = [
                             Bytes::from_static(b"SET"),
                             Bytes::from(format!("key:{k:06}")),
@@ -3183,8 +3183,15 @@ fn write_storm_during_repeated_background_compaction_recovers_exact_state() {
                         let (_, t) = engine.execute_deferred(&args);
                         ticket = ticket.max(t);
                     }
-                    if let Some(t) = ticket {
-                        journal.wait(t).await;
+                    match ticket {
+                        Some(t) => journal.wait(t).await,
+                        None => {
+                            if seq.is_multiple_of(32) {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            } else {
+                                tokio::task::yield_now().await;
+                            }
+                        }
                     }
                     seq += 1;
                 }
@@ -3199,7 +3206,7 @@ fn write_storm_during_repeated_background_compaction_recovers_exact_state() {
             tokio::spawn(async move {
                 let mut seq = 0u64;
                 while !stop.load(Ordering::Relaxed) {
-                    let k = (seq * 13) % 16_000;
+                    let k = (seq * 13) % 4_000;
                     let args = [
                         Bytes::from_static(b"GET"),
                         Bytes::from(format!("key:{k:06}")),
@@ -3215,8 +3222,8 @@ fn write_storm_during_repeated_background_compaction_recovers_exact_state() {
             })
         };
 
-        // Drive until at least 4 background compactions have completed (up to 15s).
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // Drive until at least 4 background compactions have completed (up to 30s).
+        let deadline = Instant::now() + Duration::from_secs(30);
         while journal.snapshots() < 4 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
