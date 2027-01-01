@@ -34,8 +34,9 @@ and RESP3:
   replication), **Cachyon Warden** HA (`cachyon --warden [warden.conf]`,
   Redis Sentinel-compatible with `--sentinel` alias, `WARDEN`/`SENTINEL`
   commands, `__sentinel__:hello` discovery, quorum SDOWN/ODOWN + leader
-  election + automatic failover + `+switch-master` Pub/Sub + split-brain
-  old-primary demotion), and Redis-compatible **Cluster Mode** (all 31 `CLUSTER` subcommands, `ASKING`, `READONLY`, `READWRITE`,
+  election + automatic failover + `+switch-master` Pub/Sub + **quorum-lease
+  primary self-fencing** that rejects split-brain writes before failover on
+  network partitions + automatic old-primary demotion), and Redis-compatible **Cluster Mode** (all 31 `CLUSTER` subcommands, `ASKING`, `READONLY`, `READWRITE`,
   CRC16-XMODEM hash slots with `{hash_tag}`, TCP cluster bus gossip,
   heartbeats & cross-node `PUBLISH`/`SPUBLISH` propagation,
   `MOVED`/`ASK`/`TRYAGAIN`/`CROSSSLOT`/`CLUSTERDOWN` routing, live online slot

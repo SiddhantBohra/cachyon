@@ -59,7 +59,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::{Condvar, Mutex};
 use rustls_pki_types::ServerName;
 use std::cell::Cell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::net::IpAddr;
@@ -109,8 +109,15 @@ pub(crate) const REPL_STREAM_HEADER: &[u8] = b"$CACHYON-STREAM";
 
 /// Exact Redis error reply for client writes against a read-only replica.
 pub const READONLY_ERROR: &str = "READONLY You can't write against a read only replica.";
+/// Error reply when a Warden-managed primary's quorum lease has expired or
+/// been actively fenced, preventing split-brain writes during partitions.
+pub const WARDEN_FENCED_ERROR: &str =
+    "READONLY Warden quorum lease expired; primary is fenced against split-brain.";
 /// Exact Redis error reply when `min-replicas-to-write` is not satisfied.
 pub const NOREPLICAS_ERROR: &str = "NOREPLICAS Not enough good replicas to write.";
+
+/// Minimum Warden quorum lease duration accepted by `REPLCONF WARDEN-LEASE`.
+const MIN_WARDEN_LEASE_MS: u64 = 50;
 /// Exact Redis error reply when `WAIT` is executed on a replica.
 pub const WAIT_ON_REPLICA_ERROR: &str = "ERR WAIT cannot be used with replica instances. Please also note that since Redis 4.0 if a replica is configured to be writable (which is not the default) writes to replicas are just local and are not propagated.";
 /// Error reply when `WAITAOF` is executed on a replica.
@@ -763,6 +770,14 @@ impl Default for HotFlags {
     }
 }
 
+#[derive(Default)]
+struct WardenLeaseState {
+    epoch: u64,
+    quorum: u32,
+    /// Active lease expirations per Warden ID (`warden_id -> expires_at_mono_ms`).
+    holders: HashMap<String, u64>,
+}
+
 /// Replication coordinator owned by an [`Engine`].
 pub struct Replication {
     hot: HotFlags,
@@ -825,6 +840,22 @@ pub struct Replication {
     /// Counters for tests and diagnostics.
     full_syncs: AtomicU64,
     partial_syncs: AtomicU64,
+
+    /// Monotonic origin for lock-free Warden quorum lease expiry checks.
+    boot_instant: Instant,
+    /// True once a Warden quorum has established a write lease (or actively
+    /// fenced this primary). Standalone / non-Warden primaries leave this
+    /// false so the hot path pays zero cost.
+    lease_fencing_enabled: AtomicBool,
+    /// Monotonic deadline (ms since `boot_instant`) until which at least
+    /// `quorum` Wardens hold valid leases. Writes past this instant fail with
+    /// [`WARDEN_FENCED_ERROR`].
+    lease_valid_until_ms: AtomicU64,
+    /// Latest Warden configuration epoch observed on this primary.
+    lease_epoch: AtomicU64,
+    /// Quorum lease holder table (only locked on low-frequency Warden
+    /// heartbeats, never on client read/write hot paths).
+    warden_lease: Mutex<WardenLeaseState>,
 }
 
 impl Replication {
@@ -873,6 +904,11 @@ impl Replication {
             full_sync_times: Mutex::new(VecDeque::new()),
             full_syncs: AtomicU64::new(0),
             partial_syncs: AtomicU64::new(0),
+            boot_instant: Instant::now(),
+            lease_fencing_enabled: AtomicBool::new(false),
+            lease_valid_until_ms: AtomicU64::new(0),
+            lease_epoch: AtomicU64::new(0),
+            warden_lease: Mutex::new(WardenLeaseState::default()),
         }
     }
 
@@ -947,8 +983,123 @@ impl Replication {
             self.replica_read_only.load(Ordering::Relaxed)
         } else {
             self.min_replicas_to_write.load(Ordering::Relaxed) > 0
+                || self.lease_fencing_enabled.load(Ordering::Relaxed)
         };
         self.hot.write_guard.store(guard, Ordering::Release);
+    }
+
+    #[inline]
+    fn monotonic_ms(&self) -> u64 {
+        self.boot_instant.elapsed().as_millis() as u64
+    }
+
+    /// Whether Warden quorum-lease self-fencing is currently armed on this primary.
+    #[inline]
+    pub fn warden_lease_active(&self) -> bool {
+        self.lease_fencing_enabled.load(Ordering::Acquire)
+    }
+
+    /// Whether this primary is currently self-fenced because its Warden quorum
+    /// lease expired or was actively fenced.
+    #[inline]
+    pub fn is_warden_fenced(&self) -> bool {
+        self.lease_fencing_enabled.load(Ordering::Acquire)
+            && self.monotonic_ms() > self.lease_valid_until_ms.load(Ordering::Acquire)
+    }
+
+    /// Remaining milliseconds on the active Warden quorum lease (`0` if fenced
+    /// or not armed).
+    pub fn warden_lease_remaining_ms(&self) -> u64 {
+        if !self.warden_lease_active() {
+            return 0;
+        }
+        self.lease_valid_until_ms
+            .load(Ordering::Acquire)
+            .saturating_sub(self.monotonic_ms())
+    }
+
+    fn reset_warden_lease(&self) {
+        let mut st = self.warden_lease.lock();
+        st.epoch = 0;
+        st.quorum = 0;
+        st.holders.clear();
+        self.lease_valid_until_ms.store(0, Ordering::Release);
+        self.lease_epoch.store(0, Ordering::Release);
+        self.lease_fencing_enabled.store(false, Ordering::Release);
+    }
+
+    fn renew_warden_lease(
+        &self,
+        warden_id: String,
+        epoch: u64,
+        quorum: u32,
+        lease_ms: u64,
+    ) -> Reply {
+        if self.is_replica() {
+            return Err(Resp::error("ERR cannot renew warden lease on a replica"));
+        }
+        if warden_id.is_empty() || quorum == 0 || lease_ms < MIN_WARDEN_LEASE_MS {
+            return Err(Resp::error(SYNTAX));
+        }
+        let now = self.monotonic_ms();
+        let deadline = now.saturating_add(lease_ms);
+        let mut armed_now = false;
+        {
+            let mut st = self.warden_lease.lock();
+            if epoch < st.epoch {
+                return Err(Resp::error("ERR stale warden lease epoch"));
+            }
+            if epoch > st.epoch {
+                st.epoch = epoch;
+                st.quorum = quorum;
+                st.holders.clear();
+            } else {
+                st.quorum = st.quorum.max(quorum);
+            }
+            st.holders.insert(warden_id, deadline);
+            st.holders.retain(|_, exp| *exp > now);
+
+            let needed = st.quorum as usize;
+            if st.holders.len() >= needed {
+                let mut deadlines: Vec<u64> = st.holders.values().copied().collect();
+                deadlines.sort_unstable_by(|a, b| b.cmp(a));
+                let quorum_deadline = deadlines[needed - 1];
+                self.lease_valid_until_ms
+                    .store(quorum_deadline, Ordering::Release);
+                self.lease_epoch.store(st.epoch, Ordering::Release);
+                if !self.lease_fencing_enabled.swap(true, Ordering::AcqRel) {
+                    armed_now = true;
+                }
+            }
+        }
+        if armed_now {
+            self.refresh_write_guard();
+        }
+        Ok(Resp::ok())
+    }
+
+    fn fence_warden_lease(&self, epoch: u64) -> Reply {
+        if self.is_replica() {
+            return Ok(Resp::ok());
+        }
+        let mut armed_now = false;
+        {
+            let mut st = self.warden_lease.lock();
+            if epoch < st.epoch {
+                return Err(Resp::error("ERR stale warden lease epoch"));
+            }
+            st.epoch = epoch;
+            st.holders.clear();
+            self.lease_valid_until_ms.store(0, Ordering::Release);
+            self.lease_epoch.store(epoch, Ordering::Release);
+            if !self.lease_fencing_enabled.swap(true, Ordering::AcqRel) {
+                armed_now = true;
+            }
+        }
+        if armed_now {
+            self.refresh_write_guard();
+        }
+        Ok(Resp::ok())
     }
 
     // ---- Configuration getters & setters -----------------------------------
@@ -1047,9 +1198,9 @@ impl Replication {
     // ---- Write guard enforcement (`READONLY` / `NOREPLICAS`) ---------------
 
     /// Check whether a client command `args` must be refused due to
-    /// `replica-read-only` or `min-replicas-to-write`. Only called when
-    /// [`write_guard_active`] is `true`.
-    #[cold]
+    /// `replica-read-only`, Warden quorum-lease self-fencing, or
+    /// `min-replicas-to-write`. Only called when [`write_guard_active`] is
+    /// `true`.
     #[inline(never)]
     pub(crate) fn write_refusal(&self, args: &[Bytes]) -> Option<Resp> {
         let row = command::describe(args).ok()?;
@@ -1060,9 +1211,8 @@ impl Replication {
     }
 
     /// Check whether a known write command (e.g. a write called from inside a
-    /// Lua script or function) must be refused due to `replica-read-only` or
-    /// `min-replicas-to-write`.
-    #[cold]
+    /// Lua script or function) must be refused due to `replica-read-only`,
+    /// Warden quorum-lease self-fencing, or `min-replicas-to-write`.
     #[inline(never)]
     pub(crate) fn write_refusal_for_write(&self) -> Option<Resp> {
         if self.is_replica() {
@@ -1070,6 +1220,9 @@ impl Replication {
                 return Some(Resp::error(READONLY_ERROR));
             }
             return None;
+        }
+        if self.is_warden_fenced() {
+            return Some(Resp::error(WARDEN_FENCED_ERROR));
         }
         let min = self.min_replicas_to_write();
         if min > 0 && self.good_replicas_count() < min {
@@ -1758,6 +1911,7 @@ impl Replication {
             self.hot.streaming.store(false, Ordering::Release);
             self.hot.is_replica.store(true, Ordering::Release);
             self.set_store_replica_mode(true);
+            self.reset_warden_lease();
             self.refresh_write_guard();
             (gen, cancel_rx)
         };
@@ -1853,6 +2007,7 @@ impl Replication {
         self.offset_tx.send_replace(off);
         self.hot.is_replica.store(false, Ordering::Release);
         self.set_store_replica_mode(false);
+        self.reset_warden_lease();
         self.refresh_write_guard();
     }
 
@@ -1935,6 +2090,37 @@ impl Replication {
     pub(crate) fn cmd_replconf(&self, meta: Option<&mut ReplicaMeta>, args: &[Bytes]) -> Reply {
         if args.is_empty() {
             return Ok(Resp::ok());
+        }
+        // Cachyon Warden quorum lease & active fencing subcommands.
+        if args[0].eq_ignore_ascii_case(b"warden-lease") {
+            if args.len() == 2 && args[1].eq_ignore_ascii_case(b"off") {
+                self.reset_warden_lease();
+                self.refresh_write_guard();
+                return Ok(Resp::ok());
+            }
+            if args.len() != 5 {
+                return Err(Resp::error(SYNTAX));
+            }
+            let warden_id = String::from_utf8_lossy(&args[1]).into_owned();
+            let epoch = parse_i64(&args[2])
+                .and_then(|v| u64::try_from(v).ok())
+                .ok_or_else(|| Resp::error(NOT_INTEGER))?;
+            let quorum = parse_i64(&args[3])
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| Resp::error(NOT_INTEGER))?;
+            let lease_ms = parse_i64(&args[4])
+                .and_then(|v| u64::try_from(v).ok())
+                .ok_or_else(|| Resp::error(NOT_INTEGER))?;
+            return self.renew_warden_lease(warden_id, epoch, quorum, lease_ms);
+        }
+        if args[0].eq_ignore_ascii_case(b"warden-fence") {
+            if args.len() != 2 {
+                return Err(Resp::error(SYNTAX));
+            }
+            let epoch = parse_i64(&args[1])
+                .and_then(|v| u64::try_from(v).ok())
+                .ok_or_else(|| Resp::error(NOT_INTEGER))?;
+            return self.fence_warden_lease(epoch);
         }
         if !args.len().is_multiple_of(2) {
             return Err(Resp::error(SYNTAX));
@@ -2094,6 +2280,18 @@ impl Replication {
         line!("repl_backlog_size:{backlog_size}");
         line!("repl_backlog_first_byte_offset:{backlog_first}");
         line!("repl_backlog_histlen:{backlog_histlen}");
+        if !is_replica && self.warden_lease_active() {
+            line!("warden_lease_active:1");
+            line!(
+                "warden_lease_epoch:{}",
+                self.lease_epoch.load(Ordering::Acquire)
+            );
+            line!(
+                "warden_lease_remaining_ms:{}",
+                self.warden_lease_remaining_ms()
+            );
+            line!("warden_fenced:{}", u8::from(self.is_warden_fenced()));
+        }
     }
 
     /// Build the reply to `ROLE`.
@@ -3536,5 +3734,128 @@ mod tests {
         engine.replication().promote_to_master();
         assert!(!engine.store().hooks_active());
         assert!(!engine.replication().is_streaming());
+    }
+
+    #[test]
+    fn warden_quorum_lease_arm_expire_fence_and_epoch_rules() {
+        let repl = Replication::new(4);
+        assert!(!repl.write_guard_active());
+        assert!(!repl.warden_lease_active());
+        assert!(!repl.is_warden_fenced());
+
+        // Single Warden renewal below quorum=2 must NOT arm fencing yet.
+        assert_eq!(
+            repl.cmd_replconf(
+                None,
+                &[
+                    Bytes::from_static(b"WARDEN-LEASE"),
+                    Bytes::from_static(b"w1"),
+                    Bytes::from_static(b"0"),
+                    Bytes::from_static(b"2"),
+                    Bytes::from_static(b"120"),
+                ],
+            ),
+            Ok(Resp::ok())
+        );
+        assert!(!repl.warden_lease_active());
+        assert!(!repl.write_guard_active());
+
+        // Second distinct Warden satisfies quorum=2 -> lease armed, writes allowed.
+        assert_eq!(
+            repl.cmd_replconf(
+                None,
+                &[
+                    Bytes::from_static(b"WARDEN-LEASE"),
+                    Bytes::from_static(b"w2"),
+                    Bytes::from_static(b"0"),
+                    Bytes::from_static(b"2"),
+                    Bytes::from_static(b"120"),
+                ],
+            ),
+            Ok(Resp::ok())
+        );
+        assert!(repl.warden_lease_active());
+        assert!(repl.write_guard_active());
+        assert!(!repl.is_warden_fenced());
+        assert_eq!(repl.write_refusal_for_write(), None);
+
+        // Minority renewal (only w1 keeps renewing while w2 stops) must NOT extend
+        // the quorum deadline past w2's expiration.
+        std::thread::sleep(Duration::from_millis(70));
+        assert_eq!(
+            repl.cmd_replconf(
+                None,
+                &[
+                    Bytes::from_static(b"WARDEN-LEASE"),
+                    Bytes::from_static(b"w1"),
+                    Bytes::from_static(b"0"),
+                    Bytes::from_static(b"2"),
+                    Bytes::from_static(b"500"),
+                ],
+            ),
+            Ok(Resp::ok())
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        // w2's 120ms lease has now expired even though w1 renewed for 500ms -> FENCED!
+        assert!(repl.is_warden_fenced());
+        assert_eq!(
+            repl.write_refusal_for_write(),
+            Some(Resp::error(WARDEN_FENCED_ERROR))
+        );
+        // Reads are still allowed while fenced.
+        assert_eq!(
+            repl.write_refusal(&[Bytes::from_static(b"GET"), Bytes::from_static(b"k")]),
+            None
+        );
+        // Writes are refused with READONLY.
+        assert_eq!(
+            repl.write_refusal(&[
+                Bytes::from_static(b"SET"),
+                Bytes::from_static(b"k"),
+                Bytes::from_static(b"v"),
+            ]),
+            Some(Resp::error(WARDEN_FENCED_ERROR))
+        );
+
+        // Active WARDEN-FENCE advances epoch to 2 and rejects stale epoch 1 renewals.
+        assert_eq!(
+            repl.cmd_replconf(
+                None,
+                &[
+                    Bytes::from_static(b"WARDEN-FENCE"),
+                    Bytes::from_static(b"2"),
+                ],
+            ),
+            Ok(Resp::ok())
+        );
+        assert!(repl.is_warden_fenced());
+        assert!(matches!(
+            repl.cmd_replconf(
+                None,
+                &[
+                    Bytes::from_static(b"WARDEN-LEASE"),
+                    Bytes::from_static(b"w1"),
+                    Bytes::from_static(b"1"),
+                    Bytes::from_static(b"2"),
+                    Bytes::from_static(b"500"),
+                ],
+            ),
+            Err(Resp::Error(e)) if e.starts_with(b"ERR stale warden lease epoch")
+        ));
+
+        // WARDEN-LEASE OFF disarms fencing and clears hot write_guard.
+        assert_eq!(
+            repl.cmd_replconf(
+                None,
+                &[
+                    Bytes::from_static(b"WARDEN-LEASE"),
+                    Bytes::from_static(b"OFF"),
+                ],
+            ),
+            Ok(Resp::ok())
+        );
+        assert!(!repl.warden_lease_active());
+        assert!(!repl.write_guard_active());
+        assert!(!repl.is_warden_fenced());
     }
 }

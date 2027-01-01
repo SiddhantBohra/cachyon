@@ -1064,3 +1064,388 @@ async fn warden_cli_flag_warden_conf_and_warden_commands() {
     primary.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ----------------------------------------------------------------- Test 7: Level 1 Quorum Lease Self-Fencing
+
+/// Controllable TCP proxy used to simulate an asymmetric network partition
+/// between Wardens and the Primary while a direct minority client can still
+/// reach the isolated Primary.
+struct PartitionProxy {
+    addr: SocketAddr,
+    blackhole: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl PartitionProxy {
+    async fn start(target: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (blackhole_tx, mut blackhole_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else {
+                    break;
+                };
+                if *blackhole_rx.borrow() {
+                    drop(inbound);
+                    continue;
+                }
+                let mut rx = blackhole_rx.clone();
+                tokio::spawn(async move {
+                    let Ok(mut outbound) = TcpStream::connect(target).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        _ = async {
+                            while rx.changed().await.is_ok() {
+                                if *rx.borrow() {
+                                    break;
+                                }
+                            }
+                        } => {}
+                    }
+                });
+                let _ = &mut blackhole_rx;
+            }
+        });
+        Self {
+            addr,
+            blackhole: blackhole_tx,
+            task,
+        }
+    }
+
+    fn set_blackhole(&self, blocked: bool) {
+        let _ = self.blackhole.send(blocked);
+    }
+}
+
+impl Drop for PartitionProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn warden_quorum_lease_prevents_split_brain_writes_on_partition() {
+    let dir = temp_dir("quorum-lease-partition");
+
+    // 1. Start Primary + 2 Replicas + controllable TCP partition proxy in front
+    //    of Primary for the Warden links.
+    let primary = DataNode::start(Options::default()).await;
+    let proxy = PartitionProxy::start(primary.addr).await;
+    let replica1 = DataNode::start(Options {
+        replicaof: Some(("127.0.0.1".to_string(), primary.addr.port())),
+        ..Options::default()
+    })
+    .await;
+    let replica2 = DataNode::start(Options {
+        replicaof: Some(("127.0.0.1".to_string(), primary.addr.port())),
+        ..Options::default()
+    })
+    .await;
+
+    // Minority client connects directly to primary (survives the Warden partition).
+    let mut minority_client = primary.client().await;
+    wait_until!(Duration::from_secs(5), "both replicas online", {
+        match minority_client.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => String::from_utf8_lossy(&info).contains("connected_slaves:2"),
+            _ => false,
+        }
+    });
+    assert_eq!(
+        minority_client.send(&["SET", "lease:seed", "v0"]).await,
+        Resp::ok()
+    );
+    assert_eq!(
+        minority_client.send(&["WAIT", "2", "3000"]).await,
+        Resp::Integer(2)
+    );
+
+    // 2. Start 3 Wardens (quorum=2, down_after_ms=800 -> lease_ms=640) monitoring
+    //    Primary via the partition proxy.
+    let mut wardens = Vec::new();
+    for i in 0..3 {
+        let mut m = MonitoredMasterConfig::new("mymaster", "127.0.0.1", proxy.addr.port(), 2);
+        m.down_after_ms = 800;
+        m.failover_timeout_ms = 5000;
+        m.parallel_syncs = 1;
+        let cfg = SentinelConfig {
+            config_file: Some(dir.join(format!("warden-{i}.conf"))),
+            masters: vec![m],
+            ..SentinelConfig::default()
+        };
+        wardens.push(SentinelNode::start(cfg).await);
+    }
+
+    // Wait for topology discovery AND quorum lease arming on Primary.
+    for (idx, w) in wardens.iter().enumerate() {
+        let mut wc = w.client().await;
+        wait_until!(
+            Duration::from_secs(6),
+            format!("warden {idx} discovers 2 replicas and 2 peers"),
+            {
+                let reps_ok = matches!(
+                    wc.send(&["WARDEN", "REPLICAS", "mymaster"]).await,
+                    Resp::Array(reps) if reps.len() == 2
+                );
+                let peers_ok = matches!(
+                    wc.send(&["WARDEN", "SENTINELS", "mymaster"]).await,
+                    Resp::Array(peers) if peers.len() == 2
+                );
+                reps_ok && peers_ok
+            }
+        );
+    }
+
+    wait_until!(Duration::from_secs(4), "primary arms Warden quorum lease", {
+        match minority_client.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => {
+                let s = String::from_utf8_lossy(&info);
+                s.contains("warden_lease_active:1") && s.contains("warden_fenced:0")
+            }
+            _ => false,
+        }
+    });
+    assert_eq!(
+        minority_client.send(&["SET", "lease:armed", "ok"]).await,
+        Resp::ok()
+    );
+
+    // Subscribe to +switch-master on Warden 0 to timestamp exact promotion.
+    let mut sub = wardens[0].client().await;
+    assert!(matches!(
+        sub.send(&["SUBSCRIBE", "+switch-master"]).await,
+        Resp::Array(_)
+    ));
+
+    // 3. Simulate an asymmetric partition: blackhole all 3 Wardens from Primary
+    //    while ALSO having a simulated minority-side 1-of-3 Warden keep trying
+    //    to renew Primary's lease (1 < quorum 2) AND a minority client hammering
+    //    writes directly against Primary!
+    let stop_minority_renew = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let renew_flag = Arc::clone(&stop_minority_renew);
+    let primary_addr = primary.addr;
+    let minority_renewer = tokio::spawn(async move {
+        let mut c = Client::connect(primary_addr).await;
+        while !renew_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = c
+                .send(&["REPLCONF", "WARDEN-LEASE", "minority-warden", "0", "2", "640"])
+                .await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    });
+
+    proxy.set_blackhole(true);
+
+    let (fence_tx, fence_rx) = oneshot::channel::<Instant>();
+    let post_fence_accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let post_fence_counter = Arc::clone(&post_fence_accepted);
+    let stop_writer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_flag = Arc::clone(&stop_writer);
+
+    let writer_task = tokio::spawn(async move {
+        let mut fence_tx = Some(fence_tx);
+        let mut fenced = false;
+        let mut seq = 0u64;
+        while !writer_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            let key = format!("split:{seq}");
+            let reply = minority_client.send(&["SET", &key, "v"]).await;
+            seq += 1;
+            match reply {
+                Resp::Error(e) if e.starts_with(b"READONLY Warden quorum lease expired") => {
+                    if !fenced {
+                        fenced = true;
+                        if let Some(tx) = fence_tx.take() {
+                            let _ = tx.send(Instant::now());
+                        }
+                    }
+                }
+                Resp::Simple(s) if s == b"OK".as_slice() => {
+                    if fenced {
+                        post_fence_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                other => panic!("unexpected reply from partitioned primary: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        minority_client
+    });
+
+    // Wait for +switch-master from Warden 0 and record promotion timestamp.
+    let switch_msg = sub.read_reply(Duration::from_secs(10)).await;
+    let t_promote = Instant::now();
+    let t_fence = tokio::time::timeout(Duration::from_secs(2), fence_rx)
+        .await
+        .expect("primary must self-fence on partition")
+        .expect("fence timestamp channel");
+
+    // Fundamental split-brain invariant: old primary self-fenced strictly BEFORE promotion!
+    assert!(
+        t_fence < t_promote,
+        "split-brain violation: primary fenced {:?} AFTER promotion",
+        t_fence.saturating_duration_since(t_promote)
+    );
+    // Keep hammering for 250ms after promotion to verify zero post-fence writes sneak through.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    stop_writer.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop_minority_renew.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut minority_client = writer_task.await.unwrap();
+    let _ = minority_renewer.await;
+    assert_eq!(
+        post_fence_accepted.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "isolated old primary must accept ZERO writes after fencing"
+    );
+
+    // Reads on the fenced old primary still work cleanly, and INFO reports warden_fenced:1.
+    assert_eq!(
+        minority_client.send(&["GET", "lease:seed"]).await,
+        Resp::bulk("v0")
+    );
+    let Resp::Bulk(fenced_info) = minority_client.send(&["INFO", "replication"]).await else {
+        panic!("expected INFO");
+    };
+    let fenced_info_str = String::from_utf8_lossy(&fenced_info);
+    assert!(fenced_info_str.contains("warden_lease_active:1"));
+    assert!(fenced_info_str.contains("warden_fenced:1"));
+
+    // Extract newly promoted master port from +switch-master.
+    let Resp::Array(parts) = switch_msg else {
+        panic!("expected pubsub message array, got {switch_msg:?}");
+    };
+    let Resp::Bulk(payload_bytes) = &parts[2] else {
+        panic!("expected bulk payload");
+    };
+    let payload = String::from_utf8_lossy(payload_bytes).into_owned();
+    let tokens: Vec<&str> = payload.split_whitespace().collect();
+    let new_master_port: u16 = tokens[4].parse().unwrap();
+    assert!(
+        new_master_port == replica1.addr.port() || new_master_port == replica2.addr.port(),
+        "unexpected promoted port {new_master_port}"
+    );
+
+    // 4. Verify the newly promoted primary accepts writes and arms its own quorum lease!
+    let mut new_primary_client =
+        Client::connect(SocketAddr::from(([127, 0, 0, 1], new_master_port))).await;
+    assert_eq!(
+        new_primary_client
+            .send(&["SET", "after:partition", "new_primary_ok"])
+            .await,
+        Resp::ok()
+    );
+    wait_until!(
+        Duration::from_secs(6),
+        "newly promoted primary arms Warden quorum lease at epoch >= 1",
+        {
+            match new_primary_client.send(&["INFO", "replication"]).await {
+                Resp::Bulk(info) => {
+                    let s = String::from_utf8_lossy(&info);
+                    s.contains("warden_lease_active:1")
+                        && s.contains("warden_fenced:0")
+                        && !s.contains("warden_lease_epoch:0")
+                }
+                _ => false,
+            }
+        }
+    );
+
+    // 5. Heal the network partition -> Wardens automatically demote the old
+    //    primary to replicate the new primary and converge its data.
+    proxy.set_blackhole(false);
+    wait_until!(
+        Duration::from_secs(6),
+        "healed old primary automatically demoted and synced",
+        {
+            match minority_client.send(&["INFO", "replication"]).await {
+                Resp::Bulk(info) => {
+                    let s = String::from_utf8_lossy(&info);
+                    s.contains("role:slave")
+                        && s.contains(&format!("master_port:{new_master_port}"))
+                        && s.contains("master_link_status:up")
+                        && minority_client.send(&["GET", "after:partition"]).await
+                            == Resp::bulk("new_primary_ok")
+                }
+                _ => false,
+            }
+        }
+    );
+
+    for w in wardens {
+        w.shutdown().await;
+    }
+    drop(proxy);
+    primary.shutdown().await;
+    replica1.shutdown().await;
+    replica2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn warden_quorum_lease_config_and_dynamic_toggle() {
+    let dir = temp_dir("quorum-lease-toggle");
+    let primary = DataNode::start(Options::default()).await;
+    let mut pc = primary.client().await;
+
+    // Start single Warden (quorum=1, down_after_ms=600) with quorum-lease enabled by default.
+    let mut m = MonitoredMasterConfig::new("toggle-master", "127.0.0.1", primary.addr.port(), 1);
+    m.down_after_ms = 600;
+    let conf_path = dir.join("warden.conf");
+    let cfg = SentinelConfig {
+        config_file: Some(conf_path.clone()),
+        masters: vec![m],
+        ..SentinelConfig::default()
+    };
+    let warden = SentinelNode::start(cfg).await;
+    let mut wc = warden.client().await;
+
+    wait_until!(Duration::from_secs(4), "quorum lease armed on primary", {
+        match pc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => String::from_utf8_lossy(&info).contains("warden_lease_active:1"),
+            _ => false,
+        }
+    });
+
+    // Dynamically disable quorum-lease -> Warden persists `warden quorum-lease ... no`
+    // and disarms the primary's lease so writes stay allowed without renewals.
+    assert_eq!(
+        wc.send(&["WARDEN", "SET", "toggle-master", "quorum-lease", "no"])
+            .await,
+        Resp::ok()
+    );
+    let parsed = parse_sentinel_conf(&conf_path).unwrap();
+    assert!(!parsed.masters[0].quorum_lease);
+
+    wait_until!(Duration::from_secs(4), "primary lease disarmed", {
+        match pc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => !String::from_utf8_lossy(&info).contains("warden_lease_active"),
+            _ => false,
+        }
+    });
+    assert_eq!(pc.send(&["SET", "after:off", "ok"]).await, Resp::ok());
+
+    // Re-enable quorum-lease dynamically -> primary re-arms.
+    assert_eq!(
+        wc.send(&["WARDEN", "SET", "toggle-master", "quorum-lease", "yes"])
+            .await,
+        Resp::ok()
+    );
+    let parsed = parse_sentinel_conf(&conf_path).unwrap();
+    assert!(parsed.masters[0].quorum_lease);
+
+    wait_until!(Duration::from_secs(4), "primary lease re-armed", {
+        match pc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => {
+                let s = String::from_utf8_lossy(&info);
+                s.contains("warden_lease_active:1") && s.contains("warden_fenced:0")
+            }
+            _ => false,
+        }
+    });
+
+    warden.shutdown().await;
+    primary.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

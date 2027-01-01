@@ -54,6 +54,29 @@ pub const DEFAULT_FAILOVER_TIMEOUT_MS: u64 = 180_000;
 /// Default `parallel-syncs` count during replica reconfiguration.
 pub const DEFAULT_PARALLEL_SYNCS: u32 = 1;
 
+/// Compute the Warden quorum lease duration in milliseconds for a given
+/// `down-after-milliseconds` threshold.
+///
+/// Always strictly less than `down_after_ms` (80% of `down_after_ms`, clamped
+/// to `[50, down_after_ms - 1]`) so an isolated primary self-fences before a
+/// Warden quorum can declare SDOWN/ODOWN and promote a replica.
+pub fn compute_warden_lease_ms(down_after_ms: u64) -> u64 {
+    if down_after_ms <= 50 {
+        return 50;
+    }
+    ((down_after_ms.saturating_mul(4)) / 5)
+        .min(down_after_ms - 1)
+        .max(50)
+}
+
+fn parse_bool_yes_no(val: &str) -> Option<bool> {
+    match val.to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" => Some(true),
+        "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 const HELLO_CHANNEL: &str = "__sentinel__:hello";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -73,6 +96,7 @@ pub struct MonitoredMasterConfig {
     pub down_after_ms: u64,
     pub failover_timeout_ms: u64,
     pub parallel_syncs: u32,
+    pub quorum_lease: bool,
     pub auth_pass: Option<String>,
     pub auth_user: Option<String>,
     pub config_epoch: u64,
@@ -91,6 +115,7 @@ impl MonitoredMasterConfig {
             down_after_ms: DEFAULT_DOWN_AFTER_MS,
             failover_timeout_ms: DEFAULT_FAILOVER_TIMEOUT_MS,
             parallel_syncs: DEFAULT_PARALLEL_SYNCS,
+            quorum_lease: true,
             auth_pass: None,
             auth_user: None,
             config_epoch: 0,
@@ -345,6 +370,29 @@ pub fn parse_sentinel_conf_str(source_name: &str, text: &str) -> Result<Sentinel
                         }
                         m.parallel_syncs = count;
                     }
+                    "quorum-lease" => {
+                        require_arity(
+                            source_name,
+                            line_no,
+                            "warden quorum-lease",
+                            sub_args,
+                            2,
+                        )?;
+                        let m = find_master_mut(
+                            &mut cfg.masters,
+                            &master_index,
+                            &sub_args[0],
+                            source_name,
+                            line_no,
+                        )?;
+                        let enabled = parse_bool_yes_no(&sub_args[1]).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "{source_name}:{line_no}: invalid quorum-lease '{}' (expected yes or no)",
+                                sub_args[1]
+                            )
+                        })?;
+                        m.quorum_lease = enabled;
+                    }
                     "auth-pass" => {
                         require_arity(source_name, line_no, "sentinel auth-pass", sub_args, 2)?;
                         let m = find_master_mut(
@@ -585,6 +633,9 @@ pub fn write_sentinel_conf(path: &Path, config: &SentinelConfig) -> Result<()> {
                 master.parallel_syncs
             );
         }
+        if !master.quorum_lease {
+            let _ = writeln!(out, "warden quorum-lease {name} no");
+        }
         if let Some(user) = &master.auth_user {
             let _ = writeln!(
                 out,
@@ -807,6 +858,7 @@ struct MasterState {
     down_after_ms: u64,
     failover_timeout_ms: u64,
     parallel_syncs: u32,
+    quorum_lease: bool,
     auth_pass: Option<String>,
     auth_user: Option<String>,
 
@@ -871,6 +923,7 @@ impl MasterState {
             down_after_ms: cfg.down_after_ms,
             failover_timeout_ms: cfg.failover_timeout_ms,
             parallel_syncs: cfg.parallel_syncs,
+            quorum_lease: cfg.quorum_lease,
             auth_pass: cfg.auth_pass.clone(),
             auth_user: cfg.auth_user.clone(),
             config_epoch: cfg.config_epoch,
@@ -908,6 +961,7 @@ impl MasterState {
             down_after_ms: self.down_after_ms,
             failover_timeout_ms: self.failover_timeout_ms,
             parallel_syncs: self.parallel_syncs,
+            quorum_lease: self.quorum_lease,
             auth_pass: self.auth_pass.clone(),
             auth_user: self.auth_user.clone(),
             config_epoch: self.config_epoch,
@@ -2074,6 +2128,7 @@ fn cmd_sentinel_set(sentinel: &Sentinel, args: &[Bytes]) -> Resp {
         FailoverTimeout(u64),
         ParallelSyncs(u32),
         Quorum(u32),
+        QuorumLease(bool),
         AuthPass(Option<String>),
         AuthUser(Option<String>),
     }
@@ -2098,6 +2153,10 @@ fn cmd_sentinel_set(sentinel: &Sentinel, args: &[Bytes]) -> Resp {
                 Ok(q) if q > 0 => changes.push(Change::Quorum(q)),
                 _ => return Resp::error("ERR Invalid quorum value"),
             },
+            "quorum-lease" => match parse_bool_yes_no(&val) {
+                Some(b) => changes.push(Change::QuorumLease(b)),
+                None => return Resp::error("ERR Invalid quorum-lease value (expected yes or no)"),
+            },
             "auth-pass" => {
                 changes.push(Change::AuthPass(if val.is_empty() {
                     None
@@ -2120,20 +2179,51 @@ fn cmd_sentinel_set(sentinel: &Sentinel, args: &[Bytes]) -> Resp {
         }
     }
 
+    let mut disarm_target: Option<(String, u16, Option<String>, Option<String>)> = None;
     {
         let mut inner = sentinel.inner.lock();
         let Some(m) = inner.masters.get_mut(name.as_ref()) else {
             return Resp::error("ERR No such master with that name");
         };
+        let was_lease = m.quorum_lease;
         for change in changes {
             match change {
                 Change::DownAfter(ms) => m.down_after_ms = ms,
                 Change::FailoverTimeout(ms) => m.failover_timeout_ms = ms,
                 Change::ParallelSyncs(n) => m.parallel_syncs = n,
                 Change::Quorum(q) => m.quorum = q,
+                Change::QuorumLease(b) => m.quorum_lease = b,
                 Change::AuthPass(p) => m.auth_pass = p,
                 Change::AuthUser(u) => m.auth_user = u,
             }
+        }
+        if was_lease && !m.quorum_lease {
+            disarm_target = Some((
+                m.ip.clone(),
+                m.port,
+                m.auth_user.clone(),
+                m.auth_pass.clone(),
+            ));
+        }
+    }
+    if let Some((ip, port, auth_user, auth_pass)) = disarm_target {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let timeout = Duration::from_millis(500);
+                if let Ok(mut client) = RespClient::connect(
+                    &ip,
+                    port,
+                    auth_user.as_deref(),
+                    auth_pass.as_deref(),
+                    timeout,
+                )
+                .await
+                {
+                    let _ = client
+                        .command(&[b"REPLCONF", b"WARDEN-LEASE", b"OFF"], timeout)
+                        .await;
+                }
+            });
         }
     }
     sentinel.flush_config_best_effort();
@@ -2542,6 +2632,7 @@ struct MasterSnapshot {
     ip: String,
     port: u16,
     down_after_ms: u64,
+    quorum_lease: bool,
     auth_user: Option<String>,
     auth_pass: Option<String>,
     current_epoch: u64,
@@ -2562,6 +2653,7 @@ fn snapshot_master(sentinel: &Sentinel, master_name: &str) -> Option<MasterSnaps
         ip: m.ip.clone(),
         port: m.port,
         down_after_ms: m.down_after_ms,
+        quorum_lease: m.quorum_lease,
         auth_user: m.auth_user.clone(),
         auth_pass: m.auth_pass.clone(),
         current_epoch: inner.current_epoch,
@@ -2604,7 +2696,8 @@ async fn run_master_monitor(
         };
 
         let down_after = Duration::from_millis(snap.down_after_ms);
-        let ping_interval = (down_after / 3).clamp(Duration::from_millis(50), Duration::from_millis(1000));
+        let ping_divisor = if snap.quorum_lease { 4 } else { 3 };
+        let ping_interval = (down_after / ping_divisor).clamp(Duration::from_millis(50), Duration::from_millis(1000));
         let info_interval = (down_after / 2).clamp(Duration::from_millis(100), Duration::from_millis(2000));
         let hello_interval = (down_after / 2).clamp(Duration::from_millis(120), Duration::from_millis(2000));
         let rpc_timeout = (down_after / 2).clamp(Duration::from_millis(150), Duration::from_millis(2000));
@@ -3019,6 +3112,55 @@ async fn probe_primary(
             *conn_slot = None;
             mark_primary_ping_failed(sentinel, snap);
             return;
+        }
+    }
+
+    // Renew Warden quorum lease when healthy and not failing over so the
+    // primary self-fences before SDOWN/ODOWN if isolated from a quorum.
+    let lease_params = {
+        let inner = sentinel.inner.lock();
+        inner.masters.get(&snap.name).and_then(|m| {
+            if m.ip == snap.ip
+                && m.port == snap.port
+                && m.quorum_lease
+                && !m.s_down
+                && !m.o_down
+                && m.failover_state == FailoverState::None
+                && !m.manual_failover_requested
+            {
+                let total_wardens = 1 + m.sentinels.len();
+                let majority = (total_wardens / 2 + 1) as u32;
+                let lease_quorum = m.quorum.max(majority);
+                let lease_ms = compute_warden_lease_ms(m.down_after_ms);
+                Some((m.config_epoch, lease_quorum, lease_ms))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some((epoch, lease_quorum, lease_ms)) = lease_params {
+        let epoch_s = epoch.to_string();
+        let quorum_s = lease_quorum.to_string();
+        let lease_s = lease_ms.to_string();
+        match client
+            .command(
+                &[
+                    b"REPLCONF",
+                    b"WARDEN-LEASE",
+                    sentinel.myid.as_bytes(),
+                    epoch_s.as_bytes(),
+                    quorum_s.as_bytes(),
+                    lease_s.as_bytes(),
+                ],
+                rpc_timeout,
+            )
+            .await
+        {
+            Ok(Resp::Simple(_)) | Ok(Resp::Error(_)) | Ok(_) => {}
+            Err(_) => {
+                *conn_slot = None;
+                return;
+            }
         }
     }
 
@@ -3680,7 +3822,7 @@ async fn attempt_failover(sentinel: &Arc<Sentinel>, master_name: &str, rpc_timeo
         "+elected-leader",
         format!("master {master_name} {old_ip} {old_port}"),
     );
-    let (auth_user, auth_pass, parallel_syncs, candidates) = {
+    let (auth_user, auth_pass, parallel_syncs, quorum_lease, lease_quorum, lease_ms, candidates) = {
         let mut inner = sentinel.inner.lock();
         let Some(m) = inner.masters.get_mut(master_name) else {
             return;
@@ -3697,13 +3839,50 @@ async fn attempt_failover(sentinel: &Arc<Sentinel>, master_name: &str, rpc_timeo
             .filter(|(_, r)| !r.s_down && r.slave_priority > 0)
             .map(|(k, r)| (k.clone(), r.ip.clone(), r.port))
             .collect();
+        let total_wardens = 1 + m.sentinels.len();
+        let majority = (total_wardens / 2 + 1) as u32;
+        let lease_quorum = m.quorum.max(majority);
+        let lease_ms = compute_warden_lease_ms(m.down_after_ms);
         (
             m.auth_user.clone(),
             m.auth_pass.clone(),
             m.parallel_syncs.max(1) as usize,
+            m.quorum_lease,
+            lease_quorum,
+            lease_ms,
             list,
         )
     };
+    if quorum_lease {
+        // Best-effort active fence of the old primary at the newly elected
+        // epoch. Runs asynchronously so an unreachable/blackholed old primary
+        // adds zero latency to failover, while a reachable old primary (e.g.
+        // manual failover or partial recovery) stops accepting writes right away.
+        let fence_ip = old_ip.clone();
+        let fence_port = old_port;
+        let fence_user = auth_user.clone();
+        let fence_pass = auth_pass.clone();
+        let fence_timeout = rpc_timeout.min(Duration::from_millis(400));
+        let epoch_s = epoch.to_string();
+        tokio::spawn(async move {
+            if let Ok(mut old_client) = RespClient::connect(
+                &fence_ip,
+                fence_port,
+                fence_user.as_deref(),
+                fence_pass.as_deref(),
+                fence_timeout,
+            )
+            .await
+            {
+                let _ = old_client
+                    .command(
+                        &[b"REPLCONF", b"WARDEN-FENCE", epoch_s.as_bytes()],
+                        fence_timeout,
+                    )
+                    .await;
+            }
+        });
+    }
     sentinel.publish_event(
         "+failover-state-select-slave",
         format!("master {master_name} {old_ip} {old_port}"),
@@ -3835,6 +4014,24 @@ async fn attempt_failover(sentinel: &Arc<Sentinel>, master_name: &str, rpc_timeo
             if let Ok(Resp::Bulk(body)) = client.command(&[b"INFO"], rpc_timeout).await {
                 let parsed = parse_info(&String::from_utf8_lossy(&body));
                 if parsed.role.as_deref() == Some("master") {
+                    if quorum_lease {
+                        let epoch_s = epoch.to_string();
+                        let quorum_s = lease_quorum.to_string();
+                        let lease_s = lease_ms.to_string();
+                        let _ = client
+                            .command(
+                                &[
+                                    b"REPLCONF",
+                                    b"WARDEN-LEASE",
+                                    sentinel.myid.as_bytes(),
+                                    epoch_s.as_bytes(),
+                                    quorum_s.as_bytes(),
+                                    lease_s.as_bytes(),
+                                ],
+                                rpc_timeout,
+                            )
+                            .await;
+                    }
                     return Ok::<Option<String>, anyhow::Error>(parsed.run_id);
                 }
             }
