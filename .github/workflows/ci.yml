@@ -52,20 +52,28 @@ jobs:
     services:
       redis:
         # Exact tag on purpose: see the top of tests/compat.rs.
+        # No Docker --health-cmd "redis-cli ping": periodic healthcheck PINGs
+        # keep firing during the job and leak into Redis's MONITOR stream in
+        # tests/compat/diagnostics.txt. Readiness is checked once below instead.
         image: redis:8.12.2
         ports:
           - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: Swatinem/rust-cache@v2
+      - name: Wait for Redis 8.12.2
+        run: |
+          for _ in $(seq 1 30); do
+            if bash -c 'exec 3<>/dev/tcp/127.0.0.1/6379 && printf "*1\r\n\$4\r\nPING\r\n" >&3 && IFS= read -r -t 2 line <&3 && [[ "$line" == +PONG* ]]' 2>/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Redis 8.12.2 did not become ready in time" >&2
+          exit 1
       - name: Compare every script with Redis 8.12.2
         env:
           CACHYON_COMPAT_REDIS: 127.0.0.1:6379

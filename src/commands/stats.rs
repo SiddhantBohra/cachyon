@@ -370,18 +370,18 @@ pub(crate) fn dispatch(engine: &Engine, store: &Store, name: &[u8], args: &[Byte
         b"CONFIG" => super::config::config(engine, args),
         b"MEMORY" => super::memory::memory(engine, store, args, now),
         b"HOTKEYS" => super::hotkeys::hotkeys(engine, args),
-        b"ROLE" => role(args),
+        b"ROLE" => role(engine, args),
         _ => lolwut(args),
     }
 }
 
-/// `ROLE`: a master with no replicas, which is all Cachyon ever is. Its
-/// replication offset is 0, as that of a Redis nothing has replicated from.
-fn role(args: &[Bytes]) -> Reply {
+/// `ROLE`: current replication role (`master` or `slave`), offset, and peer
+/// details in Redis's exact format.
+fn role(engine: &Engine, args: &[Bytes]) -> Reply {
     if !args.is_empty() {
         return Err(wrong_arity("role"));
     }
-    Ok(Resp::Array(vec![Resp::bulk("master"), Resp::Integer(0), Resp::Array(Vec::new())]))
+    Ok(engine.replication().role_reply())
 }
 
 /// `LOLWUT [VERSION version] [argument ...]`: Redis draws a piece of

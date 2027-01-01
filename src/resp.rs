@@ -466,6 +466,41 @@ impl CommandParser {
         }
     }
 
+    /// Like [`CommandParser::next`], also returning the exact raw bytes
+    /// consumed from `input` for this command (zero-copy slice of `input`).
+    pub fn next_with_raw(
+        &mut self,
+        input: &mut BytesMut,
+    ) -> Result<Option<(&[Bytes], Bytes)>, ParseError> {
+        match self.advance(input)? {
+            None => {
+                self.args.clear();
+                if self.args.capacity() > MAX_KEPT_ARGS {
+                    self.args = Vec::new();
+                }
+                if self.ranges.is_empty() && self.ranges.capacity() > MAX_KEPT_ARGS {
+                    self.ranges = Vec::new();
+                }
+                Ok(None)
+            }
+            Some(Complete::Multibulk { used }) => {
+                let command = input.split_to(used).freeze();
+                self.args.clear();
+                for (start, end) in self.ranges.drain(..) {
+                    self.args.push(command.slice(start..end));
+                }
+                Ok(Some((&self.args, command)))
+            }
+            Some(Complete::Inline { used, line_end }) => {
+                let command = input.split_to(used).freeze();
+                let line = &command[..line_end];
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                split_inline_into(line, &mut self.args)?;
+                Ok(Some((&self.args, command)))
+            }
+        }
+    }
+
     /// Continue parsing the command at the front of `buf`.
     ///
     /// Returns the command's arguments once it is complete (empty for a blank
