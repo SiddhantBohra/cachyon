@@ -46,11 +46,12 @@
 
 use crate::commands::command;
 use crate::engine::{parse_i64, wrong_arity, Engine, Reply, NOT_INTEGER, SYNTAX};
-use crate::journal::{self, TransactionLog, LIBRARY, REPLAY_NOW};
+use crate::journal::{self, LIBRARY, REPLAY_NOW};
 use crate::persist::{SnapshotChunk, Ticket};
 use crate::pubsub::{Hub, Kind as PubSubKind, Mailbox};
 use crate::resp::{self, CommandParser, ParseError, Resp};
 use crate::store::{ReplicaFlag, Shard};
+use crate::transaction::ReplTxEntry;
 use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::{Condvar, Mutex};
 use rustls_pki_types::ServerName;
@@ -59,7 +60,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -76,12 +77,15 @@ pub const DEFAULT_REPL_PING_REPLICA_PERIOD: u64 = 10;
 /// Default `repl-timeout`: 60 seconds (matching Redis).
 pub const DEFAULT_REPL_TIMEOUT: u64 = 60;
 
-/// Bounded per-replica catchup buffer during an in-flight full resync (64 MiB).
-const DEFAULT_REPL_SYNC_BUFFER_LIMIT: usize = 64 * 1024 * 1024;
-/// Maximum single snapshot chunk accepted off the wire (64 MiB).
-const MAX_SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum total snapshot payload accepted off the wire (512 MiB).
-const MAX_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
+/// Default bounded per-replica catchup buffer during an in-flight full resync
+/// (64 MiB; configurable via [`Replication::set_repl_sync_buffer_limit`]).
+pub const DEFAULT_REPL_SYNC_BUFFER_LIMIT: usize = 64 * 1024 * 1024;
+/// Default wire frame size for chunk-streamed snapshots (2 MiB; configurable
+/// via [`Replication::set_snapshot_frame_bytes`]).
+pub const DEFAULT_SNAPSHOT_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum single snapshot wire frame accepted by a replica (64 MiB). There is
+/// no artificial total snapshot size cap so arbitrarily large datasets replicate.
+const MAX_SNAPSHOT_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum in-flight snapshot chunks buffered between shard dumper and socket writer.
 const SNAPSHOT_CHUNK_WINDOW: usize = 8;
 
@@ -116,6 +120,10 @@ const EMPTY_REPLID: &str = "0000000000000000000000000000000000000000";
 const REPL_SNAPSHOT_MAGIC: &[u8] = b"CACHYON-SNAPSHOT";
 const REPL_SNAPSHOT_VERSION: &[u8] = b"1";
 const REPL_SNAPSHOT_ESCAPE: &[u8] = b"CACHYON-SNAPSHOT-ESCAPED";
+/// Auxiliary snapshot header record carrying the upstream stream's active DB
+/// at the snapshot cut (equivalent to Redis's RDB aux field `repl-stream-db`),
+/// so chained replicas start applying live commands in the right database.
+const REPL_SNAPSHOT_STREAM_DB: &[u8] = b"REPL-STREAM-DB";
 
 /// Periodic ACK interval sent by replicas to their primary.
 const REPLICA_ACK_INTERVAL: Duration = Duration::from_secs(1);
@@ -701,6 +709,9 @@ struct HotFlags {
     master_offset: AtomicU64,
     /// Current replica processed offset (kept equal to `master_offset` on replicas).
     replica_offset: AtomicU64,
+    /// Current replica active database index, updated atomically alongside
+    /// `replica_offset` under `master_apply_lock`.
+    replica_db: AtomicU32,
 }
 
 impl Default for HotFlags {
@@ -712,6 +723,7 @@ impl Default for HotFlags {
             dumping: AtomicBool::new(false),
             master_offset: AtomicU64::new(0),
             replica_offset: AtomicU64::new(0),
+            replica_db: AtomicU32::new(0),
         }
     }
 }
@@ -726,6 +738,10 @@ pub struct Replication {
     hot: HotFlags,
     /// Lock-free mirror of `RoleState::generation` for fast generation checks.
     generation: AtomicU64,
+    /// Deferred `store.activate_hooks()` when `REPLICAOF NO ONE` runs inside
+    /// `MULTI`/`EXEC` while shard locks are held; flushed by `EXEC` right after
+    /// releasing its `Hold` before replying to the client.
+    pending_hooks_activation: AtomicBool,
     /// Store replica-mode flag so reads on a replica suppress lazy expiry deletes.
     replica_flag: Option<ReplicaFlag>,
 
@@ -733,6 +749,8 @@ pub struct Replication {
     masterauth: Mutex<String>,
     replica_read_only: AtomicBool,
     repl_backlog_size: AtomicU64,
+    repl_sync_buffer_limit: AtomicUsize,
+    snapshot_frame_bytes: AtomicUsize,
     repl_ping_replica_period: AtomicU64,
     repl_timeout: AtomicU64,
     min_replicas_to_write: AtomicU64,
@@ -793,10 +811,13 @@ impl Replication {
         Replication {
             hot: HotFlags::default(),
             generation: AtomicU64::new(0),
+            pending_hooks_activation: AtomicBool::new(false),
             replica_flag,
             masterauth: Mutex::new(String::new()),
             replica_read_only: AtomicBool::new(true),
             repl_backlog_size: AtomicU64::new(DEFAULT_REPL_BACKLOG_SIZE),
+            repl_sync_buffer_limit: AtomicUsize::new(DEFAULT_REPL_SYNC_BUFFER_LIMIT),
+            snapshot_frame_bytes: AtomicUsize::new(DEFAULT_SNAPSHOT_FRAME_BYTES),
             repl_ping_replica_period: AtomicU64::new(DEFAULT_REPL_PING_REPLICA_PERIOD),
             repl_timeout: AtomicU64::new(DEFAULT_REPL_TIMEOUT),
             min_replicas_to_write: AtomicU64::new(0),
@@ -851,6 +872,14 @@ impl Replication {
         if let Some(flag) = &self.replica_flag {
             flag.set(is_replica);
         }
+    }
+
+    /// Whether a promotion inside `MULTI`/`EXEC` deferred `store.activate_hooks()`
+    /// until `EXEC` releases its shard `Hold`.
+    #[inline]
+    pub(crate) fn take_pending_hooks_activation(&self) -> bool {
+        self.pending_hooks_activation
+            .swap(false, Ordering::AcqRel)
     }
 
     #[inline]
@@ -930,6 +959,28 @@ impl Replication {
         let size = size.max(1);
         self.repl_backlog_size.store(size, Ordering::Release);
         self.backlog.lock().resize(size as usize);
+    }
+
+    /// Maximum bytes buffered per replica during an in-flight full resync
+    /// before the replica is disconnected (defaults to 64 MiB).
+    pub fn repl_sync_buffer_limit(&self) -> usize {
+        self.repl_sync_buffer_limit.load(Ordering::Relaxed)
+    }
+
+    pub fn set_repl_sync_buffer_limit(&self, limit: usize) {
+        self.repl_sync_buffer_limit
+            .store(limit.max(1024), Ordering::Release);
+    }
+
+    /// Maximum wire frame size used when streaming `$CACHYON-STREAM` snapshot
+    /// chunks (defaults to 2 MiB).
+    pub fn snapshot_frame_bytes(&self) -> usize {
+        self.snapshot_frame_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_snapshot_frame_bytes(&self, bytes: usize) {
+        self.snapshot_frame_bytes
+            .store(bytes.clamp(1024, MAX_SNAPSHOT_FRAME_BYTES), Ordering::Release);
     }
 
     pub fn repl_ping_replica_period(&self) -> u64 {
@@ -1063,40 +1114,44 @@ impl Replication {
         Some(offset)
     }
 
-    /// Feed a transaction's recorded effects into the replication backlog,
-    /// wrapped in `MULTI` / `EXEC` when multiple effects ran so the replica
-    /// applies them atomically.
-    pub(crate) fn feed_transaction(&self, log: &TransactionLog) -> Option<u64> {
-        if log.is_empty()
+    /// Feed an ordered transaction/script replication log (interleaved keyspace
+    /// mutations and `PUBLISH`/`SPUBLISH` commands) into the replication
+    /// backlog, wrapped in `MULTI` / `EXEC` when multiple entries ran so the
+    /// replica applies them atomically in exact execution order.
+    pub(crate) fn feed_repl_tx(&self, entries: &[ReplTxEntry]) -> Option<u64> {
+        if entries.is_empty()
             || !self.is_streaming()
             || self.is_replica()
             || in_master_link()
         {
             return None;
         }
-        let effects = log.effects();
-        if effects.is_empty() {
-            return None;
-        }
         let mut backlog = self.backlog.lock();
         if !backlog.active {
             return None;
         }
-        let wrap = effects.len() > 1;
+        let wrap = entries.len() > 1;
         let mut buf = Vec::new();
         if wrap {
             encode_resp_command(&mut buf, &[b"MULTI".as_slice()]);
         }
-        for effect in effects {
-            let Some((db, cmd)) = journal::database_of(effect) else {
-                continue;
-            };
-            if backlog.stream_db != Some(db) {
-                let db_str = db.to_string();
-                encode_resp_command(&mut buf, &[b"SELECT".as_slice(), db_str.as_bytes()]);
-                backlog.stream_db = Some(db);
+        for entry in entries {
+            match entry {
+                ReplTxEntry::Record(record) => {
+                    let Some((db, cmd)) = journal::database_of(record) else {
+                        continue;
+                    };
+                    if backlog.stream_db != Some(db) {
+                        let db_str = db.to_string();
+                        encode_resp_command(&mut buf, &[b"SELECT".as_slice(), db_str.as_bytes()]);
+                        backlog.stream_db = Some(db);
+                    }
+                    encode_resp_command(&mut buf, cmd);
+                }
+                ReplTxEntry::Publish(cmd) => {
+                    encode_resp_command(&mut buf, cmd);
+                }
             }
-            encode_resp_command(&mut buf, cmd);
         }
         if wrap {
             encode_resp_command(&mut buf, &[b"EXEC".as_slice()]);
@@ -1135,8 +1190,10 @@ impl Replication {
     }
 
     /// Copy raw upstream bytes received on a replica's master link verbatim
-    /// into its backlog, keeping `master_repl_offset == slave_repl_offset`.
-    fn feed_raw_from_master(&self, raw: &[u8]) -> u64 {
+    /// into its backlog, updating `master_offset`, `replica_offset`, and
+    /// `replica_db` together under `master_apply_lock` so offset and active DB
+    /// never drift out of step.
+    fn feed_raw_from_master(&self, raw: &[u8], db: u32) -> u64 {
         let mut backlog = self.backlog.lock();
         let offset = if backlog.active {
             backlog.write(raw)
@@ -1144,6 +1201,7 @@ impl Replication {
             backlog.current_offset = backlog.current_offset.wrapping_add(raw.len() as u64);
             backlog.current_offset
         };
+        self.hot.replica_db.store(db, Ordering::Release);
         self.hot.master_offset.store(offset, Ordering::Release);
         self.hot.replica_offset.store(offset, Ordering::Release);
         self.offset_tx.send_replace(offset);
@@ -1451,7 +1509,9 @@ impl Replication {
     }
 
     /// Copy-on-write hook called by `EngineHooks::locked` when a shard is
-    /// locked during a `FULLRESYNC` snapshot. Never blocks.
+    /// locked during a `FULLRESYNC` snapshot. Never blocks. Flushes chunks
+    /// between databases once they reach `snapshot_frame_bytes` (and
+    /// `serve_replica` slices any larger single-DB chunk into wire frames).
     pub(crate) fn locked(&self, index: usize, shard: &mut Shard) {
         if !self.hot.dumping.load(Ordering::Acquire) {
             return;
@@ -1459,21 +1519,38 @@ impl Replication {
         if !self.pending[index].swap(false, Ordering::AcqRel) {
             return;
         }
+        let flush_at = self.snapshot_frame_bytes();
+        let mut chunks: Vec<io::Result<SnapshotChunk>> = Vec::new();
         let mut chunk = SnapshotChunk::new();
         let mut result = Ok(());
         shard.each_database(|db, shard| {
             if result.is_ok() {
                 result = journal::dump_database(shard, db, &mut chunk);
+                if result.is_ok() && chunk.as_bytes().len() >= flush_at {
+                    chunks.push(Ok(std::mem::replace(&mut chunk, SnapshotChunk::new())));
+                }
             }
         });
-        let item = match result {
-            Ok(()) if chunk.is_empty() => return,
-            Ok(()) => Ok(chunk),
-            Err(error) => Err(error),
-        };
+        match result {
+            Ok(()) => {
+                if !chunk.is_empty() {
+                    chunks.push(Ok(chunk));
+                }
+            }
+            Err(error) => {
+                chunks.push(Err(error));
+            }
+        }
+        if chunks.is_empty() {
+            return;
+        }
         if let Some(active) = &*self.dumps.lock() {
-            if active.tx.send(item).is_ok() {
-                active.bp.inc();
+            for item in chunks {
+                if active.tx.send(item).is_ok() {
+                    active.bp.inc();
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -1500,11 +1577,18 @@ impl Replication {
             let (replid, snapshot_offset, header_chunk) = {
                 // Hold `master_apply_lock` across the cut so a chained replica
                 // is guaranteed to be at a clean command boundary where store
-                // state == backlog.current_offset == replica_offset.
+                // state == backlog.current_offset == replica_offset and
+                // `replica_db` matches the upstream stream DB.
                 let _apply = repl.master_apply_lock.lock();
                 let mut all = store.lock_all();
                 let is_rep = repl.is_replica();
                 let replid = repl.role.lock().master_replid.clone();
+                let stream_db = if is_rep {
+                    repl.hot.replica_db.load(Ordering::Acquire)
+                } else {
+                    0
+                };
+                let sync_buf_limit = repl.repl_sync_buffer_limit();
                 let offset = {
                     let mut backlog = repl.backlog.lock();
                     backlog.activate();
@@ -1512,7 +1596,7 @@ impl Replication {
                         backlog.stream_db = None;
                     }
                     let off = backlog.current_offset;
-                    backlog.attach_sync_buffer(replica_id, DEFAULT_REPL_SYNC_BUFFER_LIMIT);
+                    backlog.attach_sync_buffer(replica_id, sync_buf_limit);
                     repl.hot.master_offset.store(off, Ordering::Release);
                     if !is_rep {
                         repl.hot.streaming.store(true, Ordering::Release);
@@ -1536,6 +1620,13 @@ impl Replication {
                 let libs = (engine.scripting().libraries())();
                 let mut header = Vec::new();
                 encode_resp_command(&mut header, &[REPL_SNAPSHOT_MAGIC, REPL_SNAPSHOT_VERSION]);
+                if stream_db != 0 {
+                    let db_str = stream_db.to_string();
+                    encode_resp_command(
+                        &mut header,
+                        &[REPL_SNAPSHOT_STREAM_DB, db_str.as_bytes()],
+                    );
+                }
                 for code in libs {
                     encode_resp_command(&mut header, &[LIBRARY, code.as_ref()]);
                 }
@@ -1581,8 +1672,14 @@ impl Replication {
 
     /// Configure this server to replicate from `host:port`.
     pub fn set_replicaof(&self, host: String, port: u16) -> &'static str {
+        let engine = self.engine_weak().upgrade();
+        let holding = engine.as_ref().is_some_and(|e| e.store().is_holding());
         let (generation, cancel_rx) = {
-            let _apply = self.master_apply_lock.lock();
+            let _apply = if holding {
+                self.master_apply_lock.try_lock()
+            } else {
+                Some(self.master_apply_lock.lock())
+            };
             let mut state = self.role.lock();
             let (prev_offset, prev_db, prev_synced) = match &state.role {
                 Role::Replica(link) => {
@@ -1590,16 +1687,32 @@ impl Replication {
                         return "OK Already connected to specified master";
                     }
                     let _ = link.cancel.send(true);
-                    // Preserve replid, offset, and db across a master switch so
-                    // PSYNC2 partial resync against a newly promoted sibling works.
-                    let off = if link.has_synced {
-                        self.hot.replica_offset.load(Ordering::Acquire).max(link.repl_offset)
+                    // Preserve replid, offset, and db together across a master
+                    // switch so PSYNC2 partial resync against a newly promoted
+                    // sibling works with the exact matching DB.
+                    if link.has_synced {
+                        let off = self
+                            .hot
+                            .replica_offset
+                            .load(Ordering::Acquire)
+                            .max(link.repl_offset);
+                        let db = self.hot.replica_db.load(Ordering::Acquire);
+                        (off, db, true)
                     } else {
-                        0
-                    };
-                    (off, link.repl_db, link.has_synced)
+                        (0, 0, false)
+                    }
                 }
-                Role::Master => (0, 0, false),
+                Role::Master => {
+                    // A demoted primary with an active replication history
+                    // PSYNCs with its own replid/offset (Redis PSYNC2), falling
+                    // back to FULLRESYNC if the new primary does not recognize it.
+                    let backlog = self.backlog.lock();
+                    if backlog.active {
+                        (backlog.current_offset, backlog.stream_db.unwrap_or(0), true)
+                    } else {
+                        (0, 0, false)
+                    }
+                }
             };
             state.generation += 1;
             let gen = state.generation;
@@ -1618,6 +1731,7 @@ impl Replication {
                 cancel: cancel_tx,
             });
             self.hot.replica_offset.store(prev_offset, Ordering::Release);
+            self.hot.replica_db.store(prev_db, Ordering::Release);
             self.hot.streaming.store(false, Ordering::Release);
             self.hot.is_replica.store(true, Ordering::Release);
             self.set_store_replica_mode(true);
@@ -1625,7 +1739,6 @@ impl Replication {
             (gen, cancel_rx)
         };
 
-        let engine = self.engine.lock().as_ref().and_then(Weak::upgrade);
         if let (Some(engine), Ok(handle)) = (engine, tokio::runtime::Handle::try_current()) {
             handle.spawn(run_replica_loop(engine, generation, host, port, cancel_rx));
         }
@@ -1634,14 +1747,18 @@ impl Replication {
 
     /// Promote this server to primary (`REPLICAOF NO ONE`).
     pub fn promote_to_master(&self) {
-        let _apply = self.master_apply_lock.lock();
-        // Activate store hooks before flipping role/streaming (respects lock
-        // order: master_apply_lock -> store -> role -> backlog -> replicas).
-        if let Some(engine) = self.engine_weak().upgrade() {
-            if !engine.store().hooks_active() {
-                engine.store().activate_hooks();
-            }
+        // Fast path: idempotent `REPLICAOF NO ONE` on a standalone primary is
+        // a strict no-op (never activates store hooks or touches locks).
+        if !self.is_replica() {
+            return;
         }
+        let engine = self.engine_weak().upgrade();
+        let holding = engine.as_ref().is_some_and(|e| e.store().is_holding());
+        let _apply = if holding {
+            self.master_apply_lock.try_lock()
+        } else {
+            Some(self.master_apply_lock.lock())
+        };
         let promoted = {
             let mut state = self.role.lock();
             let old = std::mem::replace(&mut state.role, Role::Master);
@@ -1667,38 +1784,54 @@ impl Replication {
                 }
             }
         };
-        if let Some((off, has_synced)) = promoted {
-            let evict_downstream = {
-                let mut backlog = self.backlog.lock();
-                if has_synced && backlog.active && backlog.current_offset == off {
-                    // Seamless promotion: backlog already contains verbatim
-                    // upstream history at the exact offset `off`, so chained
-                    // replicas keep streaming without disconnect and siblings
-                    // can PSYNC2 CONTINUE via `master_replid2`.
-                    backlog.stream_db = None;
-                    false
-                } else {
-                    // Defense-in-depth: if offsets somehow differed (or never
-                    // synced), reset backlog and evict any downstream replicas.
-                    backlog.reset_active(off);
-                    true
-                }
-            };
-            if evict_downstream {
-                let downstream: Vec<Arc<Mailbox>> = self
-                    .replicas
-                    .lock()
-                    .values()
-                    .map(|r| Arc::clone(&r.mailbox))
-                    .collect();
-                for mailbox in downstream {
-                    mailbox.kill();
+        let Some((off, has_synced)) = promoted else {
+            return;
+        };
+        // Only activate store hooks when promoting a synced replica so
+        // standalone primaries stay hook-free until replication begins.
+        // If called inside `MULTI`/`EXEC` while shard locks are held, defer
+        // `activate_hooks()` until `EXEC` drops its `Hold` (before replying).
+        if has_synced {
+            if let Some(engine) = &engine {
+                if !engine.store().hooks_active() {
+                    if holding {
+                        self.pending_hooks_activation.store(true, Ordering::Release);
+                    } else {
+                        engine.store().activate_hooks();
+                    }
                 }
             }
-            self.hot.master_offset.store(off, Ordering::Release);
-            self.hot.streaming.store(has_synced, Ordering::Release);
-            self.offset_tx.send_replace(off);
         }
+        let evict_downstream = {
+            let mut backlog = self.backlog.lock();
+            if has_synced && backlog.active && backlog.current_offset == off {
+                // Seamless promotion: backlog already contains verbatim
+                // upstream history at the exact offset `off`, so chained
+                // replicas keep streaming without disconnect and siblings
+                // can PSYNC2 CONTINUE via `master_replid2`.
+                backlog.stream_db = None;
+                false
+            } else {
+                // Defense-in-depth: if offsets somehow differed (or never
+                // synced), reset backlog and evict any downstream replicas.
+                backlog.reset_active(off);
+                true
+            }
+        };
+        if evict_downstream {
+            let downstream: Vec<Arc<Mailbox>> = self
+                .replicas
+                .lock()
+                .values()
+                .map(|r| Arc::clone(&r.mailbox))
+                .collect();
+            for mailbox in downstream {
+                mailbox.kill();
+            }
+        }
+        self.hot.master_offset.store(off, Ordering::Release);
+        self.hot.streaming.store(has_synced, Ordering::Release);
+        self.offset_tx.send_replace(off);
         self.hot.is_replica.store(false, Ordering::Release);
         self.set_store_replica_mode(false);
         self.refresh_write_guard();
@@ -2005,6 +2138,7 @@ impl Replication {
     }
 
     fn replica_sync_cursor(&self, generation: u64) -> Option<(String, i64, u32)> {
+        let _apply = self.master_apply_lock.lock();
         let state = self.role.lock();
         if state.generation != generation {
             return None;
@@ -2012,8 +2146,13 @@ impl Replication {
         match &state.role {
             Role::Replica(link) => {
                 if link.has_synced {
-                    let off = self.hot.replica_offset.load(Ordering::Acquire).max(link.repl_offset);
-                    Some((state.master_replid.clone(), off as i64 + 1, link.repl_db))
+                    let off = self
+                        .hot
+                        .replica_offset
+                        .load(Ordering::Acquire)
+                        .max(link.repl_offset);
+                    let db = self.hot.replica_db.load(Ordering::Acquire);
+                    Some((state.master_replid.clone(), off as i64 + 1, db))
                 } else {
                     Some(("?".to_string(), -1, 0))
                 }
@@ -2333,51 +2472,75 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         .ok_or_else(|| {
                             io::Error::new(io::ErrorKind::InvalidData, "bad offset in FULLRESYNC")
                         })?;
-                    let parsed =
+                    let raw_chunks =
                         read_snapshot_stream(&mut stream, &mut input, engine, cancel).await?;
-                    let Some(parsed) = parsed else {
+                    let Some(raw_chunks) = raw_chunks else {
                         return Ok(false);
                     };
                     // Apply snapshot atomically off async worker threads, checking
                     // `generation` under `master_apply_lock` before `clear_all` so
                     // an intervening `REPLICAOF` or promotion is never overwritten.
                     let eng = Arc::clone(engine);
-                    let applied = tokio::task::spawn_blocking(move || {
-                        apply_parsed_snapshot_for_generation(&eng, generation, id, off, parsed)
+                    let applied_db = tokio::task::spawn_blocking(move || {
+                        apply_snapshot_for_generation(&eng, generation, id, off, raw_chunks)
                     })
                     .await
                     .map_err(io::Error::other)??;
-                    if !applied {
+                    let Some(stream_db) = applied_db else {
                         return Ok(false);
-                    }
-                    repl_db = 0;
+                    };
+                    repl_db = stream_db;
                     off
                 }
                 Some("CONTINUE") => {
                     let new_id = parts.next().map(str::to_string);
                     let current_off = (req_offset - 1).max(0) as u64;
-                    let _apply = repl.master_apply_lock.lock();
-                    if !repl.update_link(generation, |state, link| {
-                        if let Some(id) = new_id {
-                            state.master_replid = id;
-                        }
-                        link.repl_offset = current_off;
-                        link.link_status = LinkStatus::Up;
-                        link.last_io = Some(Instant::now());
-                        link.link_down_since = None;
-                        link.last_error = None;
-                    }) {
-                        return Ok(false);
-                    }
-                    // Ensure backlog is active at `current_off` for verbatim forwarding.
+                    let mut disconnect_downstream = false;
                     {
-                        let mut backlog = repl.backlog.lock();
-                        if !backlog.active || backlog.current_offset != current_off {
-                            backlog.reset_active(current_off);
+                        let _apply = repl.master_apply_lock.lock();
+                        if !repl.update_link(generation, |state, link| {
+                            if let Some(id) = new_id {
+                                if id != state.master_replid {
+                                    // Match Redis PSYNC2: shift previous replid into replid2
+                                    // and disconnect downstream sub-replicas so they CONTINUE
+                                    // with the new replid.
+                                    state.master_replid2 =
+                                        std::mem::replace(&mut state.master_replid, id);
+                                    state.second_repl_offset = current_off as i64 + 1;
+                                    disconnect_downstream = true;
+                                }
+                            }
+                            link.repl_offset = current_off;
+                            link.repl_db = repl_db;
+                            link.link_status = LinkStatus::Up;
+                            link.last_io = Some(Instant::now());
+                            link.link_down_since = None;
+                            link.last_error = None;
+                        }) {
+                            return Ok(false);
+                        }
+                        // Ensure backlog is active at `current_off` for verbatim forwarding.
+                        {
+                            let mut backlog = repl.backlog.lock();
+                            if !backlog.active || backlog.current_offset != current_off {
+                                backlog.reset_active(current_off);
+                            }
+                        }
+                        repl.hot.master_offset.store(current_off, Ordering::Release);
+                        repl.hot.replica_offset.store(current_off, Ordering::Release);
+                        repl.hot.replica_db.store(repl_db, Ordering::Release);
+                    }
+                    if disconnect_downstream {
+                        let downstream: Vec<Arc<Mailbox>> = repl
+                            .replicas
+                            .lock()
+                            .values()
+                            .map(|r| Arc::clone(&r.mailbox))
+                            .collect();
+                        for mailbox in downstream {
+                            mailbox.kill();
                         }
                     }
-                    repl.hot.master_offset.store(current_off, Ordering::Release);
-                    repl.hot.replica_offset.store(current_off, Ordering::Release);
                     current_off
                 }
                 _ => {
@@ -2435,7 +2598,7 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
                             if repl.current_generation() != generation {
                                 return Ok(true);
                             }
-                            repl_offset = repl.feed_raw_from_master(&raw);
+                            repl_offset = repl.feed_raw_from_master(&raw, repl_db);
                         }
                         continue;
                     }
@@ -2471,12 +2634,34 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
                                                 }
                                             }
                                         }
+                                        if let [n, ch, msg] = cmd {
+                                            if n.eq_ignore_ascii_case(b"PUBLISH") {
+                                                repl.deliver_replicated_publish(
+                                                    PubSubKind::Channel,
+                                                    ch,
+                                                    msg,
+                                                );
+                                                return crate::transaction::Turn::Answered(
+                                                    Resp::Integer(0),
+                                                );
+                                            }
+                                            if n.eq_ignore_ascii_case(b"SPUBLISH") {
+                                                repl.deliver_replicated_publish(
+                                                    PubSubKind::Shard,
+                                                    ch,
+                                                    msg,
+                                                );
+                                                return crate::transaction::Turn::Answered(
+                                                    Resp::Integer(0),
+                                                );
+                                            }
+                                        }
                                         crate::transaction::Turn::Run(repl_db)
                                     },
                                     REPLAY_NOW,
                                 );
                                 log_replicated_reply(b"EXEC", &reply);
-                                repl_offset = repl.feed_raw_from_master(&total_raw);
+                                repl_offset = repl.feed_raw_from_master(&total_raw, repl_db);
                                 ticket
                             };
                             batch_ticket = batch_ticket.max(ticket);
@@ -2532,7 +2717,7 @@ async fn sync_stream<S: AsyncRead + AsyncWrite + Unpin>(
                             log_replicated_reply(name, &reply);
                             ticket
                         };
-                        repl_offset = repl.feed_raw_from_master(&raw);
+                        repl_offset = repl.feed_raw_from_master(&raw, repl_db);
                         ticket
                     };
                     batch_ticket = batch_ticket.max(ticket);
@@ -2630,88 +2815,73 @@ fn log_replicated_reply(cmd: &[u8], reply: &Resp) {
 }
 
 // ---------------------------------------------------------------------------
-// Incremental snapshot parser & atomic generation-checked applier
+// Incremental snapshot receiver & atomic generation-checked applier
 // ---------------------------------------------------------------------------
 
-struct ParsedSnapshot {
-    store_records: Vec<Vec<Bytes>>,
-    library_records: Vec<Bytes>,
-}
-
-struct SnapshotStreamParser {
-    parser: CommandParser,
-    buf: BytesMut,
+/// Accumulates raw snapshot frames with zero per-argument cloning while
+/// verifying the leading `CACHYON-SNAPSHOT 1` header (and rejecting Redis RDB
+/// `REDIS` magic) as soon as the opening bytes arrive.
+struct SnapshotFrameCollector {
     header_checked: bool,
-    store_records: Vec<Vec<Bytes>>,
-    library_records: Vec<Bytes>,
+    header_buf: BytesMut,
+    header_parser: CommandParser,
+    chunks: Vec<Bytes>,
 }
 
-impl SnapshotStreamParser {
+impl SnapshotFrameCollector {
     fn new() -> Self {
-        SnapshotStreamParser {
-            parser: CommandParser::new(),
-            buf: BytesMut::with_capacity(64 * 1024),
+        SnapshotFrameCollector {
             header_checked: false,
-            store_records: Vec::new(),
-            library_records: Vec::new(),
+            header_buf: BytesMut::with_capacity(128),
+            header_parser: CommandParser::new(),
+            chunks: Vec::new(),
         }
     }
 
-    fn feed(&mut self, bytes: &[u8]) -> Result<(), SyncError> {
-        self.buf.extend_from_slice(bytes);
-        if !self.header_checked && self.buf.len() >= 5 && self.buf.starts_with(b"REDIS") {
-            return Err(SyncError::IncompatiblePrimary(
-                "primary sent a Redis RDB snapshot (REDIS magic), which is incompatible with Cachyon replication"
-                    .to_string(),
-            ));
+    fn push_slice(&mut self, slice: &[u8]) -> Result<(), SyncError> {
+        if slice.is_empty() {
+            return Ok(());
         }
-        loop {
-            match self.parser.next(&mut self.buf) {
+        if !self.header_checked {
+            self.header_buf.extend_from_slice(slice);
+            if self.header_buf.len() >= 5 && self.header_buf.starts_with(b"REDIS") {
+                return Err(SyncError::IncompatiblePrimary(
+                    "primary sent a Redis RDB snapshot (REDIS magic), which is incompatible with Cachyon replication"
+                        .to_string(),
+                ));
+            }
+            match self.header_parser.next(&mut self.header_buf) {
                 Ok(Some(raw)) => {
-                    if !self.header_checked {
-                        if raw.len() != 2
-                            || raw[0].as_ref() != REPL_SNAPSHOT_MAGIC
-                            || raw[1].as_ref() != REPL_SNAPSHOT_VERSION
-                        {
-                            return Err(SyncError::IncompatiblePrimary(
-                                "invalid replication snapshot header (not a Cachyon snapshot)"
-                                    .to_string(),
-                            ));
-                        }
-                        self.header_checked = true;
-                        continue;
+                    if raw.len() != 2
+                        || raw[0].as_ref() != REPL_SNAPSHOT_MAGIC
+                        || raw[1].as_ref() != REPL_SNAPSHOT_VERSION
+                    {
+                        return Err(SyncError::IncompatiblePrimary(
+                            "invalid replication snapshot header (not a Cachyon snapshot)"
+                                .to_string(),
+                        ));
                     }
-                    if raw.is_empty() {
-                        continue;
+                    self.header_checked = true;
+                    if !self.header_buf.is_empty() {
+                        self.chunks.push(self.header_buf.split().freeze());
                     }
-                    let record = if raw[0].as_ref() == REPL_SNAPSHOT_ESCAPE {
-                        &raw[1..]
-                    } else {
-                        raw
-                    };
-                    if let [kind, code] = record {
-                        if kind.as_ref() == LIBRARY {
-                            self.library_records.push(crate::commands::owned(code));
-                            continue;
-                        }
-                    }
-                    self.store_records
-                        .push(record.iter().map(|b| crate::commands::owned(b)).collect());
                 }
-                Ok(None) | Err(ParseError::Incomplete) => break,
+                Ok(None) | Err(ParseError::Incomplete) => {}
                 Err(ParseError::Invalid(reason)) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("invalid snapshot record: {reason}"),
+                        format!("invalid snapshot header record: {reason}"),
                     )
                     .into());
                 }
             }
+            return Ok(());
         }
+        self.chunks.push(Bytes::copy_from_slice(slice));
         Ok(())
     }
 
-    fn finish(self) -> Result<ParsedSnapshot, SyncError> {
+    fn finish(self) -> Result<Vec<Bytes>, SyncError> {
         if !self.header_checked {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2719,36 +2889,32 @@ impl SnapshotStreamParser {
             )
             .into());
         }
-        if !self.buf.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated replication snapshot",
-            )
-            .into());
-        }
-        Ok(ParsedSnapshot {
-            store_records: self.store_records,
-            library_records: self.library_records,
-        })
+        Ok(self.chunks)
     }
 }
 
-/// Apply a parsed lossless Cachyon snapshot payload atomically onto `engine`
-/// only if `generation` is still active, flushing stale keys and libraries and
-/// updating backlog/link state under `master_apply_lock`.
-fn apply_parsed_snapshot_for_generation(
+/// Apply raw lossless Cachyon snapshot frames atomically onto `engine` only if
+/// `expected_generation` is still active, flushing stale keys and libraries,
+/// dropping each raw frame as its records are loaded, and returning the
+/// upstream `repl_db` carried in `REPL-STREAM-DB` (or `None` if generation changed).
+fn apply_snapshot_for_generation(
     engine: &Engine,
     expected_generation: u64,
     master_replid: String,
     snapshot_offset: u64,
-    parsed: ParsedSnapshot,
-) -> io::Result<bool> {
+    mut chunks: Vec<Bytes>,
+) -> io::Result<Option<u32>> {
     let repl = engine.replication();
+    let mut stream_db: u32 = 0;
     {
         let _apply = repl.master_apply_lock.lock();
         if repl.current_generation() != expected_generation {
-            return Ok(false);
+            return Ok(None);
         }
+
+        let mut library_records: Vec<Bytes> = Vec::new();
+        let mut parser = CommandParser::new();
+        let mut buf = BytesMut::with_capacity(64 * 1024);
 
         // Flush and load every shard under one full-store hold so concurrent
         // readers never see a half-loaded state.
@@ -2757,8 +2923,50 @@ fn apply_parsed_snapshot_for_generation(
             let all_shards: Vec<usize> = (0..store.shard_count()).collect();
             let mut hold = store.hold(all_shards);
             hold.each(|_, shard| shard.clear_all());
-            for record in &parsed.store_records {
-                journal::load_record(engine, record)?;
+
+            for chunk in chunks.drain(..) {
+                buf.extend_from_slice(&chunk);
+                drop(chunk);
+                loop {
+                    match parser.next(&mut buf) {
+                        Ok(Some(raw)) => {
+                            if raw.is_empty() {
+                                continue;
+                            }
+                            let record = if raw[0].as_ref() == REPL_SNAPSHOT_ESCAPE {
+                                &raw[1..]
+                            } else {
+                                raw
+                            };
+                            if let [kind, val] = record {
+                                if kind.as_ref() == REPL_SNAPSHOT_STREAM_DB {
+                                    if let Ok(db) = crate::commands::keyspace::database_index(val) {
+                                        stream_db = db;
+                                    }
+                                    continue;
+                                }
+                                if kind.as_ref() == LIBRARY {
+                                    library_records.push(crate::commands::owned(val));
+                                    continue;
+                                }
+                            }
+                            journal::load_record(engine, record)?;
+                        }
+                        Ok(None) | Err(ParseError::Incomplete) => break,
+                        Err(ParseError::Invalid(reason)) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid snapshot record: {reason}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            if !buf.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated replication snapshot",
+                ));
             }
             // Discard change/expiry flags accumulated during snapshot load.
             hold.each(|_, shard| {
@@ -2775,7 +2983,7 @@ fn apply_parsed_snapshot_for_generation(
                 &[Bytes::from_static(b"FUNCTION"), Bytes::from_static(b"FLUSH")],
                 REPLAY_NOW,
             );
-            for code in &parsed.library_records {
+            for code in &library_records {
                 engine.restore_library(code).map_err(|e| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -2786,20 +2994,21 @@ fn apply_parsed_snapshot_for_generation(
         }
 
         // Reset backlog at `snapshot_offset`, evict any stale downstream
-        // replicas, and mark link `Up` atomically before releasing
-        // `master_apply_lock`.
+        // replicas, and mark link `Up` atomically with `stream_db` before
+        // releasing `master_apply_lock`.
         repl.reset_after_full_resync(snapshot_offset);
+        repl.hot.replica_db.store(stream_db, Ordering::Release);
         if !repl.update_link(expected_generation, |state, link| {
             state.master_replid = master_replid;
             link.repl_offset = snapshot_offset;
-            link.repl_db = 0;
+            link.repl_db = stream_db;
             link.has_synced = true;
             link.link_status = LinkStatus::Up;
             link.last_io = Some(Instant::now());
             link.link_down_since = None;
             link.last_error = None;
         }) {
-            return Ok(false);
+            return Ok(None);
         }
     }
 
@@ -2809,7 +3018,7 @@ fn apply_parsed_snapshot_for_generation(
         let _ = j.snapshot(engine.store());
     }
 
-    Ok(true)
+    Ok(Some(stream_db))
 }
 
 async fn write_command<S: AsyncWrite + Unpin>(stream: &mut S, args: &[&[u8]]) -> io::Result<()> {
@@ -2958,12 +3167,14 @@ async fn read_exact_streaming<S: AsyncRead + Unpin>(
 /// `$<chunk_len>\r\n<bytes>` ... `$0\r\n`) or a length-prefixed snapshot
 /// (`$<len>\r\n<bytes>`), rejecting Redis RDB (`REDIS` magic) and Redis
 /// diskless (`$EOF:...`) immediately without trusting untrusted lengths.
+/// Per-frame length is capped at [`MAX_SNAPSHOT_FRAME_BYTES`] (64 MiB), with
+/// no hard total snapshot cap so large datasets replicate seamlessly.
 async fn read_snapshot_stream<S: AsyncRead + Unpin>(
     stream: &mut S,
     input: &mut BytesMut,
     engine: &Engine,
     cancel: &mut watch::Receiver<bool>,
-) -> Result<Option<ParsedSnapshot>, SyncError> {
+) -> Result<Option<Vec<Bytes>>, SyncError> {
     let Some(line) = read_header_line(stream, input, engine, cancel).await? else {
         return Ok(None);
     };
@@ -2975,10 +3186,9 @@ async fn read_snapshot_stream<S: AsyncRead + Unpin>(
         ));
     }
 
-    let mut parser = SnapshotStreamParser::new();
+    let mut collector = SnapshotFrameCollector::new();
 
     if line == REPL_STREAM_HEADER {
-        let mut total_bytes: usize = 0;
         loop {
             let Some(chunk_hdr) = read_header_line(stream, input, engine, cancel).await? else {
                 return Ok(None);
@@ -3002,32 +3212,24 @@ async fn read_snapshot_stream<S: AsyncRead + Unpin>(
             if chunk_len == 0 {
                 break;
             }
-            if chunk_len > MAX_SNAPSHOT_CHUNK_BYTES {
+            if chunk_len > MAX_SNAPSHOT_FRAME_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("snapshot chunk length {chunk_len} exceeds cap {MAX_SNAPSHOT_CHUNK_BYTES}"),
-                )
-                .into());
-            }
-            total_bytes = total_bytes.checked_add(chunk_len).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "snapshot size overflow")
-            })?;
-            if total_bytes > MAX_SNAPSHOT_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("snapshot size exceeds cap {MAX_SNAPSHOT_BYTES}"),
+                    format!(
+                        "snapshot chunk length {chunk_len} exceeds cap {MAX_SNAPSHOT_FRAME_BYTES}"
+                    ),
                 )
                 .into());
             }
             let ok = read_exact_streaming(stream, input, engine, cancel, chunk_len, |slice| {
-                parser.feed(slice)
+                collector.push_slice(slice)
             })
             .await?;
             if !ok {
                 return Ok(None);
             }
         }
-        return Ok(Some(parser.finish()?));
+        return Ok(Some(collector.finish()?));
     }
 
     if line.first() != Some(&b'$') {
@@ -3063,22 +3265,15 @@ async fn read_snapshot_stream<S: AsyncRead + Unpin>(
                 .to_string(),
         ));
     }
-    if len > MAX_SNAPSHOT_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("snapshot bulk length {len} exceeds cap {MAX_SNAPSHOT_BYTES}"),
-        )
-        .into());
-    }
-    parser.feed(&probe)?;
+    collector.push_slice(&probe)?;
     let ok = read_exact_streaming(stream, input, engine, cancel, len - probe_len, |slice| {
-        parser.feed(slice)
+        collector.push_slice(slice)
     })
     .await?;
     if !ok {
         return Ok(None);
     }
-    Ok(Some(parser.finish()?))
+    Ok(Some(collector.finish()?))
 }
 
 #[cfg(test)]
@@ -3250,25 +3445,25 @@ mod tests {
         );
 
         // An in-flight snapshot belonging to `stale_gen` must be ignored without clearing data.
-        let mut parser = SnapshotStreamParser::new();
+        let mut collector = SnapshotFrameCollector::new();
         let mut raw = Vec::new();
         encode_resp_command(&mut raw, &[REPL_SNAPSHOT_MAGIC, REPL_SNAPSHOT_VERSION]);
         encode_resp_command(
             &mut raw,
             &[b"SET".as_slice(), b"old_master_key", b"stale"],
         );
-        parser.feed(&raw).unwrap();
-        let parsed = parser.finish().unwrap();
+        collector.push_slice(&raw).unwrap();
+        let chunks = collector.finish().unwrap();
 
-        let applied = apply_parsed_snapshot_for_generation(
+        let applied = apply_snapshot_for_generation(
             &engine,
             stale_gen,
             random_replid(),
             100,
-            parsed,
+            chunks,
         )
         .unwrap();
-        assert!(!applied);
+        assert!(applied.is_none());
         assert_eq!(
             engine.execute(&[
                 Bytes::from_static(b"GET"),
@@ -3283,5 +3478,15 @@ mod tests {
             ]),
             Resp::Null
         );
+    }
+
+    #[test]
+    fn promote_on_standalone_master_leaves_hooks_inactive() {
+        let engine = Arc::new(Engine::new(crate::store::Store::new(4)));
+        engine.replication().attach_engine(&engine);
+        assert!(!engine.store().hooks_active());
+        engine.replication().promote_to_master();
+        assert!(!engine.store().hooks_active());
+        assert!(!engine.replication().is_streaming());
     }
 }

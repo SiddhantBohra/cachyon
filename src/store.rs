@@ -3320,6 +3320,13 @@ impl Store {
         self.hooks = Some(hooks);
     }
 
+    /// Whether the current thread currently holds shard locks inside a
+    /// transaction/script [`Hold`].
+    #[inline]
+    pub(crate) fn is_holding(&self) -> bool {
+        HOLDING.get()
+    }
+
     /// Activate lazily installed hooks across all shards, discarding prior
     /// unrecorded changes.
     pub(crate) fn activate_hooks(&self) {

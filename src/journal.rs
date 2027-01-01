@@ -431,7 +431,8 @@ pub(crate) fn note_unlock_outcome(ticket: Option<Ticket>, repl_offset: Option<u6
 /// Like [`Journal::step`], without requiring a [`Journal`] instance (used when
 /// replication is streaming with or without on-disk persistence).
 pub(crate) fn step_log(
-    log: &mut TransactionLog,
+    mut log: Option<&mut TransactionLog>,
+    mut repl_log: Option<&mut Vec<crate::transaction::ReplTxEntry>>,
     hold: &mut Hold<'_>,
     db: u32,
     args: &[Bytes],
@@ -465,23 +466,38 @@ pub(crate) fn step_log(
         expired.append(&mut shard.take_expired());
         expired_fields.append(&mut shard.take_expired_fields());
     });
+    let mut push_record = |record: Vec<Bytes>| {
+        if let Some(jlog) = log.as_deref_mut() {
+            jlog.push(&record);
+        }
+        if let Some(rlog) = repl_log.as_deref_mut() {
+            rlog.push(crate::transaction::ReplTxEntry::Record(record));
+        }
+    };
     for record in field_deletes(&expired_fields) {
-        log.push(&record);
+        push_record(record);
     }
     for record in key_deletes(&expired) {
-        log.push(&record);
+        push_record(record);
     }
     if changed {
         match effect {
             Some(records) => {
                 for record in records {
-                    log.push(&in_database(db, record));
+                    push_record(in_database(db, record));
                 }
             }
             None => match effect_of(args, now) {
-                Some(rewritten) => log.push(&in_database(db, rewritten)),
-                None if db == 0 => log.push(args),
-                None => log.push(&in_database(db, args.to_vec())),
+                Some(rewritten) => push_record(in_database(db, rewritten)),
+                None if db == 0 => {
+                    if let Some(jlog) = log {
+                        jlog.push(args);
+                    }
+                    if let Some(rlog) = repl_log {
+                        rlog.push(crate::transaction::ReplTxEntry::Record(args.to_vec()));
+                    }
+                }
+                None => push_record(in_database(db, args.to_vec())),
             },
         }
     }
@@ -658,7 +674,7 @@ impl Journal {
         now: u64,
         execute: impl FnOnce() -> Resp,
     ) -> Resp {
-        step_log(log, hold, db, args, now, execute)
+        step_log(Some(log), None, hold, db, args, now, execute)
     }
 
     /// Log the transaction `log` as one record, while `hold` still holds
@@ -1163,31 +1179,6 @@ pub struct TransactionLog {
 impl TransactionLog {
     pub fn new() -> TransactionLog {
         TransactionLog::default()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.record.is_empty()
-    }
-
-    /// Iterate the individual effect slices stored in this transaction log.
-    pub(crate) fn effects(&self) -> Vec<&[Bytes]> {
-        let mut out = Vec::new();
-        let Some((_, mut rest)) = self.record.split_first() else {
-            return out;
-        };
-        while let Some((length, tail)) = rest.split_first() {
-            let Some(len) = std::str::from_utf8(length)
-                .ok()
-                .and_then(|n| n.parse::<usize>().ok())
-                .filter(|&n| (1..=tail.len()).contains(&n))
-            else {
-                break;
-            };
-            let (effect, next) = tail.split_at(len);
-            out.push(effect);
-            rest = next;
-        }
-        out
     }
 
     fn push<'a>(&mut self, effect: impl IntoIterator<Item = &'a Bytes>) {

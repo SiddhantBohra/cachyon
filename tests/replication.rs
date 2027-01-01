@@ -1778,3 +1778,232 @@ async fn replica_appendfsync_always_batches_durability_without_blocking() {
     replica.shutdown().await;
     primary.shutdown().await;
 }
+
+#[tokio::test]
+async fn single_shard_large_dataset_and_small_frames_full_resync() {
+    // Seed an ~83 MB single-shard dataset (80,000 x 1 KiB values) exceeding the
+    // 64 MiB per-frame cap if unchunked, and verify chunked `$CACHYON-STREAM`
+    // replicates it cleanly to a replica with zero frame-cap failure.
+    let engine = Arc::new(Engine::new(Store::new(1)));
+    {
+        let store = engine.store();
+        let val = vec![b'x'; 1024];
+        let mut shard = store.lock_shard(0);
+        for i in 0..80_000usize {
+            let key = format!("big:{i}");
+            shard.set_string(key.as_bytes(), &val, None);
+        }
+    }
+    let primary = TestNode::start_with_engine(engine, Options::default(), None, None).await;
+    let replica = TestNode::start(Options::default()).await;
+    let mut pc = primary.client().await;
+    let mut rc = replica.client().await;
+
+    assert_eq!(
+        rc.cmd(&["REPLICAOF", "127.0.0.1", &primary.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_until(Duration::from_secs(30), || {
+        let addr = replica.addr;
+        async move {
+            let info = as_str(&Client::connect(addr).await.cmd(&["INFO", "replication"]).await);
+            info_field(&info, "master_link_status").as_deref() == Some("up")
+        }
+    })
+    .await;
+    assert_eq!(pc.cmd(&["DBSIZE"]).await, Resp::Integer(80_000));
+    assert_eq!(rc.cmd(&["DBSIZE"]).await, Resp::Integer(80_000));
+    assert_eq!(rc.cmd(&["GET", "big:0"]).await, Resp::bulk("x".repeat(1024)));
+    assert_eq!(rc.cmd(&["GET", "big:79999"]).await, Resp::bulk("x".repeat(1024)));
+
+    // Also verify explicit small frame splitting (4 KiB frames).
+    let replica2 = TestNode::start(Options::default()).await;
+    primary.engine.replication().set_snapshot_frame_bytes(4096);
+    let mut rc2 = replica2.client().await;
+    let mut pc2 = primary.client().await;
+    assert_eq!(pc2.cmd(&["FLUSHALL"]).await, Resp::ok());
+    for i in 0..200 {
+        assert_eq!(
+            pc2.cmd(&["SET", &format!("sf:{i}"), &"y".repeat(256)]).await,
+            Resp::ok()
+        );
+    }
+    assert_eq!(
+        rc2.cmd(&["REPLICAOF", "127.0.0.1", &primary.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut rc2).await;
+    assert_eq!(rc2.cmd(&["DBSIZE"]).await, Resp::Integer(200));
+
+    replica2.shutdown().await;
+    replica.shutdown().await;
+    primary.shutdown().await;
+}
+
+#[tokio::test]
+async fn chained_full_sync_preserves_upstream_stream_db() {
+    let a = TestNode::start(Options::default()).await;
+    let b = TestNode::start(Options::default()).await;
+    let c = TestNode::start(Options::default()).await;
+    let mut ca = a.client().await;
+    let mut cb = b.client().await;
+    let mut cc = c.client().await;
+
+    assert_eq!(
+        cb.cmd(&["REPLICAOF", "127.0.0.1", &a.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut cb).await;
+
+    assert_eq!(ca.cmd(&["SELECT", "3"]).await, Resp::ok());
+    assert_eq!(ca.cmd(&["SET", "x", "1"]).await, Resp::ok());
+    assert_eq!(ca.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+
+    // C full-syncs from B while A's active stream DB is 3 (no fresh SELECT emitted).
+    assert_eq!(
+        cc.cmd(&["REPLICAOF", "127.0.0.1", &b.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut cc).await;
+
+    assert_eq!(ca.cmd(&["SET", "y", "2"]).await, Resp::ok());
+    assert_eq!(ca.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+    wait_until(Duration::from_secs(5), || {
+        let addr = c.addr;
+        async move {
+            let mut client = Client::connect(addr).await;
+            let _ = client.cmd(&["SELECT", "3"]).await;
+            client.cmd(&["GET", "y"]).await == Resp::bulk("2")
+        }
+    })
+    .await;
+
+    assert_eq!(cc.cmd(&["GET", "y"]).await, Resp::Null);
+    assert_eq!(cc.cmd(&["SELECT", "3"]).await, Resp::ok());
+    assert_eq!(cc.cmd(&["GET", "x"]).await, Resp::bulk("1"));
+    assert_eq!(cc.cmd(&["GET", "y"]).await, Resp::bulk("2"));
+
+    c.shutdown().await;
+    b.shutdown().await;
+    a.shutdown().await;
+}
+
+#[tokio::test]
+async fn publish_inside_multi_and_lua_arrives_after_keyspace_writes_on_replica() {
+    let primary = TestNode::start(Options::default()).await;
+    let replica = TestNode::start(Options::default()).await;
+    let mut pc = primary.client().await;
+    let mut rc = replica.client().await;
+    let mut sub = replica.client().await;
+
+    assert_eq!(
+        rc.cmd(&["REPLICAOF", "127.0.0.1", &primary.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut rc).await;
+
+    let _ = sub.cmd(&["SUBSCRIBE", "ord"]).await;
+
+    // 1. MULTI; SET; PUBLISH; EXEC -> subscriber on replica must observe the SET already applied.
+    assert_eq!(pc.cmd(&["MULTI"]).await, Resp::ok());
+    assert_eq!(pc.cmd(&["SET", "ord:tx", "ready"]).await, Resp::simple("QUEUED"));
+    assert_eq!(
+        pc.cmd(&["PUBLISH", "ord", "tx_done"]).await,
+        Resp::simple("QUEUED")
+    );
+    assert_eq!(
+        pc.cmd(&["EXEC"]).await,
+        Resp::Array(vec![Resp::ok(), Resp::Integer(0)])
+    );
+    assert_eq!(
+        sub.read_reply().await,
+        Resp::Array(vec![
+            Resp::bulk("message"),
+            Resp::bulk("ord"),
+            Resp::bulk("tx_done"),
+        ])
+    );
+    assert_eq!(rc.cmd(&["GET", "ord:tx"]).await, Resp::bulk("ready"));
+
+    // 2. Lua script SET + PUBLISH -> subscriber on replica must observe the SET already applied.
+    assert_eq!(
+        pc.cmd(&[
+            "EVAL",
+            "redis.call('SET', 'ord:lua', 'ready'); return redis.call('PUBLISH', 'ord', 'lua_done')",
+            "0",
+        ])
+        .await,
+        Resp::Integer(0)
+    );
+    assert_eq!(
+        sub.read_reply().await,
+        Resp::Array(vec![
+            Resp::bulk("message"),
+            Resp::bulk("ord"),
+            Resp::bulk("lua_done"),
+        ])
+    );
+    assert_eq!(rc.cmd(&["GET", "ord:lua"]).await, Resp::bulk("ready"));
+
+    replica.shutdown().await;
+    primary.shutdown().await;
+}
+
+#[tokio::test]
+async fn replicaof_no_one_on_standalone_master_is_noop_and_safe_in_exec() {
+    let primary = TestNode::start(Options::default()).await;
+    let mut pc = primary.client().await;
+
+    assert_eq!(pc.cmd(&["REPLICAOF", "NO", "ONE"]).await, Resp::ok());
+
+    assert_eq!(pc.cmd(&["MULTI"]).await, Resp::ok());
+    assert_eq!(pc.cmd(&["SET", "k", "v"]).await, Resp::simple("QUEUED"));
+    assert_eq!(
+        pc.cmd(&["REPLICAOF", "NO", "ONE"]).await,
+        Resp::simple("QUEUED")
+    );
+    assert_eq!(
+        pc.cmd(&["EXEC"]).await,
+        Resp::Array(vec![Resp::ok(), Resp::ok()])
+    );
+    assert_eq!(pc.cmd(&["GET", "k"]).await, Resp::bulk("v"));
+
+    primary.shutdown().await;
+}
+
+#[tokio::test]
+async fn demoted_primary_partial_resyncs_with_promoted_replica() {
+    let a = TestNode::start(Options::default()).await;
+    let b = TestNode::start(Options::default()).await;
+    let mut ca = a.client().await;
+    let mut cb = b.client().await;
+
+    assert_eq!(
+        cb.cmd(&["REPLICAOF", "127.0.0.1", &a.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut cb).await;
+
+    assert_eq!(ca.cmd(&["SET", "before", "1"]).await, Resp::ok());
+    assert_eq!(ca.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+
+    // Promote B and accept a new write on B.
+    assert_eq!(cb.cmd(&["REPLICAOF", "NO", "ONE"]).await, Resp::ok());
+    assert_eq!(cb.cmd(&["SET", "after", "2"]).await, Resp::ok());
+
+    // Demote old primary A to replicate from newly promoted B -> must PSYNC2 CONTINUE.
+    assert_eq!(
+        ca.cmd(&["REPLICAOF", "127.0.0.1", &b.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut ca).await;
+    assert_eq!(cb.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+
+    assert_eq!(b.engine.replication().partial_sync_count(), 1);
+    assert_eq!(b.engine.replication().full_sync_count(), 0);
+    assert_eq!(ca.cmd(&["GET", "before"]).await, Resp::bulk("1"));
+    assert_eq!(ca.cmd(&["GET", "after"]).await, Resp::bulk("2"));
+
+    b.shutdown().await;
+    a.shutdown().await;
+}

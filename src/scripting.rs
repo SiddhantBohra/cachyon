@@ -785,7 +785,7 @@ impl Held<'_, '_> {
             "LATENCY|HELP" => return self.engine.diagnostics().latency(args).unwrap_or_else(|error| error),
             // What only a server with connections can answer.
             name if name.starts_with("PUB") || name == "SPUBLISH" || name == "CLIENT|HELP" || name == "ACL|HELP" => {
-                if let Some(reply) = (self.outside)(args) {
+                if let Some(reply) = self.running.run_outside(|| (self.outside)(args)) {
                     return reply;
                 }
             }

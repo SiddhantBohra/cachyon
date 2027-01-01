@@ -918,20 +918,27 @@ async fn serve_replica<S: ConnectionStream + Send + 'static>(
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replica snapshot write timeout"))??;
         engine.replication().touch_replica_io(replica_id);
 
+        let frame_max = engine.replication().snapshot_frame_bytes();
         while let Some(chunk) = snap.next_chunk().await? {
             let bytes = chunk.as_bytes();
             if bytes.is_empty() {
                 continue;
             }
-            let len_hdr = format!("${}\r\n", bytes.len());
-            let write_timeout = Duration::from_secs(engine.replication().repl_timeout());
-            tokio::time::timeout(write_timeout, socket.write_reply(len_hdr.as_bytes()))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replica snapshot write timeout"))??;
-            tokio::time::timeout(write_timeout, socket.write_reply(bytes))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replica snapshot write timeout"))??;
-            engine.replication().touch_replica_io(replica_id);
+            for frame in bytes.chunks(frame_max) {
+                let len_hdr = format!("${}\r\n", frame.len());
+                let write_timeout = Duration::from_secs(engine.replication().repl_timeout());
+                tokio::time::timeout(write_timeout, socket.write_reply(len_hdr.as_bytes()))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "replica snapshot write timeout")
+                    })??;
+                tokio::time::timeout(write_timeout, socket.write_reply(frame))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "replica snapshot write timeout")
+                    })??;
+                engine.replication().touch_replica_io(replica_id);
+            }
         }
         let write_timeout = Duration::from_secs(engine.replication().repl_timeout());
         tokio::time::timeout(write_timeout, socket.write_reply(b"$0\r\n"))
@@ -2060,6 +2067,13 @@ fn transaction_step(
                 client.take_lines(last, &mut shown);
             }
             client.executing = None;
+            // What a queued REPLICAOF NO ONE on a replica deferred until the
+            // transaction released its shard hold.
+            if engine.replication().take_pending_hooks_activation()
+                && !engine.store().hooks_active()
+            {
+                engine.store().activate_hooks();
+            }
             // What a queued CLIENT TRACKING could not tell the shards.
             if std::mem::take(&mut client.sync_pending) {
                 engine.store().sync_broadcast();
@@ -3276,7 +3290,10 @@ fn publish(engine: &Engine, hub: &Hub, kind: Kind, args: &[Bytes]) -> Reply {
         Kind::Shard => hub.publish_shard(channel, message),
         _ => hub.publish(channel, message),
     };
-    if engine.replication().is_streaming() {
+    if engine.replication().is_streaming()
+        && !engine.replication().is_replica()
+        && !crate::transaction::note_running_publish(kind, channel, message)
+    {
         engine.replication().feed_publish(kind, channel, message);
     }
     Ok(Resp::Integer(receivers as i64))
