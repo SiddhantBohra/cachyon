@@ -651,6 +651,62 @@ fn a_torn_log_tail_is_cut_but_garbage_refuses_to_start() {
 }
 
 #[test]
+fn v2_checksummed_torn_tail_recovers_while_bit_flip_refuses_to_start() {
+    let dir = TempDir::new("v2-e2e-checksum");
+    let server = Server::start(dir.path(), &[]);
+    let mut c = server.client();
+    assert_eq!(c.run("SET keep_me intact_value"), Resp::ok());
+    assert_eq!(c.run("SAVE"), Resp::ok());
+    assert_eq!(c.run("SET wal_key wal_value_12345"), Resp::ok());
+    server.stop();
+
+    // Torn `!` checksum prefix at the end of the active WAL is trimmed on startup.
+    let wal = wal_files(dir.path()).pop().unwrap();
+    append_to(&wal, b"!0123456789ab");
+    let mut server = Server::start(dir.path(), &[]);
+    server.wait_for_log("truncated_bytes=13");
+    let mut c = server.client();
+    assert_eq!(c.run("GET keep_me"), bulk("intact_value"));
+    assert_eq!(c.run("GET wal_key"), bulk("wal_value_12345"));
+    server.stop();
+
+    // Non-hex `!zzzz` tail at EOF is immediate corruption, never mistaken for a torn tail.
+    let wal = wal_files(dir.path()).pop().unwrap();
+    let clean_wal = fs::read(&wal).unwrap();
+    append_to(&wal, b"!zzzz");
+    let (status, log) = Server::spawn(dir.path(), &[]).exit();
+    assert!(!status.success());
+    assert!(log.contains("cannot recover") && log.contains("corrupt"), "{log}");
+    fs::write(&wal, &clean_wal).unwrap();
+
+    // Single-bit flip inside the WAL payload ("wal_value_12345") refuses to start.
+    let mut damaged_wal = clean_wal.clone();
+    let payload_idx = clean_wal
+        .windows(b"wal_value_12345".len())
+        .position(|w| w == b"wal_value_12345")
+        .unwrap();
+    damaged_wal[payload_idx + 2] ^= 0x01;
+    fs::write(&wal, &damaged_wal).unwrap();
+    let (status, log) = Server::spawn(dir.path(), &[]).exit();
+    assert!(!status.success());
+    assert!(log.contains("checksum mismatch"), "{log}");
+    fs::write(&wal, &clean_wal).unwrap();
+
+    // Single-bit flip inside `snapshot.resp` payload ("intact_value") refuses to start.
+    let snap = dir.path().join("snapshot.resp");
+    let mut damaged_snap = fs::read(&snap).unwrap();
+    let snap_idx = damaged_snap
+        .windows(b"intact_value".len())
+        .position(|w| w == b"intact_value")
+        .unwrap();
+    damaged_snap[snap_idx + 1] ^= 0x01;
+    fs::write(&snap, &damaged_snap).unwrap();
+    let (status, log) = Server::spawn(dir.path(), &[]).exit();
+    assert!(!status.success());
+    assert!(log.contains("checksum mismatch"), "{log}");
+}
+
+#[test]
 fn a_second_server_refuses_the_same_dir() {
     let dir = TempDir::new("lock");
     let server = Server::start(dir.path(), &[]);
