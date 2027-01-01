@@ -629,9 +629,16 @@ async fn handle<S: ConnectionStream + Send + 'static>(
             // flag is only ever set once, so "changed" means "stopping"; this
             // is a single atomic load.
             if stop.has_changed().unwrap_or(true) {
+                // Only linger if this connection had unread input or queued
+                // replies (stopped mid-batch); an idle connection that never
+                // sent anything closes at once instead of waiting `LINGER`.
+                let had_data = !input.is_empty() || !output.is_empty();
                 engine.durable(unsynced.take()).await;
-                socket.write_reply(&output).await?;
-                return Ok(Some((socket, Close::Linger)));
+                if !output.is_empty() {
+                    socket.write_reply(&output).await?;
+                }
+                let how = if had_data { Close::Linger } else { Close::Now };
+                return Ok(Some((socket, how)));
             }
             match parser.next(&mut input) {
                 Ok(Some(args)) => {
