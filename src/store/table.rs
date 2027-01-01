@@ -610,7 +610,10 @@ impl Table {
         self.hashes.len()
     }
 
-    fn home(&self, hash: u32) -> usize {
+    /// The home slot of a 32-bit table hash (monotonically non-decreasing in
+    /// `hash`).
+    #[inline]
+    pub fn home(&self, hash: u32) -> usize {
         ((u64::from(hash) * self.hashes.len() as u64) >> 32) as usize
     }
 
@@ -766,6 +769,102 @@ impl Table {
             .iter()
             .zip(self.blocks.iter())
             .filter_map(|(hash, block)| block.as_ref().map(|block| (*hash, block)))
+    }
+
+    /// Safe read-only slot-range scan starting from `self.home(min_hash)` that
+    /// exploits `Table::home` monotonicity and Robin Hood linear probing.
+    ///
+    /// Every occupied slot whose dense `u32` hash passes `hash_filter(hash)`
+    /// (checked BEFORE dereferencing [`Block`]) is passed to
+    /// `visit(hash, block)`. `visit` returns `Option<u32>`: `None` while no
+    /// upper hash bound is established yet, or `Some(max_hash)` once entries
+    /// with `hash > max_hash` cannot affect the caller's result.
+    ///
+    /// Once `Some(max_hash)` is established, scanning `start..slots` stops
+    /// early as soon as a slot `at > self.home(max_hash)` is empty or holds a
+    /// non-wrapped entry (`home(hash) <= at`) with `home(hash) > self.home(max_hash)`.
+    /// By Robin Hood ordering, no entry with `home <= self.home(max_hash)` can
+    /// sit past such a barrier or wrap past `slots - 1` into `0..start`.
+    /// When the scan does not hit an early-stop barrier before `slots`, it
+    /// also inspects the wrapped Robin Hood prefix at `0..start` while
+    /// `hashes[w] != 0 && self.home(hashes[w]) > w` (stopping early there too
+    /// if `self.home(hashes[w]) > self.home(max_hash)`).
+    ///
+    /// Returns the number of table slots inspected.
+    pub fn scan_from<'a>(
+        &'a self,
+        min_hash: u32,
+        mut hash_filter: impl FnMut(u32) -> bool,
+        mut visit: impl FnMut(u32, &'a Block) -> Option<u32>,
+    ) -> usize {
+        let slots = self.hashes.len();
+        if self.len == 0 || slots == 0 {
+            return 0;
+        }
+        let start = self.home(min_hash);
+        let mut max_home: Option<usize> = None;
+        let mut stopped_early = false;
+        let mut inspected = 0usize;
+
+        for at in start..slots {
+            inspected += 1;
+            let hash = self.hashes[at];
+            if hash == 0 {
+                if let Some(mh) = max_home {
+                    if at > mh {
+                        stopped_early = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if let Some(mh) = max_home {
+                if at > mh {
+                    let h_home = self.home(hash);
+                    if h_home <= at && h_home > mh {
+                        stopped_early = true;
+                        break;
+                    }
+                }
+            }
+            if hash_filter(hash) {
+                if let Some(block) = self.blocks[at].as_ref() {
+                    if let Some(max_hash) = visit(hash, block) {
+                        max_home = Some(self.home(max_hash));
+                    }
+                }
+            }
+        }
+
+        if !stopped_early {
+            let mut w = 0;
+            while w < start {
+                inspected += 1;
+                let hash = self.hashes[w];
+                if hash == 0 {
+                    break;
+                }
+                let h_home = self.home(hash);
+                if h_home <= w {
+                    break;
+                }
+                if let Some(mh) = max_home {
+                    if h_home > mh {
+                        break;
+                    }
+                }
+                if hash_filter(hash) {
+                    if let Some(block) = self.blocks[w].as_ref() {
+                        if let Some(max_hash) = visit(hash, block) {
+                            max_home = Some(self.home(max_hash));
+                        }
+                    }
+                }
+                w += 1;
+            }
+        }
+
+        inspected
     }
 
     /// Add a post-cut block while an incremental snapshot scan (`scan`) is
@@ -1345,6 +1444,185 @@ mod tests {
                 assert!(emitted.insert(k, v).is_none(), "overlap between live scan and cow");
             }
             assert_eq!(emitted, pre_cut, "mismatch in round {round}");
+        }
+    }
+
+    #[test]
+    fn scan_from_matches_full_iter_across_wrapping_collisions_and_early_stop() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // 1. Adversarial wrapped cluster at u32::MAX + dense collisions + deletions.
+        let mut table = Table::default();
+        let mut model: HashMap<Vec<u8>, u32> = HashMap::new();
+        for i in 0..30u32 {
+            let key = format!("wrap-{i}").into_bytes();
+            let hash = if i < 12 {
+                u32::MAX
+            } else if i < 20 {
+                u32::MAX - 1
+            } else {
+                1 + (i - 20) * 3
+            };
+            table.insert(hash, inline(&key, b"v", None));
+            model.insert(key, hash);
+        }
+        // Delete some wrapped entries to exercise backward-shift across wrap boundary.
+        for i in [0u32, 3, 7, 14, 22] {
+            let key = format!("wrap-{i}").into_bytes();
+            let hash = model.remove(&key).unwrap();
+            let at = table.find(hash, &key).unwrap();
+            table.remove(at);
+        }
+
+        for min_hash in [1u32, 2, 10, u32::MAX / 2, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+            let mut got: Vec<(u32, Vec<u8>)> = Vec::new();
+            table.scan_from(
+                min_hash,
+                |h| h >= min_hash,
+                |h, b| {
+                    got.push((h, b.key().to_vec()));
+                    None
+                },
+            );
+            got.sort();
+            let mut want: Vec<(u32, Vec<u8>)> = model
+                .iter()
+                .filter(|&(_, &h)| h >= min_hash)
+                .map(|(k, &h)| (h, k.clone()))
+                .collect();
+            want.sort();
+            assert_eq!(got, want, "unbounded scan mismatch for min_hash={min_hash}");
+
+            // Bounded early-stop for various budgets.
+            for budget in [1usize, 2, 5, 10, 25] {
+                let mut top: std::collections::BinaryHeap<u32> = std::collections::BinaryHeap::new();
+                let mut kept: Vec<(u32, Vec<u8>)> = Vec::new();
+                let mut more = false;
+                table.scan_from(
+                    min_hash,
+                    |h| h >= min_hash,
+                    |h, b| {
+                        if top.len() < budget {
+                            top.push(h);
+                            kept.push((h, b.key().to_vec()));
+                            None
+                        } else {
+                            more = true;
+                            let cur = *top.peek().unwrap();
+                            if h < cur {
+                                top.pop();
+                                top.push(h);
+                                kept.push((h, b.key().to_vec()));
+                                Some(*top.peek().unwrap())
+                            } else if h == cur {
+                                kept.push((h, b.key().to_vec()));
+                                Some(cur)
+                            } else {
+                                Some(cur)
+                            }
+                        }
+                    },
+                );
+                let cutoff = if more { top.peek().copied() } else { None };
+                let mut actual: Vec<(u32, Vec<u8>)> = kept
+                    .into_iter()
+                    .filter(|(h, _)| cutoff.is_none_or(|c| *h <= c))
+                    .collect();
+                actual.sort();
+
+                let mut expected_all = want.clone();
+                let expected = if expected_all.len() > budget {
+                    let nth = expected_all[budget - 1].0;
+                    expected_all.retain(|(h, _)| *h <= nth);
+                    expected_all
+                } else {
+                    expected_all
+                };
+                assert_eq!(
+                    actual, expected,
+                    "bounded scan mismatch for min_hash={min_hash} budget={budget}"
+                );
+            }
+        }
+
+        // 2. Randomized tables across growth/deletes verifying early-stop soundness.
+        for round in 0..40 {
+            let mut t = Table::default();
+            let spread = [8u64, 64, 1024, u64::from(u32::MAX)][round % 4];
+            let n = ((rng() % 150) + 1) as usize;
+            let mut keys = Vec::new();
+            for i in 0..n {
+                let k = format!("r{round}-{i}").into_bytes();
+                let h = if i % 19 == 0 {
+                    u32::MAX
+                } else {
+                    ((rng() % spread) as u32).max(1)
+                };
+                t.insert(h, inline(&k, b"v", None));
+                keys.push((k, h));
+            }
+            // Remove ~1/3 of keys.
+            for (k, h) in keys.iter().step_by(3) {
+                if let Some(at) = t.find(*h, k) {
+                    t.remove(at);
+                }
+            }
+            for _ in 0..10 {
+                let min_hash = ((rng() % u64::from(u32::MAX)) as u32).max(1);
+                let budget = ((rng() % 12) + 1) as usize;
+                let mut top = std::collections::BinaryHeap::new();
+                let mut kept = Vec::new();
+                let mut more = false;
+                t.scan_from(
+                    min_hash,
+                    |h| h >= min_hash,
+                    |h, b| {
+                        if top.len() < budget {
+                            top.push(h);
+                            kept.push((h, b.key().to_vec()));
+                            None
+                        } else {
+                            more = true;
+                            let cur = *top.peek().unwrap();
+                            if h < cur {
+                                top.pop();
+                                top.push(h);
+                                kept.push((h, b.key().to_vec()));
+                                Some(*top.peek().unwrap())
+                            } else if h == cur {
+                                kept.push((h, b.key().to_vec()));
+                                Some(cur)
+                            } else {
+                                Some(cur)
+                            }
+                        }
+                    },
+                );
+                let cutoff = if more { top.peek().copied() } else { None };
+                let mut actual: Vec<(u32, Vec<u8>)> = kept
+                    .into_iter()
+                    .filter(|(h, _)| cutoff.is_none_or(|c| *h <= c))
+                    .collect();
+                actual.sort();
+
+                let mut expected: Vec<(u32, Vec<u8>)> = t
+                    .iter()
+                    .filter(|&(h, _)| h >= min_hash)
+                    .map(|(h, b)| (h, b.key().to_vec()))
+                    .collect();
+                expected.sort();
+                if expected.len() > budget {
+                    let nth = expected[budget - 1].0;
+                    expected.retain(|(h, _)| *h <= nth);
+                }
+                assert_eq!(actual, expected, "round={round} min_hash={min_hash} budget={budget}");
+            }
         }
     }
 }

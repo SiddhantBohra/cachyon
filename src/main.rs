@@ -145,6 +145,7 @@ struct Config {
     metrics_port: u16,
     metrics_bind: Option<String>,
     cluster: ClusterConfig,
+    tracking_table_max_keys: Option<u64>,
 }
 
 fn parse_yes_no_flag(flag: &str, text: &str) -> Result<bool> {
@@ -212,6 +213,9 @@ fn merge_file_and_cli(file: FileConfig, cli: FileConfig) -> FileConfig {
         cluster_require_full_coverage: cli
             .cluster_require_full_coverage
             .or(file.cluster_require_full_coverage),
+        tracking_table_max_keys: cli
+            .tracking_table_max_keys
+            .or(file.tracking_table_max_keys),
     }
 }
 
@@ -457,6 +461,15 @@ fn parse_args() -> Result<Config> {
                 cli.cluster_require_full_coverage =
                     Some(parse_yes_no_flag("--cluster-require-full-coverage", &value()?)?);
             }
+            "--tracking-table-max-keys" => {
+                let max: i64 = value()?
+                    .parse()
+                    .context("invalid --tracking-table-max-keys")?;
+                if max < 0 {
+                    bail!("--tracking-table-max-keys must be >= 0");
+                }
+                cli.tracking_table_max_keys = Some(max as u64);
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -609,6 +622,7 @@ fn parse_args() -> Result<Config> {
             announce_bus_port: merged.cluster_announce_bus_port.filter(|&p| p != 0),
             require_full_coverage: merged.cluster_require_full_coverage.unwrap_or(true),
         },
+        tracking_table_max_keys: merged.tracking_table_max_keys,
     })
 }
 
@@ -745,6 +759,9 @@ async fn run() -> Result<()> {
     }
     if let Some(secs) = config.min_replicas_max_lag {
         engine.replication().set_min_replicas_max_lag(secs);
+    }
+    if let Some(max) = config.tracking_table_max_keys {
+        engine.store().set_tracking_table_max_keys(max);
     }
 
     // Recover before listening. On failure the partial state is dropped and
