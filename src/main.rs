@@ -8,6 +8,7 @@ use cachyon::journal::{Journal, DEFAULT_SNAPSHOT_THRESHOLD};
 use cachyon::metrics;
 use cachyon::persist::FsyncPolicy;
 use cachyon::scripting;
+use cachyon::sentinel::{self, SentinelConfig};
 use cachyon::server::{self, Listeners, Options};
 use cachyon::store::{EvictionPolicy, Store};
 use cachyon::tls::{self, ClientAuth, TlsConfig};
@@ -38,6 +39,10 @@ Usage: cachyon [PATH/TO/cachyon.conf] [--config PATH]
                  [--snapshot-threshold SIZE]]
                [--maxmemory SIZE] [--maxmemory-policy POLICY]
                [--metrics-port PORT [--metrics-bind ADDR]]
+       cachyon --sentinel [PATH/TO/sentinel.conf] [--port PORT] [--bind ADDR]
+
+  --sentinel        start in Redis Sentinel HA monitoring/failover mode
+                    (default port 26379)
 
   PATH/TO/cachyon.conf, --config PATH
                     load configuration from a Redis-style config file; any CLI
@@ -219,7 +224,83 @@ fn merge_file_and_cli(file: FileConfig, cli: FileConfig) -> FileConfig {
     }
 }
 
-fn parse_args() -> Result<Config> {
+enum LaunchMode {
+    Server(Box<Config>),
+    Sentinel(SentinelConfig),
+}
+
+fn parse_sentinel_args(raw_args: &[String]) -> Result<SentinelConfig> {
+    let mut config_path: Option<PathBuf> = None;
+    let mut cli_port: Option<u16> = None;
+    let mut cli_bind: Option<String> = None;
+    let mut cli_dir: Option<PathBuf> = None;
+    let mut cli_requirepass: Option<String> = None;
+
+    let mut iter = raw_args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--sentinel" => {}
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            "--config" => {
+                if config_path.is_some() {
+                    bail!("configuration file specified more than once");
+                }
+                let p = iter.next().context("--config needs a value")?;
+                config_path = Some(PathBuf::from(p));
+            }
+            "--port" => {
+                let v = iter.next().context("--port needs a value")?;
+                cli_port = Some(v.parse().context("invalid --port")?);
+            }
+            "--bind" => {
+                let v = iter.next().context("--bind needs a value")?;
+                cli_bind = Some(v.clone());
+            }
+            "--dir" => {
+                let v = iter.next().context("--dir needs a value")?;
+                cli_dir = Some(PathBuf::from(v));
+            }
+            "--requirepass" => {
+                let v = iter.next().context("--requirepass needs a value")?;
+                cli_requirepass = if v.is_empty() { None } else { Some(v.clone()) };
+            }
+            other if !other.starts_with('-') => {
+                if config_path.is_some() {
+                    bail!("configuration file specified more than once ('{other}')");
+                }
+                config_path = Some(PathBuf::from(other));
+            }
+            other => bail!("unknown sentinel argument '{other}'\n{USAGE}"),
+        }
+    }
+
+    let mut cfg = match config_path {
+        Some(path) => sentinel::parse_sentinel_conf(&path)?,
+        None => SentinelConfig::default(),
+    };
+    if let Some(port) = cli_port {
+        cfg.port = port;
+    }
+    if let Some(bind) = cli_bind {
+        cfg.bind = bind;
+    }
+    if let Some(dir) = cli_dir {
+        cfg.dir = Some(dir);
+    }
+    if let Some(pass) = cli_requirepass {
+        cfg.requirepass = Some(pass);
+    }
+    Ok(cfg)
+}
+
+fn parse_args() -> Result<LaunchMode> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.iter().any(|a| a == "--sentinel") {
+        return Ok(LaunchMode::Sentinel(parse_sentinel_args(&raw_args)?));
+    }
     let mut config_path: Option<PathBuf> = None;
     let mut cli = FileConfig::default();
     let mut cli_needs_dir: Option<&'static str> = None;
@@ -227,7 +308,7 @@ fn parse_args() -> Result<Config> {
     let mut cli_dir_given = false;
     let mut cli_appendonly_given = false;
 
-    let mut args = std::env::args().skip(1).peekable();
+    let mut args = raw_args.into_iter().peekable();
     // Redis CLI convention: first positional argument not starting with '-'
     // is the configuration file path.
     if let Some(first) = args.peek() {
@@ -570,7 +651,7 @@ fn parse_args() -> Result<Config> {
     let masterauth = merged.masterauth.filter(|p| !p.is_empty());
     let replicaof = merged.replicaof.flatten();
 
-    Ok(Config {
+    Ok(LaunchMode::Server(Box::new(Config {
         config_file: resolved_config_path,
         bind: merged.bind.unwrap_or_else(|| "127.0.0.1".to_string()),
         port,
@@ -623,7 +704,7 @@ fn parse_args() -> Result<Config> {
             require_full_coverage: merged.cluster_require_full_coverage.unwrap_or(true),
         },
         tracking_table_max_keys: merged.tracking_table_max_keys,
-    })
+    })))
 }
 
 /// Registers the SIGTERM and SIGINT handlers at once (so a signal arriving
@@ -684,7 +765,29 @@ async fn run() -> Result<()> {
         )
         .init();
 
-    let config = parse_args()?;
+    let config = match parse_args()? {
+        LaunchMode::Sentinel(sentinel_cfg) => {
+            let shutdown = shutdown_signals()?;
+            let listener = TcpListener::bind((sentinel_cfg.bind.as_str(), sentinel_cfg.port))
+                .await
+                .with_context(|| {
+                    format!(
+                        "cannot listen for Sentinel on {}:{}",
+                        sentinel_cfg.bind, sentinel_cfg.port
+                    )
+                })?;
+            tracing::info!(
+                addr = %listener.local_addr()?,
+                myid = %sentinel_cfg.myid,
+                masters = sentinel_cfg.masters.len(),
+                "cachyon sentinel listening"
+            );
+            sentinel::serve_sentinel(listener, sentinel_cfg, shutdown).await?;
+            tracing::info!("cachyon sentinel stopped");
+            return Ok(());
+        }
+        LaunchMode::Server(cfg) => cfg,
+    };
     // Load and validate TLS certificates/keys before replaying the WAL or
     // binding ports, so configuration mistakes fail fast.
     let tls_acceptor = match &config.tls {

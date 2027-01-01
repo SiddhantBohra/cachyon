@@ -1,0 +1,979 @@
+//! End-to-end integration tests for Redis Sentinel HA Mode (`src/sentinel.rs` & `cachyon --sentinel`).
+
+use bytes::{Buf, Bytes, BytesMut};
+use cachyon::engine::Engine;
+use cachyon::resp::{parse, ParseError, Resp};
+use cachyon::sentinel::{
+    parse_sentinel_conf, serve_sentinel, write_sentinel_conf, MonitoredMasterConfig, SentinelConfig,
+};
+use cachyon::server::{self, Options};
+use cachyon::store::Store;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+// ----------------------------------------------------------------- Test harness
+
+struct DataNode {
+    addr: SocketAddr,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    sweeper: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl DataNode {
+    async fn start(options: Options) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(listener, options).await
+    }
+
+    async fn start_on_addr(addr: SocketAddr, options: Options) -> Self {
+        let listener = TcpListener::bind(addr).await.unwrap();
+        Self::start_on(listener, options).await
+    }
+
+    async fn start_on(listener: TcpListener, options: Options) -> Self {
+        let addr = listener.local_addr().unwrap();
+        let engine = Arc::new(Engine::new(Store::new(4)));
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let eng = Arc::clone(&engine);
+        let sweeper = tokio::spawn(server::sweep_expired(Arc::clone(&engine)));
+        let task = tokio::spawn(async move {
+            let _ = server::serve_until(listener, eng, options, async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+        Self {
+            addr,
+            stop: Some(stop_tx),
+            task: Some(task),
+            sweeper: Some(sweeper),
+        }
+    }
+
+    async fn client(&self) -> Client {
+        Client::connect(self.addr).await
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        }
+        if let Some(sweeper) = self.sweeper.take() {
+            sweeper.abort();
+            let _ = sweeper.await;
+        }
+    }
+}
+
+impl Drop for DataNode {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(sweeper) = self.sweeper.take() {
+            sweeper.abort();
+        }
+    }
+}
+
+struct SentinelNode {
+    addr: SocketAddr,
+    conf_path: Option<PathBuf>,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SentinelNode {
+    async fn start(mut cfg: SentinelConfig) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        cfg.port = addr.port();
+        cfg.bind = "127.0.0.1".to_string();
+        let conf_path = cfg.config_file.clone();
+        if let Some(path) = &conf_path {
+            write_sentinel_conf(path, &cfg).unwrap();
+        }
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = serve_sentinel(listener, cfg, async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+        Self {
+            addr,
+            conf_path,
+            stop: Some(stop_tx),
+            task: Some(task),
+        }
+    }
+
+    async fn client(&self) -> Client {
+        Client::connect(self.addr).await
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        }
+    }
+}
+
+impl Drop for SentinelNode {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+struct Client {
+    stream: TcpStream,
+    buf: BytesMut,
+}
+
+impl Client {
+    async fn connect(addr: SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let _ = stream.set_nodelay(true);
+        Self {
+            stream,
+            buf: BytesMut::with_capacity(4096),
+        }
+    }
+
+    async fn send(&mut self, args: &[&str]) -> Resp {
+        let mut wire = Vec::new();
+        encode_cmd(&mut wire, args);
+        self.stream.write_all(&wire).await.unwrap();
+        self.read_reply(Duration::from_secs(5)).await
+    }
+
+    async fn read_reply(&mut self, timeout: Duration) -> Resp {
+        tokio::time::timeout(timeout, async {
+            loop {
+                match parse(&self.buf) {
+                    Ok((val, used)) => {
+                        self.buf.advance(used);
+                        return val;
+                    }
+                    Err(ParseError::Incomplete) => {
+                        let n = self.stream.read_buf(&mut self.buf).await.unwrap();
+                        assert!(n > 0, "unexpected EOF while waiting for reply");
+                    }
+                    Err(ParseError::Invalid(msg)) => panic!("RESP parse error: {msg}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for RESP reply")
+    }
+
+    async fn read_raw_chunk(&mut self, timeout: Duration) -> Bytes {
+        let n = tokio::time::timeout(timeout, self.stream.read_buf(&mut self.buf))
+            .await
+            .expect("timed out reading raw bytes")
+            .unwrap();
+        assert!(n > 0, "unexpected EOF");
+        self.buf.split().freeze()
+    }
+}
+
+fn encode_cmd(out: &mut Vec<u8>, args: &[&str]) {
+    use std::io::Write as _;
+    let _ = write!(out, "*{}\r\n", args.len());
+    for arg in args {
+        let _ = write!(out, "${}\r\n", arg.len());
+        out.extend_from_slice(arg.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "cachyon-sentinel-test-{tag}-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn resp_to_kv_map(resp: Resp) -> HashMap<String, String> {
+    let Resp::Array(items) = resp else {
+        panic!("expected flat key-value array, got {resp:?}");
+    };
+    assert_eq!(items.len() % 2, 0);
+    let mut map = HashMap::new();
+    for pair in items.chunks_exact(2) {
+        let k = match &pair[0] {
+            Resp::Bulk(b) => String::from_utf8_lossy(b).into_owned(),
+            other => panic!("expected bulk key, got {other:?}"),
+        };
+        let v = match &pair[1] {
+            Resp::Bulk(b) => String::from_utf8_lossy(b).into_owned(),
+            Resp::Integer(n) => n.to_string(),
+            Resp::Array(a) => format!("array({})", a.len()),
+            other => panic!("expected bulk/int/array value for {k}, got {other:?}"),
+        };
+        map.insert(k, v);
+    }
+    map
+}
+
+fn parse_master_addr(resp: Resp) -> Option<(String, u16)> {
+    match resp {
+        Resp::Null | Resp::NullArray => None,
+        Resp::Array(items) if items.len() == 2 => {
+            let Resp::Bulk(ip) = &items[0] else {
+                return None;
+            };
+            let Resp::Bulk(port) = &items[1] else {
+                return None;
+            };
+            Some((
+                String::from_utf8_lossy(ip).into_owned(),
+                String::from_utf8_lossy(port).parse().ok()?,
+            ))
+        }
+        other => panic!("unexpected GET-MASTER-ADDR-BY-NAME reply: {other:?}"),
+    }
+}
+
+macro_rules! wait_until {
+    ($timeout:expr, $desc:expr, $body:expr) => {{
+        let deadline = Instant::now() + $timeout;
+        loop {
+            if ($body) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for: {}", $desc);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }};
+}
+
+// ----------------------------------------------------------------- Test 1
+
+#[tokio::test]
+async fn sentinel_commands_and_config_rewrite() {
+    let dir = temp_dir("commands");
+    let conf_path = dir.join("sentinel.conf");
+    let primary = DataNode::start(Options::default()).await;
+
+    let cfg = SentinelConfig {
+        config_file: Some(conf_path.clone()),
+        ..SentinelConfig::default()
+    };
+    let sentinel = SentinelNode::start(cfg).await;
+    let mut c = sentinel.client().await;
+
+    // Basic utility & introspection commands.
+    assert_eq!(c.send(&["PING"]).await, Resp::simple("PONG"));
+    assert_eq!(c.send(&["PING", "hello"]).await, Resp::bulk("hello"));
+    assert_eq!(c.send(&["CLIENT", "SETNAME", "probe"]).await, Resp::ok());
+    assert_eq!(c.send(&["CLIENT", "GETNAME"]).await, Resp::bulk("probe"));
+    assert_eq!(c.send(&["CLIENT", "SETINFO", "LIB-NAME", "redis-py"]).await, Resp::ok());
+    assert!(matches!(c.send(&["CLIENT", "ID"]).await, Resp::Integer(n) if n >= 1));
+    assert!(matches!(c.send(&["CLIENT", "INFO"]).await, Resp::Bulk(b) if String::from_utf8_lossy(&b).contains("name=probe")));
+    assert!(matches!(c.send(&["COMMAND"]).await, Resp::Array(_)));
+    assert!(matches!(c.send(&["COMMAND", "DOCS"]).await, Resp::Array(_)));
+
+    // MYID is 40-char hex.
+    let Resp::Bulk(myid_bytes) = c.send(&["SENTINEL", "MYID"]).await else {
+        panic!("expected bulk MYID");
+    };
+    let myid = String::from_utf8(myid_bytes.to_vec()).unwrap();
+    assert_eq!(myid.len(), 40);
+    assert!(myid.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    // Unknown master -> Null.
+    assert_eq!(
+        c.send(&["SENTINEL", "GET-MASTER-ADDR-BY-NAME", "missing"]).await,
+        Resp::Null
+    );
+
+    // MONITOR & query commands.
+    let port_s = primary.addr.port().to_string();
+    assert_eq!(
+        c.send(&["SENTINEL", "MONITOR", "mymaster", "127.0.0.1", &port_s, "1"]).await,
+        Resp::ok()
+    );
+    assert_eq!(
+        parse_master_addr(c.send(&["SENTINEL", "GET-MASTER-ADDR-BY-NAME", "mymaster"]).await),
+        Some(("127.0.0.1".to_string(), primary.addr.port()))
+    );
+
+    // SET options and check MASTER / MASTERS dicts.
+    assert_eq!(
+        c.send(&[
+            "SENTINEL",
+            "SET",
+            "mymaster",
+            "down-after-milliseconds",
+            "1500",
+            "failover-timeout",
+            "12000",
+            "parallel-syncs",
+            "2",
+        ])
+        .await,
+        Resp::ok()
+    );
+    let master_map = resp_to_kv_map(c.send(&["SENTINEL", "MASTER", "mymaster"]).await);
+    assert_eq!(master_map.get("name").map(String::as_str), Some("mymaster"));
+    assert_eq!(master_map.get("ip").map(String::as_str), Some("127.0.0.1"));
+    assert_eq!(master_map.get("port").map(String::as_str), Some(port_s.as_str()));
+    assert_eq!(master_map.get("down-after-milliseconds").map(String::as_str), Some("1500"));
+    assert_eq!(master_map.get("failover-timeout").map(String::as_str), Some("12000"));
+    assert_eq!(master_map.get("parallel-syncs").map(String::as_str), Some("2"));
+    assert_eq!(master_map.get("quorum").map(String::as_str), Some("1"));
+    assert!(master_map.contains_key("flags"));
+    assert!(master_map.contains_key("config-epoch"));
+    assert!(master_map.contains_key("num-slaves"));
+    assert!(master_map.contains_key("num-other-sentinels"));
+
+    let Resp::Array(masters) = c.send(&["SENTINEL", "MASTERS"]).await else {
+        panic!("expected MASTERS array");
+    };
+    assert_eq!(masters.len(), 1);
+
+    // CKQUORUM, ROLE, INFO, HELP.
+    let Resp::Simple(ck) = c.send(&["SENTINEL", "CKQUORUM", "mymaster"]).await else {
+        panic!("expected OK CKQUORUM");
+    };
+    assert!(String::from_utf8_lossy(&ck).starts_with("OK 1 usable Sentinels."));
+
+    assert_eq!(
+        c.send(&["ROLE"]).await,
+        Resp::Array(vec![
+            Resp::bulk("sentinel"),
+            Resp::Array(vec![Resp::bulk("mymaster")])
+        ])
+    );
+
+    let Resp::Bulk(info_raw) = c.send(&["INFO"]).await else {
+        panic!("expected bulk INFO");
+    };
+    let info_str = String::from_utf8_lossy(&info_raw);
+    assert!(info_str.contains("redis_mode:sentinel"));
+    assert!(info_str.contains("sentinel_masters:1"));
+    assert!(info_str.contains("master0:name=mymaster"));
+
+    assert!(matches!(c.send(&["SENTINEL", "HELP"]).await, Resp::Array(v) if !v.is_empty()));
+
+    // Raft one-vote-per-epoch check on IS-MASTER-DOWN-BY-ADDR.
+    let vote1 = c
+        .send(&[
+            "SENTINEL",
+            "IS-MASTER-DOWN-BY-ADDR",
+            "127.0.0.1",
+            &port_s,
+            "1",
+            "1111111111111111111111111111111111111111",
+        ])
+        .await;
+    assert_eq!(
+        vote1,
+        Resp::Array(vec![
+            Resp::Integer(0),
+            Resp::bulk("1111111111111111111111111111111111111111"),
+            Resp::Integer(1),
+        ])
+    );
+    // Second candidate in the SAME epoch 1 must still see candidate 1's vote!
+    let vote2 = c
+        .send(&[
+            "SENTINEL",
+            "IS-MASTER-DOWN-BY-ADDR",
+            "127.0.0.1",
+            &port_s,
+            "1",
+            "2222222222222222222222222222222222222222",
+        ])
+        .await;
+    assert_eq!(
+        vote2,
+        Resp::Array(vec![
+            Resp::Integer(0),
+            Resp::bulk("1111111111111111111111111111111111111111"),
+            Resp::Integer(1),
+        ])
+    );
+
+    // HELLO 2 & HELLO 3 negotiation.
+    let h2 = resp_to_kv_map(c.send(&["HELLO", "2"]).await);
+    assert_eq!(h2.get("mode").map(String::as_str), Some("sentinel"));
+    assert_eq!(h2.get("role").map(String::as_str), Some("sentinel"));
+    assert_eq!(h2.get("proto").map(String::as_str), Some("2"));
+
+    // Verify HELLO 3 returns a RESP3 map (`%7\r\n...`).
+    let mut c3 = sentinel.client().await;
+    let mut wire = Vec::new();
+    encode_cmd(&mut wire, &["HELLO", "3"]);
+    c3.stream.write_all(&wire).await.unwrap();
+    let raw = c3.read_raw_chunk(Duration::from_secs(2)).await;
+    assert!(raw.starts_with(b"%7\r\n"), "expected RESP3 map, got {:?}", String::from_utf8_lossy(&raw));
+
+    // FLUSHCONFIG and reload round-trip.
+    assert_eq!(c.send(&["SENTINEL", "FLUSHCONFIG"]).await, Resp::ok());
+    let reloaded = parse_sentinel_conf(&conf_path).unwrap();
+    assert_eq!(reloaded.myid, myid);
+    assert_eq!(reloaded.current_epoch, 1);
+    assert_eq!(reloaded.masters.len(), 1);
+    assert_eq!(reloaded.masters[0].down_after_ms, 1500);
+    assert_eq!(reloaded.masters[0].failover_timeout_ms, 12000);
+    assert_eq!(reloaded.masters[0].parallel_syncs, 2);
+
+    // RESET & REMOVE.
+    assert_eq!(c.send(&["SENTINEL", "RESET", "my*"]).await, Resp::Integer(1));
+    assert_eq!(c.send(&["SENTINEL", "REMOVE", "mymaster"]).await, Resp::ok());
+    assert_eq!(
+        c.send(&["SENTINEL", "GET-MASTER-ADDR-BY-NAME", "mymaster"]).await,
+        Resp::Null
+    );
+
+    sentinel.shutdown().await;
+    primary.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ----------------------------------------------------------------- Test 2
+
+#[tokio::test]
+async fn three_sentinel_discovery_and_quorum_automatic_failover() {
+    let dir = temp_dir("quorum-failover");
+
+    // 1. Start Primary + 2 Replicas (real Cachyon replication).
+    let primary = DataNode::start(Options::default()).await;
+    let primary_addr = primary.addr;
+
+    let replica1 = DataNode::start(Options {
+        replicaof: Some(("127.0.0.1".to_string(), primary_addr.port())),
+        ..Options::default()
+    })
+    .await;
+    let replica2 = DataNode::start(Options {
+        replicaof: Some(("127.0.0.1".to_string(), primary_addr.port())),
+        ..Options::default()
+    })
+    .await;
+
+    // Wait for both replicas to connect and sync.
+    let mut pc = primary.client().await;
+    wait_until!(Duration::from_secs(5), "both replicas online", {
+        match pc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => {
+                let s = String::from_utf8_lossy(&info);
+                s.contains("connected_slaves:2")
+                    && s.contains(&format!("port={},state=online", replica1.addr.port()))
+                    && s.contains(&format!("port={},state=online", replica2.addr.port()))
+            }
+            _ => false,
+        }
+    });
+
+    // Write data and WAIT 2 so both replicas hold all baseline keys.
+    assert_eq!(pc.send(&["SET", "ha:key1", "v1"]).await, Resp::ok());
+    assert_eq!(pc.send(&["SET", "ha:key2", "v2"]).await, Resp::ok());
+    let Resp::Integer(acked) = pc.send(&["WAIT", "2", "5000"]).await else {
+        panic!("expected WAIT integer");
+    };
+    assert_eq!(acked, 2);
+
+    // 2. Start 3 Sentinels monitoring `mymaster` with quorum=2, down-after-milliseconds=500.
+    let mut sentinels = Vec::new();
+    for i in 0..3 {
+        let mut m = MonitoredMasterConfig::new("mymaster", "127.0.0.1", primary_addr.port(), 2);
+        m.down_after_ms = 500;
+        m.failover_timeout_ms = 5000;
+        m.parallel_syncs = 1;
+        let cfg = SentinelConfig {
+            config_file: Some(dir.join(format!("sentinel-{i}.conf"))),
+            masters: vec![m],
+            ..SentinelConfig::default()
+        };
+        sentinels.push(SentinelNode::start(cfg).await);
+    }
+
+    // 3. Verify automatic replica discovery + peer Sentinel discovery via __sentinel__:hello + CKQUORUM.
+    for (idx, s) in sentinels.iter().enumerate() {
+        let mut sc = s.client().await;
+        wait_until!(
+            Duration::from_secs(6),
+            format!("sentinel {idx} discovers 2 replicas and 2 peers"),
+            {
+                let reps_ok = matches!(
+                    sc.send(&["SENTINEL", "REPLICAS", "mymaster"]).await,
+                    Resp::Array(reps) if reps.len() == 2
+                );
+                let peers_ok = matches!(
+                    sc.send(&["SENTINEL", "SENTINELS", "mymaster"]).await,
+                    Resp::Array(peers) if peers.len() == 2
+                );
+                reps_ok && peers_ok
+            }
+        );
+
+        let Resp::Simple(ck) = sc.send(&["SENTINEL", "CKQUORUM", "mymaster"]).await else {
+            panic!("expected OK CKQUORUM on sentinel {idx}");
+        };
+        assert!(
+            String::from_utf8_lossy(&ck).starts_with("OK 3 usable Sentinels."),
+            "unexpected CKQUORUM: {}",
+            String::from_utf8_lossy(&ck)
+        );
+    }
+
+    // 4. Subscribe a client to `+switch-master` on sentinel 0 before killing primary.
+    let mut sub = sentinels[0].client().await;
+    let sub_ack = sub.send(&["SUBSCRIBE", "+switch-master"]).await;
+    assert_eq!(
+        sub_ack,
+        Resp::Array(vec![
+            Resp::bulk("subscribe"),
+            Resp::bulk("+switch-master"),
+            Resp::Integer(1),
+        ])
+    );
+
+    // 5. Kill the Primary!
+    drop(pc);
+    primary.shutdown().await;
+
+    // 6. Verify `+switch-master` event arrives on the subscriber client!
+    let switch_msg = sub.read_reply(Duration::from_secs(10)).await;
+    let Resp::Array(parts) = switch_msg else {
+        panic!("expected pubsub message array, got {switch_msg:?}");
+    };
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0], Resp::bulk("message"));
+    assert_eq!(parts[1], Resp::bulk("+switch-master"));
+    let Resp::Bulk(payload_bytes) = &parts[2] else {
+        panic!("expected bulk payload");
+    };
+    let payload = String::from_utf8_lossy(payload_bytes).into_owned();
+    let tokens: Vec<&str> = payload.split_whitespace().collect();
+    assert_eq!(tokens.len(), 5, "unexpected +switch-master payload: {payload}");
+    assert_eq!(tokens[0], "mymaster");
+    assert_eq!(tokens[1], "127.0.0.1");
+    assert_eq!(tokens[2], primary_addr.port().to_string());
+    assert_eq!(tokens[3], "127.0.0.1");
+    let new_master_port: u16 = tokens[4].parse().unwrap();
+    assert!(
+        new_master_port == replica1.addr.port() || new_master_port == replica2.addr.port(),
+        "promoted port {new_master_port} is neither replica1 ({}) nor replica2 ({})",
+        replica1.addr.port(),
+        replica2.addr.port()
+    );
+    let sibling_port = if new_master_port == replica1.addr.port() {
+        replica2.addr.port()
+    } else {
+        replica1.addr.port()
+    };
+
+    // 7. All 3 Sentinels must agree on the new master address & persisted sentinel.conf!
+    for (idx, s) in sentinels.iter().enumerate() {
+        let mut sc = s.client().await;
+        wait_until!(
+            Duration::from_secs(6),
+            format!("sentinel {idx} agrees on new master {new_master_port}"),
+            {
+                parse_master_addr(
+                    sc.send(&["SENTINEL", "GET-MASTER-ADDR-BY-NAME", "mymaster"])
+                        .await,
+                ) == Some(("127.0.0.1".to_string(), new_master_port))
+            }
+        );
+
+        let conf = parse_sentinel_conf(s.conf_path.as_ref().unwrap()).unwrap();
+        assert_eq!(conf.masters[0].port, new_master_port);
+        assert!(conf.masters[0].config_epoch >= 1);
+    }
+
+    // 8. Verify writes succeed on new primary and replicate to the sibling replica!
+    let mut new_primary_client =
+        Client::connect(SocketAddr::from(([127, 0, 0, 1], new_master_port))).await;
+    let mut sibling_client =
+        Client::connect(SocketAddr::from(([127, 0, 0, 1], sibling_port))).await;
+
+    assert_eq!(
+        new_primary_client.send(&["GET", "ha:key1"]).await,
+        Resp::bulk("v1")
+    );
+    assert_eq!(
+        new_primary_client.send(&["SET", "ha:after_failover", "promoted!"]).await,
+        Resp::ok()
+    );
+
+    wait_until!(
+        Duration::from_secs(6),
+        "sibling replica reconfigured and caught up",
+        {
+            sibling_client.send(&["GET", "ha:after_failover"]).await == Resp::bulk("promoted!")
+        }
+    );
+
+    // 9. Restart the old primary on its original port as a fresh master -> Sentinels
+    //    must detect role:master mismatch and automatically demote it to replicate
+    //    the new primary (split-brain prevention)!
+    let restarted_old_primary = DataNode::start_on_addr(primary_addr, Options::default()).await;
+    let mut old_client = restarted_old_primary.client().await;
+
+    wait_until!(
+        Duration::from_secs(6),
+        "restarted old primary automatically demoted and synced",
+        {
+            match old_client.send(&["INFO", "replication"]).await {
+                Resp::Bulk(info) => {
+                    let s = String::from_utf8_lossy(&info);
+                    s.contains("role:slave")
+                        && s.contains(&format!("master_port:{new_master_port}"))
+                        && s.contains("master_link_status:up")
+                        && old_client.send(&["GET", "ha:after_failover"]).await
+                            == Resp::bulk("promoted!")
+                }
+                _ => false,
+            }
+        }
+    );
+
+    for s in sentinels {
+        s.shutdown().await;
+    }
+    restarted_old_primary.shutdown().await;
+    replica1.shutdown().await;
+    replica2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ----------------------------------------------------------------- Test 3
+
+#[tokio::test]
+async fn sentinel_manual_failover_command() {
+    let dir = temp_dir("manual-failover");
+    let primary = DataNode::start(Options::default()).await;
+    let replica = DataNode::start(Options {
+        replicaof: Some(("127.0.0.1".to_string(), primary.addr.port())),
+        ..Options::default()
+    })
+    .await;
+
+    let mut pc = primary.client().await;
+    wait_until!(Duration::from_secs(5), "replica online", {
+        match pc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => String::from_utf8_lossy(&info).contains("connected_slaves:1"),
+            _ => false,
+        }
+    });
+    assert_eq!(pc.send(&["SET", "manual:before", "ok"]).await, Resp::ok());
+    let _ = pc.send(&["WAIT", "1", "3000"]).await;
+
+    // 3 Sentinels monitoring healthy primary.
+    let mut sentinels = Vec::new();
+    for i in 0..3 {
+        let mut m = MonitoredMasterConfig::new("mymaster", "127.0.0.1", primary.addr.port(), 2);
+        m.down_after_ms = 1000;
+        m.failover_timeout_ms = 5000;
+        let cfg = SentinelConfig {
+            config_file: Some(dir.join(format!("sentinel-{i}.conf"))),
+            masters: vec![m],
+            ..SentinelConfig::default()
+        };
+        sentinels.push(SentinelNode::start(cfg).await);
+    }
+
+    // Wait for topology & peer discovery.
+    for s in &sentinels {
+        let mut sc = s.client().await;
+        wait_until!(Duration::from_secs(6), "discover replica and peers", {
+            let reps_ok = matches!(
+                sc.send(&["SENTINEL", "REPLICAS", "mymaster"]).await,
+                Resp::Array(reps) if reps.len() == 1
+            );
+            let peers_ok = matches!(
+                sc.send(&["SENTINEL", "SENTINELS", "mymaster"]).await,
+                Resp::Array(peers) if peers.len() == 2
+            );
+            reps_ok && peers_ok
+        });
+    }
+
+    // Trigger manual failover while primary is completely healthy!
+    let mut sc0 = sentinels[0].client().await;
+    assert_eq!(
+        sc0.send(&["SENTINEL", "FAILOVER", "mymaster"]).await,
+        Resp::ok()
+    );
+
+    // All 3 Sentinels switch to the replica as the new master.
+    for s in &sentinels {
+        let mut sc = s.client().await;
+        wait_until!(Duration::from_secs(8), "switch to replica", {
+            parse_master_addr(
+                sc.send(&["SENTINEL", "GET-MASTER-ADDR-BY-NAME", "mymaster"])
+                    .await,
+            ) == Some(("127.0.0.1".to_string(), replica.addr.port()))
+        });
+    }
+
+    // Write on the newly promoted primary (former replica) and confirm former
+    // primary was demoted and receives the write!
+    let mut new_master = replica.client().await;
+    assert_eq!(
+        new_master.send(&["SET", "manual:after", "switched"]).await,
+        Resp::ok()
+    );
+    wait_until!(
+        Duration::from_secs(6),
+        "old primary demoted to replica and synced",
+        {
+            match pc.send(&["INFO", "replication"]).await {
+                Resp::Bulk(info) => {
+                    let s = String::from_utf8_lossy(&info);
+                    s.contains("role:slave")
+                        && s.contains(&format!("master_port:{}", replica.addr.port()))
+                        && pc.send(&["GET", "manual:after"]).await == Resp::bulk("switched")
+                }
+                _ => false,
+            }
+        }
+    );
+
+    for s in sentinels {
+        s.shutdown().await;
+    }
+    primary.shutdown().await;
+    replica.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ----------------------------------------------------------------- Test 4
+
+#[tokio::test]
+async fn sentinel_auth_pass_and_minority_no_failover() {
+    let dir = temp_dir("auth-minority");
+
+    // Part A: Authenticated Primary + Replica + Sentinel with requirepass + auth-pass.
+    let data_pass = "super-secret-data";
+    let sent_pass = "super-secret-sentinel";
+
+    let primary = DataNode::start(Options {
+        requirepass: Some(data_pass.to_string()),
+        masterauth: Some(data_pass.to_string()),
+        ..Options::default()
+    })
+    .await;
+    let primary_port = primary.addr.port();
+    let replica = DataNode::start(Options {
+        requirepass: Some(data_pass.to_string()),
+        replicaof: Some(("127.0.0.1".to_string(), primary_port)),
+        masterauth: Some(data_pass.to_string()),
+        ..Options::default()
+    })
+    .await;
+
+    let mut pc = primary.client().await;
+    assert_eq!(pc.send(&["AUTH", data_pass]).await, Resp::ok());
+    wait_until!(Duration::from_secs(5), "auth replica online", {
+        match pc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => String::from_utf8_lossy(&info).contains("connected_slaves:1"),
+            _ => false,
+        }
+    });
+    assert_eq!(pc.send(&["SET", "auth:k", "v"]).await, Resp::ok());
+    let _ = pc.send(&["WAIT", "1", "3000"]).await;
+
+    // Single isolated Sentinel with quorum=2 (minority!) + requirepass + auth-pass.
+    let mut m = MonitoredMasterConfig::new("authmaster", "127.0.0.1", primary_port, 2);
+    m.down_after_ms = 400;
+    m.auth_pass = Some(data_pass.to_string());
+    let cfg = SentinelConfig {
+        config_file: Some(dir.join("sentinel-auth.conf")),
+        requirepass: Some(sent_pass.to_string()),
+        masters: vec![m],
+        ..SentinelConfig::default()
+    };
+    let sentinel = SentinelNode::start(cfg).await;
+    let mut sc = sentinel.client().await;
+
+    // Unauthenticated client must receive NOAUTH.
+    assert!(matches!(
+        sc.send(&["SENTINEL", "MASTERS"]).await,
+        Resp::Error(e) if e.starts_with(b"NOAUTH")
+    ));
+    assert!(matches!(
+        sc.send(&["AUTH", "wrong"]).await,
+        Resp::Error(e) if e.starts_with(b"WRONGPASS")
+    ));
+    assert_eq!(sc.send(&["AUTH", sent_pass]).await, Resp::ok());
+
+    // Sentinel authenticates to primary with auth-pass and discovers the replica.
+    wait_until!(Duration::from_secs(5), "auth sentinel discovers replica", {
+        matches!(
+            sc.send(&["SENTINEL", "REPLICAS", "authmaster"]).await,
+            Resp::Array(reps) if reps.len() == 1
+        )
+    });
+
+    // CKQUORUM must report NOQUORUM because quorum=2 and only 1 sentinel exists.
+    assert!(matches!(
+        sc.send(&["SENTINEL", "CKQUORUM", "authmaster"]).await,
+        Resp::Error(e) if e.starts_with(b"NOQUORUM")
+    ));
+
+    // Kill the primary: isolated sentinel must mark SDOWN only, NEVER ODOWN, and NEVER promote!
+    drop(pc);
+    primary.shutdown().await;
+
+    wait_until!(Duration::from_secs(4), "master enters s_down", {
+        let map = resp_to_kv_map(sc.send(&["SENTINEL", "MASTER", "authmaster"]).await);
+        map.get("flags").is_some_and(|f| f.contains("s_down"))
+    });
+
+    // Wait well beyond down-after-milliseconds (400ms) and verify NO o_down and NO promotion!
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let map = resp_to_kv_map(sc.send(&["SENTINEL", "MASTER", "authmaster"]).await);
+    let flags = map.get("flags").unwrap();
+    assert!(flags.contains("s_down"), "expected s_down, got {flags}");
+    assert!(!flags.contains("o_down"), "isolated minority must NOT mark o_down: {flags}");
+    assert_eq!(
+        parse_master_addr(
+            sc.send(&["SENTINEL", "GET-MASTER-ADDR-BY-NAME", "authmaster"])
+                .await
+        ),
+        Some(("127.0.0.1".to_string(), primary_port)),
+        "isolated minority must NOT fail over"
+    );
+
+    // Replica must still be a slave (never promoted).
+    let mut rc = replica.client().await;
+    assert_eq!(rc.send(&["AUTH", data_pass]).await, Resp::ok());
+    let Resp::Bulk(rinfo) = rc.send(&["INFO", "replication"]).await else {
+        panic!("expected INFO");
+    };
+    assert!(String::from_utf8_lossy(&rinfo).contains("role:slave"));
+
+    // Now lower quorum to 1 dynamically via SENTINEL SET -> authenticated failover succeeds!
+    assert_eq!(
+        sc.send(&["SENTINEL", "SET", "authmaster", "quorum", "1"]).await,
+        Resp::ok()
+    );
+    wait_until!(
+        Duration::from_secs(6),
+        "authenticated failover promotes replica once quorum=1",
+        {
+            parse_master_addr(
+                sc.send(&["SENTINEL", "GET-MASTER-ADDR-BY-NAME", "authmaster"])
+                    .await,
+            ) == Some(("127.0.0.1".to_string(), replica.addr.port()))
+        }
+    );
+    assert_eq!(rc.send(&["SET", "auth:promoted", "yes"]).await, Resp::ok());
+    assert_eq!(rc.send(&["GET", "auth:k"]).await, Resp::bulk("v"));
+
+    sentinel.shutdown().await;
+    replica.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ----------------------------------------------------------------- Test 5
+
+#[tokio::test]
+async fn sentinel_cli_binary_flag_and_conf_startup() {
+    let dir = temp_dir("cli-binary");
+    let conf_path = dir.join("sentinel.conf");
+    let primary = DataNode::start(Options::default()).await;
+
+    // Pick a free ephemeral port for the sentinel subprocess.
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sentinel_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    std::fs::write(
+        &conf_path,
+        format!(
+            "bind 127.0.0.1\n\
+             port 26379\n\
+             sentinel monitor climaster 127.0.0.1 {} 1\n\
+             sentinel down-after-milliseconds climaster 1000\n",
+            primary.addr.port()
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_cachyon");
+    let mut child = Command::new(bin)
+        .arg("--sentinel")
+        .arg(&conf_path)
+        .arg("--port")
+        .arg(sentinel_port.to_string())
+        .arg("--bind")
+        .arg("127.0.0.1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn cachyon --sentinel");
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], sentinel_port));
+    let connect_deadline = Instant::now() + Duration::from_secs(5);
+    let mut client = loop {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => {
+                break Client {
+                    stream,
+                    buf: BytesMut::with_capacity(4096),
+                };
+            }
+            Err(_) => {
+                assert!(
+                    Instant::now() < connect_deadline,
+                    "timed out connecting to cachyon --sentinel on {addr}"
+                );
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }
+    };
+
+    assert_eq!(client.send(&["PING"]).await, Resp::simple("PONG"));
+    assert_eq!(
+        client.send(&["ROLE"]).await,
+        Resp::Array(vec![
+            Resp::bulk("sentinel"),
+            Resp::Array(vec![Resp::bulk("climaster")])
+        ])
+    );
+    assert_eq!(
+        parse_master_addr(
+            client
+                .send(&["SENTINEL", "GET-MASTER-ADDR-BY-NAME", "climaster"])
+                .await
+        ),
+        Some(("127.0.0.1".to_string(), primary.addr.port()))
+    );
+
+    // Clean shutdown via SHUTDOWN command.
+    let _ = client.send(&["SHUTDOWN"]).await;
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "sentinel binary did not exit cleanly: {status}");
+
+    primary.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
