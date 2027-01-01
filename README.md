@@ -80,6 +80,48 @@ the server loses no acknowledged write, and an OS crash or power failure can
 lose up to about a second of them. A data directory is locked: a second server
 cannot use it at the same time.
 
+## Configuration, Metrics & Deployment
+
+### Configuration file (`cachyon.conf`) & `CONFIG REWRITE`
+
+Start Cachyon with a Redis-style configuration file (see
+[cachyon.conf.example](cachyon.conf.example)); CLI flags override file directives:
+
+```sh
+cachyon /etc/cachyon/cachyon.conf --port 6380 --metrics-port 9121
+# or explicitly:
+cachyon --config /etc/cachyon/cachyon.conf
+```
+
+Standard `#` comments, single/double-quoted strings (with `\"`, `\n`, `\r`, `\t`,
+`\\`, `\xHH` escapes), `include <path>` (up to depth 16 with cycle detection),
+and Redis memory units (`k`/`kb`, `m`/`mb`, `g`/`gb`) are supported. When started
+with a config file, `CONFIG REWRITE` atomically persists runtime `CONFIG SET` and
+`REPLICAOF` changes in place while preserving comments and unmodified lines.
+
+### Prometheus Metrics & Health Probes
+
+Enable the opt-in HTTP/1.1 observability endpoint with `--metrics-port PORT`
+(and optional `--metrics-bind ADDR`, defaulting to `--bind`):
+
+```sh
+cachyon --port 6379 --metrics-port 9121
+curl -s http://127.0.0.1:9121/metrics   # Prometheus text exposition 0.0.4
+curl -s http://127.0.0.1:9121/healthz   # 200 OK liveness probe
+curl -s http://127.0.0.1:9121/readyz    # 200 OK on master/synced replica, 503 on unsynced replica
+```
+
+### Docker, systemd & Kubernetes (Helm)
+
+- **Docker / Compose:** `docker build -t cachyon .` (multi-stage non-root image
+  with `cachyon` and `cachyon-cli`, ports `6379` and `9121`, `/data` volume) or
+  `docker compose up` for a primary + replica pair with healthchecks and metrics.
+- **systemd:** hardened unit file in
+  [deploy/systemd/cachyon.service](deploy/systemd/cachyon.service).
+- **Kubernetes:** starter StatefulSet Helm chart in
+  [deploy/helm/cachyon/](deploy/helm/cachyon/) with `/healthz` & `/readyz` probes,
+  ConfigMap config generation, PVC persistence, and Prometheus annotations.
+
 ## Command-line client
 
 ```sh

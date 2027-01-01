@@ -1,0 +1,37 @@
+[Unit]
+Description=Cachyon in-memory data store
+Documentation=https://github.com/SiddhantBohra/cachyon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cachyon
+Group=cachyon
+WorkingDirectory=/var/lib/cachyon
+StateDirectory=cachyon
+ConfigurationDirectory=cachyon
+ExecStart=/usr/local/bin/cachyon /etc/cachyon/cachyon.conf
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictNamespaces=true
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/cachyon /etc/cachyon
+
+[Install]
+WantedBy=multi-user.target

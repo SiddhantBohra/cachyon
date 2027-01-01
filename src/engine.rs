@@ -10,6 +10,9 @@ use crate::scripting::{self, Scripting};
 use crate::store::{now_ms, EvictOutcome, EvictionPolicy, Hooks, Shard, Store, DATABASES};
 use crate::value::{Value, ValueRef};
 use bytes::{BufMut, Bytes, BytesMut};
+use parking_lot::Mutex;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -106,6 +109,13 @@ pub struct Engine {
     /// The slow log, the monitors and the latencies: see
     /// [`crate::diagnostics`].
     diagnostics: Diagnostics,
+    /// Config file loaded at startup (for `CONFIG REWRITE`).
+    config_file: Mutex<Option<PathBuf>>,
+    /// Serializes concurrent `CONFIG REWRITE` calls.
+    config_rewrite_lock: Mutex<()>,
+    /// Configured Prometheus metrics HTTP endpoint (`0` = disabled).
+    metrics_port: AtomicU16,
+    metrics_bind: Mutex<String>,
 }
 
 impl Default for Engine {
@@ -134,7 +144,43 @@ impl Engine {
             lifecycle: commands::persistence::Lifecycle::new(),
             stats: Arc::default(),
             diagnostics: Diagnostics::default(),
+            config_file: Mutex::new(None),
+            config_rewrite_lock: Mutex::new(()),
+            metrics_port: AtomicU16::new(0),
+            metrics_bind: Mutex::new(String::new()),
         }
+    }
+
+    /// Record the configuration file path loaded at startup so `CONFIG REWRITE`
+    /// can atomically persist runtime configuration changes.
+    pub fn set_config_file(&self, path: PathBuf) {
+        *self.config_file.lock() = Some(path);
+    }
+
+    /// Configuration file path loaded at startup, if any.
+    pub fn config_file(&self) -> Option<PathBuf> {
+        self.config_file.lock().clone()
+    }
+
+    /// Lock guard serializing concurrent `CONFIG REWRITE` operations.
+    pub(crate) fn lock_config_rewrite(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.config_rewrite_lock.lock()
+    }
+
+    /// Record the configured Prometheus metrics HTTP endpoint (`0` = disabled).
+    pub fn set_metrics_config(&self, bind: impl Into<String>, port: u16) {
+        *self.metrics_bind.lock() = bind.into();
+        self.metrics_port.store(port, AtomicOrdering::Relaxed);
+    }
+
+    /// Configured Prometheus metrics HTTP port (`0` = disabled).
+    pub fn metrics_port(&self) -> u16 {
+        self.metrics_port.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Configured Prometheus metrics HTTP bind address (empty if unset).
+    pub fn metrics_bind(&self) -> String {
+        self.metrics_bind.lock().clone()
     }
 
     /// The engine's replication coordinator: see [`crate::replication`].
