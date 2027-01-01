@@ -14,6 +14,7 @@ use crate::resp::Resp;
 use crate::store::now_ms;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io;
@@ -25,6 +26,35 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
+
+thread_local! {
+    /// Per-connection cluster flags `(readonly, asking)` propagated into Lua
+    /// scripts (`EVAL`/`FCALL`) and transactions (`EXEC`) executing on this thread.
+    static CLIENT_FLAGS: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+}
+
+/// RAII scope setting the active connection's `(cluster_readonly, cluster_asking)`
+/// flags for the duration of a script or transaction.
+pub(crate) struct ClientFlagsScope((bool, bool));
+
+impl ClientFlagsScope {
+    pub(crate) fn enter(readonly: bool, asking: bool) -> Self {
+        let prev = CLIENT_FLAGS.with(|c| c.replace((readonly, asking)));
+        ClientFlagsScope(prev)
+    }
+}
+
+impl Drop for ClientFlagsScope {
+    fn drop(&mut self) {
+        CLIENT_FLAGS.with(|c| c.set(self.0));
+    }
+}
+
+/// Return the current thread's `(cluster_readonly, cluster_asking)` flags.
+#[inline]
+pub(crate) fn current_client_flags() -> (bool, bool) {
+    CLIENT_FLAGS.with(Cell::get)
+}
 
 /// Total number of Redis Cluster hash slots (`0..16384`).
 pub const NUM_SLOTS: usize = 16_384;
@@ -1599,12 +1629,13 @@ impl Cluster {
         }
     }
 
+    pub fn sync_active_links(&self, count: usize) {
+        self.active_links.store(count, Ordering::Relaxed);
+    }
+
     fn record_link(&self, node_id: &str, outbound: bool) {
         let mut st = self.state.write();
         let key = (node_id.to_string(), outbound);
-        if !st.links.contains_key(&key) {
-            self.active_links.fetch_add(1, Ordering::Relaxed);
-        }
         st.links.insert(
             key,
             BusLinkInfo {
@@ -1616,12 +1647,13 @@ impl Cluster {
                 send_buffer_used: 0,
             },
         );
+        self.active_links.store(st.links.len(), Ordering::Relaxed);
     }
 
     fn remove_link(&self, node_id: &str, outbound: bool) {
         let mut st = self.state.write();
         if st.links.remove(&(node_id.to_string(), outbound)).is_some() {
-            self.active_links.fetch_sub(1, Ordering::Relaxed);
+            self.active_links.store(st.links.len(), Ordering::Relaxed);
         }
     }
 }
@@ -2048,14 +2080,20 @@ async fn send_one_shot(
     let connect_timeout = Duration::from_millis(
         engine.cluster().node_timeout_ms().clamp(500, 3000),
     );
-    let Ok(Ok(mut stream)) = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr)).await
-    else {
-        if let Some(id) = known_id {
+    let mark_disconnected = |id: &Option<String>| {
+        if let Some(id) = id {
             let mut st = engine.cluster().state_write();
-            if let Some(node) = st.nodes.get_mut(&id) {
+            if let Some(node) = st.nodes.get_mut(id) {
                 node.link_state = LinkState::Disconnected;
             }
+            if st.links.remove(&(id.clone(), true)).is_some() {
+                engine.cluster().sync_active_links(st.links.len());
+            }
         }
+    };
+    let Ok(Ok(mut stream)) = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr)).await
+    else {
+        mark_disconnected(&known_id);
         return;
     };
     let _ = stream.set_nodelay(true);
@@ -2066,19 +2104,23 @@ async fn send_one_shot(
         .await
         .is_err()
     {
+        mark_disconnected(&known_id);
         return;
     }
     // Wait for PONG reply.
-    if let Ok(Ok(Some((reply_type, reply_payload)))) =
-        tokio::time::timeout(connect_timeout, read_frame(&mut stream)).await
-    {
-        if let Some((sender_id, new_peers)) =
-            cluster.handle_packet(reply_type, &reply_payload, ip)
-        {
-            cluster.record_link(&sender_id, true);
-            for (nip, nport, nbus) in new_peers {
-                cluster.notify_meet(nip, nport, nbus);
+    match tokio::time::timeout(connect_timeout, read_frame(&mut stream)).await {
+        Ok(Ok(Some((reply_type, reply_payload)))) => {
+            if let Some((sender_id, new_peers)) =
+                cluster.handle_packet(reply_type, &reply_payload, ip)
+            {
+                cluster.record_link(&sender_id, true);
+                for (nip, nport, nbus) in new_peers {
+                    cluster.notify_meet(nip, nport, nbus);
+                }
             }
+        }
+        _ => {
+            mark_disconnected(&known_id);
         }
     }
 }

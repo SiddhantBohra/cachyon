@@ -1882,6 +1882,8 @@ fn script_command(
     args: &[Bytes],
 ) -> (Resp, Option<Ticket>) {
     let _user = access::script_scope(client);
+    let _cluster_flags =
+        crate::cluster::ClientFlagsScope::enter(client.cluster_readonly, client.cluster_asking);
     // A monitor is shown the script before the commands it calls.
     client.show_script(engine, args);
     let shared = &client.shared;
@@ -2059,7 +2061,18 @@ fn transaction_step(
         return match kind? {
             TransactionCommand::Multi if arguments != 0 => reply(wrong_arity("multi")),
             TransactionCommand::Multi => {
-                client.multi = Some(Multi::default());
+                let slot = if engine.cluster().is_enabled() {
+                    client
+                        .watches
+                        .first()
+                        .map(|w| crate::cluster::key_hash_slot(w.key()))
+                } else {
+                    None
+                };
+                client.multi = Some(Multi {
+                    slot,
+                    ..Multi::default()
+                });
                 reply(Resp::ok())
             }
             TransactionCommand::Exec if arguments != 0 => {
@@ -2072,13 +2085,23 @@ fn transaction_step(
             TransactionCommand::Watch if arguments == 0 => reply(wrong_arity("watch")),
             TransactionCommand::Watch => {
                 if engine.cluster().is_enabled() {
-                    if let Err(redirect) = engine.cluster().check_command(
+                    match engine.cluster().check_command(
                         engine,
                         args,
                         client.cluster_readonly,
                         client.cluster_asking,
                     ) {
-                        return reply(redirect);
+                        Err(redirect) => return reply(redirect),
+                        Ok(Some(slot)) => {
+                            if let Some(first) = client.watches.first() {
+                                if crate::cluster::key_hash_slot(first.key()) != slot {
+                                    return reply(Resp::error(
+                                        "CROSSSLOT Keys in request don't hash to the same slot",
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(None) => {}
                     }
                 }
                 // In the database the connection has selected now; a later
@@ -2160,6 +2183,28 @@ fn transaction_step(
             }
             if engine.cluster().is_enabled() {
                 let mut tx_slot: Option<u16> = None;
+                if !watches.is_empty() {
+                    let watch_keys: Vec<Bytes> = watches
+                        .iter()
+                        .map(|w| Bytes::copy_from_slice(w.key()))
+                        .collect();
+                    let watch_refs: Vec<&Bytes> = watch_keys.iter().collect();
+                    match engine.cluster().check_keys(
+                        engine,
+                        &watch_refs,
+                        false,
+                        false,
+                        client.cluster_readonly,
+                        client.cluster_asking,
+                    ) {
+                        Ok(slot) => tx_slot = Some(slot),
+                        Err(redirect) => {
+                            engine.unwatch(&mut watches);
+                            client.cluster_asking = false;
+                            return reply(redirect);
+                        }
+                    }
+                }
                 for queued in &multi.queue {
                     match engine.cluster().check_command(
                         engine,
@@ -2205,6 +2250,10 @@ fn transaction_step(
             let db = client.db;
             let shared = Arc::clone(&client.shared);
             let _user = access::script_scope(client);
+            let _cluster_flags = crate::cluster::ClientFlagsScope::enter(
+                client.cluster_readonly,
+                client.cluster_asking,
+            );
             let uses_fieldsets = client.fieldsets.is_some()
                 || multi.queue.iter().any(|queued| {
                     queued
@@ -5947,7 +5996,7 @@ mod tests {
     const SAMPLES_THAT_FAIL: &[&str] = &[
         "ACL|LOAD", "ACL|SAVE", "ASKING", "CLIENT|CACHING", "CONFIG|REWRITE", "FUNCTION|KILL", "FUNCTION|RESTORE",
         "LATENCY|GRAPH", "MONITOR", "OBJECT|FREQ", "READONLY", "READWRITE", "RESTORE", "RESTORE-ASKING",
-        "SCRIPT|DEBUG", "SCRIPT|KILL",
+        "SCRIPT|DEBUG", "SCRIPT|KILL", "TRIMSLOTS",
         // Standalone engines have cluster support disabled.
         "CLUSTER|ADDSLOTS", "CLUSTER|ADDSLOTSRANGE", "CLUSTER|BUMPEPOCH", "CLUSTER|COUNT-FAILURE-REPORTS",
         "CLUSTER|COUNTKEYSINSLOT", "CLUSTER|DELSLOTS", "CLUSTER|DELSLOTSRANGE", "CLUSTER|FAILOVER",

@@ -662,6 +662,7 @@ pub(crate) fn on_script_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     let resp3 = crate::resp::for_resp3();
     let caller = crate::acl::caller();
     let fieldsets = crate::commands::hashes::current_fieldsets();
+    let cluster_flags = crate::cluster::current_client_flags();
     // Whose command this is, for `crate::tracking`.
     let tracking = crate::tracking::context();
     // The runtime of the calling thread, for `wake_the_runtime`.
@@ -678,6 +679,8 @@ pub(crate) fn on_script_stack<R: Send>(work: impl FnOnce() -> R + Send) -> R {
                 // And the user the script runs for.
                 let _user = crate::acl::Scope::enter(caller);
                 let _fieldsets = crate::commands::hashes::FieldsetScope::enter(fieldsets);
+                let _cluster_flags =
+                    crate::cluster::ClientFlagsScope::enter(cluster_flags.0, cluster_flags.1);
                 let (done, written) = crate::tracking::adopted(tracking, work);
                 (done, written, crate::store::hold_stats())
             })
@@ -801,13 +804,14 @@ impl Held<'_, '_> {
                 if !keys.is_empty() {
                     let is_write = !command::has_flag(row, "readonly");
                     let is_restore_asking = row.name == "RESTORE-ASKING";
+                    let (client_readonly, client_asking) = crate::cluster::current_client_flags();
                     match self.engine.cluster().check_keys(
                         self.engine,
                         &keys,
                         is_write,
                         is_restore_asking,
-                        false,
-                        false,
+                        client_readonly,
+                        client_asking,
                     ) {
                         Ok(slot) => {
                             if let Some(prev) = self.cluster_slot {
@@ -923,13 +927,14 @@ impl Engine {
         }
         let cluster_slot = if self.cluster().is_enabled() && !request.keys.is_empty() {
             let key_refs: Vec<&Bytes> = request.keys.iter().collect();
+            let (client_readonly, client_asking) = crate::cluster::current_client_flags();
             match self.cluster().check_keys(
                 self,
                 &key_refs,
                 !(runner.read_only || flags.no_writes),
                 false,
-                false,
-                false,
+                client_readonly,
+                client_asking,
             ) {
                 Ok(slot) => Some(slot),
                 Err(err) => return err,
@@ -993,13 +998,14 @@ impl Engine {
         let (keys, arguments) = rest.split_at(numkeys as usize);
         let cluster_slot = if self.cluster().is_enabled() && !keys.is_empty() {
             let key_refs: Vec<&Bytes> = keys.iter().collect();
+            let (client_readonly, client_asking) = crate::cluster::current_client_flags();
             match self.cluster().check_keys(
                 self,
                 &key_refs,
                 !(caller.read_only || flags.no_writes),
                 false,
-                false,
-                false,
+                client_readonly,
+                client_asking,
             ) {
                 Ok(slot) => Some(slot),
                 Err(err) => return err,

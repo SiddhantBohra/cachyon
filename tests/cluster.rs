@@ -387,17 +387,30 @@ async fn standalone_cluster_disabled_and_migrate_trimslots_restore_asking() {
     assert_eq!(dc.cmd(&["GET", "m:k1"]).await, Resp::bulk("v1"));
     assert_eq!(dc.cmd(&["HGET", "m:h1", "f1"]).await, Resp::bulk("v2"));
 
-    // TRIMSLOTS deletes only keys in specified ranges
-    let k_low = key_in_range("trim", 0, 5000);
-    let k_high = key_in_range("trim", 10000, 16383);
-    assert_eq!(sc.cmd(&["SET", &k_low, "low"]).await, Resp::ok());
-    assert_eq!(sc.cmd(&["SET", &k_high, "high"]).await, Resp::ok());
-    assert_eq!(
-        sc.cmd(&["TRIMSLOTS", "RANGES", "1", "0", "5000"]).await,
-        Resp::ok()
+    // MIGRATE with failing SELECT (out-of-range DB) must NOT restore into DB 0 or delete source key
+    assert_eq!(sc.cmd(&["SET", "m:keep", "safe"]).await, Resp::ok());
+    let sel_err = err_str(
+        &sc.cmd(&[
+            "MIGRATE",
+            "127.0.0.1",
+            &dst_port,
+            "m:keep",
+            "99",
+            "2000",
+            "AUTH",
+            "s3cr3t",
+        ])
+        .await,
     );
-    assert_eq!(sc.cmd(&["GET", &k_low]).await, Resp::Null);
-    assert_eq!(sc.cmd(&["GET", &k_high]).await, Resp::bulk("high"));
+    assert!(sel_err.contains("Target instance replied with error"), "got {sel_err}");
+    assert_eq!(sc.cmd(&["GET", "m:keep"]).await, Resp::bulk("safe"));
+    assert_eq!(dc.cmd(&["GET", "m:keep"]).await, Resp::Null);
+
+    // TRIMSLOTS in standalone mode returns cluster-disabled error (matching Redis 8.12.2)
+    assert_eq!(
+        err_str(&sc.cmd(&["TRIMSLOTS", "RANGES", "1", "0", "5000"]).await),
+        "ERR This instance has cluster support disabled"
+    );
 
     src.shutdown().await;
     dst.shutdown().await;
@@ -644,6 +657,22 @@ async fn three_primary_one_replica_mesh_routing_migration_and_failover() {
     );
     assert_eq!(c1.cmd(&["DISCARD"]).await, Resp::ok());
 
+    // WATCH + MULTI across slots fails with CROSSSLOT
+    assert_eq!(c1.cmd(&["WATCH", &tag_a]).await, Resp::ok());
+    assert_eq!(c1.cmd(&["MULTI"]).await, Resp::ok());
+    assert_eq!(
+        err_str(&c1.cmd(&["SET", &k1_diff, "cross"]).await),
+        "CROSSSLOT Keys in request don't hash to the same slot"
+    );
+    assert_eq!(c1.cmd(&["DISCARD"]).await, Resp::ok());
+    // Second WATCH on different slot also fails with CROSSSLOT
+    assert_eq!(c1.cmd(&["WATCH", &tag_a]).await, Resp::ok());
+    assert_eq!(
+        err_str(&c1.cmd(&["WATCH", &k1_diff]).await),
+        "CROSSSLOT Keys in request don't hash to the same slot"
+    );
+    assert_eq!(c1.cmd(&["UNWATCH"]).await, Resp::ok());
+
     // Lua EVAL same-slot works, cross-slot fails, SELECT 1 fails
     assert_eq!(
         c1.cmd(&[
@@ -687,9 +716,36 @@ async fn three_primary_one_replica_mesh_routing_migration_and_failover() {
         err_str(&cr.cmd(&["GET", &k1]).await),
         format!("MOVED {s1} 127.0.0.1:{}", n1.addr.port())
     );
-    // With READONLY -> GET works, SET still MOVED
+    // Load a read-only Lua function on primary (n1); it replicates to replica (rep).
+    assert_eq!(
+        c1.cmd(&[
+            "FUNCTION",
+            "LOAD",
+            "REPLACE",
+            "#!lua name=ro_lib\nredis.register_function{function_name='ro_get', callback=function(keys) return redis.call('GET', keys[1]) end, flags={'no-writes'}}",
+        ])
+        .await,
+        Resp::bulk("ro_lib")
+    );
+    // With READONLY -> GET, EVAL_RO, and replicated FCALL_RO work on replica; SET still MOVED
     assert_eq!(cr.cmd(&["READONLY"]).await, Resp::ok());
     assert_eq!(cr.cmd(&["GET", &k1]).await, Resp::bulk("hello1"));
+    assert_eq!(
+        cr.cmd(&["EVAL_RO", "return redis.call('GET', KEYS[1])", "1", &k1])
+            .await,
+        Resp::bulk("hello1")
+    );
+    wait_until(Duration::from_secs(5), "function replicated to replica", || async {
+        rep.engine.execute(&[
+            Bytes::from_static(b"FUNCTION"),
+            Bytes::from_static(b"LIST"),
+        ]) != Resp::Array(Vec::new())
+    })
+    .await;
+    assert_eq!(
+        cr.cmd(&["FCALL_RO", "ro_get", "1", &k1]).await,
+        Resp::bulk("hello1")
+    );
     assert_eq!(
         err_str(&cr.cmd(&["SET", &k1, "nope"]).await),
         format!("MOVED {s1} 127.0.0.1:{}", n1.addr.port())
@@ -764,44 +820,72 @@ async fn three_primary_one_replica_mesh_routing_migration_and_failover() {
     );
     assert_eq!(c2.cmd(&["ASKING"]).await, Resp::ok());
     assert_eq!(c2.cmd(&["SET", &mk_missing, "on_n2"]).await, Resp::ok());
+    // ASKING + EVAL on importing slot works too!
+    assert_eq!(c2.cmd(&["ASKING"]).await, Resp::ok());
+    assert_eq!(
+        c2.cmd(&["EVAL", "return redis.call('GET', KEYS[1])", "1", &mk_missing])
+            .await,
+        Resp::bulk("on_n2")
+    );
     // ASKING is one-shot: next command without ASKING gets MOVED again!
     assert_eq!(
         err_str(&c2.cmd(&["GET", &mk_missing]).await),
         format!("MOVED {mig_slot} 127.0.0.1:{}", n1.addr.port())
     );
 
-    // Migrate remaining keys from n1 to n2 via MIGRATE ... KEYS
+    // WATCH key on source before slot moves -> EXEC after slot moves returns MOVED
+    assert_eq!(c1.cmd(&["WATCH", &mk1]).await, Resp::ok());
+    assert_eq!(c1.cmd(&["MULTI"]).await, Resp::ok());
+    assert_eq!(c1.cmd(&["GET", &mk1]).await, Resp::simple("QUEUED"));
+
+    // Migrate remaining keys from n1 to n2 via MIGRATE ... KEYS (from separate client)
+    let mut c1_admin = n1.client().await;
     let n2_port = n2.addr.port().to_string();
     assert_eq!(
-        c1.cmd(&[
-            "MIGRATE",
-            "127.0.0.1",
-            &n2_port,
-            "",
-            "0",
-            "5000",
-            "KEYS",
-            &mk1,
-            &mk2,
-        ])
-        .await,
+        c1_admin
+            .cmd(&[
+                "MIGRATE",
+                "127.0.0.1",
+                &n2_port,
+                "",
+                "0",
+                "5000",
+                "KEYS",
+                &mk1,
+                &mk2,
+            ])
+            .await,
         Resp::ok()
     );
     assert_eq!(
-        c1.cmd(&["CLUSTER", "COUNTKEYSINSLOT", &mig_slot_str]).await,
+        c1_admin
+            .cmd(&["CLUSTER", "COUNTKEYSINSLOT", &mig_slot_str])
+            .await,
         Resp::Integer(0)
     );
 
-    // Finalize slot ownership on n2 (bumps epoch + broadcasts) and n1
+    // Finalize slot ownership on n2 (bumps epoch + broadcasts) and inside MULTI/EXEC on n1
     assert_eq!(
         c2.cmd(&["CLUSTER", "SETSLOT", &mig_slot_str, "NODE", &id2])
             .await,
         Resp::ok()
     );
+    assert_eq!(c1_admin.cmd(&["MULTI"]).await, Resp::ok());
     assert_eq!(
-        c1.cmd(&["CLUSTER", "SETSLOT", &mig_slot_str, "NODE", &id2])
+        c1_admin
+            .cmd(&["CLUSTER", "SETSLOT", &mig_slot_str, "NODE", &id2])
             .await,
-        Resp::ok()
+        Resp::simple("QUEUED")
+    );
+    assert_eq!(
+        c1_admin.cmd(&["EXEC"]).await,
+        Resp::Array(vec![Resp::ok()])
+    );
+
+    // Watched EXEC on c1 now redirects MOVED because mig_slot moved to n2
+    assert_eq!(
+        err_str(&c1.cmd(&["EXEC"]).await),
+        format!("MOVED {mig_slot} 127.0.0.1:{}", n2.addr.port())
     );
 
     // Wait for n3 to learn the updated owner of mig_slot via gossip
@@ -1004,10 +1088,21 @@ async fn cluster_forget_and_links_and_failure_reports() {
         panic!("expected CLUSTER LINKS array");
     };
     assert!(!links.is_empty(), "expected at least one bus link");
+    let info_clients = bulk_str(&c1.cmd(&["INFO", "clients"]).await);
+    assert!(
+        info_clients.contains(&format!("cluster_connections:{}", links.len())),
+        "INFO clients cluster_connections should match CLUSTER LINKS ({}): {info_clients}",
+        links.len()
+    );
 
-    // Forget n2 and verify it is removed
+    // Forget n2 and verify it is removed and cluster_connections drops to 0
     assert_eq!(c1.cmd(&["CLUSTER", "FORGET", &id2]).await, Resp::ok());
     assert!(!n1.engine.cluster().state_read().nodes.contains_key(&id2));
+    let info_after = bulk_str(&c1.cmd(&["INFO", "clients"]).await);
+    assert!(
+        info_after.contains("cluster_connections:0"),
+        "expected cluster_connections:0 after FORGET: {info_after}"
+    );
 
     n1.shutdown().await;
     n2.shutdown().await;

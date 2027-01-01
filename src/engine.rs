@@ -492,7 +492,7 @@ impl Engine {
                 commands::cluster::connection_flag_fallback(self, upper, rest)
             }
             b"MIGRATE" => commands::cluster::migrate_sync(store, rest, now),
-            b"TRIMSLOTS" => commands::cluster::trimslots(store, rest, now),
+            b"TRIMSLOTS" => commands::cluster::trimslots(self, store, rest, now),
             b"PSYNC" => {
                 if rest.len() < 2 {
                     Err(wrong_arity("psync"))

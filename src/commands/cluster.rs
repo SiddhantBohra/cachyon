@@ -729,6 +729,7 @@ fn cmd_forget(engine: &Engine, arg: &[u8]) -> Reply {
         }
         st.nodes.remove(&id);
         st.links.retain(|(nid, _), _| nid != &id);
+        engine.cluster().sync_active_links(st.links.len());
         st.blacklist
             .insert(id, Instant::now() + FORGET_BLACKLIST_TTL);
     }
@@ -1005,6 +1006,7 @@ fn cmd_reset(engine: &Engine, store: &Store, args: &[Bytes]) -> Reply {
         st.importing.clear();
         st.blacklist.clear();
         st.links.clear();
+        engine.cluster().sync_active_links(0);
         st.migrations.clear();
     }
     let _ = engine.cluster().save_config();
@@ -1229,10 +1231,13 @@ fn cmd_syncslots(args: &[Bytes]) -> Reply {
 
 /// `TRIMSLOTS RANGES <num_ranges> <start> <end> [<start> <end> ...]`
 ///
-/// Works in both standalone and cluster mode (matching Redis 8.12.2, `arity -5`).
-pub(crate) fn trimslots(store: &Store, args: &[Bytes], now: u64) -> Reply {
+/// Requires cluster mode enabled (matching Redis 8.12.2, `arity -5`).
+pub(crate) fn trimslots(engine: &Engine, store: &Store, args: &[Bytes], now: u64) -> Reply {
     if args.len() < 4 {
         return Err(wrong_arity("trimslots"));
+    }
+    if !engine.cluster().is_enabled() {
+        return Err(Resp::error(CLUSTER_DISABLED_ERR));
     }
     if !c_str(&args[0]).eq_ignore_ascii_case(b"RANGES") {
         return Err(Resp::error(SYNTAX));
@@ -1277,7 +1282,7 @@ pub(crate) fn trimslots(store: &Store, args: &[Bytes], now: u64) -> Reply {
 
 pub(crate) struct MigratePlan {
     pub host: String,
-    pub port: u16,
+    pub port: String,
     pub dest_db: i64,
     pub timeout_ms: u64,
     pub copy: bool,
@@ -1291,16 +1296,11 @@ pub(crate) fn parse_migrate(args: &[Bytes]) -> Result<MigratePlan, Resp> {
         return Err(wrong_arity("migrate"));
     }
     let host = String::from_utf8_lossy(&args[0]).into_owned();
-    let Some(port) = parse_i64(&args[1]).and_then(|p| u16::try_from(p).ok()) else {
-        return Err(Resp::error(NOT_INTEGER));
-    };
+    let port = String::from_utf8_lossy(&args[1]).into_owned();
     let key_arg = &args[2];
     let Some(dest_db) = parse_i64(&args[3]) else {
         return Err(Resp::error(NOT_INTEGER));
     };
-    if dest_db < 0 {
-        return Err(Resp::error(NOT_INTEGER));
-    }
     let Some(timeout_raw) = parse_i64(&args[4]) else {
         return Err(Resp::error(NOT_INTEGER));
     };
@@ -1345,7 +1345,7 @@ pub(crate) fn parse_migrate(args: &[Bytes]) -> Result<MigratePlan, Resp> {
             b"KEYS" => {
                 if !key_arg.is_empty() {
                     return Err(Resp::error(
-                        "ERR When using MIGRATE ... KEYS option, the key argument must be set to the empty string",
+                        "ERR When using MIGRATE KEYS option, the key argument must be set to the empty string",
                     ));
                 }
                 saw_keys_opt = true;
@@ -1388,14 +1388,12 @@ fn dump_migrate_keys(store: &Store, keys: &[Bytes], now: u64) -> Vec<(Bytes, u64
     dumped
 }
 
-/// Build the pipelined RESP2 command buffer to send to the target instance and
-/// return `(wire_bytes, num_prefix_replies)`.
-fn build_migrate_wire(
-    plan: &MigratePlan,
-    dumped: &[(Bytes, u64, Vec<u8>)],
-) -> (Vec<u8>, usize) {
+/// Build the `AUTH` + `SELECT` prefix commands sent and verified BEFORE any
+/// `RESTORE-ASKING` is sent, so a failed `AUTH` or `SELECT` never restores
+/// into the wrong DB or deletes local keys.
+fn build_migrate_prefix_wire(plan: &MigratePlan) -> (Vec<u8>, usize) {
     let mut wire = Vec::new();
-    let mut prefix_replies = 0usize;
+    let mut count = 0usize;
     if let Some((user_opt, pass)) = &plan.auth {
         match user_opt {
             Some(user) => {
@@ -1403,13 +1401,22 @@ fn build_migrate_wire(
             }
             None => encode_resp_command(&mut wire, &[&b"AUTH"[..], pass.as_ref()]),
         }
-        prefix_replies += 1;
+        count += 1;
     }
     if plan.dest_db != 0 {
         let db_str = plan.dest_db.to_string();
         encode_resp_command(&mut wire, &[&b"SELECT"[..], db_str.as_bytes()]);
-        prefix_replies += 1;
+        count += 1;
     }
+    (wire, count)
+}
+
+/// Build the pipelined `RESTORE-ASKING` commands for `dumped`.
+fn build_migrate_restore_wire(
+    plan: &MigratePlan,
+    dumped: &[(Bytes, u64, Vec<u8>)],
+) -> Vec<u8> {
+    let mut wire = Vec::new();
     for (key, pttl, payload) in dumped {
         let pttl_str = pttl.to_string();
         if plan.replace {
@@ -1435,7 +1442,7 @@ fn build_migrate_wire(
             );
         }
     }
-    (wire, prefix_replies)
+    wire
 }
 
 fn check_target_reply_line(line: &str) -> Result<(), Resp> {
@@ -1465,29 +1472,54 @@ pub(crate) fn migrate_sync(store: &Store, args: &[Bytes], now: u64) -> Reply {
     }
 
     let timeout = Duration::from_millis(plan.timeout_ms);
-    let addr = format!("{}:{}", plan.host, plan.port);
+    let port: u16 = plan
+        .port
+        .parse()
+        .map_err(|_| Resp::error("IOERR error or timeout connecting to the client"))?;
+    let addr = format!("{}:{port}", plan.host);
     let sock_addr = addr
         .to_socket_addrs()
         .ok()
         .and_then(|mut it| it.next())
         .ok_or_else(|| Resp::error("IOERR error or timeout connecting to the client"))?;
-    let mut stream = StdTcpStream::connect_timeout(&sock_addr, timeout)
+    let stream = StdTcpStream::connect_timeout(&sock_addr, timeout)
         .map_err(|_| Resp::error("IOERR error or timeout connecting to the client"))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let (wire, prefix_replies) = build_migrate_wire(&plan, &dumped);
-    stream
-        .write_all(&wire)
-        .and_then(|()| stream.flush())
+    let mut reader = BufReader::new(stream);
+    let (prefix_wire, prefix_replies) = build_migrate_prefix_wire(&plan);
+    if prefix_replies > 0 {
+        reader
+            .get_mut()
+            .write_all(&prefix_wire)
+            .and_then(|()| reader.get_mut().flush())
+            .map_err(|_| Resp::error("IOERR error or timeout writing to target instance"))?;
+        for _ in 0..prefix_replies {
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|_| Resp::error("IOERR error or timeout reading from target instance"))?;
+            if n == 0 {
+                return Err(Resp::error(
+                    "IOERR error or timeout reading from target instance",
+                ));
+            }
+            check_target_reply_line(&line)?;
+        }
+    }
+
+    let restore_wire = build_migrate_restore_wire(&plan, &dumped);
+    reader
+        .get_mut()
+        .write_all(&restore_wire)
+        .and_then(|()| reader.get_mut().flush())
         .map_err(|_| Resp::error("IOERR error or timeout writing to target instance"))?;
 
-    let mut reader = BufReader::new(stream);
-    let total_replies = prefix_replies + dumped.len();
     let mut first_err: Option<Resp> = None;
     let mut migrated_keys = Vec::with_capacity(dumped.len());
-    for i in 0..total_replies {
+    for (key, _, _) in &dumped {
         let mut line = String::new();
         let n = reader
             .read_line(&mut line)
@@ -1498,11 +1530,7 @@ pub(crate) fn migrate_sync(store: &Store, args: &[Bytes], now: u64) -> Reply {
             ));
         }
         match check_target_reply_line(&line) {
-            Ok(()) => {
-                if i >= prefix_replies {
-                    migrated_keys.push(dumped[i - prefix_replies].0.clone());
-                }
-            }
+            Ok(()) => migrated_keys.push(key.clone()),
             Err(e) => {
                 if first_err.is_none() {
                     first_err = Some(e);
@@ -1555,17 +1583,56 @@ pub(crate) async fn migrate_async(
     }
 
     let timeout = Duration::from_millis(plan.timeout_ms);
-    let addr = format!("{}:{}", plan.host, plan.port);
-    let mut stream = match tokio::time::timeout(timeout, TokioTcpStream::connect(&addr)).await {
+    let Ok(port) = plan.port.parse::<u16>() else {
+        return (
+            Resp::error("IOERR error or timeout connecting to the client"),
+            None,
+        );
+    };
+    let addr = format!("{}:{port}", plan.host);
+    let stream = match tokio::time::timeout(timeout, TokioTcpStream::connect(&addr)).await {
         Ok(Ok(s)) => s,
         _ => return (Resp::error("IOERR error or timeout connecting to the client"), None),
     };
     let _ = stream.set_nodelay(true);
 
-    let (wire, prefix_replies) = build_migrate_wire(&plan, &dumped);
+    let mut reader = TokioBufReader::new(stream);
+    let (prefix_wire, prefix_replies) = build_migrate_prefix_wire(&plan);
+    if prefix_replies > 0 {
+        let write_res = tokio::time::timeout(timeout, async {
+            reader.get_mut().write_all(&prefix_wire).await?;
+            reader.get_mut().flush().await
+        })
+        .await;
+        if !matches!(write_res, Ok(Ok(()))) {
+            return (
+                Resp::error("IOERR error or timeout writing to target instance"),
+                None,
+            );
+        }
+        for _ in 0..prefix_replies {
+            let mut line = String::new();
+            let read_res = tokio::time::timeout(timeout, reader.read_line(&mut line)).await;
+            match read_res {
+                Ok(Ok(n)) if n > 0 => {
+                    if let Err(err) = check_target_reply_line(&line) {
+                        return (err, None);
+                    }
+                }
+                _ => {
+                    return (
+                        Resp::error("IOERR error or timeout reading from target instance"),
+                        None,
+                    )
+                }
+            }
+        }
+    }
+
+    let restore_wire = build_migrate_restore_wire(&plan, &dumped);
     let write_res = tokio::time::timeout(timeout, async {
-        stream.write_all(&wire).await?;
-        stream.flush().await
+        reader.get_mut().write_all(&restore_wire).await?;
+        reader.get_mut().flush().await
     })
     .await;
     if !matches!(write_res, Ok(Ok(()))) {
@@ -1575,20 +1642,14 @@ pub(crate) async fn migrate_async(
         );
     }
 
-    let mut reader = TokioBufReader::new(stream);
-    let total_replies = prefix_replies + dumped.len();
     let mut first_err: Option<Resp> = None;
     let mut migrated_keys = Vec::with_capacity(dumped.len());
-    for i in 0..total_replies {
+    for (key, _, _) in &dumped {
         let mut line = String::new();
         let read_res = tokio::time::timeout(timeout, reader.read_line(&mut line)).await;
         match read_res {
             Ok(Ok(n)) if n > 0 => match check_target_reply_line(&line) {
-                Ok(()) => {
-                    if i >= prefix_replies {
-                        migrated_keys.push(dumped[i - prefix_replies].0.clone());
-                    }
-                }
+                Ok(()) => migrated_keys.push(key.clone()),
                 Err(e) => {
                     if first_err.is_none() {
                         first_err = Some(e);
