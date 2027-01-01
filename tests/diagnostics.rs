@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 
 struct Server {
     addr: SocketAddr,
+    engine: Arc<Engine>,
     _stop: oneshot::Sender<()>,
     _serving: JoinHandle<()>,
     sweeping: JoinHandle<()>,
@@ -42,6 +43,7 @@ impl Server {
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let sweeping = tokio::spawn(server::sweep_expired(Arc::clone(&engine)));
+        let engine_ref = Arc::clone(&engine);
         let serving = tokio::spawn(async move {
             let options = Options {
                 shutdown_grace: Duration::from_millis(100),
@@ -53,7 +55,7 @@ impl Server {
             };
             server::serve_until(listener, engine, options, stopped).await.unwrap();
         });
-        Server { addr, _stop: stop, _serving: serving, sweeping }
+        Server { addr, engine: engine_ref, _stop: stop, _serving: serving, sweeping }
     }
 
     async fn connect(&self) -> Client {
@@ -394,6 +396,13 @@ async fn a_monitor_that_was_told_to_be_silent_is_sent_nothing() {
     let mut monitor = server.connect().await;
     assert_eq!(monitor.run("MONITOR").await, "+OK\r\n");
     monitor.send(&[b"CLIENT", b"REPLY", b"OFF"]).await;
+    // Wait until the server has actually processed `CLIENT REPLY OFF` before
+    // `other` sends commands, avoiding a 2-vCPU CI scheduling race.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while server.engine.stats().traffic().commands < 2 {
+        assert!(Instant::now() < deadline, "timed out waiting for CLIENT REPLY OFF");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     let mut other = server.connect().await;
     other.run("SET k 1").await;
     other.run("SET k 2").await;
