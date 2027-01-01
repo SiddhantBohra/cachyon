@@ -9,25 +9,22 @@
 //!
 //! # How a script is atomic
 //!
-//! A script is a transaction whose commands are not known beforehand, so
-//! it runs the way `EXEC` runs ([`crate::transaction`]) with every shard
-//! held: [`Store::hold`](crate::store::Store::hold) on all of them before
-//! the first line, each `redis.call` dispatched under that hold in the
-//! script's own database (the caller's, until the script calls `SELECT`,
-//! which never changes the caller's), one clock reading for the whole
-//! script. Nothing else touches the key space from the script's first
-//! command to its last, whatever keys it names, declared in `KEYS` or not,
-//! and whatever it calls (`KEYS`, `FLUSHALL`, `SWAPDB`, `SCAN`).
+//! Scripts run on two paths in [`Engine::script_command`]:
 //!
-//! The cost is that of `FLUSHALL` on every script: one lock per shard
-//! (eight per core by default), and every other command of the server
-//! waits while a script runs, as on the reference, where a script is the
-//! only thing that runs. A script that declares its keys could hold only
-//! their shards, as a transaction does. That is not built: a script may
-//! name other keys at any point, and by then it may have written, which
-//! cannot be undone when the shard it needs cannot be locked in order. The
-//! place to add it is [`Engine::script_command`], where the shards are
-//! chosen, for scripts that promise (by a flag, say) to keep to `KEYS`.
+//! * **Concurrent `KEYS`-scoped fast path:** [`classify_fast_keys`] statically
+//!   proves at load/compile time when an `EVAL`/`EVALSHA` script is bounded,
+//!   acyclic, never mutates `KEYS`, and invokes only single-key or all-key
+//!   commands on literal `KEYS[1..=16]` slots. Such scripts hold only their
+//!   declared shards ([`Store::hold_keys`](crate::store::Store::hold_keys))
+//!   and execute concurrently across a 32-slot lazy per-worker Lua VM pool,
+//!   with one clock reading and one atomic journal record per call.
+//! * **Full-store hold fallback:** scripts with loops, undeclared keys,
+//!   dynamic calls, `no-cluster`, `numkeys` shortfalls, or `FCALL` functions
+//!   run the way `EXEC` runs ([`crate::transaction`]) with every shard held
+//!   ([`Store::hold`](crate::store::Store::hold) on all shards, 16 per core up
+//!   to 256 by default), so nothing else touches the key space from first line
+//!   to last whatever keys or admin commands (`KEYS`, `FLUSHALL`, `SWAPDB`,
+//!   `SCAN`, `SELECT`) the script calls.
 //!
 //! # The journal
 //!

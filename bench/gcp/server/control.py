@@ -60,7 +60,9 @@ SERVERS = {
     "cachyon-t2": cachyon(2),
     "cachyon-t1": cachyon(1, pin_single_core=True),
     "redis-1t": (["redis-server", *BIND, *REDIS_JSON_MOD], {}),
+    "redis-io4": (["redis-server", *BIND, *REDIS_JSON_MOD, "--io-threads", "4"], {}),
     "redis-io8": (["redis-server", *BIND, *REDIS_JSON_MOD, "--io-threads", "8"], {}),
+    "valkey-io4": (["valkey-server", *BIND, "--io-threads", "4"], {}),
     "valkey-io8": (["valkey-server", *BIND, "--io-threads", "8"], {}),
     # Standard GCE Linux kernels support io_uring; run Dragonfly on its fast path.
     "dragonfly-t16": (["dragonfly", "--logtostderr", "--bind", "0.0.0.0",
@@ -68,6 +70,12 @@ SERVERS = {
                        "--maxmemory", DF_MAXMEM, "--dbfilename", ""], {}),
     "dragonfly-t8": (["dragonfly", "--logtostderr", "--bind", "0.0.0.0",
                       "--port", "6379", "--proactor_threads", "8",
+                      "--maxmemory", DF_MAXMEM, "--dbfilename", ""], {}),
+    "dragonfly-t4": (["dragonfly", "--logtostderr", "--bind", "0.0.0.0",
+                      "--port", "6379", "--proactor_threads", "4",
+                      "--maxmemory", DF_MAXMEM, "--dbfilename", ""], {}),
+    "dragonfly-t2": (["dragonfly", "--logtostderr", "--bind", "0.0.0.0",
+                      "--port", "6379", "--proactor_threads", "2",
                       "--maxmemory", DF_MAXMEM, "--dbfilename", ""], {}),
     # Persistence everysec (WAL + growth-based snapshots vs Redis/Valkey AOF).
     "cachyon-persist": (["cachyon", "--bind", "0.0.0.0", "--port", "6379",

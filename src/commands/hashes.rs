@@ -2513,9 +2513,8 @@ mod tests {
         assert_eq!(run_at(&e, NOW + 514, "HLEN h1"), Resp::Integer(3));
     }
 
-    /// What `examples/hash_bench.rs` measures, stated as fact: a hash no
-    /// field of which was ever given an expiry carries one null pointer for
-    /// the feature and nothing else, whatever is done to it.
+    /// A hash no field of which was ever given an expiry carries one null
+    /// pointer for the feature and nothing else, whatever is done to it.
     #[test]
     fn a_hash_without_field_expiry_keeps_nothing_for_it() {
         use crate::value::{Hash, Value};
