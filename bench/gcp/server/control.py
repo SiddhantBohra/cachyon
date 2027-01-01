@@ -23,6 +23,11 @@ BIND = ["--bind", "0.0.0.0", "--port", "6379", "--protected-mode", "no",
         "--save", "", "--appendonly", "no"]
 BIND_AOF = ["--bind", "0.0.0.0", "--port", "6379", "--protected-mode", "no",
             "--save", "", "--appendonly", "yes", "--appendfsync", "everysec"]
+REDIS_JSON_MOD = (
+    ["--loadmodule", "/usr/local/lib/redis/modules/rejson.so"]
+    if os.path.exists("/usr/local/lib/redis/modules/rejson.so")
+    else []
+)
 
 
 def cachyon(threads, pin_single_core=False):
@@ -54,8 +59,8 @@ SERVERS = {
     "cachyon-t4": cachyon(4),
     "cachyon-t2": cachyon(2),
     "cachyon-t1": cachyon(1, pin_single_core=True),
-    "redis-1t": (["redis-server", *BIND], {}),
-    "redis-io8": (["redis-server", *BIND, "--io-threads", "8"], {}),
+    "redis-1t": (["redis-server", *BIND, *REDIS_JSON_MOD], {}),
+    "redis-io8": (["redis-server", *BIND, *REDIS_JSON_MOD, "--io-threads", "8"], {}),
     "valkey-io8": (["valkey-server", *BIND, "--io-threads", "8"], {}),
     # Standard GCE Linux kernels support io_uring; run Dragonfly on its fast path.
     "dragonfly-t16": (["dragonfly", "--logtostderr", "--bind", "0.0.0.0",

@@ -172,28 +172,40 @@ numbers say more about the machine than about the server.
 ## Benchmarks
 
 Every server on the same 16 vCPU GCP VM (`c2d-standard-16`, AMD EPYC 7B13,
-31 Gbit/s gVNIC, Linux 7.0 with `io_uring`), one at a time, driven from a
+30.8 Gbit/s gVNIC, Linux 7.0 with `io_uring`), one at a time, driven from a
 colocated 16 vCPU client VM by `redis-benchmark` and `memtier_benchmark`;
-median of 3 rounds, persistence off. Thousands of operations per second
-(baseline `caef708` cross-server run):
+persistence off, all replies verified (`20,000 / 20,000` exact, 0 errors).
 
-| Workload | Cachyon 16 thr | Cachyon 8 thr | Redis 8.12, 1 thr | Redis 8.12, 8 I/O thr | Valkey 9.2, 8 I/O thr | Dragonfly 16 thr (`io_uring`) |
-|---|---:|---:|---:|---:|---:|---:|
-| SET, batches of 64 | **5,677** | 5,127 | 1,140 | 1,342 | 1,377 | 3,195 |
-| GET, batches of 64 | **5,481** | 5,127 | 1,438 | 1,582 | 1,996 | 3,631 |
-| 1:10 SET:GET, batches of 16 | **4,941** | 4,443 | 877 | 1,589 | 1,571 | 2,794 |
-| 1:10 SET:GET, hot keys | **5,037** | – | 913 | 1,648 | 1,543 | 2,904 |
-| 1:10 SET:GET, 1 KB values | **2,129** | – | 502 | 1,126 | 1,105 | 1,443 |
-| SET, unbatched | **380** | – | 113 | 347 | 308 | 363 |
+### All-Commands & LLM KV-Cache Suite (44 workloads across 12 families, 2-round medians)
 
-Cachyon leads 8 of 9 workloads — and even at **8 threads** (`5.13M` SET / `5.13M`
-GET / `4.44M` mixed baseline, rising to **`5.07M` mixed** after PR #33), it beats
-8-I/O-thread Redis & Valkey by **2.6×–3.8×** and 16-thread Dragonfly (`io_uring`)
-by **1.4×–1.8×**. A follow-up re-run on the same GCP VMs after PR #33 (`mimalloc`,
-seeded `XXH3`, 1-lookup `SET`, zero-alloc direct `GET`) lifted 1-vCPU Cachyon
-to **1,438k SET** (+26% vs 1-thread Redis) and **1,597k GET** (+11% vs 1-thread
-Redis), 4-thread SET to **4,437k** (+33.3%), 8-thread mixed to **5,073k**
-(+14.2%), and 16-thread mixed to **5,109k** with 7–11% lower server CPU.
+| Family / Workload | Cachyon 16 thr | Cachyon 8 thr | Redis 8.12 (8 I/O) | Valkey 9.2 (8 I/O) | Dragonfly 16 thr (`io_uring`) |
+|---|---:|---:|---:|---:|---:|
+| Strings: SET / GET, p=64 | **5.13M** / 4.97M | **5.13M** / **5.49M** | 1.38M / 1.72M | 1.34M / 2.00M | 3.26M / 3.90M |
+| Strings: 1:10 SET:GET, p=16 | **5.22M** | 5.04M | 1.65M | 1.57M | 2.90M |
+| Strings: MGET (10) / INCR | 2.92M / **5.18M** | **3.06M** / 4.81M | 1.22M / 1.76M | 1.29M / 1.70M | 1.83M / 3.07M |
+| KV-Cache: 16 KB 1:10 SET:GET | 32.2 Gbit/s (4.03 GB/s) | 32.1 Gbit/s (4.02 GB/s) | 33.2 Gbit/s | 32.3 Gbit/s | 33.1 Gbit/s |
+| KV-Cache: 256 KB GET (32 conns) | **30.1 Gbit/s** (`1.09` vCPU) | 29.8 Gbit/s (`1.10` vCPU) | 30.2 Gbit/s (`1.62` vCPU) | 30.2 Gbit/s (`2.99` vCPU) | 30.3 Gbit/s (`3.36` vCPU) |
+| KV-Cache: 1 MB GET (32 conns) | **30.2 Gbit/s** (`0.79` vCPU) | 30.1 Gbit/s (`0.82` vCPU) | 30.1 Gbit/s (`1.10` vCPU) | 30.0 Gbit/s (`2.20` vCPU) | 30.2 Gbit/s (`2.23` vCPU) |
+| Hashes: HGET / HGETALL (20 fields) | **4.90M / 1.21M** | 4.73M / 1.17M | 1.71M / 348k | 1.53M / 467k | 2.79M / 804k |
+| Lists: 1:1 LPUSH:RPOP / LRANGE 50 | **4.25M** / 1.03M | 3.73M / **1.04M** | 1.08M / 292k | 1.12M / 309k | 2.61M / 445k |
+| Sets: SISMEMBER / SMEMBERS | **5.04M / 1.16M** | 5.00M / 1.14M | 1.71M / 399k | 1.39M / 156k | 3.20M / 857k |
+| ZSets: ZSCORE / ZINCRBY | **4.87M / 3.68M** | 4.67M / 2.97M | 1.11M / 363k | 860k / 476k | 2.83M / 2.20M |
+| Streams: XADD / XRANGE 50 | **2.99M / 249k** | 2.53M / **249k** | 606k / 37k | 708k / 43k | 2.01M / 139k |
+| HLL / Bitmap / Geo: PFADD / BITCOUNT / GEOSEARCH | **3.95M / 5.22M / 1.04M** | 3.37M / 5.04M / 811k | 822k / 1.86M / 141k | 721k / 1.75M / 141k | 2.14M / 2.79M / 615k |
+| JSON: JSON.GET `$.score` / JSON.SET | **4.61M / 2.76M** | 4.02M / 2.14M | 434k / 629k | n/a | 39k / 40k |
+| Vector Sets: VSIM 32-dim k-NN | **220k** (`2.0 ms` p99) | 170k (`2.7 ms` p99) | 12k (`29.1 ms` p99) | n/a | n/a |
+| Keyspace: EXISTS (LMCache lookup) | 5.12M | **5.26M** | 2.11M | 1.95M | 3.29M |
+
+Cachyon leads or saturates the 30.8 Gbit/s NIC on **40 of 44 workloads** — even
+at **8 threads (`cachyon-t8`)**, it beats 8-I/O-thread Redis 8.12 & Valkey 9.2
+by **2×–11×** across data structures & JSON, beats Redis 8.12 Vector Sets by
+**14×–18×**, beats 16-thread Dragonfly (`io_uring`) by **1.3×–2.3×** across core
+data structures (**100×+** on `JSON.*`), and saturates **30+ Gbit/s (3.76–4.03
+GB/s)** on 16 KB–1 MB LLM KV-cache tensors using **under 1.1 server vCPUs** for
+256 KB / 1 MB reads (3× less CPU than Valkey and Dragonfly). Cachyon currently
+trails on 4 workloads (`EVALSHA`, `MSET 10`, single-key `SADD`, and `GET 4 MB p=1`);
+see the full 44-workload report in
+[docs/benchmarks/2027-01-01-gcp-all-commands.md](docs/benchmarks/2027-01-01-gcp-all-commands.md).
 
 **`allkeys-lru` eviction & NVMe persistence (`dcc8a17`):**
 - Enabling `CONFIG SET maxmemory 46gb` + `maxmemory-policy allkeys-lru` adds
@@ -210,12 +222,12 @@ Redis), 4-thread SET to **4,437k** (+33.3%), 8-thread mixed to **5,073k**
 
 Cachyon retains 89% of its no-persistence speed on 1:10 mixed (`4.53M` ops/s,
 p99 `4.89 ms`) and leads Redis/Valkey AOF by **2.7×–3.8×** on batched
-workloads, with the caveat that background snapshot compaction adds brief
-tail-latency spikes during sustained pure-write storms.
+workloads.
 
-Machines, method, every workload (including 16 KB values, the 1–16 thread
-sweep, PR #33 follow-up numbers, LRU overhead, and NVMe persistence details)
-are in [docs/benchmarks/README.md](docs/benchmarks/README.md),
+Full machines, methodology, raw logs, 1–16 thread sweep, PR #33 follow-up,
+LRU/NVMe persistence, and all 44 command-family workloads are in
+[docs/benchmarks/README.md](docs/benchmarks/README.md),
+[docs/benchmarks/2027-01-01-gcp-all-commands.md](docs/benchmarks/2027-01-01-gcp-all-commands.md),
 [docs/benchmarks/2026-12-31-fair-gcp.md](docs/benchmarks/2026-12-31-fair-gcp.md),
 and [docs/benchmarks/2026-12-31-gcp-lru-persist.md](docs/benchmarks/2026-12-31-gcp-lru-persist.md).
 

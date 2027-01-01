@@ -20,6 +20,10 @@ CLIENT_VM="${CLIENT_VM:-cachyon-bench-client}"
 POLICY="${POLICY:-cachyon-bench-placement}"
 ROUNDS="${ROUNDS:-3}"
 DURATION="${DURATION:-20}"
+DRIVER="${DRIVER:-/fair.py}"
+SERVERS="${SERVERS:-}"
+ONLY="${ONLY:-}"
+SUMMARY_SCRIPT="${SUMMARY_SCRIPT:-$ROOT/bench/gcp/summarize.py}"
 KEEP_VMS="${KEEP_VMS:-0}"
 OUT_LOG="${OUT_LOG:-$ROOT/bench-out/$(date +%Y-%m-%d)-fair-gcp.log}"
 
@@ -139,15 +143,17 @@ gcloud compute ssh "$SERVER_VM" --project="$PROJECT" --zone="$ZONE" --quiet --co
     cachyon-bench-server
 "
 
-echo "Running fair benchmark suite (ROUNDS=$ROUNDS, DURATION=${DURATION}s) -> $OUT_LOG"
+echo "Running benchmark suite ($DRIVER, ROUNDS=$ROUNDS, DURATION=${DURATION}s) -> $OUT_LOG"
 gcloud compute ssh "$CLIENT_VM" --project="$PROJECT" --zone="$ZONE" --quiet --command="
   sudo docker run --rm --name bench-client --network=host \
     --ulimit nofile=1048576:1048576 \
     -e SERVER_HOST=$SERVER_IP \
     -e ROUNDS=$ROUNDS \
     -e DURATION=$DURATION \
-    cachyon-bench-client
+    ${SERVERS:+-e SERVERS='$SERVERS'} \
+    ${ONLY:+-e ONLY='$ONLY'} \
+    cachyon-bench-client python3 -u $DRIVER
 " | tee -a "$OUT_LOG"
 
 echo "Summary:"
-python3 "$ROOT/bench/gcp/summarize.py" "$OUT_LOG"
+python3 "$SUMMARY_SCRIPT" "$OUT_LOG"
