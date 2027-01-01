@@ -1063,13 +1063,9 @@ pub(crate) fn capture_shard_cow_slices(
         if !before_slice() {
             return Ok((longest_copy, false));
         }
-        dump_cow_overlay(*cow, chunk)?;
-        if !chunk.is_empty() {
-            let cont = emit(chunk)?;
-            chunk.clear();
-            if !cont {
-                return Ok((longest_copy, false));
-            }
+        let cont = dump_cow_overlay_sliced(*cow, chunk, SLICE_BYTES, &mut before_slice, &mut emit)?;
+        if !cont {
+            return Ok((longest_copy, false));
         }
     }
     Ok((longest_copy, true))
@@ -1659,9 +1655,17 @@ impl Decimal {
 }
 
 /// Encode into `chunk` every pre-cut entry preserved in `cow` (called outside
-/// the shard lock). `cow` is dropped when this returns, releasing the overlay
+/// the shard lock), flushing periodically whenever `chunk` reaches `slice_bytes`
+/// so a large `FrozenDb` (e.g. after `FLUSHALL`) never builds an unbounded
+/// chunk buffer. `cow` is dropped when this returns, releasing the overlay
 /// blocks and decrementing `used_memory_cow`.
-pub(crate) fn dump_cow_overlay(cow: CowOverlay, chunk: &mut SnapshotChunk) -> io::Result<()> {
+fn dump_cow_overlay_sliced(
+    cow: CowOverlay,
+    chunk: &mut SnapshotChunk,
+    slice_bytes: usize,
+    before_flush: &mut impl FnMut() -> bool,
+    emit: &mut impl FnMut(&mut SnapshotChunk) -> io::Result<bool>,
+) -> io::Result<bool> {
     for (db, cow_db) in cow.iter_dbs() {
         let db_num = (db != 0).then(|| Decimal::from_u64(u64::from(db)));
         let db_bytes: Option<&[u8]> = db_num.as_ref().map(Decimal::as_bytes);
@@ -1672,15 +1676,48 @@ pub(crate) fn dump_cow_overlay(cow: CowOverlay, chunk: &mut SnapshotChunk) -> io
                     continue;
                 }
                 dump_entry(db_bytes, key, value, expiry, blessed, chunk)?;
+                if chunk.bytes_len() >= slice_bytes {
+                    if !before_flush() {
+                        chunk.clear();
+                        return Ok(false);
+                    }
+                    let cont = emit(chunk)?;
+                    chunk.clear();
+                    if !cont {
+                        return Ok(false);
+                    }
+                }
             }
         }
         for entry in cow_db.keys.values() {
             if let Some((key, value, expiry, blessed)) = entry.as_present() {
                 dump_entry(db_bytes, key, value, expiry, blessed, chunk)?;
+                if chunk.bytes_len() >= slice_bytes {
+                    if !before_flush() {
+                        chunk.clear();
+                        return Ok(false);
+                    }
+                    let cont = emit(chunk)?;
+                    chunk.clear();
+                    if !cont {
+                        return Ok(false);
+                    }
+                }
             }
         }
     }
-    Ok(())
+    if !chunk.is_empty() {
+        if !before_flush() {
+            chunk.clear();
+            return Ok(false);
+        }
+        let cont = emit(chunk)?;
+        chunk.clear();
+        if !cont {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Encode one key's snapshot record(s) (and optional `BLESS`) into `chunk`.

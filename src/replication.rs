@@ -233,21 +233,39 @@ pub(crate) enum SyncBufferDrain {
     Overflowed,
 }
 
-#[derive(Debug)]
 struct SyncBuffer {
     buf: Vec<u8>,
     end_offset: u64,
     limit: usize,
     overflowed: bool,
+    /// Optional flag + backpressure waiter woken immediately on overflow so an
+    /// in-flight `start_streaming_snapshot` aborts without pinning COW overlays.
+    overflow_notify: Option<(Arc<AtomicBool>, Arc<ChunkBackpressure>)>,
+}
+
+impl std::fmt::Debug for SyncBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncBuffer")
+            .field("len", &self.buf.len())
+            .field("end_offset", &self.end_offset)
+            .field("limit", &self.limit)
+            .field("overflowed", &self.overflowed)
+            .finish()
+    }
 }
 
 impl SyncBuffer {
-    fn new(start_offset: u64, limit: usize) -> SyncBuffer {
+    fn new(
+        start_offset: u64,
+        limit: usize,
+        overflow_notify: Option<(Arc<AtomicBool>, Arc<ChunkBackpressure>)>,
+    ) -> SyncBuffer {
         SyncBuffer {
             buf: Vec::new(),
             end_offset: start_offset,
             limit,
             overflowed: false,
+            overflow_notify,
         }
     }
 
@@ -259,6 +277,10 @@ impl SyncBuffer {
             self.overflowed = true;
             self.buf.clear();
             self.buf.shrink_to_fit();
+            if let Some((flag, bp)) = &self.overflow_notify {
+                flag.store(true, Ordering::Release);
+                bp.wake_all();
+            }
             return;
         }
         self.buf.extend_from_slice(data);
@@ -439,9 +461,22 @@ impl Backlog {
         self.last_getack_at = None;
     }
 
-    fn attach_sync_buffer(&mut self, replica_id: u64, limit: usize) {
+    fn attach_sync_buffer(
+        &mut self,
+        replica_id: u64,
+        limit: usize,
+        overflow_notify: Option<(Arc<AtomicBool>, Arc<ChunkBackpressure>)>,
+    ) {
+        self.sync_buffers.insert(
+            replica_id,
+            SyncBuffer::new(self.current_offset, limit, overflow_notify),
+        );
+    }
+
+    fn is_sync_buffer_overflowed(&self, replica_id: u64) -> bool {
         self.sync_buffers
-            .insert(replica_id, SyncBuffer::new(self.current_offset, limit));
+            .get(&replica_id)
+            .is_some_and(|sb| sb.overflowed)
     }
 
     fn remove_sync_buffer(&mut self, replica_id: u64) {
@@ -1465,6 +1500,11 @@ impl Replication {
         self.backlog.lock().drain_sync_buffer(replica_id)
     }
 
+    /// Whether syncing replica `replica_id`'s catchup buffer has overflowed.
+    pub(crate) fn is_sync_buffer_overflowed(&self, replica_id: u64) -> bool {
+        self.backlog.lock().is_sync_buffer_overflowed(replica_id)
+    }
+
     /// Attempt a partial resync for `PSYNC <req_replid> <req_offset>`.
     /// Returns `Some((master_replid, start_cursor))` if partial resync succeeds.
     pub(crate) fn try_partial_resync(
@@ -1507,6 +1547,7 @@ impl Replication {
         let (chunk_tx, chunk_rx) = mpsc::unbounded_channel();
         let bp = ChunkBackpressure::new();
         let bp_prod = Arc::clone(&bp);
+        let overflow_flag = Arc::new(AtomicBool::new(false));
         let repl = Arc::clone(self);
 
         tokio::task::spawn_blocking(move || {
@@ -1541,7 +1582,11 @@ impl Replication {
                         backlog.stream_db = None;
                     }
                     let off = backlog.current_offset;
-                    backlog.attach_sync_buffer(replica_id, sync_buf_limit);
+                    backlog.attach_sync_buffer(
+                        replica_id,
+                        sync_buf_limit,
+                        Some((Arc::clone(&overflow_flag), Arc::clone(&bp_prod))),
+                    );
                     repl.hot.master_offset.store(off, Ordering::Release);
                     if !is_rep {
                         repl.hot.streaming.store(true, Ordering::Release);
@@ -1572,8 +1617,9 @@ impl Replication {
                 }
                 (replid, offset, header)
             };
-            // However this ends (early replica disconnect or error), disarm COW
-            // on every shard not yet captured before `_cow_epoch` drops.
+            // However this ends (early replica disconnect, SyncBuffer overflow,
+            // or error), disarm COW on every shard not yet captured before
+            // `_cow_epoch` drops.
             let mut stop_cow = journal::StopCow::new(store);
 
             if init_tx
@@ -1583,6 +1629,11 @@ impl Replication {
                 return;
             }
 
+            let aborted = || {
+                chunk_tx.is_closed()
+                    || overflow_flag.load(Ordering::Acquire)
+                    || repl.is_sync_buffer_overflowed(replica_id)
+            };
             let mut chunk = SnapshotChunk::with_capacity(128 * 1024);
             let mut completed = true;
             for index in 0..store.shard_count() {
@@ -1592,10 +1643,13 @@ impl Replication {
                     &mut stop_cow,
                     &mut chunk,
                     || {
-                        bp_prod.wait_below(SNAPSHOT_CHUNK_WINDOW, || chunk_tx.is_closed());
-                        !chunk_tx.is_closed()
+                        bp_prod.wait_below(SNAPSHOT_CHUNK_WINDOW, aborted);
+                        !aborted()
                     },
                     |chunk| {
+                        if aborted() {
+                            return Ok(false);
+                        }
                         let owned =
                             std::mem::replace(chunk, SnapshotChunk::with_capacity(128 * 1024));
                         if chunk_tx.send(Ok(owned)).is_ok() {
@@ -2855,8 +2909,10 @@ impl SnapshotFrameCollector {
 
 /// Apply raw lossless Cachyon snapshot frames atomically onto `engine` only if
 /// `expected_generation` is still active, flushing stale keys and libraries,
-/// dropping each raw frame as its records are loaded, and returning the
-/// upstream `repl_db` carried in `REPL-STREAM-DB` (or `None` if generation changed).
+/// dropping each raw frame as its records are loaded, committing a local
+/// journal snapshot (if persistence is enabled) *before* publishing
+/// `has_synced = true` / `LinkStatus::Up`, and returning the upstream
+/// `repl_db` carried in `REPL-STREAM-DB` (or `None` if generation changed).
 fn apply_snapshot_for_generation(
     engine: &Engine,
     expected_generation: u64,
@@ -2867,6 +2923,12 @@ fn apply_snapshot_for_generation(
     let repl = engine.replication();
     let mut stream_db: u32 = 0;
     {
+        // Lock order: snapshot_cow_lock -> master_apply_lock -> store shards.
+        // Holding `_cow_epoch` prevents interleaving with a mid-slice local
+        // `Journal::snapshot` or downstream `start_streaming_snapshot`, which
+        // would otherwise freeze all of `D_old` into `FrozenDb` and allocate
+        // `CowEntry::Absent` for every loaded key.
+        let _cow_epoch = engine.store().lock_snapshot_cow();
         let _apply = repl.master_apply_lock.lock();
         if repl.current_generation() != expected_generation {
             return Ok(None);
@@ -2877,56 +2939,72 @@ fn apply_snapshot_for_generation(
         let mut buf = BytesMut::with_capacity(64 * 1024);
 
         // Flush and load every shard under one full-store hold so concurrent
-        // readers never see a half-loaded state.
+        // readers never see a half-loaded state. On any mid-stream error, wipe
+        // all shards before returning so no half-loaded state remains visible.
         {
             let store = engine.store();
             let all_shards: Vec<usize> = (0..store.shard_count()).collect();
             let mut hold = store.hold(all_shards);
             hold.each(|_, shard| shard.clear_all());
 
-            for chunk in chunks.drain(..) {
-                buf.extend_from_slice(&chunk);
-                drop(chunk);
-                loop {
-                    match parser.next(&mut buf) {
-                        Ok(Some(raw)) => {
-                            if raw.is_empty() {
-                                continue;
-                            }
-                            let record = if raw[0].as_ref() == REPL_SNAPSHOT_ESCAPE {
-                                &raw[1..]
-                            } else {
-                                raw
-                            };
-                            if let [kind, val] = record {
-                                if kind.as_ref() == REPL_SNAPSHOT_STREAM_DB {
-                                    if let Ok(db) = crate::commands::keyspace::database_index(val) {
-                                        stream_db = db;
+            let load_res: io::Result<()> = (|| {
+                for chunk in chunks.drain(..) {
+                    buf.extend_from_slice(&chunk);
+                    drop(chunk);
+                    loop {
+                        match parser.next(&mut buf) {
+                            Ok(Some(raw)) => {
+                                if raw.is_empty() {
+                                    continue;
+                                }
+                                let record = if raw[0].as_ref() == REPL_SNAPSHOT_ESCAPE {
+                                    &raw[1..]
+                                } else {
+                                    raw
+                                };
+                                if let [kind, val] = record {
+                                    if kind.as_ref() == REPL_SNAPSHOT_STREAM_DB {
+                                        if let Ok(db) =
+                                            crate::commands::keyspace::database_index(val)
+                                        {
+                                            stream_db = db;
+                                        }
+                                        continue;
                                     }
-                                    continue;
+                                    if kind.as_ref() == LIBRARY {
+                                        library_records.push(crate::commands::owned(val));
+                                        continue;
+                                    }
                                 }
-                                if kind.as_ref() == LIBRARY {
-                                    library_records.push(crate::commands::owned(val));
-                                    continue;
-                                }
+                                journal::load_record(engine, record)?;
                             }
-                            journal::load_record(engine, record)?;
-                        }
-                        Ok(None) | Err(ParseError::Incomplete) => break,
-                        Err(ParseError::Invalid(reason)) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("invalid snapshot record: {reason}"),
-                            ));
+                            Ok(None) | Err(ParseError::Incomplete) => break,
+                            Err(ParseError::Invalid(reason)) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("invalid snapshot record: {reason}"),
+                                ));
+                            }
                         }
                     }
                 }
-            }
-            if !buf.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "truncated replication snapshot",
-                ));
+                if !buf.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated replication snapshot",
+                    ));
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = load_res {
+                hold.each(|_, shard| {
+                    shard.clear_all();
+                    shard.take_changed();
+                    shard.take_expired();
+                    shard.take_expired_fields();
+                });
+                return Err(err);
             }
             // Discard change/expiry flags accumulated during snapshot load.
             hold.each(|_, shard| {
@@ -2936,13 +3014,11 @@ fn apply_snapshot_for_generation(
             });
         }
 
-        // Flush existing Lua function libraries and restore those from the snapshot.
+        // Flush existing Lua function libraries (without logging a spurious
+        // `FUNCTION FLUSH` record to the old WAL) and restore those from the snapshot.
         {
             let _guard = MasterLinkGuard::enter();
-            let _ = engine.execute_at(
-                &[Bytes::from_static(b"FUNCTION"), Bytes::from_static(b"FLUSH")],
-                REPLAY_NOW,
-            );
+            engine.flush_libraries_for_snapshot();
             for code in &library_records {
                 engine.restore_library(code).map_err(|e| {
                     io::Error::new(
@@ -2954,28 +3030,35 @@ fn apply_snapshot_for_generation(
         }
 
         // Reset backlog at `snapshot_offset`, evict any stale downstream
-        // replicas, and mark link `Up` atomically with `stream_db` before
-        // releasing `master_apply_lock`.
+        // replicas, and record `replica_db` before releasing locks.
         repl.reset_after_full_resync(snapshot_offset);
         repl.hot.replica_db.store(stream_db, Ordering::Release);
-        if !repl.update_link(expected_generation, |state, link| {
-            state.master_replid = master_replid;
-            link.repl_offset = snapshot_offset;
-            link.repl_db = stream_db;
-            link.has_synced = true;
-            link.link_status = LinkStatus::Up;
-            link.last_io = Some(Instant::now());
-            link.link_down_since = None;
-            link.last_error = None;
-        }) {
-            return Ok(None);
-        }
     }
 
-    // If the replica has local persistence enabled, compact a fresh snapshot so
-    // on-disk state matches the newly synced dataset.
+    // If the replica has local persistence enabled, compact a fresh snapshot
+    // and propagate any I/O error *before* publishing `has_synced = true` and
+    // `LinkStatus::Up`, so a crash or promotion after `master_link_status:up`
+    // always recovers the synced dataset and failed disk writes never allow
+    // live deltas to append onto an older WAL.
     if let Some(j) = engine.journal() {
-        let _ = j.snapshot(engine.store());
+        if repl.current_generation() != expected_generation {
+            return Ok(None);
+        }
+        j.snapshot(engine.store())?;
+    }
+
+    let _apply = repl.master_apply_lock.lock();
+    if !repl.update_link(expected_generation, |state, link| {
+        state.master_replid = master_replid;
+        link.repl_offset = snapshot_offset;
+        link.repl_db = stream_db;
+        link.has_synced = true;
+        link.link_status = LinkStatus::Up;
+        link.last_io = Some(Instant::now());
+        link.link_down_since = None;
+        link.last_error = None;
+    }) {
+        return Ok(None);
     }
 
     Ok(Some(stream_db))
@@ -3320,7 +3403,7 @@ mod tests {
     fn backlog_sync_buffer_captures_writes_beyond_ring_capacity() {
         let mut b = Backlog::new(8);
         b.activate();
-        b.attach_sync_buffer(1, 64);
+        b.attach_sync_buffer(1, 64, None);
 
         // Write 26 bytes (> ring capacity of 8, so offset 0 is evicted from ring).
         let data: Vec<u8> = (b'a'..=b'z').collect();
@@ -3336,7 +3419,7 @@ mod tests {
         assert_eq!(b.read_chunk(26, 100), BacklogRead::UpToDate);
 
         // Overflowing the sync buffer limit returns Overflowed.
-        b.attach_sync_buffer(2, 4);
+        b.attach_sync_buffer(2, 4, None);
         assert_eq!(b.write(b"12345"), 31);
         assert_eq!(b.drain_sync_buffer(2), SyncBufferDrain::Overflowed);
     }

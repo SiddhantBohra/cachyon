@@ -1,6 +1,6 @@
 //! End-to-end integration tests for Primary -> Replica replication.
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use cachyon::engine::Engine;
 use cachyon::journal::Journal;
 use cachyon::persist::FsyncPolicy;
@@ -2241,4 +2241,277 @@ async fn concurrent_disk_compaction_and_psync_full_resync_stay_exact() {
     rec_node.shutdown().await;
     replica2.shutdown().await;
     replica1.shutdown().await;
+}
+
+#[tokio::test]
+async fn journaled_replica_full_resync_crash_recovery_and_corrupt_snapshot_wipe() {
+    // Part A: Immediately upon `master_link_status:up`, a hard-crash copy of a
+    // journaled replica's `--dir` must recover the primary's exact multi-DB
+    // dataset + Lua library (no stale keys or stale library left on disk).
+    let rep_dir = std::env::temp_dir().join(format!(
+        "cachyon-repl-crashsrc-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let crash_dir = std::env::temp_dir().join(format!(
+        "cachyon-repl-crashcopy-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&rep_dir);
+    let _ = std::fs::remove_dir_all(&crash_dir);
+
+    let mut rep_engine = Engine::new(Store::new(4));
+    let (rep_journal, _) =
+        Journal::open(&rep_engine, &rep_dir, FsyncPolicy::EverySec, 32 * 1024).unwrap();
+    rep_engine.set_journal(Arc::clone(&rep_journal));
+    let rep_engine = Arc::new(rep_engine);
+    rep_journal.start(Arc::clone(&rep_engine)).unwrap();
+
+    let replica = TestNode::start_with_engine(
+        Arc::clone(&rep_engine),
+        Options::default(),
+        Some(Arc::clone(&rep_journal)),
+        None,
+    )
+    .await;
+    let primary = TestNode::start(Options::default()).await;
+    let mut pc = primary.client().await;
+    let mut rc = replica.client().await;
+
+    // Seed stale data + stale library on the journaled replica and kick off a compaction.
+    for i in 0..80usize {
+        assert_eq!(
+            rc.cmd(&["SET", &format!("stale:{i}"), &"z".repeat(256)]).await,
+            Resp::ok()
+        );
+    }
+    let stale_lib =
+        "#!lua name=stalelib\nredis.register_function('stalef', function(k, a) return 1 end)";
+    assert_eq!(rc.cmd(&["FUNCTION", "LOAD", stale_lib]).await, Resp::bulk("stalelib"));
+    let _ = rc.cmd(&["BGSAVE"]).await;
+
+    // Seed primary across DB 0 and DB 2 + primary Lua library.
+    for i in 0..40usize {
+        assert_eq!(
+            pc.cmd(&["SET", &format!("prim:{i}"), &format!("val:{i}")]).await,
+            Resp::ok()
+        );
+    }
+    assert_eq!(pc.cmd(&["SELECT", "2"]).await, Resp::ok());
+    assert_eq!(pc.cmd(&["SET", "db2key", "db2val"]).await, Resp::ok());
+    assert_eq!(pc.cmd(&["SELECT", "0"]).await, Resp::ok());
+    let prim_lib =
+        "#!lua name=primlib\nredis.register_function('primf', function(k, a) return 99 end)";
+    assert_eq!(pc.cmd(&["FUNCTION", "LOAD", prim_lib]).await, Resp::bulk("primlib"));
+
+    // Full-resync replica while replica compaction may be active.
+    assert_eq!(
+        rc.cmd(&["REPLICAOF", "127.0.0.1", &primary.addr.port().to_string()]).await,
+        Resp::ok()
+    );
+    wait_link_up(&mut rc).await;
+
+    // Immediately copy `--dir` (excluding LOCK) without shutting down the replica,
+    // simulating a power loss the instant `master_link_status:up` is observed.
+    std::fs::create_dir_all(&crash_dir).unwrap();
+    for entry in std::fs::read_dir(&rep_dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "LOCK" {
+            continue;
+        }
+        std::fs::copy(entry.path(), crash_dir.join(name)).unwrap();
+    }
+
+    let mut recovered = Engine::new(Store::new(4));
+    let (rec_journal, _) = Journal::open(&recovered, &crash_dir, FsyncPolicy::EverySec, 0).unwrap();
+    recovered.set_journal(Arc::clone(&rec_journal));
+    assert_eq!(
+        recovered.execute(&[Bytes::from_static(b"DBSIZE")]),
+        Resp::Integer(40)
+    );
+    assert_eq!(
+        recovered.execute(&[Bytes::from_static(b"GET"), Bytes::from_static(b"stale:0")]),
+        Resp::Null
+    );
+    assert_eq!(
+        recovered.execute(&[Bytes::from_static(b"GET"), Bytes::from_static(b"prim:17")]),
+        Resp::bulk("val:17")
+    );
+    assert_eq!(
+        recovered.execute_in(
+            2,
+            &[Bytes::from_static(b"GET"), Bytes::from_static(b"db2key")],
+            0
+        ),
+        Resp::bulk("db2val")
+    );
+    assert_eq!(
+        recovered.execute(&[
+            Bytes::from_static(b"FCALL"),
+            Bytes::from_static(b"primf"),
+            Bytes::from_static(b"0"),
+        ]),
+        Resp::Integer(99)
+    );
+    assert!(matches!(
+        recovered.execute(&[
+            Bytes::from_static(b"FCALL"),
+            Bytes::from_static(b"stalef"),
+            Bytes::from_static(b"0"),
+        ]),
+        Resp::Error(_)
+    ));
+
+    let _ = rec_journal.close();
+    drop(recovered);
+    drop(rc);
+    drop(rep_journal);
+    drop(rep_engine);
+    replica.shutdown().await;
+    primary.shutdown().await;
+    let _ = std::fs::remove_dir_all(&rep_dir);
+    let _ = std::fs::remove_dir_all(&crash_dir);
+
+    // Part B: A corrupt mid-stream snapshot record must wipe the partially loaded
+    // store clean and keep `master_link_status:down`.
+    let bad_primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_port = bad_primary.local_addr().unwrap().port();
+    let bad_task = tokio::spawn(async move {
+        let (mut sock, _) = bad_primary.accept().await.unwrap();
+        let mut rbuf = [0u8; 1024];
+        let mut snap = Vec::new();
+        snap.extend_from_slice(b"+FULLRESYNC 0123456789abcdef0123456789abcdef01234567 10\r\n");
+        snap.extend_from_slice(b"$CACHYON-STREAM\r\n");
+        let body = b"*2\r\n$16\r\nCACHYON-SNAPSHOT\r\n$1\r\n1\r\n\
+                     *4\r\n$6\r\nSTRING\r\n$11\r\npartial_key\r\n$0\r\n\r\n$6\r\nleaked\r\n\
+                     *notanumber\r\n";
+        snap.extend_from_slice(format!("${}\r\n", body.len()).as_bytes());
+        snap.extend_from_slice(body);
+        snap.extend_from_slice(b"$0\r\n");
+        for reply in [
+            b"+PONG\r\n".as_slice(),
+            b"+OK\r\n",
+            b"+OK\r\n",
+            b"+OK\r\n",
+            snap.as_slice(),
+        ] {
+            let _ = sock.read(&mut rbuf).await;
+            let _ = sock.write_all(reply).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let victim = TestNode::start(Options::default()).await;
+    let mut vc = victim.client().await;
+    assert_eq!(
+        vc.cmd(&["REPLICAOF", "127.0.0.1", &bad_port.to_string()]).await,
+        Resp::ok()
+    );
+    wait_until(Duration::from_secs(3), || {
+        let addr = victim.addr;
+        async move {
+            let info = as_str(&Client::connect(addr).await.cmd(&["INFO", "replication"]).await);
+            info_field(&info, "master_link_down_reason")
+                .is_some_and(|r| r.contains("invalid snapshot record"))
+        }
+    })
+    .await;
+    assert_eq!(vc.cmd(&["DBSIZE"]).await, Resp::Integer(0));
+    assert_eq!(vc.cmd(&["GET", "partial_key"]).await, Resp::Null);
+    let info = as_str(&vc.cmd(&["INFO", "replication"]).await);
+    assert_eq!(info_field(&info, "master_link_status").as_deref(), Some("down"));
+
+    victim.shutdown().await;
+    bad_task.abort();
+}
+
+#[tokio::test]
+async fn stalled_replica_sync_buffer_overflow_aborts_snapshot_and_releases_cow() {
+    let dir = std::env::temp_dir().join(format!(
+        "cachyon-repl-overflow-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut primary_engine = Engine::new(Store::new(4));
+    let (journal, _) = Journal::open(&primary_engine, &dir, FsyncPolicy::EverySec, 0).unwrap();
+    primary_engine.set_journal(Arc::clone(&journal));
+    // Seed ~12 MB across 4 shards so snapshot streaming fills the socket send
+    // buffer and pauses on backpressure when the peer stops reading.
+    {
+        let store = primary_engine.store();
+        let payload = vec![b'a'; 1024];
+        for i in 0..12_000usize {
+            let key = format!("ov:{i}");
+            store.lock(key.as_bytes()).set_string(key.as_bytes(), &payload, None);
+        }
+    }
+    primary_engine.replication().set_repl_sync_buffer_limit(4096);
+    primary_engine.replication().set_snapshot_frame_bytes(4096);
+    let primary_engine = Arc::new(primary_engine);
+
+    let primary = TestNode::start_with_engine(
+        Arc::clone(&primary_engine),
+        Options::default(),
+        Some(Arc::clone(&journal)),
+        None,
+    )
+    .await;
+
+    // Connect a raw PSYNC peer that never reads the snapshot stream (socket stays open!).
+    let mut stalled = TcpStream::connect(primary.addr).await.unwrap();
+    stalled
+        .write_all(
+            b"*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$13\r\ncachyon-snap1\r\n*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n",
+        )
+        .await
+        .unwrap();
+
+    // Wait briefly for the snapshot cut to arm COW and attach the SyncBuffer.
+    wait_until(Duration::from_secs(3), || {
+        let addr = primary.addr;
+        async move {
+            let info = as_str(&Client::connect(addr).await.cmd(&["INFO", "replication"]).await);
+            info_field(&info, "connected_slaves").as_deref() == Some("1")
+        }
+    })
+    .await;
+
+    // Drive writes exceeding the 4 KiB SyncBuffer limit while the stalled socket stays open.
+    let mut pc = primary.client().await;
+    let big = "w".repeat(1024);
+    for i in 0..20usize {
+        assert_eq!(pc.cmd(&["SET", &format!("ov:{i}"), &big]).await, Resp::ok());
+    }
+
+    // Even with `stalled` still open (and `repl-timeout` still 60s), the
+    // SyncBuffer overflow must abort `start_streaming_snapshot`, disarm all
+    // COW overlays (`cow_memory == 0`), and unblock `Journal::snapshot` promptly.
+    wait_until(Duration::from_secs(3), || {
+        let eng = Arc::clone(&primary_engine);
+        async move { eng.store().cow_memory() == 0 }
+    })
+    .await;
+
+    let j = Arc::clone(&journal);
+    let eng = Arc::clone(&primary_engine);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || j.snapshot(eng.store())),
+    )
+    .await
+    .expect("Journal::snapshot stalled behind doomed SyncBuffer-overflowed PSYNC")
+    .unwrap()
+    .unwrap();
+    assert_eq!(primary_engine.store().cow_memory(), 0);
+
+    drop(stalled);
+    drop(pc);
+    drop(journal);
+    drop(primary_engine);
+    primary.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

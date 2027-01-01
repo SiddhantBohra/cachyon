@@ -987,6 +987,20 @@ impl Engine {
         on_script_stack(|| self.function(&args[1..], None).unwrap_or_else(|error| error))
     }
 
+    /// Flush every Lua function library without marking shard 0 changed
+    /// (used when replacing state from a replication snapshot before
+    /// compacting the local journal).
+    pub(crate) fn flush_libraries_for_snapshot(&self) {
+        let scripting = self.scripting();
+        let _libraries = self.store().lock_shard(0);
+        let mut env = patiently(&scripting.functions);
+        scripting.func_fieldsets.clear();
+        if env.counts().0 != 0 {
+            env.flush();
+            scripting.count(&env);
+        }
+    }
+
     /// The library `code`, read back from a snapshot.
     pub(crate) fn restore_library(&self, code: &Bytes) -> Result<(), Resp> {
         on_script_stack(|| {
