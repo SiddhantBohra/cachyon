@@ -71,6 +71,7 @@ pub struct FileConfig {
     pub requirepass: Option<String>,
     pub aclfile: Option<PathBuf>,
     pub dir: Option<PathBuf>,
+    pub dbfilename: Option<String>,
     pub appendonly: Option<bool>,
     pub appendfsync: Option<FsyncPolicy>,
     pub snapshot_threshold: Option<u64>,
@@ -508,6 +509,10 @@ fn apply_directive(
                 return Err(err("directive 'dir' cannot be empty".into()));
             }
             config.dir = Some(PathBuf::from(val));
+        }
+        "dbfilename" => {
+            let val = expect_one()?;
+            config.dbfilename = Some(val.to_string());
         }
         "appendonly" => {
             let val = expect_one()?;

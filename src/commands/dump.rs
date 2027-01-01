@@ -230,7 +230,7 @@ const BAD_DATA: &str = "ERR Bad data format";
 const BUSY_KEY: &str = "BUSYKEY Target key name already exists.";
 
 /// The RDB version written, and the newest read: Redis 8.12's.
-const RDB_VERSION: u16 = 17;
+pub(crate) const RDB_VERSION: u16 = 17;
 /// Version and checksum, after the value.
 const FOOTER_LEN: usize = 10;
 
@@ -496,7 +496,7 @@ const CRC64_TABLE: [u64; 256] = {
     table
 };
 
-fn crc64(data: &[u8]) -> u64 {
+pub(crate) fn crc64(data: &[u8]) -> u64 {
     data.iter().fold(0, |crc, &byte| CRC64_TABLE[usize::from((crc as u8) ^ byte)] ^ (crc >> 8))
 }
 
@@ -791,27 +791,46 @@ fn lzf_compress_with(input: &[u8], max_len: usize, slots: &mut [u64], tag: u64) 
 /// The payload for `value`. `now` matters to a stream alone, which does
 /// not write the idempotent messages it is about to forget.
 fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_rdb_value(&mut out, None, value, now);
+    seal(out)
+}
+
+/// Write `value` in Redis RDB format into `out`: `<type_byte>` followed by
+/// optional RDB-encoded `key` (present in `.rdb` files, omitted in `DUMP`)
+/// and the value body.
+pub(crate) fn encode_rdb_value(
+    out: &mut Vec<u8>,
+    key: Option<&[u8]>,
+    value: ValueRef<'_>,
+    now: u64,
+) {
     use limits::*;
     let short = |element: &[u8]| element.len() <= LISTPACK_VALUE;
-    let mut out = Vec::new();
+    let write_header = |out: &mut Vec<u8>, kind: u8| {
+        out.push(kind);
+        if let Some(key) = key {
+            write_string(out, key);
+        }
+    };
     match value {
         ValueRef::String(text) => {
-            out.push(TYPE_STRING);
-            write_string(&mut out, text);
+            write_header(out, TYPE_STRING);
+            write_string(out, text);
         }
         ValueRef::List(list) => {
-            out.push(TYPE_LIST_QUICKLIST_2);
+            write_header(out, TYPE_LIST_QUICKLIST_2);
             let nodes = list_nodes(list);
-            write_len(&mut out, nodes.len() as u64);
+            write_len(out, nodes.len() as u64);
             for node in nodes {
                 match node {
                     Node::Plain(element) => {
-                        write_len(&mut out, NODE_PLAIN);
-                        write_string(&mut out, element);
+                        write_len(out, NODE_PLAIN);
+                        write_string(out, element);
                     }
                     Node::Packed(pack) => {
-                        write_len(&mut out, NODE_PACKED);
-                        write_string(&mut out, &pack.finish());
+                        write_len(out, NODE_PACKED);
+                        write_string(out, &pack.finish());
                     }
                 }
             }
@@ -819,7 +838,7 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
         ValueRef::Set(set) if set.tracks_expiry() => {
             let soonest = set.soonest_expiry();
             if set.len() <= SET_LISTPACK_ENTRIES && set.iter().all(|member| short(member)) {
-                out.push(TYPE_SET_LISTPACK_EX);
+                write_header(out, TYPE_SET_LISTPACK_EX);
                 out.extend_from_slice(&soonest.unwrap_or(0).to_le_bytes());
                 let mut pack = Listpack::new();
                 for (member, at) in set.expiries() {
@@ -830,20 +849,20 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
                     pack.push(member);
                     pack.push(b"0");
                 }
-                write_string(&mut out, &pack.finish());
+                write_string(out, &pack.finish());
             } else if let Some(soonest) = soonest {
-                out.push(TYPE_SET_METADATA);
+                write_header(out, TYPE_SET_METADATA);
                 out.extend_from_slice(&soonest.to_le_bytes());
-                write_len(&mut out, set.len() as u64);
+                write_len(out, set.len() as u64);
                 for member in set {
                     // Counted from the soonest, plus one: zero is "none".
-                    write_len(&mut out, set.expiry_of(member).map_or(0, |at| at - soonest + 1));
-                    write_string(&mut out, member);
+                    write_len(out, set.expiry_of(member).map_or(0, |at| at - soonest + 1));
+                    write_string(out, member);
                 }
             } else {
-                out.push(TYPE_SET);
-                write_len(&mut out, set.len() as u64);
-                set.iter().for_each(|member| write_string(&mut out, member));
+                write_header(out, TYPE_SET);
+                write_len(out, set.len() as u64);
+                set.iter().for_each(|member| write_string(out, member));
             }
         }
         ValueRef::Set(set) => {
@@ -851,17 +870,17 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
                 .then(|| set.iter().map(|member| parse_i64(member)).collect::<Option<Vec<i64>>>())
                 .flatten();
             if let Some(integers) = integers {
-                out.push(TYPE_SET_INTSET);
-                write_string(&mut out, &intset(integers));
+                write_header(out, TYPE_SET_INTSET);
+                write_string(out, &intset(integers));
             } else if set.len() <= SET_LISTPACK_ENTRIES && set.iter().all(|member| short(member)) {
-                out.push(TYPE_SET_LISTPACK);
+                write_header(out, TYPE_SET_LISTPACK);
                 let mut pack = Listpack::new();
                 set.iter().for_each(|member| pack.push(member));
-                write_string(&mut out, &pack.finish());
+                write_string(out, &pack.finish());
             } else {
-                out.push(TYPE_SET);
-                write_len(&mut out, set.len() as u64);
-                set.iter().for_each(|member| write_string(&mut out, member));
+                write_header(out, TYPE_SET);
+                write_len(out, set.len() as u64);
+                set.iter().for_each(|member| write_string(out, member));
             }
         }
         ValueRef::Hash(hash) => {
@@ -869,7 +888,7 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
                 && hash.iter().all(|(field, value)| short(field) && short(value));
             let soonest = hash.soonest_expiry();
             if packed && hash.tracks_expiry() {
-                out.push(TYPE_HASH_LISTPACK_EX);
+                write_header(out, TYPE_HASH_LISTPACK_EX);
                 out.extend_from_slice(&soonest.unwrap_or(0).to_le_bytes());
                 let mut pack = Listpack::new();
                 for (field, at) in hash.expiries() {
@@ -884,31 +903,31 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
                         pack.push(b"0");
                     }
                 }
-                write_string(&mut out, &pack.finish());
+                write_string(out, &pack.finish());
             } else if packed {
-                out.push(TYPE_HASH_LISTPACK);
+                write_header(out, TYPE_HASH_LISTPACK);
                 let mut pack = Listpack::new();
                 for (field, value) in hash {
                     pack.push(field);
                     pack.push(value);
                 }
-                write_string(&mut out, &pack.finish());
+                write_string(out, &pack.finish());
             } else if let Some(soonest) = soonest {
-                out.push(TYPE_HASH_METADATA);
+                write_header(out, TYPE_HASH_METADATA);
                 out.extend_from_slice(&soonest.to_le_bytes());
-                write_len(&mut out, hash.len() as u64);
+                write_len(out, hash.len() as u64);
                 for (field, value) in hash {
                     // Counted from the soonest, plus one: zero is "none".
-                    write_len(&mut out, hash.expiry_of(field).map_or(0, |at| at - soonest + 1));
-                    write_string(&mut out, field);
-                    write_string(&mut out, value);
+                    write_len(out, hash.expiry_of(field).map_or(0, |at| at - soonest + 1));
+                    write_string(out, field);
+                    write_string(out, value);
                 }
             } else {
-                out.push(TYPE_HASH);
-                write_len(&mut out, hash.len() as u64);
+                write_header(out, TYPE_HASH);
+                write_len(out, hash.len() as u64);
                 for (field, value) in hash {
-                    write_string(&mut out, field);
-                    write_string(&mut out, value);
+                    write_string(out, field);
+                    write_string(out, value);
                 }
             }
         }
@@ -917,29 +936,47 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
                 && zset.iter().all(|(member, _)| short(member));
             if packed {
                 // Ascending, each score as the text Redis keeps it as.
-                out.push(TYPE_ZSET_LISTPACK);
+                write_header(out, TYPE_ZSET_LISTPACK);
                 let mut pack = Listpack::new();
                 for (member, score) in zset.iter() {
                     pack.push(member);
                     pack.push(format_score(score).as_bytes());
                 }
-                write_string(&mut out, &pack.finish());
+                write_string(out, &pack.finish());
             } else {
                 // Descending, so that Redis can append each one at the head.
-                out.push(TYPE_ZSET_2);
-                write_len(&mut out, zset.len() as u64);
+                write_header(out, TYPE_ZSET_2);
+                write_len(out, zset.len() as u64);
                 for (member, score) in zset.iter().rev() {
-                    write_string(&mut out, member);
+                    write_string(out, member);
                     out.extend_from_slice(&score.to_le_bytes());
                 }
             }
         }
-        ValueRef::Stream(stream) => write_stream(&mut out, stream, now),
-        ValueRef::Array(array) => crate::commands::arrays::write_dump(&mut out, array),
-        ValueRef::VectorSet(set) => write_vector_dump(&mut out, set),
-        ValueRef::Json(doc) => write_json_dump(&mut out, doc),
+        ValueRef::Stream(stream) => {
+            write_header(out, TYPE_STREAM_NACK);
+            write_stream_body(out, stream, now);
+        }
+        ValueRef::Array(array) => {
+            if let Some(key) = key {
+                let start = out.len();
+                crate::commands::arrays::write_dump(out, array);
+                let mut body = out.split_off(start + 1);
+                write_string(out, key);
+                out.append(&mut body);
+            } else {
+                crate::commands::arrays::write_dump(out, array);
+            }
+        }
+        ValueRef::VectorSet(set) => {
+            write_header(out, TYPE_MODULE_2);
+            write_vector_body(out, set);
+        }
+        ValueRef::Json(doc) => {
+            write_header(out, TYPE_MODULE_2);
+            write_json_body(out, doc);
+        }
     }
-    seal(out)
 }
 
 /// A stream ID as the sixteen bytes Redis keys a node by and lists a pending
@@ -957,10 +994,9 @@ fn write_id(out: &mut Vec<u8>, id: StreamId) {
     write_len(out, id.seq);
 }
 
-/// A stream as Redis 8.12 writes it (type 27): see the module
-/// documentation.
-fn write_stream(out: &mut Vec<u8>, stream: &Stream, now: u64) {
-    out.push(TYPE_STREAM_NACK);
+/// A stream as Redis 8.12 writes it (type 27), after the type byte (and
+/// optional key): see the module documentation.
+fn write_stream_body(out: &mut Vec<u8>, stream: &Stream, now: u64) {
     write_len(out, stream.radix_tree_keys() as u64);
     for node in stream.nodes() {
         write_string(out, &id_key(node.master()));
@@ -1026,9 +1062,9 @@ fn write_module_string(out: &mut Vec<u8>, bytes: &[u8]) {
     write_string(out, bytes);
 }
 
-/// Write `doc` as Redis 8.12's `ReJSON-RL` module (type 7, encver 4, CBOR).
-fn write_json_dump(out: &mut Vec<u8>, doc: &JsonValue) {
-    out.push(TYPE_MODULE_2);
+/// Write `doc` as Redis 8.12's `ReJSON-RL` module (type 7, encver 4, CBOR),
+/// after the type byte (and optional key).
+fn write_json_body(out: &mut Vec<u8>, doc: &JsonValue) {
     write_len(out, REJSON_MODULE_ID);
     let mut cbor = Vec::new();
     json::encode_cbor(doc, &mut cbor);
@@ -1036,9 +1072,9 @@ fn write_json_dump(out: &mut Vec<u8>, doc: &JsonValue) {
     write_len(out, MODULE_OPCODE_EOF);
 }
 
-/// Write `set` as Redis 8.12's `vectorset` module (type 7, encver 0) does.
-fn write_vector_dump(out: &mut Vec<u8>, set: &VectorSet) {
-    out.push(TYPE_MODULE_2);
+/// Write `set` as Redis 8.12's `vectorset` module (type 7, encver 0) does,
+/// after the type byte (and optional key).
+fn write_vector_body(out: &mut Vec<u8>, set: &VectorSet) {
     write_len(out, VECTORSET_MODULE_ID);
 
     let quant_code: u64 = match set.quant() {
@@ -1401,7 +1437,19 @@ pub(crate) struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize) -> Decoded<&'a [u8]> {
+    pub(crate) fn new(data: &'a [u8]) -> Reader<'a> {
+        Reader { data }
+    }
+
+    pub(crate) fn remaining(&self) -> &'a [u8] {
+        self.data
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub(crate) fn take(&mut self, len: usize) -> Decoded<&'a [u8]> {
         if len > self.data.len() {
             return Err(Malformed);
         }
@@ -1484,11 +1532,18 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The value in `payload`, whose checksum has been verified. The footer is
+    /// The value in `payload`, whose checksum has been verified. The footer is
 /// part of what is read from, as in Redis (see the module documentation).
 fn decode(payload: &[u8], now: u64) -> Decoded<Value> {
     let mut reader = Reader { data: payload };
-    let value = match reader.byte()? {
+    let kind = reader.byte()?;
+    decode_rdb_value(kind, &mut reader, now)
+}
+
+/// Decode a single RDB value of type `kind` from `reader`, advancing `reader`
+/// past the value's exact bytes.
+pub(crate) fn decode_rdb_value(kind: u8, reader: &mut Reader<'_>, now: u64) -> Decoded<Value> {
+    let value = match kind {
         TYPE_STRING => return Ok(Value::String(reader.string()?)),
         TYPE_LIST => {
             let mut list = VecDeque::new();
@@ -1673,14 +1728,14 @@ fn decode(payload: &[u8], now: u64) -> Decoded<Value> {
             Value::ZSet(zset)
         }
         kind @ (TYPE_STREAM | TYPE_STREAM_2 | TYPE_STREAM_3 | TYPE_STREAM_IDMP | TYPE_STREAM_NACK) => {
-            Value::Stream(Box::new(read_stream(kind, &mut reader, now)?))
+            Value::Stream(Box::new(read_stream(kind, reader, now)?))
         }
         TYPE_MODULE_2 => match reader.plain_len()? {
-            VECTORSET_MODULE_ID => Value::VectorSet(Box::new(read_vector_dump(&mut reader)?)),
-            REJSON_MODULE_ID => Value::Json(Box::new(read_json_dump(&mut reader)?)),
+            VECTORSET_MODULE_ID => Value::VectorSet(Box::new(read_vector_dump(reader)?)),
+            REJSON_MODULE_ID => Value::Json(Box::new(read_json_dump(reader)?)),
             _ => return Err(Malformed),
         },
-        crate::commands::arrays::TYPE_ARRAY => Value::Array(Box::new(crate::commands::arrays::read_dump(&mut reader)?)),
+        crate::commands::arrays::TYPE_ARRAY => Value::Array(Box::new(crate::commands::arrays::read_dump(reader)?)),
         _ => return Err(Malformed),
     };
     // No key holds an empty collection.
@@ -1694,7 +1749,7 @@ impl Reader<'_> {
     }
 
     /// A plain RDB length (`rdbLoadLen(rdb, NULL)`): refuses `0xc0..=0xff`.
-    fn plain_len(&mut self) -> Decoded<u64> {
+    pub(crate) fn plain_len(&mut self) -> Decoded<u64> {
         match self.len_or_encoding()? {
             (value, false) => Ok(value),
             (_, true) => Err(Malformed),
