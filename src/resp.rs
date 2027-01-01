@@ -293,6 +293,21 @@ impl CommandParser {
         CommandParser::default()
     }
 
+    /// If the parser is waiting for the body of a bulk string, return how many
+    /// additional bytes are needed to finish it (including its trailing CRLF),
+    /// or `0` otherwise.
+    #[inline]
+    pub fn needed_bytes(&self, buf_len: usize) -> usize {
+        match self.state {
+            State::Body { len, .. } => self
+                .pos
+                .saturating_add(len)
+                .saturating_add(2)
+                .saturating_sub(buf_len),
+            _ => 0,
+        }
+    }
+
     /// Parse the command at the front of `buf`, which must start at the
     /// command's first byte and hold everything received of it so far.
     ///
@@ -920,6 +935,114 @@ impl Resp {
         }
     }
 
+    /// Append the RESP2 wire form of this value to `out`, deferring large bulk
+    /// payloads (`>= LARGE_BULK_THRESHOLD`) into `large` for zero-copy
+    /// vectored writes (`writev`).
+    pub fn encode_vectored(&self, out: &mut BytesMut, large: &mut LargeOut) {
+        match self {
+            Resp::Simple(s) => put_line(out, b'+', s),
+            Resp::Error(s) => put_line(out, b'-', s),
+            Resp::Integer(n) => put_number(out, b':', *n < 0, n.unsigned_abs()),
+            Resp::Bulk(b) if b.len() >= LARGE_BULK_THRESHOLD => {
+                large.push_bulk(out, b.clone());
+            }
+            Resp::Bulk(b) | Resp::Double(b) | Resp::Verbatim(b) | Resp::BigNumber(b) => {
+                put_number(out, b'$', false, b.len() as u64);
+                out.put_slice(b);
+                out.put_slice(b"\r\n");
+            }
+            Resp::Null => out.put_slice(b"$-1\r\n"),
+            Resp::Array(items)
+            | Resp::Map(items)
+            | Resp::Set(items)
+            | Resp::Pairs(items)
+            | Resp::Push(items) => {
+                put_number(out, b'*', false, items.len() as u64);
+                for item in items {
+                    item.encode_vectored(out, large);
+                }
+            }
+            Resp::Keyed(items) => {
+                put_number(out, b'*', false, (items.len() / 2) as u64);
+                for entry in items.chunks(2) {
+                    out.put_slice(b"*2\r\n");
+                    for item in entry {
+                        item.encode_vectored(out, large);
+                    }
+                }
+            }
+            Resp::NullArray => out.put_slice(b"*-1\r\n"),
+            Resp::Several(items) => {
+                for item in items {
+                    item.encode_vectored(out, large);
+                }
+            }
+            Resp::Wire(bytes) => out.put_slice(bytes),
+            Resp::Boolean(yes) => out.put_slice(if *yes { b":1\r\n" } else { b":0\r\n" }),
+            Resp::Either(forms) => forms.0.encode_vectored(out, large),
+        }
+    }
+
+    /// Append the RESP3 wire form of this value to `out`, deferring large bulk
+    /// payloads (`>= LARGE_BULK_THRESHOLD`) into `large` for zero-copy
+    /// vectored writes (`writev`).
+    pub fn encode3_vectored(&self, out: &mut BytesMut, large: &mut LargeOut) {
+        let all = |out: &mut BytesMut, large: &mut LargeOut, items: &[Resp]| {
+            for item in items {
+                item.encode3_vectored(out, large);
+            }
+        };
+        match self {
+            Resp::Simple(s) => put_line(out, b'+', s),
+            Resp::Error(s) => put_line(out, b'-', s),
+            Resp::Integer(n) => put_number(out, b':', *n < 0, n.unsigned_abs()),
+            Resp::Bulk(b) if b.len() >= LARGE_BULK_THRESHOLD => {
+                large.push_bulk(out, b.clone());
+            }
+            Resp::Bulk(b) => {
+                put_number(out, b'$', false, b.len() as u64);
+                out.put_slice(b);
+                out.put_slice(b"\r\n");
+            }
+            Resp::Null | Resp::NullArray => out.put_slice(b"_\r\n"),
+            Resp::Array(items) => {
+                put_number(out, b'*', false, items.len() as u64);
+                all(out, large, items);
+            }
+            Resp::Map(items) | Resp::Keyed(items) => {
+                put_number(out, b'%', false, (items.len() / 2) as u64);
+                all(out, large, items);
+            }
+            Resp::Set(items) => {
+                put_number(out, b'~', false, items.len() as u64);
+                all(out, large, items);
+            }
+            Resp::Pairs(items) => {
+                put_number(out, b'*', false, (items.len() / 2) as u64);
+                for pair in items.chunks(2) {
+                    out.put_slice(b"*2\r\n");
+                    all(out, large, pair);
+                }
+            }
+            Resp::Double(text) => put_line(out, b',', text),
+            Resp::BigNumber(text) => put_line(out, b'(', text),
+            Resp::Verbatim(text) => {
+                put_number(out, b'=', false, text.len() as u64 + 4);
+                out.put_slice(b"txt:");
+                out.put_slice(text);
+                out.put_slice(b"\r\n");
+            }
+            Resp::Push(items) => {
+                put_number(out, b'>', false, items.len() as u64);
+                all(out, large, items);
+            }
+            Resp::Several(items) => all(out, large, items),
+            Resp::Wire(bytes) => out.put_slice(bytes),
+            Resp::Boolean(yes) => out.put_slice(if *yes { b"#t\r\n" } else { b"#f\r\n" }),
+            Resp::Either(forms) => forms.1.encode3_vectored(out, large),
+        }
+    }
+
     /// Turn this value into the one RESP2 sends for it, in place: maps, sets,
     /// pairs and pushes become arrays, doubles and verbatim strings become
     /// bulk strings. Nothing is copied, but for the small arrays a keyed
@@ -968,6 +1091,76 @@ impl Resp {
         let mut out = BytesMut::new();
         self.encode3(&mut out);
         out.freeze()
+    }
+}
+
+/// Minimum bulk-string payload size (bytes) that bypasses copying into the
+/// connection's `output` buffer and is written directly via vectored I/O
+/// (`writev`). Below this threshold copying into `output` is cheaper than
+/// adding an `IoSlice` entry.
+pub const LARGE_BULK_THRESHOLD: usize = 4096;
+
+/// Deferred large bulk payloads interleaved into a connection's `output`
+/// buffer so they can be sent via vectored I/O (`writev`) without copying
+/// their bytes into `output`.
+///
+/// Each entry `(offset, data)` inserts `data` immediately before
+/// `output[offset..]`. Offsets are monotonically non-decreasing. When no large
+/// bulk reply is queued, `chunks` stays empty (zero heap allocations on the
+/// small-key hot path).
+#[derive(Default)]
+pub struct LargeOut {
+    chunks: Vec<(usize, Bytes)>,
+    bytes: usize,
+}
+
+impl LargeOut {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn chunks(&self) -> &[(usize, Bytes)] {
+        &self.chunks
+    }
+
+    /// Encode `$<len>\r\n<data>\r\n` with zero payload copy: only the length
+    /// header and trailing CRLF are written into `output`, and `(offset, data)`
+    /// is queued for vectored output.
+    #[inline]
+    pub fn push_bulk(&mut self, output: &mut BytesMut, data: Bytes) {
+        put_number(output, b'$', false, data.len() as u64);
+        let offset = output.len();
+        self.bytes += data.len();
+        self.chunks.push((offset, data));
+        output.put_slice(b"\r\n");
+    }
+
+    /// Clear all queued chunks, shrinking the backing vector if a huge reply
+    /// grew it past 64 entries.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.bytes = 0;
+        if self.chunks.capacity() > 64 {
+            self.chunks = Vec::new();
+        }
     }
 }
 

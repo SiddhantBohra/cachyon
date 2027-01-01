@@ -85,14 +85,15 @@ impl Connected {
         }
     }
 
-    /// The command `args` has run and `written` is what it was answered
-    /// with (nothing, if it is not answered yet, or never); `queued` says
-    /// whether the connection was in a transaction when it was sent.
+    /// The command `args` has run and `written` (plus `extra_bytes` queued
+    /// for zero-copy vectored writes) is what it was answered with (nothing,
+    /// if it is not answered yet, or never); `queued` says whether the
+    /// connection was in a transaction when it was sent.
     #[inline]
-    pub fn end(&mut self, args: &[Bytes], written: &[u8], queued: bool) {
-        Meter::add(&self.meter.output, written.len() as u64);
+    pub fn end(&mut self, args: &[Bytes], written: &[u8], extra_bytes: usize, queued: bool) {
+        Meter::add(&self.meter.output, (written.len() + extra_bytes) as u64);
         if written.first() == Some(&b'-') || queued || self.started.is_some() {
-            return self.end_unusual(args, written, queued);
+            return self.end_unusual(args, written, extra_bytes, queued);
         }
         Meter::add(&self.meter.commands, 1);
     }
@@ -101,9 +102,9 @@ impl Connected {
     /// transaction, or ran while hot keys are tracked.
     #[cold]
     #[inline(never)]
-    fn end_unusual(&mut self, args: &[Bytes], written: &[u8], queued: bool) {
+    fn end_unusual(&mut self, args: &[Bytes], written: &[u8], extra_bytes: usize, queued: bool) {
         if let Some(started) = self.started.take() {
-            self.stats.hotkeys.ran(args, started.elapsed(), written);
+            self.stats.hotkeys.ran(args, started.elapsed(), written.len() + extra_bytes);
         }
         let is = |name: &[u8]| args.first().is_some_and(|sent| sent.eq_ignore_ascii_case(name));
         let ran = if written.first() == Some(&b'-') {
