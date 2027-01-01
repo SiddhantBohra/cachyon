@@ -464,7 +464,9 @@ async fn v02_unified_cluster_json_persistence_config_rewrite_and_metrics_e2e() {
             let _ = cli.cmd(&["READONLY"]).await;
             let kv_ok = cli.cmd(&["GET", &s1_str]).await == Resp::bulk("alpha");
             let json_ok = cli.cmd(&["JSON.GET", &s1_json, "$.score"]).await == Resp::bulk("[15]");
-            kv_ok && json_ok
+            let tags_ok =
+                cli.cmd(&["JSON.GET", &s1_json, "$.tags"]).await == Resp::bulk(r#"[["rust","cachyon"]]"#);
+            kv_ok && json_ok && tags_ok
         },
     )
     .await;
