@@ -7,12 +7,13 @@ use cachyon::engine::Engine;
 use cachyon::journal::{Journal, DEFAULT_SNAPSHOT_THRESHOLD};
 use cachyon::metrics;
 use cachyon::persist::FsyncPolicy;
+use cachyon::rdb;
 use cachyon::scripting;
 use cachyon::server::{self, Listeners, Options};
-use cachyon::store::{EvictionPolicy, Store};
+use cachyon::store::{now_ms, EvictionPolicy, Store};
 use cachyon::tls::{self, ClientAuth, TlsConfig};
 use mimalloc::MiMalloc;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -34,8 +35,9 @@ Usage: cachyon [PATH/TO/cachyon.conf] [--config PATH]
                  [--cluster-announce-ip IP] [--cluster-announce-port PORT]
                  [--cluster-announce-bus-port PORT]
                  [--cluster-require-full-coverage yes|no]]
-               [--dir PATH [--appendonly yes|no] [--appendfsync always|everysec]
-                 [--snapshot-threshold SIZE]]
+               [--dir PATH [--dbfilename NAME] [--appendonly yes|no]
+                 [--appendfsync always|everysec] [--snapshot-threshold SIZE]]
+               [--rdb-import PATH] [--export-rdb PATH]
                [--maxmemory SIZE] [--maxmemory-policy POLICY]
                [--metrics-port PORT [--metrics-bind ADDR]]
 
@@ -89,6 +91,14 @@ Persistence (off unless --dir or appendonly yes is given):
   --dir PATH        keep data in PATH (created if missing): a write-ahead log
                     of every change, compacted now and then into a snapshot;
                     both are replayed at startup. One server per directory.
+                    If PATH contains dump.rdb (or --dbfilename) and no Cachyon
+                    snapshot/WAL yet, it is imported automatically at startup.
+  --dbfilename NAME filename in --dir to auto-import on a fresh directory
+                    (default: dump.rdb; empty string disables auto-import)
+  --rdb-import PATH import a Redis .rdb file at startup before listening (if
+                    --dir is enabled, snapshots immediately for durability)
+  --export-rdb PATH export the loaded dataset (from --dir and/or --rdb-import)
+                    to a Redis-compatible .rdb file and exit without listening
   --appendonly yes|no
                     enable or disable write-ahead log persistence
   --appendfsync always|everysec
@@ -126,6 +136,9 @@ struct Config {
     tls_key_file: Option<PathBuf>,
     debug_command: DebugCommand,
     dir: Option<PathBuf>,
+    dbfilename: String,
+    rdb_import: Option<PathBuf>,
+    export_rdb: Option<PathBuf>,
     fsync: FsyncPolicy,
     snapshot_threshold: u64,
     maxmemory: Option<u64>,
@@ -146,6 +159,26 @@ struct Config {
     metrics_bind: Option<String>,
     cluster: ClusterConfig,
     tracking_table_max_keys: Option<u64>,
+}
+
+fn dir_has_cachyon_state(dir: &Path) -> Result<bool> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    if dir.join("snapshot.resp").exists() {
+        return Ok(true);
+    }
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("cannot read directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with("wal-") && name.ends_with(".log") {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn parse_yes_no_flag(flag: &str, text: &str) -> Result<bool> {
@@ -173,6 +206,7 @@ fn merge_file_and_cli(file: FileConfig, cli: FileConfig) -> FileConfig {
         requirepass: cli.requirepass.or(file.requirepass),
         aclfile: cli.aclfile.or(file.aclfile),
         dir: cli.dir.or(file.dir),
+        dbfilename: cli.dbfilename.or(file.dbfilename),
         appendonly: cli.appendonly.or(file.appendonly),
         appendfsync: cli.appendfsync.or(file.appendfsync),
         snapshot_threshold: cli.snapshot_threshold.or(file.snapshot_threshold),
@@ -226,6 +260,8 @@ fn parse_args() -> Result<Config> {
     let mut cli_needs_tls_port: Option<&'static str> = None;
     let mut cli_dir_given = false;
     let mut cli_appendonly_given = false;
+    let mut rdb_import: Option<PathBuf> = None;
+    let mut export_rdb: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1).peekable();
     // Redis CLI convention: first positional argument not starting with '-'
@@ -354,6 +390,15 @@ fn parse_args() -> Result<Config> {
             "--dir" => {
                 cli_dir_given = true;
                 cli.dir = Some(PathBuf::from(value()?));
+            }
+            "--dbfilename" => {
+                cli.dbfilename = Some(value()?);
+            }
+            "--rdb-import" => {
+                rdb_import = Some(PathBuf::from(value()?));
+            }
+            "--export-rdb" => {
+                export_rdb = Some(PathBuf::from(value()?));
             }
             "--appendonly" => {
                 cli_appendonly_given = true;
@@ -516,6 +561,9 @@ fn parse_args() -> Result<Config> {
     if let (Some(flag), None) = (cli_needs_dir, &effective_dir) {
         bail!("{flag} needs --dir");
     }
+    if export_rdb.is_some() && effective_dir.is_none() && rdb_import.is_none() {
+        bail!("--export-rdb needs --dir or --rdb-import");
+    }
 
     let tls_port_given = merged.tls_port.is_some();
     let tls_port = merged.tls_port.filter(|&p| p != 0);
@@ -588,6 +636,9 @@ fn parse_args() -> Result<Config> {
         tls_key_file: merged.tls_key_file,
         debug_command: merged.enable_debug_command.unwrap_or(DebugCommand::No),
         dir: effective_dir,
+        dbfilename: merged.dbfilename.unwrap_or_else(|| "dump.rdb".to_string()),
+        rdb_import,
+        export_rdb,
         fsync: merged.appendfsync.unwrap_or(FsyncPolicy::EverySec),
         snapshot_threshold: merged
             .snapshot_threshold
@@ -764,6 +815,18 @@ async fn run() -> Result<()> {
         engine.store().set_tracking_table_max_keys(max);
     }
 
+    // Check whether --dir is a fresh Redis data directory containing a dump.rdb
+    // (before Journal::open creates wal-00000000000000000000.log).
+    let auto_rdb_path = match (&config.dir, &config.rdb_import) {
+        (Some(dir), None)
+            if !config.dbfilename.is_empty() && !dir_has_cachyon_state(dir)? =>
+        {
+            let candidate = dir.join(&config.dbfilename);
+            candidate.is_file().then_some(candidate)
+        }
+        _ => None,
+    };
+
     // Recover before listening. On failure the partial state is dropped and
     // the server does not start.
     let journal = match &config.dir {
@@ -786,6 +849,43 @@ async fn run() -> Result<()> {
             Some(journal)
         }
     };
+
+    if let Some(import_path) = config.rdb_import.as_deref().or(auto_rdb_path.as_deref()) {
+        let started = std::time::Instant::now();
+        let stats = rdb::load_rdb_file(&engine, import_path, now_ms())
+            .with_context(|| format!("cannot import RDB from {}", import_path.display()))?;
+        tracing::info!(
+            path = %import_path.display(),
+            rdb_version = stats.rdb_version,
+            keys = stats.keys_loaded,
+            expired_skipped = stats.expired_skipped,
+            functions = stats.functions_loaded,
+            databases = stats.databases,
+            ms = started.elapsed().as_millis() as u64,
+            "imported Redis RDB"
+        );
+    }
+
+    if let Some(export_path) = &config.export_rdb {
+        let started = std::time::Instant::now();
+        let stats = rdb::save_rdb_file(&engine, export_path, now_ms())
+            .with_context(|| format!("cannot export RDB to {}", export_path.display()))?;
+        tracing::info!(
+            path = %export_path.display(),
+            rdb_version = stats.rdb_version,
+            keys = stats.keys_saved,
+            skipped = stats.skipped_unsupported,
+            functions = stats.functions_saved,
+            databases = stats.databases,
+            bytes = stats.bytes,
+            ms = started.elapsed().as_millis() as u64,
+            "exported Redis RDB"
+        );
+        if let Some(journal) = &journal {
+            journal.close().context("cannot close the write-ahead log")?;
+        }
+        return Ok(());
+    }
 
     let metrics_listener = if config.metrics_port != 0 {
         let bind_addr = config
