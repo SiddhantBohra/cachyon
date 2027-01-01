@@ -375,6 +375,45 @@ impl Block {
         shape.boxed.then(|| unsafe { &mut *self.boxed_ptr(shape) })
     }
 
+    /// Whether [`Block::overwrite_inline`] would succeed for a string of
+    /// length `value_len` and `expiry`.
+    #[inline]
+    pub fn can_overwrite_inline(&self, value_len: usize, expiry: Option<u64>) -> bool {
+        let shape = self.shape();
+        !shape.boxed
+            && shape.payload_len == value_len
+            && expiry_code(expiry) == shape.expiry_code
+    }
+
+    /// Deep copy of this block (key, value, expiry and LRU clock) for
+    /// copy-on-write snapshot capture.
+    pub fn clone_for_cow(&self) -> Block {
+        let shape = self.shape();
+        if shape.boxed {
+            // SAFETY: `shape.boxed` means the payload holds an owned
+            // `*mut Value` valid for `&self`.
+            let value = unsafe { &*self.boxed_ptr(shape) }.clone();
+            Block::new(
+                self.key(),
+                Payload::Boxed(Box::new(value), self.mem_bytes()),
+                self.expiry(),
+                self.lru(),
+            )
+        } else {
+            let layout = shape.layout();
+            // SAFETY: `layout` is non-zero (it always includes the header byte),
+            // and `self.0` points to `shape.size()` initialized bytes.
+            let raw = unsafe { alloc::alloc(layout) };
+            let Some(ptr) = NonNull::new(raw) else {
+                alloc::handle_alloc_error(layout);
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.0.as_ptr(), ptr.as_ptr(), shape.size());
+            }
+            Block(ptr)
+        }
+    }
+
     /// Replace an inline string with `value` and the expiry with `expiry`
     /// in place, if neither changes the block's size. Returns whether it
     /// did.
@@ -703,6 +742,207 @@ impl Table {
             .zip(self.blocks.iter())
             .filter_map(|(hash, block)| block.as_ref().map(|block| (*hash, block)))
     }
+
+    /// Add a post-cut block while an incremental snapshot scan (`scan`) is
+    /// active on this table. Marks the new block's slot as already emitted and
+    /// preserves the emitted bit of every block displaced by Robin Hood
+    /// probing or table growth.
+    #[cold]
+    #[inline(never)]
+    pub fn insert_tracked(&mut self, hash: u32, block: Block, scan: &mut TableCursor) -> usize {
+        debug_assert_eq!(scan.emitted.len(), self.hashes.len());
+        if (self.len + 1) * 8 > self.hashes.len() * 7 {
+            self.grow_tracked(scan);
+        }
+        self.len += 1;
+        self.place_tracked(hash, block, true, scan)
+    }
+
+    fn place_tracked(
+        &mut self,
+        mut hash: u32,
+        mut block: Block,
+        mut is_emitted: bool,
+        scan: &mut TableCursor,
+    ) -> usize {
+        let mut at = self.home(hash);
+        let mut distance = 0;
+        let mut placed = None;
+        loop {
+            let here = self.hashes[at];
+            if here == 0 {
+                self.hashes[at] = hash;
+                self.blocks[at] = Some(block);
+                scan.emitted.set_to(at, is_emitted);
+                if !is_emitted && at < scan.cursor {
+                    scan.cursor = at;
+                }
+                return placed.unwrap_or(at);
+            }
+            let theirs = self.distance(at, here);
+            if theirs < distance {
+                self.hashes[at] = hash;
+                hash = here;
+                block = self.blocks[at].replace(block).expect("occupied slot");
+                let old_emitted = scan.emitted.get(at);
+                scan.emitted.set_to(at, is_emitted);
+                if !is_emitted && at < scan.cursor {
+                    scan.cursor = at;
+                }
+                is_emitted = old_emitted;
+                distance = theirs;
+                placed.get_or_insert(at);
+            }
+            at = self.next(at);
+            distance += 1;
+        }
+    }
+
+    fn grow_tracked(&mut self, scan: &mut TableCursor) {
+        let capacity = (self.hashes.len() + self.hashes.len() / 2).max(MIN_CAPACITY);
+        let hashes = std::mem::replace(&mut self.hashes, vec![0; capacity].into_boxed_slice());
+        let blocks = std::mem::replace(
+            &mut self.blocks,
+            std::iter::repeat_with(|| None).take(capacity).collect(),
+        );
+        let old_emitted = std::mem::replace(&mut scan.emitted, BitSet::new(capacity));
+        // Un-emitted blocks may land at any slot in the resized table.
+        scan.cursor = 0;
+        for (old_slot, (hash, block)) in hashes.iter().zip(blocks).enumerate() {
+            if let Some(block) = block {
+                let was_emitted = old_emitted.get(old_slot);
+                self.place_tracked(*hash, block, was_emitted, scan);
+            }
+        }
+    }
+
+    /// Take the block out of an occupied slot while an incremental snapshot
+    /// scan (`scan`) is active, shifting emitted bits alongside backward-shift
+    /// deletions and returning `(removed_block, was_emitted)`.
+    #[cold]
+    #[inline(never)]
+    pub fn remove_tracked(&mut self, at: usize, scan: &mut TableCursor) -> (Block, bool) {
+        debug_assert_eq!(scan.emitted.len(), self.hashes.len());
+        let was_emitted = scan.emitted.get(at);
+        let block = self.blocks[at].take().expect("occupied slot");
+        self.len -= 1;
+        let mut hole = at;
+        loop {
+            let next = self.next(hole);
+            let here = self.hashes[next];
+            if here == 0 || self.distance(next, here) == 0 {
+                self.hashes[hole] = 0;
+                scan.emitted.set_to(hole, false);
+                break;
+            }
+            self.hashes[hole] = here;
+            self.blocks[hole] = self.blocks[next].take();
+            let moved_emitted = scan.emitted.get(next);
+            scan.emitted.set_to(hole, moved_emitted);
+            if !moved_emitted && hole < scan.cursor {
+                scan.cursor = hole;
+            }
+            hole = next;
+        }
+        if self.len == 0 {
+            *self = Table::default();
+            scan.emitted = BitSet::new(0);
+            scan.cursor = 0;
+        }
+        (block, was_emitted)
+    }
+}
+
+/// Compact per-slot bitset tracking emitted or post-cut slots in a [`Table`]
+/// during an incremental snapshot scan.
+pub struct BitSet {
+    words: Box<[u64]>,
+    bits: usize,
+}
+
+impl BitSet {
+    pub fn new(bits: usize) -> BitSet {
+        BitSet {
+            words: vec![0u64; bits.div_ceil(64)].into_boxed_slice(),
+            bits,
+        }
+    }
+
+    /// Create a bitset of `bits` length with `[0..prefix)` initially set.
+    pub fn with_prefix_set(bits: usize, prefix: usize) -> BitSet {
+        let mut bs = BitSet::new(bits);
+        let prefix = prefix.min(bits);
+        let full_words = prefix >> 6;
+        for w in &mut bs.words[..full_words] {
+            *w = u64::MAX;
+        }
+        let rem = prefix & 63;
+        if rem != 0 {
+            bs.words[full_words] = (1u64 << rem) - 1;
+        }
+        bs
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bits
+    }
+
+    #[inline]
+    pub fn get(&self, bit: usize) -> bool {
+        debug_assert!(bit < self.bits);
+        (self.words[bit >> 6] & (1u64 << (bit & 63))) != 0
+    }
+
+    #[inline]
+    pub fn set(&mut self, bit: usize) {
+        debug_assert!(bit < self.bits);
+        self.words[bit >> 6] |= 1u64 << (bit & 63);
+    }
+
+    #[inline]
+    pub fn set_to(&mut self, bit: usize, value: bool) {
+        debug_assert!(bit < self.bits);
+        let mask = 1u64 << (bit & 63);
+        let word = &mut self.words[bit >> 6];
+        if value {
+            *word |= mask;
+        } else {
+            *word &= !mask;
+        }
+    }
+
+    /// First bit index in `from..self.bits` that is not set, or `self.bits` if
+    /// all bits in that range are set.
+    #[inline]
+    pub fn next_unset(&self, from: usize) -> usize {
+        let mut at = from;
+        while at < self.bits {
+            let word_idx = at >> 6;
+            let offset = at & 63;
+            let inverted = (!self.words[word_idx]) >> offset;
+            if inverted != 0 {
+                return (at + inverted.trailing_zeros() as usize).min(self.bits);
+            }
+            at = (word_idx + 1) << 6;
+        }
+        self.bits
+    }
+}
+
+/// Cursor state for an incremental sliced scan of one [`Table`].
+pub struct TableCursor {
+    pub cursor: usize,
+    pub emitted: BitSet,
+}
+
+impl TableCursor {
+    pub fn with_prefix_emitted(slots: usize, prefix: usize) -> TableCursor {
+        TableCursor {
+            cursor: prefix.min(slots),
+            emitted: BitSet::with_prefix_set(slots, prefix),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -894,5 +1134,192 @@ mod tests {
             table.remove(at);
         }
         assert_eq!((table.len(), table.capacity()), (0, 0));
+    }
+
+    #[test]
+    fn clone_for_cow_produces_independent_inline_and_boxed_copies() {
+        let long_key = vec![b'k'; 300];
+        let long_val = vec![b'v'; 400];
+        for (key, val, exp) in [
+            (b"short".as_slice(), b"abc".as_slice(), None),
+            (b"exp6".as_slice(), b"123456".as_slice(), Some(1_700_000_000_000)),
+            (long_key.as_slice(), long_val.as_slice(), Some(u64::MAX)),
+        ] {
+            let mut orig = inline(key, val, exp);
+            let copy = orig.clone_for_cow();
+            assert_eq!(copy.key(), key);
+            assert_eq!(copy.value(), ValueRef::String(val));
+            assert_eq!(copy.expiry(), exp);
+            assert_eq!(copy.lru(), orig.lru());
+            // Mutating the original inline block must not affect the COW copy.
+            let mutated = vec![b'Z'; val.len()];
+            assert!(orig.overwrite_inline(&mutated, exp));
+            assert_eq!(copy.value(), ValueRef::String(val));
+        }
+
+        let list = Value::List(VecDeque::from([Bytes::from("a"), Bytes::from("b")]));
+        let mut boxed = Block::new(b"lst", Payload::Boxed(Box::new(list), 128), Some(500), 77);
+        let copy = boxed.clone_for_cow();
+        if let Some(Value::List(items)) = boxed.value_mut() {
+            items.push_back(Bytes::from("c"));
+        }
+        assert_eq!(
+            copy.value(),
+            Value::List(VecDeque::from([Bytes::from("a"), Bytes::from("b")])).view()
+        );
+        assert_eq!(copy.expiry(), Some(500));
+        assert_eq!(copy.lru(), 77);
+    }
+
+    /// Randomized model check of `TableCursor` across interleaved sliced scans,
+    /// Robin Hood inserts, wrap-around backward-shift removals, growth, and
+    /// draining to empty + re-inserting.
+    #[test]
+    fn table_cursor_stays_exact_under_concurrent_mutations_and_growth() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let rounds = if cfg!(miri) { 10 } else { 100 };
+        for round in 0..rounds {
+            let mut table = Table::default();
+            let mut pre_cut: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+            let mut live: HashMap<Vec<u8>, (u32, Vec<u8>)> = HashMap::new();
+            let spread = [4u64, 16, 128, u64::from(u32::MAX)][round % 4];
+            let initial = (rng() % 80) + 1;
+            for i in 0..initial {
+                let key = format!("k{i}").into_bytes();
+                let val = format!("v{i}").into_bytes();
+                let hash = ((rng() % spread) as u32).max(1);
+                table.insert(hash, inline(&key, &val, None));
+                pre_cut.insert(key.clone(), val.clone());
+                live.insert(key, (hash, val));
+            }
+
+            let mut scan = TableCursor::with_prefix_emitted(table.slots(), 0);
+            let mut emitted: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+            let mut cow: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+
+            loop {
+                // Scan a tiny slice (at most 3 occupied entries).
+                let mut slice_count = 0;
+                let mut done = false;
+                while slice_count < 3 {
+                    let slot = scan.emitted.next_unset(scan.cursor);
+                    if slot >= table.slots() {
+                        done = true;
+                        break;
+                    }
+                    scan.cursor = slot + 1;
+                    if let Some(block) = table.slot(slot) {
+                        scan.emitted.set(slot);
+                        let key = block.key().to_vec();
+                        if !cow.contains_key(&key) {
+                            let ValueRef::String(val) = block.value() else {
+                                panic!()
+                            };
+                            assert!(
+                                emitted.insert(key, val.to_vec()).is_none(),
+                                "duplicate emit in round {round}"
+                            );
+                        }
+                        slice_count += 1;
+                    }
+                }
+                if done {
+                    break;
+                }
+
+                // Interleave random inserts (triggering Robin Hood + growth),
+                // overwrites, and removals (including draining to 0).
+                let drain_all = rng().is_multiple_of(25);
+                if drain_all {
+                    let keys: Vec<(Vec<u8>, u32)> =
+                        live.iter().map(|(k, (h, _))| (k.clone(), *h)).collect();
+                    for (key, hash) in keys {
+                        if let Some(at) = table.find(hash, &key) {
+                            let (block, was_emitted) = table.remove_tracked(at, &mut scan);
+                            if !was_emitted && !cow.contains_key(&key) {
+                                let ValueRef::String(val) = block.value() else {
+                                    panic!()
+                                };
+                                cow.insert(key.clone(), val.to_vec());
+                            }
+                            live.remove(&key);
+                        }
+                    }
+                    assert_eq!(table.len(), 0);
+                }
+
+                let ops = (rng() % 12) + 1;
+                for op in 0..ops {
+                    let id = rng() % 160;
+                    let key = format!("k{id}").into_bytes();
+                    let hash = live
+                        .get(&key)
+                        .map_or(((rng() % spread) as u32).max(1), |(h, _)| *h);
+                    match rng() % 3 {
+                        0 => {
+                            // Insert or overwrite.
+                            let val = format!("post-{round}-{op}-{id}").into_bytes();
+                            match table.find(hash, &key) {
+                                Some(at) => {
+                                    if !scan.emitted.get(at) {
+                                        if !cow.contains_key(&key) {
+                                            let ValueRef::String(old) = table.block(at).value()
+                                            else {
+                                                panic!()
+                                            };
+                                            cow.insert(key.clone(), old.to_vec());
+                                        }
+                                        scan.emitted.set(at);
+                                    }
+                                    table.map_block(at, |_| inline(&key, &val, None));
+                                }
+                                None => {
+                                    table.insert_tracked(hash, inline(&key, &val, None), &mut scan);
+                                }
+                            }
+                            live.insert(key, (hash, val));
+                        }
+                        1 => {
+                            // Remove.
+                            if let Some(at) = table.find(hash, &key) {
+                                let (block, was_emitted) = table.remove_tracked(at, &mut scan);
+                                if !was_emitted && !cow.contains_key(&key) {
+                                    let ValueRef::String(old) = block.value() else {
+                                        panic!()
+                                    };
+                                    cow.insert(key.clone(), old.to_vec());
+                                }
+                                live.remove(&key);
+                            }
+                        }
+                        _ => {
+                            // Insert a brand-new key to force table growth.
+                            let new_key = format!("grow-{round}-{op}-{}", rng()).into_bytes();
+                            let new_hash = ((rng() % spread) as u32).max(1);
+                            if table.find(new_hash, &new_key).is_none() {
+                                table.insert_tracked(
+                                    new_hash,
+                                    inline(&new_key, b"new", None),
+                                    &mut scan,
+                                );
+                                live.insert(new_key, (new_hash, b"new".to_vec()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Merge emitted + cow (must be disjoint and equal to `pre_cut`).
+            for (k, v) in cow {
+                assert!(emitted.insert(k, v).is_none(), "overlap between live scan and cow");
+            }
+            assert_eq!(emitted, pre_cut, "mismatch in round {round}");
+        }
     }
 }

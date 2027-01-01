@@ -117,6 +117,9 @@ fn print(engine: &Engine, section: Section, now: u64) -> String {
             let used = engine.store().used_memory();
             line!("used_memory:{used}");
             line!("used_memory_human:{}", human(used));
+            let cow = engine.store().cow_memory();
+            line!("used_memory_cow:{cow}");
+            line!("used_memory_cow_human:{}", human(cow));
             if let Some(resident) = resident_memory() {
                 line!("used_memory_rss:{resident}");
                 line!("used_memory_rss_human:{}", human(resident));
