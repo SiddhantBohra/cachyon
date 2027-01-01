@@ -24,9 +24,13 @@ work with it unchanged.
   blocking commands (`BLPOP`, `BZPOPMIN`, `XREAD BLOCK`, `CLIENT UNBLOCK`),
   pub/sub (including sharded channels), Lua scripting (`EVAL`, `EVALSHA`,
   `SCRIPT`) and `FUNCTION`/`FCALL`.
-- **Access control, persistence and diagnostics:** `ACL`, `AUTH`,
-  `--requirepass`, `--aclfile`, `CLIENT TRACKING`/`PAUSE`/`LIST`/`INFO`,
-  `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `LASTSAVE`, `SHUTDOWN`, `WAIT`, `WAITAOF`,
+- **Security, memory limits, persistence and diagnostics:** TLS/mTLS
+  (`--tls-port`, `--tls-cert-file`, `--tls-key-file`, `--tls-ca-cert-file`,
+  `--tls-auth-clients`), `ACL`, `AUTH`, `--requirepass`, `--aclfile`,
+  `maxmemory` eviction (`noeviction`, `allkeys-lru`, `volatile-lru`,
+  `allkeys-random`, `volatile-random`, `volatile-ttl` via `CONFIG SET`, with
+  `BLESS` protection), `CLIENT TRACKING`/`PAUSE`/`LIST`/`INFO`, `SAVE`,
+  `BGSAVE`, `BGREWRITEAOF`, `LASTSAVE`, `SHUTDOWN`, `WAIT`, `WAITAOF`,
   introspection (`INFO`, `CONFIG`, `MEMORY`, `ROLE`, `LOLWUT`, `HOTKEYS`) and
   diagnostics (`SLOWLOG`, `LATENCY`, `MONITOR`, `DEBUG`).
 
@@ -36,20 +40,21 @@ work with it unchanged.
   (default 8 per CPU core, configurable via `--shards`), each behind its own
   mutex. Multi-key commands and transactions lock involved shards in ascending
   index order for atomicity without a global lock. 16 logical databases
-  (`SELECT 0`–`15`) and lazy + background expiry sweeps are built in.
+  (`SELECT 0`–`15`), lazy + background expiry sweeps, and `maxmemory` eviction
+  are built in.
 - **Compact storage and hot path:** per-shard open-addressing hash tables
   indexed by randomly seeded 64-bit `XXH3`, single-allocation compact inline
   blocks for keys and short strings (up to 512 B inline; larger values and
   collections boxed), a 1-lookup `SET` fast path, zero-allocation direct-write
   `GET`, and `mimalloc` as the server global allocator.
-- **Opt-in durability:** write-ahead log (WAL) plus periodic snapshot
-  compaction when `--dir` is set, with `--appendfsync everysec` or `always` and
-  startup replay.
+- **Opt-in durability and TLS:** write-ahead log (WAL) plus growth-based
+  snapshot compaction when `--dir` is set (`--appendfsync everysec` or `always`
+  with startup replay), and pure-Rust `rustls` TLS/mTLS via `--tls-port`.
 
 ## Planned
 
-`maxmemory` eviction, TLS, a semantic cache for LLM responses, durable queues,
-multi-tenancy, and multi-node clustering/replication. See [PLAN.md](PLAN.md).
+A semantic cache for LLM responses, durable queues, multi-tenancy, and
+multi-node clustering/replication. See [PLAN.md](PLAN.md).
 
 ## Build and run
 
@@ -58,19 +63,22 @@ cargo build --release
 ./target/release/cachyon --port 6379
 ```
 
-Options: `--bind ADDR`, `--port PORT`, `--shards N`, `--maxclients N`,
-`--requirepass PASSWORD`, `--aclfile PATH`, `--enable-debug-command no|local|yes`.
+Options: `--bind ADDR`, `--port PORT` (`0` with `--tls-port` for TLS-only),
+`--tls-port PORT`, `--tls-cert-file PATH`, `--tls-key-file PATH`,
+`--tls-ca-cert-file PATH`, `--tls-auth-clients yes|optional|no`, `--shards N`,
+`--maxclients N`, `--requirepass PASSWORD`, `--aclfile PATH`,
+`--enable-debug-command no|local|yes`.
 
 Persistence is off unless `--dir PATH` is given. Then every change is
 appended to a write-ahead log in `PATH`, the log is compacted into a snapshot
-once it reaches `--snapshot-threshold SIZE` (default `64m`; `0` never
-compacts), and both are replayed at startup. `--appendfsync always` replies
-to a write only once it is fsynced (concurrent writes share an fsync);
-`--appendfsync everysec` (the default) replies once the write is in the log
-file and fsyncs about once a second: as with Redis, killing the server loses
-no acknowledged write, and an OS crash or power failure can lose up to about
-a second of them. A data directory is locked: a second server cannot use it at
-the same time.
+once log growth reaches `max(--snapshot-threshold, base_snapshot_size)`
+(default `64m`; `0` never compacts), and both are replayed at startup.
+`--appendfsync always` replies to a write only once it is fsynced (concurrent
+writes share an fsync); `--appendfsync everysec` (the default) replies once the
+write is in the log file and fsyncs about once a second: as with Redis, killing
+the server loses no acknowledged write, and an OS crash or power failure can
+lose up to about a second of them. A data directory is locked: a second server
+cannot use it at the same time.
 
 ## Command-line client
 
@@ -145,13 +153,29 @@ to **1,438k SET** (+26% vs 1-thread Redis) and **1,597k GET** (+11% vs 1-thread
 Redis), 4-thread SET to **4,437k** (+33.3%), 8-thread mixed to **5,073k**
 (+14.2%), and 16-thread mixed to **5,109k** with 7–11% lower server CPU.
 
-**Caveat:** Cachyon does not yet perform `maxmemory` / LRU/LFU eviction
-bookkeeping on accesses, which Redis, Valkey, and Dragonfly maintain.
+**`allkeys-lru` eviction & NVMe persistence (`dcc8a17`):**
+- Enabling `CONFIG SET maxmemory 46gb` + `maxmemory-policy allkeys-lru` adds
+  **< 1% overhead** on sustained 20 s `memtier` workloads (`5,044k` vs `5,078k`
+  ops/s uniform; `5,039k` vs `5,029k` hot keys; `2,167k` vs `2,175k` 1 KB).
+- With `--appendfsync everysec` on a Local NVMe SSD (median of 3 rounds, k ops/s):
 
-Machines, method, every workload (including 16 KB values and the 1–16 thread
-sweep), PR #33 follow-up numbers, and caveats are in
-[docs/benchmarks/README.md](docs/benchmarks/README.md) and the full report
-[docs/benchmarks/2026-12-31-fair-gcp.md](docs/benchmarks/2026-12-31-fair-gcp.md).
+| Persisted workload (`everysec`) | Cachyon 16 thr | Redis 8.12 AOF, 8 I/O thr | Valkey 9.2 AOF, 8 I/O thr |
+|---|---:|---:|---:|
+| SET, unbatched | **348** | 307 | 266 |
+| SET, batches of 64 | **2,070** | 768 | 726 |
+| 1:10 SET:GET, batches of 16 | **4,532** | 1,380 | 1,203 |
+| 1:1 SET:GET, batches of 16 | **2,649** | 890 | 782 |
+
+Cachyon retains 89% of its no-persistence speed on 1:10 mixed (`4.53M` ops/s,
+p99 `4.89 ms`) and leads Redis/Valkey AOF by **2.7×–3.8×** on batched
+workloads, with the caveat that background snapshot compaction adds brief
+tail-latency spikes during sustained pure-write storms.
+
+Machines, method, every workload (including 16 KB values, the 1–16 thread
+sweep, PR #33 follow-up numbers, LRU overhead, and NVMe persistence details)
+are in [docs/benchmarks/README.md](docs/benchmarks/README.md),
+[docs/benchmarks/2026-12-31-fair-gcp.md](docs/benchmarks/2026-12-31-fair-gcp.md),
+and [docs/benchmarks/2026-12-31-gcp-lru-persist.md](docs/benchmarks/2026-12-31-gcp-lru-persist.md).
 
 ## Test
 

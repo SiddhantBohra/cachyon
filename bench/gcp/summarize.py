@@ -11,9 +11,13 @@ import sys
 MAIN = ["cachyon-t16", "redis-1t", "redis-io8", "valkey-io8", "dragonfly-t16"]
 NAMES = {
     "cachyon-t16": "Cachyon 16 thr",
+    "cachyon-t16-lru": "Cachyon 16 thr (allkeys-lru)",
+    "cachyon-persist": "Cachyon 16 thr (everysec)",
     "redis-1t": "Redis 1 thr",
     "redis-io8": "Redis 8 I/O thr",
+    "redis-aof": "Redis 8 I/O AOF (everysec)",
     "valkey-io8": "Valkey 8 I/O thr",
+    "valkey-aof": "Valkey 8 I/O AOF (everysec)",
     "dragonfly-t16": "Dragonfly 16 thr (io_uring)",
 }
 SWEEP = ["cachyon-t1", "cachyon-t2", "cachyon-t4", "cachyon-t8", "cachyon-t16"]
@@ -71,21 +75,35 @@ def table(title, servers, value):
             print(f"| {desc[wl]} | " + " | ".join(cells) + " |")
 
 
-table("Throughput (ops/sec, median of 3 rounds, ±half-range)", MAIN,
+seen_servers = []
+for by_server in results.values():
+    for s in by_server:
+        if s not in seen_servers:
+            seen_servers.append(s)
+
+main_servers = [s for s in MAIN if s in seen_servers]
+extra_servers = [s for s in seen_servers if s not in MAIN and s not in SWEEP]
+if extra_servers:
+    main_servers = [s for s in seen_servers if s not in SWEEP[:-1]]
+elif not main_servers:
+    main_servers = seen_servers
+
+table("Throughput (ops/sec, median of 3 rounds, ±half-range)", main_servers,
       lambda rows: f"{k(med(rows, 'ops'))} ±{spread(rows):.0f}%")
-table("p99 latency (ms, median)", MAIN, lambda rows: f"{med(rows, 'p99_ms'):.1f}")
-table(f"Server CPU during the measurement (vCPUs of {server_cpus}, median)", MAIN,
+table("p99 latency (ms, median)", main_servers, lambda rows: f"{med(rows, 'p99_ms'):.1f}")
+table(f"Server CPU during the measurement (vCPUs of {server_cpus}, median)", main_servers,
       lambda rows: f"{med(rows, 'server_vcpu'):.1f}")
-table(f"Client CPU during the measurement (vCPUs of {client_cpus}, median)", MAIN,
+table(f"Client CPU during the measurement (vCPUs of {client_cpus}, median)", main_servers,
       lambda rows: f"{med(rows, 'client_vcpu'):.1f}")
-table("Network data rate (Gbit/s, memtier only, median)", MAIN,
+table("Network data rate (Gbit/s, memtier only, median)", main_servers,
       lambda rows: (f"{med(rows, 'kb_per_sec') * 8 / 1e6:.2f}"
                     if med(rows, 'kb_per_sec') else "–"))
-table("Cachyon thread sweep: throughput (server vCPUs)", SWEEP,
-      lambda rows: f"{k(med(rows, 'ops'))} ({med(rows, 'server_vcpu'):.1f})")
+if any(s in seen_servers for s in SWEEP[:-1]):
+    table("Cachyon thread sweep: throughput (server vCPUs)", SWEEP,
+          lambda rows: f"{k(med(rows, 'ops'))} ({med(rows, 'server_vcpu'):.1f})")
 
 if verify:
     print(f"\nReply check: {len(verify)} checks of {verify[0]['checked']} keys, "
           f"{sum(v['wrong'] for v in verify)} wrong values.")
-counts = {s: sum(len(b.get(s, [])) for b in results.values()) for s in MAIN + SWEEP[:-1]}
+counts = {s: sum(len(b.get(s, [])) for b in results.values()) for s in seen_servers}
 print("Measurements per server:", counts)

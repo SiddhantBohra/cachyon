@@ -162,6 +162,8 @@ WORKLOADS = {
                     mt("1:10", 1, 64, 1_000_000), False),
     "mt-1to10-p16": ("memtier", "1:10 SET:GET, batches of 16, 64 B, uniform keys",
                      mt("1:10", 16, 64, 1_000_000), True),
+    "mt-1to1-p16": ("memtier", "1:1 SET:GET, batches of 16, 64 B, uniform keys",
+                    mt("1:1", 16, 64, 1_000_000), False),
     "mt-hot-p16": ("memtier", "1:10 SET:GET, batches of 16, 64 B, Gaussian hot keys",
                    mt("1:10", 16, 64, 1_000_000, "G:G",
                       ["--key-median=500000", "--key-stddev=1000"]), False),
@@ -245,7 +247,7 @@ def main():
                                                        capture_output=True, text=True).stdout.strip()})
     emit("MACHINE", {"role": "server", "info": server_info})
 
-    full = [w for w in WORKLOADS if not ONLY or w in ONLY]
+    full = [w for w in WORKLOADS if (w in ONLY if ONLY else w != "mt-1to1-p16")]
     quick = [w for w in full if WORKLOADS[w][3]]
     for round_no in range(1, ROUNDS + 1):
         order = MAIN if round_no % 2 else list(reversed(MAIN))

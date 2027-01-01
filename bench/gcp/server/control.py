@@ -11,14 +11,18 @@ with persistence off.
 """
 import http.server
 import os
+import shutil
 import signal
 import socket
 import subprocess
 import time
 
 THREADS = os.cpu_count() or 1
+DATA_DIR = os.environ.get("DATA_DIR", "/tmp/bench-data")
 BIND = ["--bind", "0.0.0.0", "--port", "6379", "--protected-mode", "no",
         "--save", "", "--appendonly", "no"]
+BIND_AOF = ["--bind", "0.0.0.0", "--port", "6379", "--protected-mode", "no",
+            "--save", "", "--appendonly", "yes", "--appendfsync", "everysec"]
 
 
 def cachyon(threads, pin_single_core=False):
@@ -45,6 +49,7 @@ DF_MAXMEM = f"{max(6, int(total_mem_gb() * 0.75))}gb"
 
 SERVERS = {
     "cachyon-t16": cachyon(16),
+    "cachyon-t16-lru": cachyon(16),
     "cachyon-t8": cachyon(8),
     "cachyon-t4": cachyon(4),
     "cachyon-t2": cachyon(2),
@@ -59,6 +64,28 @@ SERVERS = {
     "dragonfly-t8": (["dragonfly", "--logtostderr", "--bind", "0.0.0.0",
                       "--port", "6379", "--proactor_threads", "8",
                       "--maxmemory", DF_MAXMEM, "--dbfilename", ""], {}),
+    # Persistence everysec (WAL + growth-based snapshots vs Redis/Valkey AOF).
+    "cachyon-persist": (["cachyon", "--bind", "0.0.0.0", "--port", "6379",
+                         "--dir", os.path.join(DATA_DIR, "cachyon"),
+                         "--appendfsync", "everysec"],
+                        {"TOKIO_WORKER_THREADS": "16"}),
+    "redis-aof": (["redis-server", *BIND_AOF, "--io-threads", "8",
+                   "--dir", os.path.join(DATA_DIR, "redis")], {}),
+    "valkey-aof": (["valkey-server", *BIND_AOF, "--io-threads", "8",
+                    "--dir", os.path.join(DATA_DIR, "valkey")], {}),
+}
+
+PERSIST_DIRS = {
+    "cachyon-persist": os.path.join(DATA_DIR, "cachyon"),
+    "redis-aof": os.path.join(DATA_DIR, "redis"),
+    "valkey-aof": os.path.join(DATA_DIR, "valkey"),
+}
+
+POST_START_CMDS = {
+    "cachyon-t16-lru": [
+        ["CONFIG", "SET", "maxmemory", DF_MAXMEM],
+        ["CONFIG", "SET", "maxmemory-policy", "allkeys-lru"],
+    ],
 }
 
 current = None
@@ -92,12 +119,21 @@ def stop():
 def start(name):
     global current
     stop()
+    if name in PERSIST_DIRS:
+        pdir = PERSIST_DIRS[name]
+        shutil.rmtree(pdir, ignore_errors=True)
+        os.makedirs(pdir, exist_ok=True)
     argv, env = SERVERS[name]
     log = open(LOG, "wb")
     current = subprocess.Popen(argv, env={**os.environ, **env}, stdout=log,
                                stderr=subprocess.STDOUT, start_new_session=True)
     for _ in range(300):
         if ping():
+            for cmd in POST_START_CMDS.get(name, ()):
+                res = subprocess.run(["redis-cli", "-h", "127.0.0.1", *cmd],
+                                     capture_output=True, text=True, timeout=10)
+                if res.returncode != 0 or "OK" not in res.stdout:
+                    return False
             return True
         if current.poll() is not None:
             return False
