@@ -1,0 +1,71 @@
+services:
+  cachyon-primary:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cachyon:local
+    container_name: cachyon-primary
+    command:
+      - "--bind"
+      - "0.0.0.0"
+      - "--port"
+      - "6379"
+      - "--dir"
+      - "/data"
+      - "--appendfsync"
+      - "everysec"
+      - "--metrics-port"
+      - "9121"
+      - "--metrics-bind"
+      - "0.0.0.0"
+    ports:
+      - "6379:6379"
+      - "9121:9121"
+    volumes:
+      - cachyon-primary-data:/data
+    healthcheck:
+      test: ["CMD", "cachyon-cli", "-h", "127.0.0.1", "-p", "6379", "PING"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
+    restart: unless-stopped
+
+  cachyon-replica:
+    image: cachyon:local
+    container_name: cachyon-replica
+    depends_on:
+      cachyon-primary:
+        condition: service_healthy
+    command:
+      - "--bind"
+      - "0.0.0.0"
+      - "--port"
+      - "6379"
+      - "--dir"
+      - "/data"
+      - "--appendfsync"
+      - "everysec"
+      - "--replicaof"
+      - "cachyon-primary"
+      - "6379"
+      - "--metrics-port"
+      - "9121"
+      - "--metrics-bind"
+      - "0.0.0.0"
+    ports:
+      - "6380:6379"
+      - "9122:9121"
+    volumes:
+      - cachyon-replica-data:/data
+    healthcheck:
+      test: ["CMD", "cachyon-cli", "-h", "127.0.0.1", "-p", "6379", "PING"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  cachyon-primary-data:
+  cachyon-replica-data:

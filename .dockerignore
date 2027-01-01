@@ -2,3 +2,15 @@ target/
 bench-out/
 .git/
 .claude/
+.github/
+deploy/
+docs/
+tests/
+benches/
+Dockerfile
+docker-compose.yml
+.DS_Store
+*.swp
+*.tmp
+state
+sync_io

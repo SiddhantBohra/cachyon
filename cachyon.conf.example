@@ -1,0 +1,121 @@
+# Cachyon example configuration file.
+#
+# Start Cachyon with this file:
+#   cachyon /etc/cachyon/cachyon.conf
+#
+# Any CLI flag passed after the config file overrides the directive here:
+#   cachyon /etc/cachyon/cachyon.conf --port 6380 --metrics-port 9122
+#
+# Memory units follow Redis conventions (case-insensitive):
+#   1k  = 1000 bytes,   1kb = 1024 bytes
+#   1m  = 1000^2 bytes, 1mb = 1024^2 bytes
+#   1g  = 1000^3 bytes, 1gb = 1024^3 bytes
+
+################################## INCLUDES ###################################
+
+# Include one or more additional config files (up to depth 16).
+# Relative paths are resolved relative to the directory of the including file.
+# include /etc/cachyon/local.conf
+
+################################## NETWORK ####################################
+
+# Address to listen on for RESP client connections.
+bind 127.0.0.1
+
+# Plaintext TCP port. Set to 0 alongside tls-port to run in TLS-only mode.
+port 6379
+
+#################################### TLS ######################################
+
+# Disabled unless tls-port is set to a non-zero port.
+# tls-port 6380
+# tls-cert-file /etc/cachyon/tls/server.crt
+# tls-key-file /etc/cachyon/tls/server.key
+# tls-ca-cert-file /etc/cachyon/tls/ca.crt
+# tls-auth-clients yes
+# tls-replication no
+
+############################# CONCURRENCY & LIMITS ############################
+
+# Number of internal store shards (1 to 1024). Omit for default (8 per CPU core).
+# shards 64
+
+# Maximum simultaneous client connections.
+maxclients 10000
+
+################################## SECURITY ###################################
+
+# Require clients to AUTH with this password for the default user.
+# requirepass "change-me-in-production"
+
+# External ACL file loaded at startup (if present) and saved by ACL SAVE.
+# aclfile /etc/cachyon/users.acl
+
+# Who may invoke DEBUG: no (default), local, or yes.
+enable-debug-command no
+
+############################## MEMORY MANAGEMENT ##############################
+
+# Maximum memory budget for stored keys (0 = unlimited).
+maxmemory 0
+
+# Eviction policy when used_memory exceeds maxmemory:
+#   noeviction | allkeys-lru | volatile-lru | allkeys-random | volatile-random | volatile-ttl
+maxmemory-policy noeviction
+
+################################# PERSISTENCE #################################
+
+# Persistence is disabled unless dir is configured (and appendonly is yes).
+# dir /var/lib/cachyon
+appendonly no
+
+# WAL fsync policy: everysec (default) or always.
+appendfsync everysec
+
+# Compact the WAL into a snapshot once log growth reaches this threshold (0 = never).
+snapshot-threshold 64mb
+
+################################# REPLICATION #################################
+
+# Start as a replica of an existing Cachyon primary.
+# replicaof 127.0.0.1 6379
+# masterauth "primary-password"
+
+# Reject client write commands on replicas.
+replica-read-only yes
+
+# Primary replication backlog ring buffer size (minimum 1 byte, default 1mb).
+repl-backlog-size 1mb
+
+# Interval in seconds between primary keepalive PINGs to replicas.
+repl-ping-replica-period 10
+
+# Replication link idle timeout in seconds.
+repl-timeout 60
+
+# Require at least N healthy replicas within max-lag seconds to accept writes (0 = disabled).
+min-replicas-to-write 0
+min-replicas-max-lag 10
+
+########################### SCRIPTING & DIAGNOSTICS ###########################
+
+# Maximum execution time in milliseconds for Lua scripts (alias: busy-reply-threshold).
+lua-time-limit 5000
+
+# Log commands slower than this threshold in microseconds (-1 disables slowlog).
+slowlog-log-slower-than 10000
+
+# Maximum number of entries kept in the slowlog ring buffer.
+slowlog-max-len 128
+
+# Latency monitor threshold in milliseconds (0 = disabled; non-zero values are
+# accepted for Redis config compatibility with a startup warning while LATENCY
+# HISTOGRAM remains active).
+latency-monitor-threshold 0
+
+################################## METRICS ####################################
+
+# Opt-in HTTP/1.1 endpoint serving Prometheus /metrics, /healthz, and /readyz.
+# Set metrics-port to 0 to disable.
+metrics-port 0
+# metrics-bind 127.0.0.1
