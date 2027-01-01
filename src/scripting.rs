@@ -109,15 +109,17 @@ use crate::commands::command::{self, Refused};
 use crate::commands::keyspace::{database_index, glob_match};
 use crate::engine::{error_from_bytes, wrong_arity, Engine, Reply, NOT_INTEGER};
 use crate::lua::functions::{FunctionEnv, Restore};
-use crate::lua::script::{hex, Limits, ScriptEnv, ScriptHost};
+use crate::lua::script::{hex, sha1, Flags, Limits, Recent, ScriptEnv, ScriptHost, EVAL_SCRIPTS};
 use crate::lua::STACK_NEEDED;
 use crate::persist::Ticket;
 use crate::resp::{ProtocolScope, Resp};
 use crate::store::{now_ms, patiently};
 use crate::transaction::Running;
+use crate::xxh3::RandomXxh3;
 use bytes::Bytes;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -360,25 +362,99 @@ const FUNCTION: u64 = 16;
 /// started.
 const FLAG_BITS: u32 = 8;
 
-/// The interpreter and its scripts, which belong to the server and not to
-/// a connection, and what other threads may know of the script that is
-/// running.
+/// Number of per-worker Lua VM slots in [`Scripting::vms`]. Sized above
+/// typical core counts so each Tokio worker gets a dedicated, cache-line-
+/// isolated VM with zero cross-core lock contention.
+const VM_SLOTS: usize = 32;
+
+/// Maximum script length eligible for static `KEYS`-scoped concurrent analysis.
+const FAST_SCRIPT_MAX_BYTES: usize = 4096;
+
+/// Maximum `KEYS[k]` index eligible for the stack-allocated concurrent hold.
+const FAST_MAX_KEYS: usize = 16;
+
+/// Authoritative catalog entry for a loaded or `EVAL`-compiled script.
+struct CatalogEntry {
+    code: Bytes,
+    flags: Flags,
+    /// `Some(max_k)` when [`classify_fast_keys`] proved the script is acyclic,
+    /// bounded, and accesses only declared `KEYS[1..=max_k]` through
+    /// single-key or all-key commands; `None` requires [`Store::hold`] on all
+    /// shards (`FullHold`).
+    fast_max_key: Option<usize>,
+    /// Place in [`ScriptCatalog::recent`] when compiled by `EVAL`; `None` when
+    /// loaded by `SCRIPT LOAD` (kept until `SCRIPT FLUSH`).
+    place: Option<u32>,
+}
+
+/// Authoritative server-wide catalog of scripts (`SCRIPT LOAD`/`EXISTS`/`FLUSH`
+/// and the 500-entry `EVAL` LRU). Always a strict leaf lock: never acquire any
+/// shard, VM, `turn`, or journal lock while holding `catalog`.
+struct ScriptCatalog {
+    scripts: HashMap<[u8; 20], CatalogEntry, RandomXxh3>,
+    recent: Recent,
+    /// Incremented on every `SCRIPT FLUSH` so worker VMs flush lazily on next
+    /// use without taking all VM locks up front.
+    generation: u64,
+}
+
+impl ScriptCatalog {
+    fn new() -> Self {
+        Self {
+            scripts: HashMap::with_hasher(RandomXxh3::default()),
+            recent: Recent::new(),
+            generation: 0,
+        }
+    }
+}
+
+/// One worker thread's compiled Lua environment.
+struct WorkerVm {
+    env: ScriptEnv,
+    generation: u64,
+}
+
+/// Cache-line-isolated VM mutex so worker threads never false-share locks.
+#[repr(align(128))]
+struct PaddedVm(Mutex<Option<WorkerVm>>);
+
+/// Copy-only metadata returned by [`Engine::resolve_catalog_script`].
+#[derive(Clone, Copy)]
+struct ResolvedScript {
+    sha: [u8; 20],
+    flags: Flags,
+    fast_max_key: Option<usize>,
+    generation: u64,
+}
+
+static NEXT_VM_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static MY_VM_SLOT: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// The interpreter pool and its script catalog, which belong to the server and
+/// not to a connection, and what other threads may know of a full-hold script
+/// that is running.
 pub(crate) struct Scripting {
-    /// Locked for as long as a script runs. Taken after the shards.
-    env: Mutex<ScriptEnv>,
-    /// Zero when no script runs. Otherwise [`RUNNING`] and the other flags
-    /// in the low [`FLAG_BITS`] bits, and above them when the script
-    /// started, in microseconds since `epoch`. One word, so that whoever
-    /// kills a script kills the one it looked at, and so that a connection
-    /// reads one word before each of its commands.
+    /// Authoritative script catalog (strict leaf lock).
+    catalog: RwLock<ScriptCatalog>,
+    /// Lazy per-worker Lua VMs for `EVAL`/`EVALSHA`. Taken after the shards
+    /// when running a script.
+    vms: [PaddedVm; VM_SLOTS],
+    /// Zero when no full-hold script or function runs. Otherwise [`RUNNING`]
+    /// and the other flags in the low [`FLAG_BITS`] bits, and above them when
+    /// the script started, in microseconds since `epoch`. One word, so that
+    /// whoever kills a script kills the one it looked at, and so that a
+    /// connection reads one word before each of its commands.
     state: AtomicU64,
     epoch: Instant,
     /// [`TIME_LIMIT`], in milliseconds, unless a test has set another.
     time_limit: AtomicU64,
     /// Woken when a script ends.
     changed: tokio::sync::Notify,
-    /// Held by the script whose turn it is to take the shards: see
-    /// [`Scripting::turn`].
+    /// Held by the full-hold script or function whose turn it is to take all
+    /// shards: see [`Scripting::turn`].
     turn: Mutex<()>,
     /// The libraries of functions and their interpreter. Locked for as
     /// long as a function runs, and taken after the shards; changed only
@@ -400,24 +476,103 @@ pub(crate) struct Scripting {
 impl Scripting {
     pub(crate) fn new() -> Scripting {
         let limits = Limits { time: None, memory: None, check_every: Some(CHECK_EVERY) };
-        let mut env = ScriptEnv::new();
-        env.set_limits(limits.clone());
         let mut functions = FunctionEnv::new();
         functions.set_limits(limits);
         Scripting {
+            catalog: RwLock::new(ScriptCatalog::new()),
+            vms: std::array::from_fn(|_| PaddedVm(Mutex::new(None))),
             functions: Arc::new(Mutex::new(functions)),
             libraries: AtomicUsize::new(0),
             registered: AtomicUsize::new(0),
             calling: Mutex::new(None),
             eval_fieldsets: crate::commands::hashes::Fieldsets::default(),
             func_fieldsets: crate::commands::hashes::Fieldsets::default(),
-            env: Mutex::new(env),
             state: AtomicU64::new(0),
             epoch: Instant::now(),
             time_limit: AtomicU64::new(TIME_LIMIT.as_millis() as u64),
             changed: tokio::sync::Notify::new(),
             turn: Mutex::new(()),
         }
+    }
+
+    fn lock_vm(&self) -> MutexGuard<'_, Option<WorkerVm>> {
+        let slot = MY_VM_SLOT.with(|cell| {
+            let s = cell.get();
+            if s < VM_SLOTS {
+                s
+            } else {
+                let assigned = NEXT_VM_SLOT.fetch_add(1, Ordering::Relaxed) % VM_SLOTS;
+                cell.set(assigned);
+                assigned
+            }
+        });
+        if let Some(guard) = self.vms[slot].0.try_lock() {
+            return guard;
+        }
+        for offset in 1..VM_SLOTS {
+            let idx = (slot + offset) % VM_SLOTS;
+            if let Some(guard) = self.vms[idx].0.try_lock() {
+                return guard;
+            }
+        }
+        patiently(&self.vms[slot].0)
+    }
+
+    fn ensure_vm_ready(slot: &mut Option<WorkerVm>, generation: u64) -> &mut WorkerVm {
+        let vm = slot.get_or_insert_with(|| {
+            let mut env = ScriptEnv::new();
+            env.set_limits(Limits {
+                time: None,
+                memory: None,
+                check_every: Some(CHECK_EVERY),
+            });
+            WorkerVm { env, generation }
+        });
+        if vm.generation != generation {
+            vm.env.flush();
+            vm.generation = generation;
+        }
+        vm
+    }
+
+    /// Run a resolved script in a worker VM, compiling it into this VM once if
+    /// needed (fetching source from the leaf catalog lock).
+    fn run_resolved_in_vm(
+        &self,
+        resolved: ResolvedScript,
+        keys: &[Bytes],
+        args: &[Bytes],
+        resp3: bool,
+        host: &mut dyn ScriptHost,
+    ) -> Resp {
+        let mut guard = self.lock_vm();
+        let vm = Self::ensure_vm_ready(&mut guard, resolved.generation);
+        if !vm.env.exists(&resolved.sha) {
+            let fetched = {
+                let cat = self.catalog.read();
+                cat.scripts
+                    .get(&resolved.sha)
+                    .map(|entry| (entry.code.clone(), entry.place.is_some(), cat.generation))
+            };
+            let Some((code, is_recent, gen_now)) = fetched else {
+                return Resp::error(NO_SCRIPT);
+            };
+            if vm.generation != gen_now {
+                vm.env.flush();
+                vm.generation = gen_now;
+            }
+            let compile = if is_recent {
+                vm.env.prepare(&code)
+            } else {
+                vm.env.load(&code)
+            };
+            if let Err(err) = compile {
+                return err;
+            }
+        }
+        vm.env
+            .run_sha(&resolved.sha, keys, args, resp3, host)
+            .unwrap_or_else(|| Resp::error(NO_SCRIPT))
     }
 
     /// Wait for this script's turn to take the shards.
@@ -717,6 +872,9 @@ struct Held<'a, 'e> {
     wrote: bool,
     /// Hash slot locked in by the script's declared keys (in cluster mode).
     cluster_slot: Option<u16>,
+    /// True when running on the concurrent `KEYS`-scoped fast path (does not
+    /// touch [`Scripting::state`]).
+    fast_path: bool,
 }
 
 impl ScriptHost for Held<'_, '_> {
@@ -739,6 +897,9 @@ impl ScriptHost for Held<'_, '_> {
     }
 
     fn killed(&mut self) -> bool {
+        if self.fast_path {
+            return false;
+        }
         self.engine.scripting().poll()
     }
 
@@ -760,7 +921,7 @@ impl Held<'_, '_> {
             }
         }
         if writes && !self.wrote {
-            if !self.engine.scripting().writes() {
+            if !self.fast_path && !self.engine.scripting().writes() {
                 // Killed between two looks: the script hears of it here.
                 return Resp::error("ERR Script killed by user with SCRIPT KILL...");
             }
@@ -841,6 +1002,107 @@ impl Held<'_, '_> {
 }
 
 impl Engine {
+    /// Resolve `script` (source or 40-hex SHA-1) in [`Scripting::catalog`],
+    /// compiling new `EVAL` scripts in a worker VM without holding `catalog`
+    /// or any shard lock.
+    fn resolve_catalog_script(&self, runner: Runner, script: &Bytes) -> Result<ResolvedScript, Resp> {
+        let scripting = self.scripting();
+        if runner.by_sha {
+            let Some(sha) = sha_of(script) else {
+                return Err(Resp::error(NO_SCRIPT));
+            };
+            let hit = {
+                let cat = scripting.catalog.read();
+                cat.scripts
+                    .get(&sha)
+                    .map(|e| (e.flags, e.fast_max_key, cat.generation, e.place.is_some()))
+            };
+            let Some((flags, fast_max_key, generation, is_recent)) = hit else {
+                return Err(Resp::error(NO_SCRIPT));
+            };
+            if !is_recent {
+                return Ok(ResolvedScript { sha, flags, fast_max_key, generation });
+            }
+            let mut cat = scripting.catalog.write();
+            let Some((flags, fast_max_key, place)) = cat
+                .scripts
+                .get(&sha)
+                .map(|e| (e.flags, e.fast_max_key, e.place))
+            else {
+                return Err(Resp::error(NO_SCRIPT));
+            };
+            if let Some(place) = place {
+                cat.recent.touch(place);
+            }
+            return Ok(ResolvedScript { sha, flags, fast_max_key, generation: cat.generation });
+        }
+
+        let sha = sha1(script);
+        let hit = {
+            let cat = scripting.catalog.read();
+            cat.scripts
+                .get(&sha)
+                .map(|e| (e.flags, e.fast_max_key, cat.generation, e.place.is_some()))
+        };
+        if let Some((flags, fast_max_key, generation, is_recent)) = hit {
+            if !is_recent {
+                return Ok(ResolvedScript { sha, flags, fast_max_key, generation });
+            }
+            let mut cat = scripting.catalog.write();
+            if let Some((flags, fast_max_key, place)) = cat
+                .scripts
+                .get(&sha)
+                .map(|e| (e.flags, e.fast_max_key, e.place))
+            {
+                if let Some(place) = place {
+                    cat.recent.touch(place);
+                }
+                return Ok(ResolvedScript { sha, flags, fast_max_key, generation: cat.generation });
+            }
+        }
+
+        // Cold `EVAL`: compile and validate in a worker VM first (so a syntax
+        // or shebang error pushes nothing out of `catalog.recent`).
+        let gen_before = scripting.catalog.read().generation;
+        let flags = {
+            let mut guard = scripting.lock_vm();
+            let vm = Scripting::ensure_vm_ready(&mut guard, gen_before);
+            vm.env.prepare(script)?;
+            vm.env.flags(&sha).unwrap_or_default()
+        };
+        let fast_max_key = classify_fast_keys(script, flags);
+
+        let mut cat = scripting.catalog.write();
+        if let Some((flags, fast_max_key, place)) = cat
+            .scripts
+            .get(&sha)
+            .map(|e| (e.flags, e.fast_max_key, e.place))
+        {
+            if let Some(place) = place {
+                cat.recent.touch(place);
+            }
+            return Ok(ResolvedScript { sha, flags, fast_max_key, generation: cat.generation });
+        }
+        while cat.recent.len() >= EVAL_SCRIPTS {
+            let Some(old) = cat.recent.take_oldest() else {
+                break;
+            };
+            cat.scripts.remove(&old);
+        }
+        let place = cat.recent.add(sha);
+        let generation = cat.generation;
+        cat.scripts.insert(
+            sha,
+            CatalogEntry {
+                code: script.clone(),
+                flags,
+                fast_max_key,
+                place: Some(place),
+            },
+        );
+        Ok(ResolvedScript { sha, flags, fast_max_key, generation })
+    }
+
     /// Run `args`, one of this module's commands ([`Kind::of`] says which),
     /// for a connection in database `db` that speaks RESP3 or not. The
     /// reply may be sent once the ticket, if any, is durable.
@@ -869,26 +1131,161 @@ impl Engine {
         }
         let (reply, ticket, repl_offset) = on_script_stack(move || {
             let store = self.store();
-            let turn = self.scripting().turn();
-            let mut running = self.running(store.hold((0..store.shard_count()).collect()));
-            let now = now.unwrap_or_else(now_ms);
-            let reply = match kind {
-                Kind::Call(caller) => self.run_function(&mut running, caller, db, args, resp3, outside, now),
-                Kind::Run(runner) => self.run_script(&mut running, runner, db, args, resp3, outside, now),
+            match kind {
+                Kind::Call(caller) => {
+                    let turn = self.scripting().turn();
+                    let mut running = self.running(store.hold((0..store.shard_count()).collect()));
+                    let now = now.unwrap_or_else(now_ms);
+                    let reply = self.run_function(&mut running, caller, db, args, resp3, outside, now);
+                    let (ticket, repl_offset) = running.commit_with_offset();
+                    drop(running);
+                    drop(turn);
+                    self.serve_blocked();
+                    (reply, ticket, repl_offset)
+                }
+                Kind::Run(runner) => {
+                    let request = runner.request(args).expect("checked above");
+                    let resolved = match self.resolve_catalog_script(runner, request.script) {
+                        Ok(resolved) => resolved,
+                        Err(error) => return (error, None, None),
+                    };
+                    if runner.read_only && resolved.flags.shebang && !resolved.flags.no_writes {
+                        return (Resp::error(WRITE_FLAG_ON_RO), None, None);
+                    }
+                    let scripting = self.scripting();
+                    let use_fast = resolved
+                        .fast_max_key
+                        .is_some_and(|max_k| {
+                            request.keys.len() >= max_k && request.keys.len() <= FAST_MAX_KEYS
+                        })
+                        && !scripting.running();
+                    if use_fast {
+                        let mut running = self.running(store.hold_keys(request.keys));
+                        let now = now.unwrap_or_else(now_ms);
+                        let cluster_slot = if self.cluster().is_enabled() && !request.keys.is_empty() {
+                            let key_refs: Vec<&Bytes> = request.keys.iter().collect();
+                            let (client_readonly, client_asking) =
+                                crate::cluster::current_client_flags();
+                            match self.cluster().check_keys(
+                                self,
+                                &key_refs,
+                                !(runner.read_only || resolved.flags.no_writes),
+                                false,
+                                client_readonly,
+                                client_asking,
+                            ) {
+                                Ok(slot) => Some(slot),
+                                Err(err) => {
+                                    drop(running);
+                                    return (err, None, None);
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let mut host = Held {
+                            engine: self,
+                            running: &mut running,
+                            outside,
+                            db,
+                            now,
+                            read_only: runner.read_only || resolved.flags.no_writes,
+                            wrote: false,
+                            cluster_slot,
+                            fast_path: true,
+                        };
+                        let reply = scripting.run_resolved_in_vm(
+                            resolved,
+                            request.keys,
+                            request.args,
+                            resp3,
+                            &mut host,
+                        );
+                        let (ticket, repl_offset) = running.commit_with_offset();
+                        drop(running);
+                        self.serve_blocked();
+                        (reply, ticket, repl_offset)
+                    } else {
+                        let turn = scripting.turn();
+                        let mut running =
+                            self.running(store.hold((0..store.shard_count()).collect()));
+                        let now = now.unwrap_or_else(now_ms);
+                        let reply = self.run_resolved_full_hold(
+                            &mut running,
+                            runner,
+                            resolved,
+                            request,
+                            db,
+                            resp3,
+                            outside,
+                            now,
+                        );
+                        let (ticket, repl_offset) = running.commit_with_offset();
+                        drop(running);
+                        drop(turn);
+                        // Once the script is over and the shards are released, those
+                        // blocked on keys it gave something are served.
+                        self.serve_blocked();
+                        (reply, ticket, repl_offset)
+                    }
+                }
                 Kind::Script | Kind::Function => unreachable!("answered above"),
-            };
-            let (ticket, repl_offset) = running.commit_with_offset();
-            drop(running);
-            drop(turn);
-            // Once the script is over and the shards are released, those
-            // blocked on keys it gave something are served.
-            self.serve_blocked();
-            (reply, ticket, repl_offset)
+            }
         });
         if let Some(off) = repl_offset {
             crate::replication::note_last_write_offset(off);
         }
         (reply, ticket)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_resolved_full_hold<'e>(
+        &'e self,
+        running: &mut Running<'e>,
+        runner: Runner,
+        resolved: ResolvedScript,
+        request: Request<'_>,
+        db: u32,
+        resp3: bool,
+        outside: Outside<'_>,
+        now: u64,
+    ) -> Resp {
+        if runner.read_only && resolved.flags.shebang && !resolved.flags.no_writes {
+            return Resp::error(WRITE_FLAG_ON_RO);
+        }
+        let cluster_slot = if self.cluster().is_enabled() && !request.keys.is_empty() {
+            let key_refs: Vec<&Bytes> = request.keys.iter().collect();
+            let (client_readonly, client_asking) = crate::cluster::current_client_flags();
+            match self.cluster().check_keys(
+                self,
+                &key_refs,
+                !(runner.read_only || resolved.flags.no_writes),
+                false,
+                client_readonly,
+                client_asking,
+            ) {
+                Ok(slot) => Some(slot),
+                Err(err) => return err,
+            }
+        } else {
+            None
+        };
+        let scripting = self.scripting();
+        let mut host = Held {
+            engine: self,
+            running,
+            outside,
+            db,
+            now,
+            read_only: runner.read_only || resolved.flags.no_writes,
+            wrote: false,
+            cluster_slot,
+            fast_path: false,
+        };
+        let _fieldsets =
+            crate::commands::hashes::FieldsetScope::enter(Some(scripting.eval_fieldsets.clone()));
+        let _began = scripting.begin(false);
+        scripting.run_resolved_in_vm(resolved, request.keys, request.args, resp3, &mut host)
     }
 
     /// Run the script `args` asks for under `running`, which holds every
@@ -908,55 +1305,11 @@ impl Engine {
             Ok(request) => request,
             Err(error) => return error,
         };
-        let scripting = self.scripting();
-        let mut env = patiently(&scripting.env);
-        let sha = if runner.by_sha {
-            match sha_of(request.script).filter(|sha| env.exists(sha)) {
-                Some(sha) => sha,
-                None => return Resp::error(NO_SCRIPT),
-            }
-        } else {
-            match env.prepare(request.script) {
-                Ok(sha) => sha,
-                Err(error) => return error,
-            }
+        let resolved = match self.resolve_catalog_script(runner, request.script) {
+            Ok(resolved) => resolved,
+            Err(error) => return error,
         };
-        let flags = env.flags(&sha).unwrap_or_default();
-        if runner.read_only && flags.shebang && !flags.no_writes {
-            return Resp::error(WRITE_FLAG_ON_RO);
-        }
-        let cluster_slot = if self.cluster().is_enabled() && !request.keys.is_empty() {
-            let key_refs: Vec<&Bytes> = request.keys.iter().collect();
-            let (client_readonly, client_asking) = crate::cluster::current_client_flags();
-            match self.cluster().check_keys(
-                self,
-                &key_refs,
-                !(runner.read_only || flags.no_writes),
-                false,
-                client_readonly,
-                client_asking,
-            ) {
-                Ok(slot) => Some(slot),
-                Err(err) => return err,
-            }
-        } else {
-            None
-        };
-        let mut host = Held {
-            engine: self,
-            running,
-            outside,
-            db,
-            now,
-            read_only: runner.read_only || flags.no_writes,
-            wrote: false,
-            cluster_slot,
-        };
-        let _fieldsets =
-            crate::commands::hashes::FieldsetScope::enter(Some(scripting.eval_fieldsets.clone()));
-        let _began = scripting.begin(false);
-        env.run_sha(&sha, request.keys, request.args, resp3, &mut host)
-            .unwrap_or_else(|| Resp::error(NO_SCRIPT))
+        self.run_resolved_full_hold(running, runner, resolved, request, db, resp3, outside, now)
     }
 
     /// Call the function `args` asks for (`FCALL` or `FCALL_RO`) under
@@ -1022,6 +1375,7 @@ impl Engine {
             read_only: caller.read_only || flags.no_writes,
             wrote: false,
             cluster_slot,
+            fast_path: false,
         };
         *scripting.calling.lock() = Some((spelling, args.to_vec()));
         let _fieldsets =
@@ -1288,12 +1642,31 @@ impl Engine {
         let scripting = self.scripting();
         match row.name {
             "SCRIPT|LOAD" => {
-                let sha = patiently(&scripting.env).load(&rest[0])?;
+                let code = &rest[0];
+                let sha = sha1(code);
+                if scripting.catalog.read().scripts.contains_key(&sha) {
+                    return Ok(Resp::Bulk(Bytes::from(hex(&sha))));
+                }
+                let gen_before = scripting.catalog.read().generation;
+                let flags = on_script_stack(|| {
+                    let mut guard = scripting.lock_vm();
+                    let vm = Scripting::ensure_vm_ready(&mut guard, gen_before);
+                    vm.env.load(code)?;
+                    Ok::<Flags, Resp>(vm.env.flags(&sha).unwrap_or_default())
+                })?;
+                let fast_max_key = classify_fast_keys(code, flags);
+                let mut cat = scripting.catalog.write();
+                cat.scripts.entry(sha).or_insert_with(|| CatalogEntry {
+                    code: code.clone(),
+                    flags,
+                    fast_max_key,
+                    place: None,
+                });
                 Ok(Resp::Bulk(Bytes::from(hex(&sha))))
             }
             "SCRIPT|EXISTS" => {
-                let env = patiently(&scripting.env);
-                let known = |text: &Bytes| sha_of(text).is_some_and(|sha| env.exists(&sha));
+                let cat = scripting.catalog.read();
+                let known = |text: &Bytes| sha_of(text).is_some_and(|sha| cat.scripts.contains_key(&sha));
                 Ok(Resp::Array(rest.iter().map(|text| Resp::Integer(known(text) as i64)).collect()))
             }
             "SCRIPT|FLUSH" => {
@@ -1302,8 +1675,24 @@ impl Engine {
                     [mode] if mode.eq_ignore_ascii_case(b"SYNC") || mode.eq_ignore_ascii_case(b"ASYNC") => {}
                     _ => return Err(Resp::error("ERR SCRIPT FLUSH only support SYNC|ASYNC option")),
                 }
-                patiently(&scripting.env).flush();
+                let new_gen = {
+                    let mut cat = scripting.catalog.write();
+                    cat.scripts.clear();
+                    cat.recent.clear();
+                    cat.generation += 1;
+                    cat.generation
+                };
                 scripting.eval_fieldsets.clear();
+                for slot in &scripting.vms {
+                    if let Some(mut guard) = slot.0.try_lock() {
+                        if let Some(vm) = guard.as_mut() {
+                            if vm.generation != new_gen {
+                                vm.env.flush();
+                                vm.generation = new_gen;
+                            }
+                        }
+                    }
+                }
                 Ok(Resp::ok())
             }
             "SCRIPT|KILL" => Ok(scripting.kill(false)),
@@ -1332,5 +1721,833 @@ impl Engine {
     /// and tests, which cannot wait five seconds for each case.
     pub fn set_script_time_limit(&self, limit: Duration) {
         self.scripting().time_limit.store(limit.as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static KEYS-scoped fast-path analyzer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+enum Tok<'a> {
+    Ident(&'a [u8]),
+    Int(usize),
+    OtherNum,
+    PlainStr(&'a [u8]),
+    OtherStr,
+    Op2,
+    Punct(u8),
+}
+
+/// Match a Lua long bracket `[=[` starting at `bytes[start] == b'['`.
+/// Returns `Some((eq_count, body_start))` if valid.
+fn match_long_bracket(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut i = start + 1;
+    while bytes.get(i) == Some(&b'=') {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'[') {
+        Some((i - start - 1, i + 1))
+    } else {
+        None
+    }
+}
+
+/// Find the closing `]=...=]` matching `eq_count` equals signs starting from `from`.
+/// Returns `Some((body_end, after_close))`.
+fn find_long_close(bytes: &[u8], from: usize, eq_count: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b']' {
+            let mut j = i + 1;
+            let mut eq = 0;
+            while eq < eq_count && bytes.get(j) == Some(&b'=') {
+                eq += 1;
+                j += 1;
+            }
+            if eq == eq_count && bytes.get(j) == Some(&b']') {
+                return Some((i, j + 1));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn lex_lua_for_fast_keys(script: &[u8]) -> Option<Vec<Tok<'_>>> {
+    if script.len() > FAST_SCRIPT_MAX_BYTES || script.contains(&0) {
+        return None;
+    }
+    let body = if script.starts_with(b"#!") {
+        let nl = script.iter().position(|&b| b == b'\n')?;
+        &script[nl + 1..]
+    } else {
+        script
+    };
+    let mut tokens = Vec::with_capacity(64);
+    let mut i = 0usize;
+    while i < body.len() {
+        let b = body[i];
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
+            i += 1;
+            continue;
+        }
+        // Comments: `--` or `--[=[...]=]`
+        if b == b'-' && body.get(i + 1) == Some(&b'-') {
+            i += 2;
+            if let Some((eq, start)) = match_long_bracket(body, i) {
+                let (_, after) = find_long_close(body, start, eq)?;
+                i = after;
+            } else {
+                while i < body.len() && body[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Long string `[=[...]=]`
+        if b == b'[' {
+            if let Some((eq, mut start)) = match_long_bracket(body, i) {
+                let (end, after) = find_long_close(body, start, eq)?;
+                if start < end && body[start] == b'\n' {
+                    start += 1;
+                }
+                tokens.push(Tok::PlainStr(&body[start..end]));
+                i = after;
+                continue;
+            }
+            tokens.push(Tok::Punct(b'['));
+            i += 1;
+            continue;
+        }
+        // Quoted string `'...'` or `"..."`
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            let start = i + 1;
+            i += 1;
+            let mut escaped = false;
+            loop {
+                if i >= body.len() {
+                    return None;
+                }
+                let c = body[i];
+                if c == quote {
+                    if escaped {
+                        tokens.push(Tok::OtherStr);
+                    } else {
+                        tokens.push(Tok::PlainStr(&body[start..i]));
+                    }
+                    i += 1;
+                    break;
+                }
+                if c == b'\n' || c == b'\r' {
+                    return None;
+                }
+                if c == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    if i >= body.len() {
+                        return None;
+                    }
+                    let next = body[i];
+                    if (next == b'\r' && body.get(i + 1) == Some(&b'\n'))
+                        || (next == b'\n' && body.get(i + 1) == Some(&b'\r'))
+                    {
+                        i += 2;
+                    } else if next.is_ascii_digit() {
+                        i += 1;
+                        for _ in 0..2 {
+                            if body.get(i).is_some_and(u8::is_ascii_digit) {
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Identifiers
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < body.len() && (body[i].is_ascii_alphanumeric() || body[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(Tok::Ident(&body[start..i]));
+            continue;
+        }
+        // Numbers
+        if b.is_ascii_digit() || (b == b'.' && body.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let start = i;
+            if b == b'0' && matches!(body.get(i + 1), Some(b'x' | b'X')) {
+                i += 2;
+                while i < body.len() && body[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                tokens.push(Tok::OtherNum);
+                continue;
+            }
+            let mut pure_int = b.is_ascii_digit();
+            while i < body.len() && body[i].is_ascii_digit() {
+                i += 1;
+            }
+            if body.get(i) == Some(&b'.') && body.get(i + 1) != Some(&b'.') {
+                pure_int = false;
+                i += 1;
+                while i < body.len() && body[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if matches!(body.get(i), Some(b'e' | b'E')) {
+                pure_int = false;
+                i += 1;
+                if matches!(body.get(i), Some(b'+' | b'-')) {
+                    i += 1;
+                }
+                while i < body.len() && body[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if body
+                .get(i)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+            {
+                return None;
+            }
+            if pure_int {
+                match std::str::from_utf8(&body[start..i]).ok().and_then(|s| s.parse::<usize>().ok()) {
+                    Some(n) => tokens.push(Tok::Int(n)),
+                    None => tokens.push(Tok::OtherNum),
+                }
+            } else {
+                tokens.push(Tok::OtherNum);
+            }
+            continue;
+        }
+        // Two- and three-char operators
+        let next = body.get(i + 1).copied();
+        if matches!(
+            (b, next),
+            (b'=', Some(b'='))
+                | (b'~', Some(b'='))
+                | (b'<', Some(b'='))
+                | (b'>', Some(b'='))
+        ) {
+            tokens.push(Tok::Op2);
+            i += 2;
+            continue;
+        }
+        if b == b'.' && next == Some(b'.') {
+            i += if body.get(i + 2) == Some(&b'.') { 3 } else { 2 };
+            tokens.push(Tok::Op2);
+            continue;
+        }
+        if matches!(
+            b,
+            b'[' | b']'
+                | b'('
+                | b')'
+                | b'{'
+                | b'}'
+                | b','
+                | b'.'
+                | b':'
+                | b';'
+                | b'='
+                | b'+'
+                | b'-'
+                | b'*'
+                | b'/'
+                | b'%'
+                | b'^'
+                | b'#'
+                | b'<'
+                | b'>'
+        ) {
+            tokens.push(Tok::Punct(b));
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    Some(tokens)
+}
+
+fn is_single_key_arg1_command(cmd: &[u8]) -> bool {
+    let mut upper = [0u8; 24];
+    if cmd.is_empty() || cmd.len() > upper.len() {
+        return false;
+    }
+    for (dst, &src) in upper.iter_mut().zip(cmd.iter()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    matches!(
+        &upper[..cmd.len()],
+        b"GET"
+            | b"SET"
+            | b"SETNX"
+            | b"SETEX"
+            | b"PSETEX"
+            | b"GETSET"
+            | b"GETDEL"
+            | b"GETEX"
+            | b"APPEND"
+            | b"STRLEN"
+            | b"SUBSTR"
+            | b"GETRANGE"
+            | b"SETRANGE"
+            | b"INCR"
+            | b"DECR"
+            | b"INCRBY"
+            | b"DECRBY"
+            | b"INCRBYFLOAT"
+            | b"TTL"
+            | b"PTTL"
+            | b"EXPIRE"
+            | b"PEXPIRE"
+            | b"EXPIREAT"
+            | b"PEXPIREAT"
+            | b"EXPIRETIME"
+            | b"PEXPIRETIME"
+            | b"PERSIST"
+            | b"TYPE"
+            | b"HGET"
+            | b"HSET"
+            | b"HSETNX"
+            | b"HMSET"
+            | b"HMGET"
+            | b"HDEL"
+            | b"HEXISTS"
+            | b"HLEN"
+            | b"HKEYS"
+            | b"HVALS"
+            | b"HGETALL"
+            | b"HINCRBY"
+            | b"HINCRBYFLOAT"
+            | b"HSTRLEN"
+            | b"HRANDFIELD"
+            | b"LPUSH"
+            | b"RPUSH"
+            | b"LPUSHX"
+            | b"RPUSHX"
+            | b"LPOP"
+            | b"RPOP"
+            | b"LLEN"
+            | b"LINDEX"
+            | b"LRANGE"
+            | b"LSET"
+            | b"LTRIM"
+            | b"LINSERT"
+            | b"LREM"
+            | b"LPOS"
+            | b"SADD"
+            | b"SREM"
+            | b"SISMEMBER"
+            | b"SMISMEMBER"
+            | b"SCARD"
+            | b"SMEMBERS"
+            | b"SRANDMEMBER"
+            | b"SPOP"
+            | b"ZADD"
+            | b"ZREM"
+            | b"ZINCRBY"
+            | b"ZSCORE"
+            | b"ZMSCORE"
+            | b"ZRANK"
+            | b"ZREVRANK"
+            | b"ZCARD"
+            | b"ZCOUNT"
+            | b"ZLEXCOUNT"
+            | b"ZPOPMIN"
+            | b"ZPOPMAX"
+            | b"ZRANGE"
+            | b"ZREVRANGE"
+            | b"ZRANGEBYSCORE"
+            | b"ZREVRANGEBYSCORE"
+            | b"ZRANGEBYLEX"
+            | b"ZREVRANGEBYLEX"
+            | b"PFADD"
+            | b"SETBIT"
+            | b"GETBIT"
+            | b"BITCOUNT"
+            | b"BITPOS"
+            | b"BITFIELD"
+            | b"BITFIELD_RO"
+            | b"JSON.GET"
+            | b"JSON.SET"
+            | b"JSON.DEL"
+            | b"JSON.FORGET"
+            | b"JSON.NUMINCRBY"
+            | b"JSON.NUMMULTBY"
+            | b"JSON.TYPE"
+            | b"JSON.STRLEN"
+            | b"JSON.STRAPPEND"
+            | b"JSON.ARRLEN"
+            | b"JSON.ARRAPPEND"
+            | b"JSON.ARRINDEX"
+            | b"JSON.ARRINSERT"
+            | b"JSON.ARRPOP"
+            | b"JSON.ARRTRIM"
+            | b"JSON.OBJLEN"
+            | b"JSON.OBJKEYS"
+            | b"JSON.TOGGLE"
+            | b"JSON.CLEAR"
+            | b"JSON.MERGE"
+            | b"XADD"
+            | b"XLEN"
+            | b"XRANGE"
+            | b"XREVRANGE"
+    )
+}
+
+fn is_all_args_keys_command(cmd: &[u8]) -> bool {
+    let mut upper = [0u8; 16];
+    if cmd.is_empty() || cmd.len() > upper.len() {
+        return false;
+    }
+    for (dst, &src) in upper.iter_mut().zip(cmd.iter()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    matches!(
+        &upper[..cmd.len()],
+        b"DEL" | b"UNLINK" | b"EXISTS" | b"TOUCH" | b"MGET" | b"PFCOUNT" | b"SUNION" | b"SINTER" | b"SDIFF"
+    )
+}
+
+/// Sound static analysis determining whether `script` can execute concurrently
+/// holding only its declared `KEYS[1..=max_k]` shards (without `turn()` or a
+/// full-store hold).
+///
+/// Returns `Some(max_k)` (with `1 <= max_k <= FAST_MAX_KEYS`) only when the
+/// script is provably acyclic, bounded, does not mutate `KEYS`, and invokes
+/// Redis only through single-key or all-key commands whose key arguments are
+/// literal `KEYS[k]` slots. Any doubt returns `None` (`FullHold`).
+pub(crate) fn classify_fast_keys(script: &[u8], flags: Flags) -> Option<usize> {
+    // `no-cluster` flag bit is 4 in `Flags::others`.
+    if flags.others & 4 != 0 {
+        return None;
+    }
+    let tokens = lex_lua_for_fast_keys(script)?;
+    let mut max_key = 0usize;
+
+    let parse_key_slot = |at: usize| -> Option<usize> {
+        match (
+            tokens.get(at),
+            tokens.get(at + 1),
+            tokens.get(at + 2),
+            tokens.get(at + 3),
+        ) {
+            (
+                Some(Tok::Ident(b"KEYS")),
+                Some(Tok::Punct(b'[')),
+                Some(Tok::Int(k)),
+                Some(Tok::Punct(b']')),
+            ) if (1..=FAST_MAX_KEYS).contains(k) => Some(*k),
+            _ => None,
+        }
+    };
+
+    for (i, tok) in tokens.iter().enumerate() {
+        let Tok::Ident(id) = tok else {
+            continue;
+        };
+        let is_redis_pcall = *id == b"pcall"
+            && i >= 2
+            && matches!(
+                (&tokens[i - 2], &tokens[i - 1]),
+                (Tok::Ident(b"redis"), Tok::Punct(b'.'))
+            );
+        if matches!(
+            *id,
+            b"for"
+                | b"while"
+                | b"repeat"
+                | b"function"
+                | b"goto"
+                | b"_G"
+                | b"load"
+                | b"loadstring"
+                | b"coroutine"
+                | b"debug"
+                | b"xpcall"
+                | b"setmetatable"
+                | b"getmetatable"
+                | b"rawset"
+                | b"rawget"
+                | b"setfenv"
+                | b"getfenv"
+                | b"rep"
+                | b"find"
+                | b"match"
+                | b"gmatch"
+                | b"gsub"
+        ) || (*id == b"pcall" && !is_redis_pcall)
+        {
+            return None;
+        }
+
+        if *id == b"KEYS" {
+            if i > 0 && matches!(tokens[i - 1], Tok::Punct(b'.' | b':')) {
+                return None;
+            }
+            let k = parse_key_slot(i)?;
+            if matches!(tokens.get(i + 4), Some(Tok::Punct(b'='))) {
+                return None;
+            }
+            max_key = max_key.max(k);
+            continue;
+        }
+
+        if *id == b"redis" {
+            if i > 0 && matches!(tokens[i - 1], Tok::Punct(b'.' | b':')) {
+                return None;
+            }
+            let (Some(Tok::Punct(b'.')), Some(Tok::Ident(method)), Some(Tok::Punct(b'('))) =
+                (tokens.get(i + 1), tokens.get(i + 2), tokens.get(i + 3))
+            else {
+                return None;
+            };
+            match *method {
+                b"error_reply" | b"status_reply" | b"sha1hex" | b"log" | b"setresp" => {}
+                b"call" | b"pcall" => {
+                    let (Some(Tok::PlainStr(cmd)), Some(Tok::Punct(b','))) =
+                        (tokens.get(i + 4), tokens.get(i + 5))
+                    else {
+                        return None;
+                    };
+                    if is_single_key_arg1_command(cmd) {
+                        let k = parse_key_slot(i + 6)?;
+                        if !matches!(tokens.get(i + 10), Some(Tok::Punct(b',' | b')'))) {
+                            return None;
+                        }
+                        max_key = max_key.max(k);
+                    } else if is_all_args_keys_command(cmd) {
+                        let mut pos = i + 6;
+                        loop {
+                            let k = parse_key_slot(pos)?;
+                            max_key = max_key.max(k);
+                            pos += 4;
+                            match tokens.get(pos) {
+                                Some(Tok::Punct(b',')) => pos += 1,
+                                Some(Tok::Punct(b')')) => break,
+                                _ => return None,
+                            }
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    (max_key >= 1).then_some(max_key)
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+    use crate::store::Store;
+
+    #[test]
+    fn classify_fast_keys_positive_and_negative_cases() {
+        let plain = Flags::default();
+        let ro = Flags { shebang: true, no_writes: true, others: 0 };
+        let no_cluster = Flags { shebang: true, no_writes: false, others: 4 };
+
+        // Positive cases: provably KEYS-scoped, acyclic, bounded.
+        assert_eq!(
+            classify_fast_keys(b"return redis.call('set', KEYS[1], ARGV[1])", plain),
+            Some(1)
+        );
+        assert_eq!(
+            classify_fast_keys(b"return redis.call('GET', KEYS[1])", ro),
+            Some(1)
+        );
+        assert_eq!(
+            classify_fast_keys(
+                b"if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+                plain
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            classify_fast_keys(
+                b"local c = redis.call('INCR', KEYS[1]); if tonumber(c) == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end; return c",
+                plain
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            classify_fast_keys(
+                b"local a = redis.call('GET', KEYS[1]); local b = redis.call('GET', KEYS[2]); redis.call('SET', KEYS[1], b or ''); redis.call('SET', KEYS[2], a or ''); return redis.call('MGET', KEYS[1], KEYS[2])",
+                plain
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            classify_fast_keys(
+                b"#!lua flags=no-writes\n-- comment\nreturn redis.pcall('JSON.GET', KEYS[1], '$')",
+                ro
+            ),
+            Some(1)
+        );
+
+        // Negative cases: MUST fall back to FullHold (None).
+        let rejected: &[(&str, &[u8], Flags)] = &[
+            (
+                "undeclared literal key (PRODUCE pattern)",
+                b"redis.call('SET', KEYS[1], ARGV[1]); return redis.call('INCR', 'ss:produced')",
+                plain,
+            ),
+            (
+                "key concatenation suffix",
+                b"return redis.call('GET', KEYS[1] .. ':suffix')",
+                plain,
+            ),
+            (
+                "for loop",
+                b"for i = 1, 5 do redis.call('INCR', KEYS[1]) end; return 1",
+                plain,
+            ),
+            (
+                "while loop",
+                b"while true do end",
+                plain,
+            ),
+            (
+                "repeat loop",
+                b"repeat until true; return redis.call('GET', KEYS[1])",
+                plain,
+            ),
+            (
+                "function definition",
+                b"local function f() return redis.call('GET', KEYS[1]) end return f()",
+                plain,
+            ),
+            (
+                "global pcall",
+                b"return pcall(tonumber, KEYS[1])",
+                plain,
+            ),
+            (
+                "mutate KEYS table",
+                b"KEYS = {'other'}; return redis.call('GET', KEYS[1])",
+                plain,
+            ),
+            (
+                "mutate KEYS slot",
+                b"KEYS[1] = 'other'; return redis.call('GET', KEYS[1])",
+                plain,
+            ),
+            (
+                "pass KEYS table to table.insert",
+                b"table.insert(KEYS, 'other'); return redis.call('GET', KEYS[1])",
+                plain,
+            ),
+            (
+                "SELECT command",
+                b"redis.call('SELECT', 1); return redis.call('GET', KEYS[1])",
+                plain,
+            ),
+            (
+                "PUBLISH command",
+                b"redis.call('PUBLISH', KEYS[1], ARGV[1])",
+                plain,
+            ),
+            (
+                "FLUSHALL command",
+                b"redis.call('FLUSHALL'); return redis.call('GET', KEYS[1])",
+                plain,
+            ),
+            (
+                "HIMPORT command",
+                b"return redis.call('HIMPORT', KEYS[1], ARGV[1])",
+                plain,
+            ),
+            (
+                "no-cluster flag",
+                b"return redis.call('GET', KEYS[1])",
+                no_cluster,
+            ),
+            (
+                "zero KEYS referenced",
+                b"return 1",
+                plain,
+            ),
+            (
+                "KEYS index out of range",
+                b"return redis.call('GET', KEYS[17])",
+                plain,
+            ),
+            (
+                "indirect redis alias",
+                b"local r = redis; return r.call('GET', KEYS[1])",
+                plain,
+            ),
+        ];
+        for &(name, code, flags) in rejected {
+            assert_eq!(
+                classify_fast_keys(code, flags),
+                None,
+                "expected None for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_evalsha_fast_path_and_full_hold_interleaving() {
+        let engine = Arc::new(Engine::new(Store::new(32)));
+        let incr_script = b"return redis.call('INCR', KEYS[1])";
+        let Resp::Bulk(incr_sha) = engine.execute(&[
+            Bytes::from_static(b"SCRIPT"),
+            Bytes::from_static(b"LOAD"),
+            Bytes::from_static(incr_script),
+        ]) else {
+            panic!("expected SHA from SCRIPT LOAD");
+        };
+        let full_script = b"local x = 0; for i = 1, 2 do x = redis.call('INCR', KEYS[1]) end; return x";
+        let Resp::Bulk(full_sha) = engine.execute(&[
+            Bytes::from_static(b"SCRIPT"),
+            Bytes::from_static(b"LOAD"),
+            Bytes::from_static(full_script),
+        ]) else {
+            panic!("expected SHA from SCRIPT LOAD");
+        };
+
+        const THREADS: usize = 16;
+        const ITERS: usize = 200;
+        let mut handles = Vec::with_capacity(THREADS);
+        for t in 0..THREADS {
+            let e = Arc::clone(&engine);
+            let incr_sha = incr_sha.clone();
+            let full_sha = full_sha.clone();
+            handles.push(std::thread::spawn(move || {
+                let own_key = Bytes::from(format!("own:{t}"));
+                let shared_key = Bytes::from_static(b"shared:counter");
+                for i in 0..ITERS {
+                    let (reply, _) = e.script_command(
+                        Kind::of(b"EVALSHA").unwrap(),
+                        0,
+                        &[
+                            Bytes::from_static(b"EVALSHA"),
+                            incr_sha.clone(),
+                            Bytes::from_static(b"1"),
+                            own_key.clone(),
+                        ],
+                        false,
+                        &mut nobody,
+                        None,
+                    );
+                    assert_eq!(reply, Resp::Integer((i + 1) as i64));
+
+                    // Interleave concurrent Fast Path on a shared key and FullHold scripts.
+                    let sha = if i % 20 == 0 { &full_sha } else { &incr_sha };
+                    let (reply, _) = e.script_command(
+                        Kind::of(b"EVALSHA").unwrap(),
+                        0,
+                        &[
+                            Bytes::from_static(b"EVALSHA"),
+                            sha.clone(),
+                            Bytes::from_static(b"1"),
+                            shared_key.clone(),
+                        ],
+                        false,
+                        &mut nobody,
+                        None,
+                    );
+                    assert!(matches!(reply, Resp::Integer(n) if n > 0));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Each thread ran 10 full_sha (+2 each = 20) and 190 incr_sha (+1 each = 190) = 210 per thread.
+        let expected = (THREADS * (10 * 2 + 190)) as i64;
+        assert_eq!(
+            engine.execute(&[Bytes::from_static(b"GET"), Bytes::from_static(b"shared:counter")]),
+            Resp::Bulk(Bytes::from(expected.to_string()))
+        );
+        // Scripting::state must stay idle after fast-path writes.
+        assert!(!engine.scripting().running());
+
+        // SCRIPT FLUSH invalidates every worker VM cleanly.
+        assert_eq!(
+            engine.execute(&[Bytes::from_static(b"SCRIPT"), Bytes::from_static(b"FLUSH")]),
+            Resp::ok()
+        );
+        let (reply, _) = engine.script_command(
+            Kind::of(b"EVALSHA").unwrap(),
+            0,
+            &[
+                Bytes::from_static(b"EVALSHA"),
+                incr_sha,
+                Bytes::from_static(b"1"),
+                Bytes::from_static(b"k"),
+            ],
+            false,
+            &mut nobody,
+            None,
+        );
+        assert!(matches!(reply, Resp::Error(ref e) if e.starts_with(b"NOSCRIPT")));
+    }
+
+    #[test]
+    fn eval_lru_eviction_and_numkeys_shortfall() {
+        let engine = Engine::new(Store::new(8));
+        // numkeys < max_k must safely fall back (not panic or misroute).
+        let (reply, _) = engine.script_command(
+            Kind::of(b"EVAL").unwrap(),
+            0,
+            &[
+                Bytes::from_static(b"EVAL"),
+                Bytes::from_static(b"return redis.call('GET', KEYS[1])"),
+                Bytes::from_static(b"0"),
+            ],
+            false,
+            &mut nobody,
+            None,
+        );
+        assert!(matches!(reply, Resp::Error(_)));
+
+        // Exceed EVAL_SCRIPTS (500) and verify the oldest script is evicted from catalog.
+        let first_code = Bytes::from_static(b"return redis.call('GET', KEYS[1]) -- 0");
+        let first_sha = hex(&sha1(&first_code));
+        for i in 0..=EVAL_SCRIPTS {
+            let code = Bytes::from(format!("return redis.call('GET', KEYS[1]) -- {i}"));
+            let (r, _) = engine.script_command(
+                Kind::of(b"EVAL").unwrap(),
+                0,
+                &[
+                    Bytes::from_static(b"EVAL"),
+                    code,
+                    Bytes::from_static(b"1"),
+                    Bytes::from_static(b"k"),
+                ],
+                false,
+                &mut nobody,
+                None,
+            );
+            assert_eq!(r, Resp::Null);
+        }
+        assert_eq!(
+            engine.execute(&[
+                Bytes::from_static(b"SCRIPT"),
+                Bytes::from_static(b"EXISTS"),
+                Bytes::from(first_sha),
+            ]),
+            Resp::Array(vec![Resp::Integer(0)])
+        );
     }
 }

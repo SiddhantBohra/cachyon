@@ -390,6 +390,92 @@ pub fn hash128(input: &[u8]) -> (u64, u64) {
     )
 }
 
+/// Per-process OS-random seed for [`RandomXxh3`], providing hash-flooding
+/// resistance without per-collection RNG overhead.
+static PROCESS_SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// A fast, DoS-resistant [`std::hash::BuildHasher`] backed by
+/// [`xxh3_64_with_seed`] with a per-process random 64-bit seed.
+#[derive(Clone, Copy, Debug)]
+pub struct RandomXxh3 {
+    seed: u64,
+}
+
+impl RandomXxh3 {
+    pub const fn with_seed(seed: u64) -> Self {
+        Self { seed }
+    }
+}
+
+impl Default for RandomXxh3 {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            seed: *PROCESS_SEED.get_or_init(rand::random),
+        }
+    }
+}
+
+/// Zero-allocation incremental [`std::hash::Hasher`] for [`RandomXxh3`].
+///
+/// Short inputs (including `Bytes` / `&[u8]` up to 56 bytes with their 8-byte
+/// length prefix, and fixed 20-byte SHA-1 keys) are buffered on the stack and
+/// hashed in a single [`xxh3_64_with_seed`] call; longer inputs fold streaming
+/// chunks without allocating.
+pub struct Xxh3Hasher {
+    seed: u64,
+    buf: [u8; 64],
+    len: usize,
+    acc: u64,
+    spilled: bool,
+}
+
+impl std::hash::BuildHasher for RandomXxh3 {
+    type Hasher = Xxh3Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        Xxh3Hasher {
+            seed: self.seed,
+            buf: [0u8; 64],
+            len: 0,
+            acc: 0,
+            spilled: false,
+        }
+    }
+}
+
+impl std::hash::Hasher for Xxh3Hasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if !self.spilled && self.len + bytes.len() <= self.buf.len() {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            return;
+        }
+        if self.len > 0 {
+            self.acc = xxh3_64_with_seed(&self.buf[..self.len], self.seed ^ self.acc);
+            self.len = 0;
+            self.spilled = true;
+        } else if !self.spilled {
+            self.spilled = true;
+        }
+        let step_seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15) ^ self.acc;
+        self.acc = xxh3_64_with_seed(bytes, step_seed);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        if !self.spilled {
+            xxh3_64_with_seed(&self.buf[..self.len], self.seed)
+        } else if self.len > 0 {
+            xxh3_64_with_seed(&self.buf[..self.len], self.seed ^ self.acc)
+        } else {
+            self.acc
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +680,33 @@ mod tests {
                     "skewed {half}-bit distribution for {name} keys: chi2={chi2:.2}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn random_xxh3_bytes_and_slice_lookup_equivalence() {
+        use bytes::Bytes;
+        use std::collections::HashMap;
+        use std::hash::BuildHasher;
+
+        let build = RandomXxh3::with_seed(0x1234_5678_9abc_def0);
+        let mut map: HashMap<Bytes, usize, RandomXxh3> =
+            HashMap::with_hasher(build);
+
+        let lengths = [0usize, 1, 3, 8, 16, 20, 55, 56, 57, 64, 65, 128, 256, 512, 4096];
+        for &len in &lengths {
+            let raw: Vec<u8> = (0..len).map(|i| (i * 29 + 13) as u8).collect();
+            let b = Bytes::from(raw.clone());
+            assert_eq!(
+                build.hash_one(&b),
+                build.hash_one(raw.as_slice()),
+                "hash mismatch for len={len}"
+            );
+            map.insert(b, len);
+        }
+        for &len in &lengths {
+            let raw: Vec<u8> = (0..len).map(|i| (i * 29 + 13) as u8).collect();
+            assert_eq!(map.get(raw.as_slice()), Some(&len), "lookup failed for len={len}");
         }
     }
 }
