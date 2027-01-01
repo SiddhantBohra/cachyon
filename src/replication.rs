@@ -738,10 +738,11 @@ pub struct Replication {
     hot: HotFlags,
     /// Lock-free mirror of `RoleState::generation` for fast generation checks.
     generation: AtomicU64,
-    /// Deferred `store.activate_hooks()` when `REPLICAOF NO ONE` runs inside
-    /// `MULTI`/`EXEC` while shard locks are held; flushed by `EXEC` right after
-    /// releasing its `Hold` before replying to the client.
-    pending_hooks_activation: AtomicBool,
+    /// Deferred `promote_to_master()` when `REPLICAOF NO ONE` runs on a replica
+    /// inside `MULTI`/`EXEC` while shard locks are held; executed by `EXEC`
+    /// right after releasing its `Hold` before replying to the client so
+    /// `master_apply_lock` and `store.activate_hooks()` run cleanly in order.
+    pending_promote: AtomicBool,
     /// Store replica-mode flag so reads on a replica suppress lazy expiry deletes.
     replica_flag: Option<ReplicaFlag>,
 
@@ -811,7 +812,7 @@ impl Replication {
         Replication {
             hot: HotFlags::default(),
             generation: AtomicU64::new(0),
-            pending_hooks_activation: AtomicBool::new(false),
+            pending_promote: AtomicBool::new(false),
             replica_flag,
             masterauth: Mutex::new(String::new()),
             replica_read_only: AtomicBool::new(true),
@@ -874,12 +875,11 @@ impl Replication {
         }
     }
 
-    /// Whether a promotion inside `MULTI`/`EXEC` deferred `store.activate_hooks()`
-    /// until `EXEC` releases its shard `Hold`.
+    /// Whether a `REPLICAOF NO ONE` inside `MULTI`/`EXEC` on a replica deferred
+    /// promotion until `EXEC` releases its shard `Hold`.
     #[inline]
-    pub(crate) fn take_pending_hooks_activation(&self) -> bool {
-        self.pending_hooks_activation
-            .swap(false, Ordering::AcqRel)
+    pub(crate) fn take_pending_promote(&self) -> bool {
+        self.pending_promote.swap(false, Ordering::AcqRel)
     }
 
     #[inline]
@@ -1753,12 +1753,14 @@ impl Replication {
             return;
         }
         let engine = self.engine_weak().upgrade();
-        let holding = engine.as_ref().is_some_and(|e| e.store().is_holding());
-        let _apply = if holding {
-            self.master_apply_lock.try_lock()
-        } else {
-            Some(self.master_apply_lock.lock())
-        };
+        if engine.as_ref().is_some_and(|e| e.store().is_holding()) {
+            // Defer promotion until `EXEC` drops its shard `Hold` (before
+            // replying) so `master_apply_lock` and `store.activate_hooks()`
+            // acquire locks cleanly without AB-BA deadlock or recording gaps.
+            self.pending_promote.store(true, Ordering::Release);
+            return;
+        }
+        let _apply = self.master_apply_lock.lock();
         let promoted = {
             let mut state = self.role.lock();
             let old = std::mem::replace(&mut state.role, Role::Master);
@@ -1789,16 +1791,10 @@ impl Replication {
         };
         // Only activate store hooks when promoting a synced replica so
         // standalone primaries stay hook-free until replication begins.
-        // If called inside `MULTI`/`EXEC` while shard locks are held, defer
-        // `activate_hooks()` until `EXEC` drops its `Hold` (before replying).
         if has_synced {
             if let Some(engine) = &engine {
                 if !engine.store().hooks_active() {
-                    if holding {
-                        self.pending_hooks_activation.store(true, Ordering::Release);
-                    } else {
-                        engine.store().activate_hooks();
-                    }
+                    engine.store().activate_hooks();
                 }
             }
         }

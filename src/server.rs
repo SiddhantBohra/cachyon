@@ -2069,10 +2069,8 @@ fn transaction_step(
             client.executing = None;
             // What a queued REPLICAOF NO ONE on a replica deferred until the
             // transaction released its shard hold.
-            if engine.replication().take_pending_hooks_activation()
-                && !engine.store().hooks_active()
-            {
-                engine.store().activate_hooks();
+            if engine.replication().take_pending_promote() {
+                engine.replication().promote_to_master();
             }
             // What a queued CLIENT TRACKING could not tell the shards.
             if std::mem::take(&mut client.sync_pending) {

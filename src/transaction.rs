@@ -291,9 +291,10 @@ impl Engine {
         let mut replies = Vec::with_capacity(queue.len());
         for args in queue {
             // Asked before the step, so that the step knows the database
-            // of what it logs. (What the connection answers itself changes
-            // nothing in the store.)
-            let turn = connection(args);
+            // of what it logs. Wrap in `run_outside` so connection-handled
+            // `PUBLISH`/`SPUBLISH` commands record into `repl_log` in exact
+            // transaction order rather than flushing ahead of earlier writes.
+            let turn = running.run_outside(|| connection(args));
             let db = match &turn {
                 Turn::Run(db) => *db,
                 Turn::Answered(_) => 0,

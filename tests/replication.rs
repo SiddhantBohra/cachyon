@@ -1945,6 +1945,75 @@ async fn publish_inside_multi_and_lua_arrives_after_keyspace_writes_on_replica()
     );
     assert_eq!(rc.cmd(&["GET", "ord:lua"]).await, Resp::bulk("ready"));
 
+    // 3. Assert exact raw wire order on the primary's replication stream for
+    //    both MULTI/EXEC and Lua (SET must strictly precede PUBLISH inside MULTI..EXEC).
+    let mut raw = TcpStream::connect(primary.addr).await.unwrap();
+    raw.write_all(
+        b"*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$13\r\ncachyon-snap1\r\n*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n",
+    )
+    .await
+    .unwrap();
+    let mut buf = BytesMut::with_capacity(8192);
+    assert_eq!(read_crlf_line(&mut raw, &mut buf).await, b"+OK");
+    assert!(read_crlf_line(&mut raw, &mut buf).await.starts_with(b"+FULLRESYNC "));
+    assert_eq!(read_crlf_line(&mut raw, &mut buf).await, b"$CACHYON-STREAM");
+    loop {
+        let l = read_crlf_line(&mut raw, &mut buf).await;
+        let n: usize = std::str::from_utf8(&l[1..]).unwrap().parse().unwrap();
+        if n == 0 {
+            break;
+        }
+        while buf.len() < n {
+            assert!(raw.read_buf(&mut buf).await.unwrap() > 0);
+        }
+        buf.advance(n);
+    }
+
+    assert_eq!(pc.cmd(&["MULTI"]).await, Resp::ok());
+    assert_eq!(pc.cmd(&["SET", "kmulti", "v"]).await, Resp::simple("QUEUED"));
+    assert_eq!(pc.cmd(&["PUBLISH", "chmulti", "m"]).await, Resp::simple("QUEUED"));
+    assert_eq!(
+        pc.cmd(&["EXEC"]).await,
+        Resp::Array(vec![Resp::ok(), Resp::Integer(0)])
+    );
+    assert_eq!(
+        pc.cmd(&[
+            "EVAL",
+            "redis.call('SET', 'klua', 'v'); return redis.call('PUBLISH', 'chlua', 'm')",
+            "0",
+        ])
+        .await,
+        Resp::Integer(0)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !buf.windows(b"chlua".len()).any(|w| w == b"chlua")
+        || !buf.windows(b"EXEC".len()).skip(1).any(|w| w == b"EXEC")
+    {
+        assert!(Instant::now() < deadline, "did not receive raw stream commands");
+        let n = tokio::time::timeout(Duration::from_secs(2), raw.read_buf(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+    }
+    let stream_text = String::from_utf8_lossy(&buf);
+    let multi_pos = stream_text.find("MULTI").expect("missing MULTI");
+    let kmulti_pos = stream_text.find("kmulti").expect("missing kmulti");
+    let chmulti_pos = stream_text.find("chmulti").expect("missing chmulti");
+    let exec_pos = stream_text.find("EXEC").expect("missing EXEC");
+    assert!(
+        multi_pos < kmulti_pos && kmulti_pos < chmulti_pos && chmulti_pos < exec_pos,
+        "wrong MULTI/EXEC stream order: {stream_text:?}"
+    );
+    let klua_pos = stream_text.find("klua").expect("missing klua");
+    let chlua_pos = stream_text.find("chlua").expect("missing chlua");
+    assert!(
+        exec_pos < klua_pos && klua_pos < chlua_pos,
+        "wrong Lua stream order: {stream_text:?}"
+    );
+    drop(raw);
+
     replica.shutdown().await;
     primary.shutdown().await;
 }
