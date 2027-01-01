@@ -59,6 +59,7 @@ fn free_port() -> u16 {
 struct SpawnedServer {
     child: Child,
     port: u16,
+    startup_logs: Vec<String>,
     _logs: mpsc::Receiver<String>,
 }
 
@@ -112,6 +113,7 @@ impl SpawnedServer {
         SpawnedServer {
             child,
             port,
+            startup_logs: seen,
             _logs: rx,
         }
     }
@@ -444,14 +446,24 @@ repl-backlog-size 2mb
 "#,
     );
 
-    // 1) Positional config file + CLI overrides (--maxclients, --maxmemory).
+    // 1) Positional config file + CLI overrides (--maxclients, --maxmemory) + non-zero latency-monitor-threshold warning.
     let server = SpawnedServer::start(&[
         conf.to_string_lossy().into_owned(),
         "--maxclients".into(),
         "4500".into(),
         "--maxmemory".into(),
         "12mb".into(),
+        "--latency-monitor-threshold".into(),
+        "50".into(),
     ]);
+    assert!(
+        server
+            .startup_logs
+            .iter()
+            .any(|line| line.contains("latency-monitor-threshold")),
+        "expected startup warning for non-zero latency-monitor-threshold, logs: {:?}",
+        server.startup_logs
+    );
     let mut client = RespClient::connect(server.port);
     // Auth required using unescaped password from config file.
     assert_eq!(client.send(&["AUTH", "p@ss \"word\" A"]), Resp::ok());
@@ -525,6 +537,11 @@ slaveof 127.0.0.1 {unreachable_port}
             data_dir.display()
         ),
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&conf_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let server = SpawnedServer::start(&[conf_path.to_string_lossy().into_owned()]);
     let mut client = RespClient::connect(server.port);
@@ -584,6 +601,14 @@ slaveof 127.0.0.1 {unreachable_port}
     for entry in std::fs::read_dir(dir.path()).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(!name.ends_with(".tmp"), "leftover tmp file: {name}");
+    }
+
+    // Verify original restrictive Unix permissions (0600) were preserved across rewrite.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&conf_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "CONFIG REWRITE changed mode to {mode:o}");
     }
 
     // Restart server from the rewritten file and verify every mutated setting.

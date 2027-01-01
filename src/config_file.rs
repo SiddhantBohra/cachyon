@@ -1127,8 +1127,11 @@ pub fn rewrite_config_text(original: &str, state: &RewriteState) -> String {
 }
 
 /// Atomically rewrite `path` in place using `tmp` + `sync_all` + `rename` in
-/// the same directory.
+/// the same directory, preserving the original file's permissions.
 pub fn rewrite_config_file(path: &Path, state: &RewriteState) -> Result<()> {
+    let orig_perms = std::fs::metadata(path)
+        .with_context(|| format!("cannot stat config file '{}'", path.display()))?
+        .permissions();
     let original = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read config file '{}'", path.display()))?;
     let rewritten = rewrite_config_text(&original, state);
@@ -1142,13 +1145,26 @@ pub fn rewrite_config_file(path: &Path, state: &RewriteState) -> Result<()> {
     let tmp_path = parent.join(format!(".cachyon.conf.{pid}.{seq}.tmp"));
 
     let write_res = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Create the staging file restricted to owner-only while writing
+            // secrets, then apply the original file's exact permissions.
+            opts.mode(0o600);
+        }
+        let mut file = opts
             .open(&tmp_path)
             .with_context(|| format!("cannot create temporary file '{}'", tmp_path.display()))?;
         file.write_all(rewritten.as_bytes())
             .with_context(|| format!("cannot write temporary file '{}'", tmp_path.display()))?;
+        file.set_permissions(orig_perms).with_context(|| {
+            format!(
+                "cannot preserve permissions on temporary file '{}'",
+                tmp_path.display()
+            )
+        })?;
         file.sync_all()
             .with_context(|| format!("cannot sync temporary file '{}'", tmp_path.display()))?;
         drop(file);

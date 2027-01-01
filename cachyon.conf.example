@@ -108,7 +108,9 @@ slowlog-log-slower-than 10000
 # Maximum number of entries kept in the slowlog ring buffer.
 slowlog-max-len 128
 
-# Latency monitor threshold in milliseconds (0 = disabled).
+# Latency monitor threshold in milliseconds (0 = disabled; non-zero values are
+# accepted for Redis config compatibility with a startup warning while LATENCY
+# HISTOGRAM remains active).
 latency-monitor-threshold 0
 
 ################################## METRICS ####################################

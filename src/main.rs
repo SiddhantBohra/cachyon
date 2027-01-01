@@ -129,6 +129,7 @@ struct Config {
     slowlog_max_len: Option<u64>,
     slowlog_entry_max_argc: Option<u64>,
     slowlog_entry_max_string_len: Option<u64>,
+    latency_monitor_threshold: Option<u64>,
     replica_read_only: Option<bool>,
     repl_backlog_size: Option<u64>,
     repl_ping_replica_period: Option<u64>,
@@ -535,6 +536,7 @@ fn parse_args() -> Result<Config> {
         slowlog_max_len: merged.slowlog_max_len,
         slowlog_entry_max_argc: merged.slowlog_entry_max_argc,
         slowlog_entry_max_string_len: merged.slowlog_entry_max_string_len,
+        latency_monitor_threshold: merged.latency_monitor_threshold,
         replica_read_only: merged.replica_read_only,
         repl_backlog_size: merged.repl_backlog_size,
         repl_ping_replica_period: merged.repl_ping_replica_period,
@@ -653,6 +655,15 @@ async fn run() -> Result<()> {
         config.slowlog_entry_max_argc,
         config.slowlog_entry_max_string_len,
     );
+    if let Some(ms) = config.latency_monitor_threshold {
+        if ms > 0 {
+            tracing::warn!(
+                latency_monitor_threshold_ms = ms,
+                "latency-monitor-threshold is accepted for Redis config compatibility, \
+                 but spike monitoring is disabled (LATENCY HISTOGRAM is always active)"
+            );
+        }
+    }
     if let Some(ro) = config.replica_read_only {
         engine.replication().set_replica_read_only(ro);
     }
