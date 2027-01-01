@@ -1663,6 +1663,11 @@ impl Replication {
                 match res {
                     Ok((_, true)) => {}
                     Ok((_, false)) => {
+                        if !chunk_tx.is_closed() {
+                            let _ = chunk_tx.send(Err(io::Error::other(
+                                "replica sync catchup buffer overflowed during snapshot",
+                            )));
+                        }
                         completed = false;
                         break;
                     }

@@ -2508,6 +2508,25 @@ async fn stalled_replica_sync_buffer_overflow_aborts_snapshot_and_releases_cow()
     .unwrap();
     assert_eq!(primary_engine.store().cow_memory(), 0);
 
+    // Drain everything the primary sent on `stalled` until EOF and verify that
+    // the aborted snapshot stream NEVER emitted the valid `$0\r\n` terminator.
+    let mut drained = Vec::new();
+    let mut tmp = [0u8; 16 * 1024];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), stalled.read(&mut tmp))
+            .await
+            .expect("primary did not close overflowed replica socket")
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        drained.extend_from_slice(&tmp[..n]);
+    }
+    assert!(
+        !drained.ends_with(b"$0\r\n"),
+        "aborted SyncBuffer-overflowed snapshot must never emit a valid $0\\r\\n terminator"
+    );
+
     drop(stalled);
     drop(pc);
     drop(journal);

@@ -920,11 +920,25 @@ async fn serve_replica<S: ConnectionStream + Send + 'static>(
 
         let frame_max = engine.replication().snapshot_frame_bytes();
         while let Some(chunk) = snap.next_chunk().await? {
+            if engine.replication().is_sync_buffer_overflowed(replica_id) {
+                tracing::warn!(
+                    replica_id,
+                    "replica sync catchup buffer overflowed during snapshot transfer, aborting without terminator"
+                );
+                return Ok(());
+            }
             let bytes = chunk.as_bytes();
             if bytes.is_empty() {
                 continue;
             }
             for frame in bytes.chunks(frame_max) {
+                if engine.replication().is_sync_buffer_overflowed(replica_id) {
+                    tracing::warn!(
+                        replica_id,
+                        "replica sync catchup buffer overflowed during snapshot transfer, aborting without terminator"
+                    );
+                    return Ok(());
+                }
                 let len_hdr = format!("${}\r\n", frame.len());
                 let write_timeout = Duration::from_secs(engine.replication().repl_timeout());
                 tokio::time::timeout(write_timeout, socket.write_reply(len_hdr.as_bytes()))
@@ -939,6 +953,13 @@ async fn serve_replica<S: ConnectionStream + Send + 'static>(
                     })??;
                 engine.replication().touch_replica_io(replica_id);
             }
+        }
+        if engine.replication().is_sync_buffer_overflowed(replica_id) {
+            tracing::warn!(
+                replica_id,
+                "replica sync catchup buffer overflowed before snapshot terminator, aborting"
+            );
+            return Ok(());
         }
         let write_timeout = Duration::from_secs(engine.replication().repl_timeout());
         tokio::time::timeout(write_timeout, socket.write_reply(b"$0\r\n"))
