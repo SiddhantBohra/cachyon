@@ -233,6 +233,7 @@ pub(crate) fn usage(key: &[u8], value: ValueRef<'_>, expiring: bool, samples: us
             let per_node = 96 + u64::from(set.m()) * 8 + vec_bytes;
             128 + set.len() as u64 * per_node
         }
+        ValueRef::Json(doc) => doc.memory_usage() as u64,
     };
     KEY_OVERHEAD + key.len() as u64 + if expiring { EXPIRY_OVERHEAD } else { 0 } + body
 }

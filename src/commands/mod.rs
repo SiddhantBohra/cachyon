@@ -16,6 +16,7 @@ pub mod hashes;
 pub mod hll;
 pub mod hotkeys;
 pub mod info;
+pub mod json;
 pub mod keyspace;
 pub mod lists;
 pub mod memory;
@@ -58,6 +59,7 @@ pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> 
         .or_else(|| streams::dispatch(store, name, args, now))
         .or_else(|| arrays::dispatch(store, name, args, now))
         .or_else(|| vectors::dispatch(store, name, args, now))
+        .or_else(|| json::dispatch(store, name, args, now))
 }
 
 /// Helpers shared by the command modules' tests.

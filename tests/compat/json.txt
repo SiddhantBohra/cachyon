@@ -1,0 +1,318 @@
+# RedisJSON (JSON.*): all 25 commands, legacy vs JSONPath ($), selectors,
+# filter expressions, RFC 7396 merge, formatting, RESP2 and RESP3, COPY,
+# DUMP/RESTORE, and error cases.
+#
+# What uses annotations:
+# * Multi-path JSON.GET uses a randomized HashMap in RedisJSON, so key order
+#   varies between calls on Redis itself; tested with @type here and verified
+#   by value in tests/json.rs.
+# * JSON.DEBUG MEMORY reports allocator-specific DOM byte sizes; tested with @type.
+
+# --- missing keys
+JSON.GET missing
+JSON.GET missing $
+JSON.GET missing .a
+JSON.TYPE missing
+JSON.TYPE missing $
+JSON.STRLEN missing
+JSON.STRLEN missing $
+JSON.STRAPPEND missing $ "\"x\""
+JSON.ARRLEN missing
+JSON.ARRLEN missing $
+JSON.ARRAPPEND missing $ 1
+JSON.ARRINDEX missing $ 1
+JSON.ARRINSERT missing $ 0 1
+JSON.ARRPOP missing
+JSON.ARRPOP missing $
+JSON.ARRTRIM missing $ 0 1
+JSON.OBJKEYS missing
+JSON.OBJKEYS missing $
+JSON.OBJLEN missing
+JSON.OBJLEN missing $
+JSON.NUMINCRBY missing $ 1
+JSON.NUMMULTBY missing $ 2
+JSON.NUMPOWBY missing $ 2
+JSON.TOGGLE missing $
+JSON.CLEAR missing
+JSON.CLEAR missing $
+JSON.DEL missing
+JSON.DEL missing $
+JSON.FORGET missing
+JSON.FORGET missing $
+JSON.RESP missing
+JSON.RESP missing $
+JSON.DEBUG MEMORY missing
+JSON.DEBUG MEMORY missing $
+JSON.DEBUG HELP
+JSON.DEBUG BOGUS
+
+# --- JSON.SET, TYPE, OBJECT ENCODING, COPY, NX/XX
+JSON.SET newk $.a 1
+JSON.SET newk .a 1
+JSON.SET newk $ "{\"a\":1}" XX
+JSON.SET newk $ "{\"a\":1}" NX
+TYPE newk
+OBJECT ENCODING newk
+JSON.SET newk $ "{\"a\":2}" NX
+JSON.GET newk
+JSON.SET newk $ "{\"a\":2,\"b\":\"hi\",\"c\":[1,2,3],\"d\":true,\"e\":null,\"f\":{\"x\":10}}" XX
+JSON.GET newk
+COPY newk newk_copy
+JSON.GET newk_copy
+JSON.SET newk $.g 7 NX
+JSON.SET newk $.g 8 NX
+JSON.SET newk $.g 9 XX
+JSON.SET newk $.nope 9 XX
+JSON.GET newk $.g
+JSON.SET newk $.missing.nested 1
+JSON.SET newk .missing.nested 1
+JSON.SET newk $.c[1] 20
+JSON.SET newk $.c[-1] 30
+JSON.SET newk $.c[99] 1
+JSON.SET newk $.c[*] 5 NX
+JSON.SET newk $.c[*] 5 XX
+JSON.GET newk $.c
+JSON.SET newk $ 1 NX XX
+JSON.SET dupk $ "{\"k\":1,\"k\":2}"
+JSON.GET dupk
+
+# --- wrong Redis type
+SET plainstr hello
+JSON.SET plainstr $ "{\"a\":1}"
+JSON.SET plainstr $.a 1
+JSON.GET plainstr
+JSON.TYPE plainstr
+JSON.DEL plainstr
+JSON.MERGE plainstr $ "{\"a\":1}"
+
+# --- JSON.GET single/multi path & formatting
+JSON.SET doc $ "{\"z\":1,\"a\":2,\"m\":\"hello\",\"arr\":[10,20,30],\"nested\":{\"k\":\"v\"},\"empty_arr\":[],\"empty_obj\":{}}"
+JSON.GET doc
+JSON.GET doc .
+JSON.GET doc $
+JSON.GET doc .z
+JSON.GET doc z
+JSON.GET doc $.z
+JSON.GET doc .missing
+JSON.GET doc $.missing
+@type JSON.GET doc .z .a
+JSON.GET doc .z .missing
+@type JSON.GET doc $.z $.a
+@type JSON.GET doc $.z $.missing
+JSON.GET doc INDENT "  " NEWLINE "\n" SPACE " " .
+JSON.GET doc INDENT "  " NEWLINE "\n" SPACE " " $
+JSON.GET doc INDENT "\t" $
+JSON.GET doc SPACE " " $
+JSON.GET doc NEWLINE "\n" $
+JSON.GET doc NOESCAPE $
+
+# --- JSON.TYPE
+JSON.SET types $ "{\"n\":null,\"b\":true,\"i\":42,\"f\":3.5,\"s\":\"ok\",\"a\":[1],\"o\":{\"x\":1}}"
+JSON.TYPE types
+JSON.TYPE types .
+JSON.TYPE types $
+JSON.TYPE types .n
+JSON.TYPE types .b
+JSON.TYPE types .i
+JSON.TYPE types .f
+JSON.TYPE types .s
+JSON.TYPE types .a
+JSON.TYPE types .o
+JSON.TYPE types .missing
+JSON.TYPE types $.missing
+JSON.TYPE types $.*
+
+# --- JSON.STRLEN & JSON.STRAPPEND
+JSON.SET strdoc $ "{\"s\":\"hello\",\"n\":123,\"u\":\"caf\\u00e9\"}"
+JSON.STRLEN strdoc .s
+JSON.STRLEN strdoc $.s
+JSON.STRLEN strdoc .u
+JSON.STRLEN strdoc $.u
+JSON.STRLEN strdoc .n
+JSON.STRLEN strdoc $.n
+JSON.STRLEN strdoc $.*
+JSON.STRAPPEND strdoc .s "\" world\""
+JSON.STRAPPEND strdoc $.s "\"!\""
+JSON.STRAPPEND strdoc $.n "\"!\""
+JSON.STRAPPEND strdoc .n "\"!\""
+JSON.GET strdoc .s
+JSON.SET rootstr $ "\"abc\""
+JSON.STRAPPEND rootstr "\"def\""
+JSON.GET rootstr
+
+# --- JSON.ARRLEN, ARRAPPEND, ARRINDEX, ARRINSERT, ARRPOP, ARRTRIM
+JSON.SET arrdoc $ "{\"a\":[1,2,3],\"b\":[1,1.0,\"x\",true,null,[1]],\"n\":5}"
+JSON.ARRLEN arrdoc .a
+JSON.ARRLEN arrdoc $.a
+JSON.ARRLEN arrdoc .n
+JSON.ARRLEN arrdoc $.n
+JSON.ARRAPPEND arrdoc .a 4 5
+JSON.ARRAPPEND arrdoc $.a 6
+JSON.ARRAPPEND arrdoc $.n 6
+JSON.ARRAPPEND arrdoc .n 6
+JSON.GET arrdoc .a
+JSON.ARRINDEX arrdoc .b 1
+JSON.ARRINDEX arrdoc .b 1.0
+JSON.ARRINDEX arrdoc .b "\"x\""
+JSON.ARRINDEX arrdoc .b true
+JSON.ARRINDEX arrdoc .b null
+JSON.ARRINDEX arrdoc .b "[1]"
+JSON.ARRINDEX arrdoc .b 1 1 0
+JSON.ARRINDEX arrdoc .b 1 0 -1
+JSON.ARRINDEX arrdoc .b 1 -5 -2
+JSON.ARRINDEX arrdoc $.b 1
+JSON.ARRINDEX arrdoc $.n 1
+JSON.ARRINDEX arrdoc .n 1
+JSON.ARRINSERT arrdoc .a 0 0
+JSON.ARRINSERT arrdoc $.a -1 99
+JSON.ARRINSERT arrdoc $.a 100 1
+JSON.ARRINSERT arrdoc $.a -100 1
+JSON.ARRINSERT arrdoc $.n 0 1
+JSON.GET arrdoc .a
+JSON.ARRPOP arrdoc .a
+JSON.ARRPOP arrdoc $.a 0
+JSON.ARRPOP arrdoc $.a 100
+JSON.ARRPOP arrdoc $.a -100
+JSON.ARRPOP arrdoc $.n
+JSON.GET arrdoc .a
+JSON.ARRTRIM arrdoc .a 1 2
+JSON.GET arrdoc .a
+JSON.ARRTRIM arrdoc $.a 0 0
+JSON.GET arrdoc .a
+JSON.ARRTRIM arrdoc $.a 10 20
+JSON.GET arrdoc .a
+JSON.ARRPOP arrdoc .a
+JSON.ARRPOP arrdoc $.a
+JSON.ARRTRIM arrdoc $.n 0 1
+
+# --- JSON.OBJKEYS & JSON.OBJLEN
+JSON.SET objdoc $ "{\"z\":1,\"a\":2,\"m\":{\"k1\":1,\"k2\":2}}"
+JSON.OBJLEN objdoc
+JSON.OBJLEN objdoc $
+JSON.OBJLEN objdoc $.m
+JSON.OBJLEN objdoc .z
+JSON.OBJLEN objdoc $.*
+JSON.OBJKEYS objdoc
+JSON.OBJKEYS objdoc $
+JSON.OBJKEYS objdoc $.m
+JSON.OBJKEYS objdoc .z
+JSON.OBJKEYS objdoc $.*
+
+# --- JSON.NUMINCRBY, NUMMULTBY, NUMPOWBY
+JSON.SET numdoc $ "{\"i\":10,\"f\":1.5,\"s\":\"no\",\"big\":9223372036854775807}"
+JSON.NUMINCRBY numdoc .i 5
+JSON.NUMINCRBY numdoc $.i 2
+JSON.NUMINCRBY numdoc $.f 0.5
+JSON.NUMINCRBY numdoc $.* 1
+JSON.NUMINCRBY numdoc .s 1
+JSON.NUMINCRBY numdoc $.missing 1
+JSON.NUMINCRBY numdoc .big 10
+JSON.NUMMULTBY numdoc .i 2
+JSON.NUMMULTBY numdoc $.i 3
+JSON.NUMMULTBY numdoc $.f 2
+JSON.NUMPOWBY numdoc .i 2
+JSON.NUMPOWBY numdoc $.f 2
+JSON.GET numdoc .i
+JSON.GET numdoc .f
+
+# --- JSON.TOGGLE
+JSON.SET booldoc $ "{\"t\":true,\"f\":false,\"n\":1}"
+JSON.TOGGLE booldoc .t
+JSON.TOGGLE booldoc .t
+JSON.TOGGLE booldoc $.t
+JSON.TOGGLE booldoc $.f
+JSON.TOGGLE booldoc $.*
+JSON.TOGGLE booldoc .n
+
+# --- JSON.CLEAR
+JSON.SET clrdoc $ "{\"n\":42,\"z\":0,\"f\":3.5,\"a\":[1,2],\"ea\":[],\"o\":{\"x\":1},\"eo\":{},\"s\":\"hi\",\"b\":true,\"u\":null}"
+JSON.CLEAR clrdoc $.*
+JSON.GET clrdoc
+JSON.CLEAR clrdoc $
+JSON.GET clrdoc
+
+# --- JSON.DEL & JSON.FORGET
+JSON.SET deldoc $ "{\"a\":1,\"b\":2,\"c\":[10,20,30,40]}"
+JSON.DEL deldoc $.a
+JSON.FORGET deldoc .b
+JSON.DEL deldoc $.c[1]
+JSON.DEL deldoc $.c[0,1]
+JSON.DEL deldoc .missing
+JSON.GET deldoc
+JSON.DEL deldoc $
+EXISTS deldoc
+
+# --- JSON.MGET & JSON.MSET
+JSON.MSET m1 $ "{\"x\":1}" m2 $ "{\"x\":2}"
+JSON.MGET m1 m2 missing plainstr $.x
+JSON.MGET m1 m2 missing .x
+JSON.MSET m1 $.x 10 m3 $.z 30
+JSON.GET m1 $.x
+JSON.MSET m1 $.x 10 m1 $.y 20 m2 $.x 30
+JSON.MGET m1 m2 $
+
+# --- JSON.MERGE (RFC 7396)
+JSON.MERGE mg $ "{\"a\":1,\"b\":{\"c\":2,\"d\":3}}"
+JSON.GET mg
+JSON.MERGE mg $ "{\"b\":{\"c\":null,\"e\":4},\"f\":5}"
+JSON.GET mg
+JSON.MERGE mg $.b "{\"d\":30,\"g\":7}"
+JSON.GET mg
+JSON.MERGE mg $.newobj "{\"k\":1}"
+JSON.GET mg
+JSON.MERGE mg2 $.a "{\"k\":1}"
+JSON.MERGE mgnull $ null
+JSON.GET mgnull
+JSON.SET mgarr $ "{\"items\":[{\"a\":1},{\"a\":2}]}"
+JSON.MERGE mgarr $.items[*] "{\"b\":9}"
+JSON.GET mgarr
+
+# --- JSON.RESP
+JSON.SET respdoc $ "{\"a\":1,\"b\":\"hi\",\"c\":[1,2],\"d\":true,\"e\":false,\"f\":null,\"g\":1.5,\"h\":{\"x\":10}}"
+JSON.RESP respdoc
+JSON.RESP respdoc $
+JSON.RESP respdoc .a
+JSON.RESP respdoc .b
+JSON.RESP respdoc .c
+JSON.RESP respdoc .d
+JSON.RESP respdoc .e
+JSON.RESP respdoc .f
+JSON.RESP respdoc .g
+JSON.RESP respdoc .h
+JSON.RESP respdoc .missing
+JSON.RESP respdoc $.missing
+
+# --- JSONPath selectors & filter expressions
+JSON.SET jp $ "{\"items\":[{\"id\":1,\"v\":10,\"tag\":\"a\"},{\"id\":2,\"v\":20,\"tag\":\"b\",\"opt\":true},{\"id\":3,\"v\":30,\"tag\":\"a\"}],\"nums\":[0,1,2,3,4,5],\"nested\":{\"a\":{\"x\":1},\"b\":{\"x\":2}}}"
+JSON.GET jp "$.items[?(@.v > 15)].id"
+JSON.GET jp "$.items[?(@.tag == \"a\" && @.v >= 10)].id"
+JSON.GET jp "$.items[?(@.tag == 'a')].id"
+JSON.GET jp "$.items[?(@.tag == 'b' || @.id == 3)].id"
+JSON.GET jp "$.items[?(@.opt)].id"
+JSON.GET jp "$.items[?(!@.opt)].id"
+JSON.GET jp "$.items[?(@.v + 10 == 30)].id"
+JSON.GET jp "$.items[?((@.v * 2) >= 40)].id"
+JSON.GET jp "$.nums[1:4]"
+JSON.GET jp "$.nums[0:6:2]"
+JSON.GET jp "$.nums[-3:-1]"
+JSON.GET jp "$.nums[::2]"
+JSON.GET jp "$.nums[0,2,-1]"
+JSON.GET jp "$..x"
+JSON.GET jp "$.nested['a','b'].x"
+JSON.GET jp "$.items[0]['id','tag']"
+
+# --- JSON.DEBUG MEMORY (exact bytes differ by allocator/DOM, so check type)
+@type JSON.DEBUG MEMORY jp
+@type JSON.DEBUG MEMORY jp $
+@type JSON.DEBUG MEMORY jp $.items[*]
+
+# --- DUMP / RESTORE (exact Redis 8.12.2 ReJSON-RL RDB type 7 / encver 4 CBOR bytes)
+JSON.SET dump_obj $ "{\"a\":1}"
+DUMP dump_obj
+JSON.SET dump_mix $ "{\"n\":null,\"t\":true,\"f\":false,\"i\":-42,\"fl\":1.5,\"fl64\":0.1,\"s\":\"hello\"}"
+DUMP dump_mix
+RESTORE restored_obj 0 "\x07\x81\x45\xe2\x52\x38\xdf\x91\x2c\x04\x05\x04\xa1\x61\x61\x01\x00\x11\x00\x20\x39\x65\x92\x5e\x7d\x69\x7c"
+TYPE restored_obj
+OBJECT ENCODING restored_obj
+JSON.GET restored_obj
+DUMP restored_obj

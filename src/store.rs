@@ -6296,6 +6296,7 @@ mod tests {
                         ValueRef::Stream(s) => Value::Stream(Box::new(s.clone())),
                         ValueRef::Array(a) => Value::Array(Box::new(a.clone())),
                         ValueRef::VectorSet(v) => Value::VectorSet(Box::new(v.clone())),
+                        ValueRef::Json(j) => Value::Json(Box::new(j.clone())),
                     };
                     out.insert((db, k.to_vec()), (owned, exp, shard.is_blessed(k)));
                 }
@@ -6405,6 +6406,7 @@ mod tests {
                 ValueRef::Stream(s) => Value::Stream(Box::new(s.clone())),
                 ValueRef::Array(a) => Value::Array(Box::new(a.clone())),
                 ValueRef::VectorSet(v) => Value::VectorSet(Box::new(v.clone())),
+                ValueRef::Json(j) => Value::Json(Box::new(j.clone())),
             }
         };
         let mut merged = BTreeMap::new();
@@ -6612,6 +6614,7 @@ mod tests {
                 ValueRef::Stream(s) => Value::Stream(Box::new(s.clone())),
                 ValueRef::Array(a) => Value::Array(Box::new(a.clone())),
                 ValueRef::VectorSet(v) => Value::VectorSet(Box::new(v.clone())),
+                ValueRef::Json(j) => Value::Json(Box::new(j.clone())),
             }
         }
 

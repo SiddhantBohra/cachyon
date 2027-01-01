@@ -7,6 +7,7 @@ pub mod commands;
 pub mod diagnostics;
 pub mod engine;
 pub mod journal;
+pub mod json;
 pub mod lua;
 pub(crate) mod pause;
 pub mod persist;
