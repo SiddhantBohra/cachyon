@@ -37,7 +37,7 @@ port 6379
 
 ############################# CONCURRENCY & LIMITS ############################
 
-# Number of internal store shards (1 to 1024). Omit for default (8 per CPU core).
+# Number of internal store shards (1 to 1024). Omit for default (16 per CPU core, up to 256).
 # shards 64
 
 # Maximum simultaneous client connections.

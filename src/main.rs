@@ -45,7 +45,7 @@ Usage: cachyon [PATH/TO/cachyon.conf] [--config PATH]
   --bind ADDR       address to listen on (default 127.0.0.1)
   --port PORT       plaintext TCP port (default 6379; set to 0 alongside
                     --tls-port to disable plaintext for TLS-only mode)
-  --shards N        number of shards, 1 to 1024 (default: 8 per CPU core)
+  --shards N        number of shards, 1 to 1024 (default: 16 per CPU core, up to 256)
   --maxclients N    most clients connected at once (default 10000)
   --requirepass PASSWORD
                     the password of the default user: a client must AUTH

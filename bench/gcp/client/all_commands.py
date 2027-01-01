@@ -507,12 +507,12 @@ WORKLOADS = [
 
     # --- LLM KV-Cache / Large Blobs ---
     ("kv-16kb-1to10", "KV-Cache", "memtier", "1:10 SET:GET, 16 KB, p=8", w_mt_kv("1:10", 8, 16_384, 50_000)),
-    ("kv-256kb-get", "KV-Cache", "memtier", "GET 256 KB KV block, p=4 (32 conns)", w_mt_kv("0:1", 4, 262_144, 4_000, threads=THREADS, conns=2, socket_prefill=True)),
-    ("kv-256kb-set", "KV-Cache", "memtier", "SET 256 KB KV block, p=4 (32 conns)", w_mt_kv("1:0", 4, 262_144, 4_000, threads=THREADS, conns=2, do_prefill=False)),
-    ("kv-1mb-get", "KV-Cache", "memtier", "GET 1 MB KV block, p=2 (32 conns)", w_mt_kv("0:1", 2, 1_048_576, 1_000, threads=THREADS, conns=2, socket_prefill=True)),
-    ("kv-1mb-set", "KV-Cache", "memtier", "SET 1 MB KV block, p=2 (32 conns)", w_mt_kv("1:0", 2, 1_048_576, 1_000, threads=THREADS, conns=2, do_prefill=False)),
-    ("kv-4mb-get", "KV-Cache", "memtier", "GET 4 MB KV block, p=1 (16 conns)", w_mt_kv("0:1", 1, 4_194_304, 256, threads=THREADS, conns=1, socket_prefill=True)),
-    ("kv-4mb-set", "KV-Cache", "memtier", "SET 4 MB KV block, p=1 (16 conns)", w_mt_kv("1:0", 1, 4_194_304, 256, threads=THREADS, conns=1, do_prefill=False)),
+    ("kv-256kb-get", "KV-Cache", "memtier", "GET 256 KB KV block, p=4 (32 conns)", w_mt_kv("0:1", 4, 262_144, 4_000, threads=THREADS, conns=max(2, 32 // THREADS), socket_prefill=True)),
+    ("kv-256kb-set", "KV-Cache", "memtier", "SET 256 KB KV block, p=4 (32 conns)", w_mt_kv("1:0", 4, 262_144, 4_000, threads=THREADS, conns=max(2, 32 // THREADS), do_prefill=False)),
+    ("kv-1mb-get", "KV-Cache", "memtier", "GET 1 MB KV block, p=2 (32 conns)", w_mt_kv("0:1", 2, 1_048_576, 1_000, threads=THREADS, conns=max(2, 32 // THREADS), socket_prefill=True)),
+    ("kv-1mb-set", "KV-Cache", "memtier", "SET 1 MB KV block, p=2 (32 conns)", w_mt_kv("1:0", 2, 1_048_576, 1_000, threads=THREADS, conns=max(2, 32 // THREADS), do_prefill=False)),
+    ("kv-4mb-get", "KV-Cache", "memtier", "GET 4 MB KV block, p=1 (16 conns)", w_mt_kv("0:1", 1, 4_194_304, 256, threads=THREADS, conns=max(1, 16 // THREADS), socket_prefill=True)),
+    ("kv-4mb-set", "KV-Cache", "memtier", "SET 4 MB KV block, p=1 (16 conns)", w_mt_kv("1:0", 1, 4_194_304, 256, threads=THREADS, conns=max(1, 16 // THREADS), do_prefill=False)),
 
     # --- Hashes ---
     ("hash-hset", "Hashes", "memtier", "HSET, p=16 (64 B)", w_cmd("HSET __key__ f1 __data__", keys=100_000, size=64, pipeline=16)),
@@ -551,7 +551,7 @@ WORKLOADS = [
     ("json-numincrby", "JSON", "memtier", "JSON.NUMINCRBY $.score 1, p=16", w_cmd("JSON.NUMINCRBY __key__ $.score 1", keys=50_000, size=16, pipeline=16, prefill_fn=prefill_json, probe=("JSON.SET", "_j", "$", JSON_DOC))),
 
     # --- Vector Sets (HNSW k-NN) ---
-    ("vec-vsim", "Vector Sets", "memtier", "VSIM 32-dim k-NN COUNT 10, p=4", w_cmd(f"VSIM __key__ VALUES {VEC_DIM} {VEC_QUERY} COUNT 10", keys=64, size=16, pipeline=4, threads=THREADS, conns=4, prefill_fn=prefill_vectors, probe=("VADD", "_v", "VALUES", "4", "1", "0", "0", "0", "e0"))),
+    ("vec-vsim", "Vector Sets", "memtier", "VSIM 32-dim k-NN COUNT 10, p=4", w_cmd(f"VSIM __key__ VALUES {VEC_DIM} {VEC_QUERY} COUNT 10", keys=64, size=16, pipeline=4, threads=THREADS, conns=max(4, 64 // THREADS), prefill_fn=prefill_vectors, probe=("VADD", "_v", "VALUES", "4", "1", "0", "0", "0", "e0"))),
 
     # --- Scripting & Keyspace ---
     ("lua-evalsha", "Scripting/Keyspace", "memtier", "EVALSHA atomic INCR, p=16", w_lua_evalsha()),

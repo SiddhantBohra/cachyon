@@ -7,13 +7,27 @@ import json
 import statistics
 import sys
 
-SERVERS_ORDER = ["cachyon-t16", "cachyon-t8", "redis-io8", "valkey-io8", "dragonfly-t16"]
+SERVERS_ORDER = [
+    "cachyon-t16", "cachyon-t8", "cachyon-t4", "cachyon-t2", "cachyon-t1",
+    "redis-1t", "redis-io4", "redis-io8",
+    "valkey-io4", "valkey-io8",
+    "dragonfly-t16", "dragonfly-t8", "dragonfly-t4", "dragonfly-t2",
+]
 NAMES = {
     "cachyon-t16": "Cachyon 16 thr",
     "cachyon-t8": "Cachyon 8 thr",
+    "cachyon-t4": "Cachyon 4 thr",
+    "cachyon-t2": "Cachyon 2 thr",
+    "cachyon-t1": "Cachyon 1 thr",
+    "redis-1t": "Redis 8.12 (1 thr)",
+    "redis-io4": "Redis 8.12 (4 I/O)",
     "redis-io8": "Redis 8.12 (8 I/O)",
+    "valkey-io4": "Valkey 9.2 (4 I/O)",
     "valkey-io8": "Valkey 9.2 (8 I/O)",
     "dragonfly-t16": "Dragonfly 16 thr (io_uring)",
+    "dragonfly-t8": "Dragonfly 8 thr (io_uring)",
+    "dragonfly-t4": "Dragonfly 4 thr (io_uring)",
+    "dragonfly-t2": "Dragonfly 2 thr (io_uring)",
 }
 
 results = collections.defaultdict(lambda: collections.defaultdict(list))
@@ -48,10 +62,11 @@ for line in open(sys.argv[1]):
         net = json.loads(body)
     elif kind == "SERVER_LOG":
         sl = json.loads(body)
-        if sl.get("server") == "dragonfly-t16":
+        srv = sl.get("server", "")
+        if srv.startswith("dragonfly-"):
             low = sl.get("log", "").lower()
             if "epoll" in low and "io_uring" not in low:
-                NAMES["dragonfly-t16"] = "Dragonfly 16 thr (epoll)"
+                NAMES[srv] = NAMES.get(srv, srv).replace("io_uring", "epoll")
 
 seen = []
 for wl in order:

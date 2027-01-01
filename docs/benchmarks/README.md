@@ -169,10 +169,9 @@ Redis and Valkey 8 I/O threads; Dragonfly 16 proactor threads on native
   PROJECT=<your-gcp-project> ZONE=us-central1-a bash bench/gcp/run_gcp.sh
   python3 bench/gcp/summarize.py bench-out/<date>-fair-gcp.log
   ```
-- **Local loopback and crash testing:** [`bench/compare.sh`](../../bench/compare.sh)
-  (`bench/compare.sh NAME PORT -- <server command>` per server),
-  [`bench/local/fair_local.py`](../../bench/local/fair_local.py), and
-  [`bench/crash_test.sh`](../../bench/crash_test.sh) (`bench/crash_test.sh everysec 5`).
+- **Local benchmarking and crash testing:** `cachyon-cli bench` (built-in
+  RESP load generator) and [`bench/crash_test.sh`](../../bench/crash_test.sh)
+  (`bench/crash_test.sh everysec 5` for `SIGKILL` WAL/snapshot recovery).
 
 ## Still to do
 

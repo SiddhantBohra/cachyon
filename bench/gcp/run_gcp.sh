@@ -150,6 +150,10 @@ gcloud compute ssh "$CLIENT_VM" --project="$PROJECT" --zone="$ZONE" --quiet --co
     -e SERVER_HOST=$SERVER_IP \
     -e ROUNDS=$ROUNDS \
     -e DURATION=$DURATION \
+    ${RB_P1:+-e RB_P1='$RB_P1'} \
+    ${RB_P64:+-e RB_P64='$RB_P64'} \
+    ${CLIENT_THREADS:+-e CLIENT_THREADS='$CLIENT_THREADS'} \
+    ${CONNS_PER_THREAD:+-e CONNS_PER_THREAD='$CONNS_PER_THREAD'} \
     ${SERVERS:+-e SERVERS='$SERVERS'} \
     ${ONLY:+-e ONLY='$ONLY'} \
     cachyon-bench-client python3 -u $DRIVER

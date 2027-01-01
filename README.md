@@ -67,8 +67,7 @@ and RESP3:
 
 ## Planned
 
-A semantic cache for LLM responses, durable queues, and multi-tenancy. See
-[PLAN.md](PLAN.md).
+A semantic cache for LLM responses, durable queues, and multi-tenancy.
 
 ## Build and run
 
