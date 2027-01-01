@@ -43,6 +43,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("transaction", "Transactions"),
     ("scripting", "Lua scripts and functions"),
     ("acl", "Access control"),
+    ("cluster", "Clustering and slot migration"),
     ("server", "Connection and server"),
 ];
 
@@ -586,6 +587,35 @@ pub const COMMANDS: &[Command] = &[
     c("WAITAOF", "numlocal numreplicas timeout", "server", "Wait for local and replica AOF sync"),
     c("SHUTDOWN", "[NOSAVE|SAVE] [NOW] [FORCE] [ABORT]", "server", "Save data and shut down the server"),
     c("LOLWUT", "[VERSION version] [argument ...]", "server", "Display generative computer art and the server version"),
+
+    // Clustering and slot migration
+    c(
+        "CLUSTER",
+        "subcommand [arg ...]",
+        "cluster",
+        "Manage Redis Cluster nodes, hash slots, failover, and migrations",
+    ),
+    c("ASKING", "", "cluster", "Allow the next command to run against an importing hash slot"),
+    c("READONLY", "", "cluster", "Enable read queries on a cluster replica connection"),
+    c("READWRITE", "", "cluster", "Disable read queries on a cluster replica connection"),
+    c(
+        "MIGRATE",
+        "host port key|\"\" destination-db timeout [COPY] [REPLACE] [AUTH password|AUTH2 user password] [KEYS key ...]",
+        "cluster",
+        "Atomically transfer one or more keys to another instance",
+    ),
+    c(
+        "RESTORE-ASKING",
+        "key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency]",
+        "cluster",
+        "Restore a serialized key onto an importing cluster hash slot",
+    ),
+    c(
+        "TRIMSLOTS",
+        "RANGES numranges start end [start end ...]",
+        "cluster",
+        "Delete all keys belonging to the specified hash slot ranges",
+    ),
 ];
 
 /// The command named `name`, in any case.
@@ -655,7 +685,7 @@ mod tests {
     fn names_are_unique_and_upper_case() {
         let mut names: Vec<_> = COMMANDS.iter().map(|c| c.name).collect();
         assert!(names.iter().all(|n| {
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_uppercase() || b == b'_' || b == b'-')
         }));
         names.sort_unstable();
         let len = names.len();

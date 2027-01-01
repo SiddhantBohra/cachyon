@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use cachyon::cluster::{ClusterConfig, DEFAULT_CONFIG_FILE, DEFAULT_NODE_TIMEOUT_MS};
 use cachyon::diagnostics::DebugCommand;
 use cachyon::engine::Engine;
 use cachyon::journal::{Journal, DEFAULT_SNAPSHOT_THRESHOLD};
@@ -27,6 +28,10 @@ Usage: cachyon [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
                [--tls-port PORT --tls-cert-file PATH --tls-key-file PATH
                  [--tls-ca-cert-file PATH] [--tls-auth-clients yes|optional|no]]
                [--tls-replication yes|no]
+               [--cluster-enabled yes|no [--cluster-config-file PATH]
+                 [--cluster-node-timeout MS] [--cluster-port PORT]
+                 [--cluster-announce-ip IP] [--cluster-announce-port PORT]
+                 [--cluster-announce-bus-port PORT]]
                [--dir PATH [--appendfsync always|everysec] [--snapshot-threshold SIZE]]
 
   --bind ADDR       address to listen on (default 127.0.0.1)
@@ -105,6 +110,7 @@ struct Config {
     dir: Option<PathBuf>,
     fsync: FsyncPolicy,
     snapshot_threshold: u64,
+    cluster: ClusterConfig,
 }
 
 /// A size in bytes: digits, optionally followed by k, m or g (powers of 1024,
@@ -144,6 +150,12 @@ fn parse_args() -> Result<Config> {
         dir: None,
         fsync: FsyncPolicy::EverySec,
         snapshot_threshold: DEFAULT_SNAPSHOT_THRESHOLD,
+        cluster: ClusterConfig {
+            enabled: false,
+            config_file: PathBuf::from(DEFAULT_CONFIG_FILE),
+            node_timeout_ms: DEFAULT_NODE_TIMEOUT_MS,
+            ..ClusterConfig::default()
+        },
     };
     let mut needs_dir = None;
     let mut needs_tls_port = None;
@@ -232,6 +244,38 @@ fn parse_args() -> Result<Config> {
                 let text = value()?;
                 config.snapshot_threshold = parse_size(&text)
                     .with_context(|| format!("invalid --snapshot-threshold '{text}'"))?;
+            }
+            "--cluster-enabled" => {
+                config.cluster.enabled = match value()?.to_ascii_lowercase().as_str() {
+                    "yes" => true,
+                    "no" => false,
+                    other => bail!("--cluster-enabled must be yes or no, not '{other}'"),
+                };
+            }
+            "--cluster-config-file" => {
+                config.cluster.config_file = PathBuf::from(value()?);
+            }
+            "--cluster-node-timeout" => {
+                let ms: u64 = value()?.parse().context("invalid --cluster-node-timeout")?;
+                if ms == 0 {
+                    bail!("--cluster-node-timeout must be at least 1");
+                }
+                config.cluster.node_timeout_ms = ms;
+            }
+            "--cluster-port" => {
+                let p: u16 = value()?.parse().context("invalid --cluster-port")?;
+                config.cluster.cluster_port = (p != 0).then_some(p);
+            }
+            "--cluster-announce-ip" => {
+                config.cluster.announce_ip = Some(value()?);
+            }
+            "--cluster-announce-port" => {
+                config.cluster.announce_port =
+                    Some(value()?.parse().context("invalid --cluster-announce-port")?);
+            }
+            "--cluster-announce-bus-port" => {
+                config.cluster.announce_bus_port =
+                    Some(value()?.parse().context("invalid --cluster-announce-bus-port")?);
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -448,6 +492,7 @@ async fn run() -> Result<()> {
         replicaof: config.replicaof.clone(),
         masterauth: config.masterauth.clone(),
         tls_connector,
+        cluster: config.cluster.enabled.then_some(config.cluster.clone()),
         ..Options::default()
     };
     let listeners = Listeners { tcp: tcp_listener, tls: tls_pair };

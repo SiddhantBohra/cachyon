@@ -1,5 +1,6 @@
 //! Command dispatch and execution.
 
+use crate::cluster::Cluster;
 use crate::commands;
 use crate::diagnostics::Diagnostics;
 use crate::journal::{self, Journal};
@@ -96,6 +97,8 @@ pub struct Engine {
     hooks: Arc<EngineHooks>,
     /// Primary -> replica replication coordinator.
     replication: Arc<Replication>,
+    /// Multi-node clustering coordinator (disabled in standalone mode).
+    cluster: Arc<Cluster>,
     /// The script interpreter and what is known of the script it runs.
     scripting: Scripting,
     /// When the engine started, and whether `SHUTDOWN` has asked it to stop.
@@ -130,6 +133,7 @@ impl Engine {
             journal: None,
             hooks,
             replication,
+            cluster: Arc::new(Cluster::new_disabled()),
             scripting: Scripting::new(),
             lifecycle: commands::persistence::Lifecycle::new(),
             stats: Arc::default(),
@@ -141,6 +145,12 @@ impl Engine {
     #[inline]
     pub fn replication(&self) -> &Arc<Replication> {
         &self.replication
+    }
+
+    /// The engine's cluster coordinator: see [`crate::cluster`].
+    #[inline]
+    pub fn cluster(&self) -> &Arc<Cluster> {
+        &self.cluster
     }
 
     /// When the engine started, and whether `SHUTDOWN` has asked whoever
@@ -477,6 +487,12 @@ impl Engine {
             b"REPLICAOF" => self.replication.cmd_replicaof("replicaof", rest),
             b"SLAVEOF" => self.replication.cmd_replicaof("slaveof", rest),
             b"REPLCONF" => self.replication.cmd_replconf(None, rest),
+            b"CLUSTER" => commands::cluster::cluster(self, store, rest, now),
+            b"ASKING" | b"READONLY" | b"READWRITE" => {
+                commands::cluster::connection_flag_fallback(self, upper, rest)
+            }
+            b"MIGRATE" => commands::cluster::migrate_sync(store, rest, now),
+            b"TRIMSLOTS" => commands::cluster::trimslots(store, rest, now),
             b"PSYNC" => {
                 if rest.len() < 2 {
                     Err(wrong_arity("psync"))

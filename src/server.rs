@@ -38,6 +38,7 @@ mod access;
 
 use crate::acl::Acl;
 use crate::blocking::{may_block, Attempt, Waiter};
+use crate::cluster::{ClusterConfig, CLUSTER_DISABLED_ERR};
 use crate::commands::command;
 use crate::commands::keyspace::{
     attribute_error, database_index, is_library_attribute, is_plain_token, token_error, REDIS_VERSION,
@@ -168,6 +169,8 @@ pub struct Options {
     pub masterauth: Option<String>,
     /// Optional TLS connector for outbound replica -> primary TLS connections.
     pub tls_connector: Option<tokio_rustls::TlsConnector>,
+    /// Multi-node cluster configuration (`None` = standalone mode).
+    pub cluster: Option<ClusterConfig>,
 }
 
 impl std::fmt::Debug for Options {
@@ -182,6 +185,7 @@ impl std::fmt::Debug for Options {
             .field("replicaof", &self.replicaof)
             .field("masterauth", &self.masterauth.as_ref().map(|_| "<redacted>"))
             .field("tls_connector", &self.tls_connector.is_some())
+            .field("cluster", &self.cluster)
             .finish()
     }
 }
@@ -198,6 +202,7 @@ impl Default for Options {
             replicaof: None,
             masterauth: None,
             tls_connector: None,
+            cluster: None,
         }
     }
 }
@@ -245,10 +250,13 @@ pub async fn serve_until(
     // What INFO and CONFIG report of the server, and CONFIG SET changes.
     let stats = Arc::clone(engine.stats());
     stats.set_max_clients(options.max_clients);
+    let mut listen_addr: Option<std::net::SocketAddr> = None;
     if let Some(Ok(address)) = tcp_listener.as_ref().map(TcpListener::local_addr) {
         stats.listen(address);
+        listen_addr = Some(address);
     } else if let Some(Ok(address)) = tls_pair.as_ref().map(|(l, _)| l.local_addr()) {
         stats.listen(address);
+        listen_addr = Some(address);
     }
     engine.diagnostics().enable_debug_command(options.enable_debug_command);
     engine.replication().attach_engine(&engine);
@@ -259,6 +267,23 @@ pub async fn serve_until(
     if let Some(connector) = options.tls_connector.clone() {
         engine.replication().set_tls_connector(Some(connector));
     }
+    let cluster_bus = if let Some(cluster_cfg) = options.cluster.as_ref().filter(|c| c.enabled) {
+        let addr = listen_addr.unwrap_or_else(|| "127.0.0.1:6379".parse().unwrap());
+        let bind_ip = addr.ip().to_string();
+        let bus_listener =
+            crate::cluster::bind_bus_listener(&bind_ip, addr.port(), false, cluster_cfg).await?;
+        let actual_bus_port = bus_listener.local_addr()?.port();
+        engine
+            .cluster()
+            .enable(cluster_cfg, addr, actual_bus_port, &engine)?;
+        Some(crate::cluster::spawn_bus(
+            Arc::clone(&engine),
+            bus_listener,
+            stop_rx.clone(),
+        ))
+    } else {
+        None
+    };
     if let Some((host, port)) = options.replicaof.clone() {
         engine.replication().set_replicaof(host, port);
     }
@@ -370,6 +395,9 @@ pub async fn serve_until(
     drop(tls_pair);
     engine.replication().shutdown();
     stop_tx.send_replace(true);
+    if let Some(bus) = cluster_bus {
+        let _ = tokio::time::timeout(Duration::from_secs(1), bus).await;
+    }
     let finish = async { while connections.join_next().await.is_some() {} };
     if tokio::time::timeout(options.shutdown_grace, finish)
         .await
@@ -727,6 +755,84 @@ async fn handle<S: ConnectionStream + Send + 'static>(
                         )
                         .await?;
                         return Ok(None);
+                    }
+                    // Async `MIGRATE` outside `MULTI` so TCP I/O to the target
+                    // instance never blocks a Tokio worker thread.
+                    if session.client.multi.is_none()
+                        && session.client.mode & (RESTRICTED | MONITOR) == 0
+                        && name.len() == 7
+                        && name.eq_ignore_ascii_case(b"MIGRATE")
+                    {
+                        let started = Instant::now();
+                        session.client.traffic.command(args);
+                        let (reply, ticket) = if !session.client.access.free() {
+                            if let Some(refusal) = access::gate(engine, &mut session.client, args) {
+                                (refusal, None)
+                            } else if engine.replication().write_guard_active() {
+                                if let Some(refusal) = engine.replication().write_refusal(args) {
+                                    (refusal, None)
+                                } else {
+                                    crate::commands::cluster::migrate_async(
+                                        engine,
+                                        session.client.db,
+                                        args.get(1..).unwrap_or(&[]),
+                                    )
+                                    .await
+                                }
+                            } else {
+                                crate::commands::cluster::migrate_async(
+                                    engine,
+                                    session.client.db,
+                                    args.get(1..).unwrap_or(&[]),
+                                )
+                                .await
+                            }
+                        } else if engine.replication().write_guard_active() {
+                            if let Some(refusal) = engine.replication().write_refusal(args) {
+                                (refusal, None)
+                            } else {
+                                crate::commands::cluster::migrate_async(
+                                    engine,
+                                    session.client.db,
+                                    args.get(1..).unwrap_or(&[]),
+                                )
+                                .await
+                            }
+                        } else {
+                            crate::commands::cluster::migrate_async(
+                                engine,
+                                session.client.db,
+                                args.get(1..).unwrap_or(&[]),
+                            )
+                            .await
+                        };
+                        if let Resp::Error(refusal) = &reply {
+                            session.client.traffic.refused(refusal);
+                        }
+                        engine.diagnostics().observe(
+                            &mut session.client.seen,
+                            args,
+                            &reply,
+                            started,
+                            Caller {
+                                addr: &session.client.peer.addr,
+                                name: session.client.name.as_ref(),
+                                db: session.client.db,
+                            },
+                        );
+                        unsynced = unsynced.max(ticket);
+                        let next = session.client.answered(&reply, &mut output);
+                        if next == Next::Close {
+                            engine.durable(unsynced.take()).await;
+                            socket.write_reply(&output).await?;
+                            return Ok(Some((socket, Close::Linger)));
+                        }
+                        if output.len() >= FLUSH_AT {
+                            engine.durable(unsynced.take()).await;
+                            socket.write_reply(&output).await?;
+                            session.client.wrote(&mut output);
+                        }
+                        continue;
                     }
                     // One load, unless a script is running: then the
                     // command may have to wait for it, or be refused.
@@ -1456,7 +1562,10 @@ fn answer(
     // (And nobody tracks keys, which is one load to learn: a write would
     // have to say whose it is, see `crate::tracking`.)
     client.traffic.command(args);
-    if client.mode == PLAIN && !engine.store().tracking().active() {
+    if client.mode == PLAIN
+        && !engine.store().tracking().active()
+        && !engine.cluster().is_enabled()
+    {
         if is_direct_get(client, args) {
             return match run_direct_get(engine, client, args, output) {
                 Ok(ticket) => (ticket, Next::Go),
@@ -1541,7 +1650,7 @@ fn answer_special(
     let _protocol = (client.mode & RESP3 != 0).then(crate::resp::Resp3Scope::enter);
     let table = engine.store().tracking();
     if !table.active() {
-        if is_direct_get(client, args) {
+        if !engine.cluster().is_enabled() && is_direct_get(client, args) {
             return match run_direct_get(engine, client, args, output) {
                 Ok(ticket) => (ticket, client.answered_direct(output)),
                 Err(refusal) => {
@@ -1569,7 +1678,7 @@ fn answer_special(
     if let Some(reader) = &reader {
         tracking::remember(engine.store(), reader, args);
     }
-    let (reply, ticket) = if is_direct_get(client, args) {
+    let (reply, ticket) = if !engine.cluster().is_enabled() && is_direct_get(client, args) {
         match run_direct_get(engine, client, args, output) {
             Ok(ticket) => (None, ticket),
             Err(refusal) => {
@@ -1663,11 +1772,34 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
     }
     let started = Instant::now();
     let queueing = client.multi.is_some();
+    let cluster_enabled = engine.cluster().is_enabled();
+    let is_asking_cmd = cluster_enabled
+        && args
+            .first()
+            .is_some_and(|n| n.len() == 6 && n.eq_ignore_ascii_case(b"ASKING"));
+    // Cluster slot routing runs before replication write-guard so writes on a
+    // cluster replica return `MOVED` (matching Redis Cluster).
+    if !queueing && cluster_enabled {
+        if let Err(redirect) = engine.cluster().check_command(
+            engine,
+            args,
+            client.cluster_readonly,
+            client.cluster_asking,
+        ) {
+            if !is_asking_cmd {
+                client.cluster_asking = false;
+            }
+            return (redirect, None);
+        }
+    }
     // Single relaxed load on standalone primaries; rejects client writes on a
     // read-only replica (`READONLY`) or primary below `min-replicas-to-write`
     // (`NOREPLICAS`). Commands inside `MULTI` are checked per command in `EXEC`.
     if !queueing && engine.replication().write_guard_active() {
         if let Some(refusal) = engine.replication().write_refusal(args) {
+            if cluster_enabled && !is_asking_cmd {
+                client.cluster_asking = false;
+            }
             return (refusal, None);
         }
     }
@@ -1675,6 +1807,11 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
         let _ = crate::replication::take_last_write_offset();
     }
     let done = run_unobserved(engine, client, args);
+    // One-shot `ASKING` expires after the next command outside `MULTI`
+    // (or once `EXEC` finishes).
+    if cluster_enabled && !is_asking_cmd && client.multi.is_none() && client.cluster_asking {
+        client.cluster_asking = false;
+    }
     // Re-check `is_streaming()` after execution so a write racing with the
     // first replica's `PSYNC` activation still records `last_write_offset`.
     if engine.replication().is_streaming() {
@@ -1843,6 +1980,8 @@ struct Multi {
     queue: Vec<Vec<Bytes>>,
     /// A command was refused while queueing, so `EXEC` will refuse to run.
     failed: bool,
+    /// Cluster hash slot locked in by queued key commands (in cluster mode).
+    slot: Option<u16>,
 }
 
 /// The commands that are about the transaction itself, which a transaction
@@ -1932,6 +2071,16 @@ fn transaction_step(
             TransactionCommand::Discard => reply(Resp::error("ERR DISCARD without MULTI")),
             TransactionCommand::Watch if arguments == 0 => reply(wrong_arity("watch")),
             TransactionCommand::Watch => {
+                if engine.cluster().is_enabled() {
+                    if let Err(redirect) = engine.cluster().check_command(
+                        engine,
+                        args,
+                        client.cluster_readonly,
+                        client.cluster_asking,
+                    ) {
+                        return reply(redirect);
+                    }
+                }
                 // In the database the connection has selected now; a later
                 // SELECT does not take the watch along.
                 engine.watch_in(client.db, &args[1..], &mut client.watches);
@@ -1966,6 +2115,33 @@ fn transaction_step(
         multi.failed = true;
         return reply(refusal);
     }
+    // Reject cross-slot / wrong-node commands at queue time in cluster mode.
+    if kind.is_none() && engine.cluster().is_enabled() {
+        match engine.cluster().check_command(
+            engine,
+            args,
+            client.cluster_readonly,
+            client.cluster_asking,
+        ) {
+            Ok(Some(slot)) => {
+                if let Some(prev) = multi.slot {
+                    if prev != slot {
+                        multi.failed = true;
+                        return reply(Resp::error(
+                            "CROSSSLOT Keys in request don't hash to the same slot",
+                        ));
+                    }
+                } else {
+                    multi.slot = Some(slot);
+                }
+            }
+            Ok(None) => {}
+            Err(refusal) => {
+                multi.failed = true;
+                return reply(refusal);
+            }
+        }
+    }
     // Reject write commands at queue time on a read-only replica (or primary
     // below `min-replicas-to-write`) so `EXEC` aborts with `EXECABORT`, matching Redis.
     if kind.is_none() && engine.replication().write_guard_active() {
@@ -1981,6 +2157,37 @@ fn transaction_step(
             if multi.failed {
                 engine.unwatch(&mut watches);
                 return reply(Resp::error(EXEC_ABORT));
+            }
+            if engine.cluster().is_enabled() {
+                let mut tx_slot: Option<u16> = None;
+                for queued in &multi.queue {
+                    match engine.cluster().check_command(
+                        engine,
+                        queued,
+                        client.cluster_readonly,
+                        client.cluster_asking,
+                    ) {
+                        Ok(Some(slot)) => {
+                            if let Some(prev) = tx_slot {
+                                if prev != slot {
+                                    engine.unwatch(&mut watches);
+                                    client.cluster_asking = false;
+                                    return reply(Resp::error(
+                                        "CROSSSLOT Keys in request don't hash to the same slot",
+                                    ));
+                                }
+                            } else {
+                                tx_slot = Some(slot);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(redirect) => {
+                            engine.unwatch(&mut watches);
+                            client.cluster_asking = false;
+                            return reply(redirect);
+                        }
+                    }
+                }
             }
             // Each reply is written as the connection was to be written to
             // when its command had run: a queued HELLO changes the protocol
@@ -2537,6 +2744,12 @@ struct Client {
     replica_meta: ReplicaMeta,
     /// Whether this connection has transitioned into a replica stream.
     is_replica: bool,
+    /// Cluster `READONLY` mode: allows read commands against a replica's
+    /// primary slots on this connection.
+    cluster_readonly: bool,
+    /// Cluster one-shot `ASKING` flag: allows the next command on an
+    /// `IMPORTING` slot.
+    cluster_asking: bool,
 }
 
 /// Extra state attached to a connection blocked in `WAIT` or `WAITAOF`.
@@ -2633,6 +2846,8 @@ impl Client {
             last_write_offset: 0,
             replica_meta: ReplicaMeta::default(),
             is_replica: false,
+            cluster_readonly: false,
+            cluster_asking: false,
         }
     }
 
@@ -3020,8 +3235,9 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
         5 if is(b"DEBUG") => {
             diagnostics::debug(engine, client.db, args, client.peer.local, client.executing.is_some())
         }
+        6 if is(b"ASKING") => cluster_asking(engine, client, rest),
         6 if is(b"CLIENT") => client_command(engine, client, args),
-        6 if is(b"SELECT") => select(client, rest),
+        6 if is(b"SELECT") => select(engine, client, rest),
         6 if is(b"CONFIG") => {
             crate::commands::config::config_with_acl(engine, Some(&client.shared.acl), rest)
         }
@@ -3030,8 +3246,10 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
         7 if is(b"LATENCY") => engine.diagnostics().latency(args),
         7 if is(b"MONITOR") => monitor(engine, client, rest),
         7 if is(b"PUBLISH") => publish(engine, &client.shared.hub, Kind::Channel, rest),
+        8 if is(b"READONLY") => cluster_readonly(engine, client, rest, true),
         8 if is(b"SPUBLISH") => publish(engine, &client.shared.hub, Kind::Shard, rest),
         8 if is(b"REPLCONF") => engine.replication().cmd_replconf(Some(&mut client.replica_meta), rest),
+        9 if is(b"READWRITE") => cluster_readonly(engine, client, rest, false),
         9 if is(b"SUBSCRIBE") => subscribe(client, Kind::Channel, rest),
         10 if is(b"PSUBSCRIBE") => subscribe(client, Kind::Pattern, rest),
         10 if is(b"SSUBSCRIBE") => subscribe(client, Kind::Shard, rest),
@@ -3046,15 +3264,40 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
 /// `SELECT index`: from now on the connection's commands run in database
 /// `index` (0 to 15). What it watches stays watched in the database it was
 /// watched in; a refused index leaves the connection where it was.
-fn select(client: &mut Client, args: &[Bytes]) -> Reply {
+fn select(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     let [index] = args else {
         return Err(wrong_arity("select"));
     };
     let db = database_index(index)?;
+    if engine.cluster().is_enabled() && db != 0 {
+        return Err(Resp::error("ERR SELECT is not allowed in cluster mode"));
+    }
     if db != client.db {
         client.db = db;
         client.changed();
     }
+    Ok(Resp::ok())
+}
+
+fn cluster_asking(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
+    if !args.is_empty() {
+        return Err(wrong_arity("asking"));
+    }
+    if !engine.cluster().is_enabled() {
+        return Err(Resp::error(CLUSTER_DISABLED_ERR));
+    }
+    client.cluster_asking = true;
+    Ok(Resp::ok())
+}
+
+fn cluster_readonly(engine: &Engine, client: &mut Client, args: &[Bytes], readonly: bool) -> Reply {
+    if !args.is_empty() {
+        return Err(wrong_arity(if readonly { "readonly" } else { "readwrite" }));
+    }
+    if !engine.cluster().is_enabled() {
+        return Err(Resp::error(CLUSTER_DISABLED_ERR));
+    }
+    client.cluster_readonly = readonly;
     Ok(Resp::ok())
 }
 
@@ -3135,7 +3378,7 @@ fn hello_reply(engine: &Engine, client: &Client) -> Resp {
         Resp::bulk("id"),
         Resp::Integer(client.id()),
         Resp::bulk("mode"),
-        Resp::bulk("standalone"),
+        Resp::bulk(if engine.cluster().is_enabled() { "cluster" } else { "standalone" }),
         Resp::bulk("role"),
         Resp::bulk(if engine.replication().is_replica() { "replica" } else { "master" }),
         Resp::bulk("modules"),
@@ -3170,6 +3413,8 @@ fn reset(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply {
     client.no_touch = false;
     client.db = 0;
     client.fieldsets = None;
+    client.cluster_readonly = false;
+    client.cluster_asking = false;
     // (A RESET that comes after CLIENT REPLY SKIP is itself the command
     // that is skipped.)
     if client.replies == Replies::Off {
@@ -5017,7 +5262,7 @@ mod tests {
         for (refused, error) in [
             ("GET", "ERR wrong number of arguments for 'get' command"),
             ("NOSUCH a b", "ERR unknown command 'NOSUCH', with args beginning with: 'a' 'b' "),
-            ("MIGRATE s 0 a b", "ERR unknown command 'MIGRATE', with args beginning with: 's' '0' 'a' 'b' "),
+            ("BF.ADD k v", "ERR unknown command 'BF.ADD', with args beginning with: 'k' 'v' "),
             ("CLIENT SETNAME", "ERR wrong number of arguments for 'client|setname' command"),
             ("CLIENT BOGUS", "ERR unknown subcommand 'BOGUS'. Try CLIENT HELP."),
             ("CONFIG", "ERR wrong number of arguments for 'config' command"),
@@ -5645,12 +5890,49 @@ mod tests {
         ("REPLCONF", &[], "REPLCONF listening-port 6379"),
         ("REPLICAOF", &[], "REPLICAOF NO ONE"),
         ("SLAVEOF", &[], "SLAVEOF NO ONE"),
+        ("ASKING", &[], "ASKING"),
+        ("READONLY", &[], "READONLY"),
+        ("READWRITE", &[], "READWRITE"),
+        ("MIGRATE", &[], "MIGRATE 127.0.0.1 6379 A 0 1000"),
+        ("RESTORE-ASKING", &["SET A 1"], "RESTORE-ASKING A 0 nonsense"),
+        ("TRIMSLOTS", &["SET A 1"], "TRIMSLOTS RANGES 1 0 16383"),
+        ("CLUSTER|ADDSLOTS", &[], "CLUSTER ADDSLOTS 0"),
+        ("CLUSTER|ADDSLOTSRANGE", &[], "CLUSTER ADDSLOTSRANGE 0 1"),
+        ("CLUSTER|BUMPEPOCH", &[], "CLUSTER BUMPEPOCH"),
+        ("CLUSTER|COUNT-FAILURE-REPORTS", &[], "CLUSTER COUNT-FAILURE-REPORTS abc"),
+        ("CLUSTER|COUNTKEYSINSLOT", &[], "CLUSTER COUNTKEYSINSLOT 0"),
+        ("CLUSTER|DELSLOTS", &[], "CLUSTER DELSLOTS 0"),
+        ("CLUSTER|DELSLOTSRANGE", &[], "CLUSTER DELSLOTSRANGE 0 1"),
+        ("CLUSTER|FAILOVER", &[], "CLUSTER FAILOVER"),
+        ("CLUSTER|FLUSHSLOTS", &[], "CLUSTER FLUSHSLOTS"),
+        ("CLUSTER|FORGET", &[], "CLUSTER FORGET abc"),
+        ("CLUSTER|GETKEYSINSLOT", &[], "CLUSTER GETKEYSINSLOT 0 10"),
+        ("CLUSTER|HELP", &[], "CLUSTER HELP"),
+        ("CLUSTER|INFO", &[], "CLUSTER INFO"),
+        ("CLUSTER|KEYSLOT", &[], "CLUSTER KEYSLOT A"),
+        ("CLUSTER|LINKS", &[], "CLUSTER LINKS"),
+        ("CLUSTER|MEET", &[], "CLUSTER MEET 127.0.0.1 7000"),
+        ("CLUSTER|MIGRATION", &[], "CLUSTER MIGRATION STATUS ALL"),
+        ("CLUSTER|MYID", &[], "CLUSTER MYID"),
+        ("CLUSTER|MYSHARDID", &[], "CLUSTER MYSHARDID"),
+        ("CLUSTER|NODES", &[], "CLUSTER NODES"),
+        ("CLUSTER|REPLICAS", &[], "CLUSTER REPLICAS abc"),
+        ("CLUSTER|REPLICATE", &[], "CLUSTER REPLICATE abc"),
+        ("CLUSTER|RESET", &[], "CLUSTER RESET"),
+        ("CLUSTER|SAVECONFIG", &[], "CLUSTER SAVECONFIG"),
+        ("CLUSTER|SET-CONFIG-EPOCH", &[], "CLUSTER SET-CONFIG-EPOCH 1"),
+        ("CLUSTER|SETSLOT", &[], "CLUSTER SETSLOT 0 STABLE"),
+        ("CLUSTER|SHARDS", &[], "CLUSTER SHARDS"),
+        ("CLUSTER|SLAVES", &[], "CLUSTER SLAVES abc"),
+        ("CLUSTER|SLOT-STATS", &[], "CLUSTER SLOT-STATS SLOTSRANGE 0 1"),
+        ("CLUSTER|SLOTS", &[], "CLUSTER SLOTS"),
+        ("CLUSTER|SYNCSLOTS", &[], "CLUSTER SYNCSLOTS SYNC"),
     ];
 
     /// Implemented commands with no sample: a container is run through its
     /// subcommands, and these a transaction never queues.
     const NEVER_QUEUED: &[&str] = &[
-        "ACL", "BLESS", "CLIENT", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HIMPORT", "HOTKEYS",
+        "ACL", "BLESS", "CLIENT", "CLUSTER", "CONFIG", "DISCARD", "EXEC", "FUNCTION", "HIMPORT", "HOTKEYS",
         "LATENCY", "MEMORY", "MULTI", "OBJECT", "PUBSUB", "QUIT", "RESET", "SCRIPT", "SLOWLOG",
         "WATCH", "XGROUP", "XINFO",
         // Refused inside a transaction, as on the reference.
@@ -5663,8 +5945,17 @@ mod tests {
     /// the payload of a FUNCTION RESTORE is not text; the latency monitor has
     /// no samples to draw, and a transaction may not start a monitor).
     const SAMPLES_THAT_FAIL: &[&str] = &[
-        "ACL|LOAD", "ACL|SAVE", "CLIENT|CACHING", "CONFIG|REWRITE", "FUNCTION|KILL", "FUNCTION|RESTORE",
-        "LATENCY|GRAPH", "MONITOR", "OBJECT|FREQ", "RESTORE", "SCRIPT|DEBUG", "SCRIPT|KILL",
+        "ACL|LOAD", "ACL|SAVE", "ASKING", "CLIENT|CACHING", "CONFIG|REWRITE", "FUNCTION|KILL", "FUNCTION|RESTORE",
+        "LATENCY|GRAPH", "MONITOR", "OBJECT|FREQ", "READONLY", "READWRITE", "RESTORE", "RESTORE-ASKING",
+        "SCRIPT|DEBUG", "SCRIPT|KILL",
+        // Standalone engines have cluster support disabled.
+        "CLUSTER|ADDSLOTS", "CLUSTER|ADDSLOTSRANGE", "CLUSTER|BUMPEPOCH", "CLUSTER|COUNT-FAILURE-REPORTS",
+        "CLUSTER|COUNTKEYSINSLOT", "CLUSTER|DELSLOTS", "CLUSTER|DELSLOTSRANGE", "CLUSTER|FAILOVER",
+        "CLUSTER|FLUSHSLOTS", "CLUSTER|FORGET", "CLUSTER|GETKEYSINSLOT", "CLUSTER|HELP", "CLUSTER|INFO",
+        "CLUSTER|KEYSLOT", "CLUSTER|LINKS", "CLUSTER|MEET", "CLUSTER|MIGRATION", "CLUSTER|MYID",
+        "CLUSTER|MYSHARDID", "CLUSTER|NODES", "CLUSTER|REPLICAS", "CLUSTER|REPLICATE", "CLUSTER|RESET",
+        "CLUSTER|SAVECONFIG", "CLUSTER|SET-CONFIG-EPOCH", "CLUSTER|SETSLOT", "CLUSTER|SHARDS",
+        "CLUSTER|SLAVES", "CLUSTER|SLOT-STATS", "CLUSTER|SLOTS", "CLUSTER|SYNCSLOTS",
         // These engines keep nothing on disk, and so have nothing to save.
         "BGREWRITEAOF", "BGSAVE",
     ];
@@ -5757,7 +6048,10 @@ mod tests {
             let args: Vec<Bytes> =
                 line.split(' ').map(|part| Bytes::copy_from_slice(part.as_bytes())).collect();
             let storeless = shards(&args) == Shards::None;
-            assert_eq!(borrows == 0, storeless, "{line} took {borrows} locks");
+            let cluster_disabled = matches!(&replies[0], Resp::Error(m) if m.as_ref() == CLUSTER_DISABLED_ERR.as_bytes());
+            if !cluster_disabled {
+                assert_eq!(borrows == 0, storeless, "{line} took {borrows} locks");
+            }
             // The same command on its own gives the same reply (unless it
             // draws at random or reads the clock) and the same store.
             let alone = send(&plain, &mut other, &line);

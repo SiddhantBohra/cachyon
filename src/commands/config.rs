@@ -86,6 +86,12 @@ enum Setting {
     MinReplicasMaxLag,
     /// One of the slow log settings (`crate::diagnostics`).
     Slowlog(&'static str),
+    /// Cluster settings (`crate::cluster`).
+    ClusterEnabled,
+    ClusterConfigFile,
+    ClusterNodeTimeout,
+    ClusterPort,
+    ClusterRequireFullCoverage,
 }
 
 /// Every parameter `CONFIG` knows, by name. Two names may be one setting.
@@ -94,6 +100,11 @@ const PARAMETERS: &[(&str, Setting)] = &[
     ("appendonly", Setting::AppendOnly),
     ("bind", Setting::Bind),
     ("busy-reply-threshold", Setting::ScriptTimeLimit),
+    ("cluster-config-file", Setting::ClusterConfigFile),
+    ("cluster-enabled", Setting::ClusterEnabled),
+    ("cluster-node-timeout", Setting::ClusterNodeTimeout),
+    ("cluster-port", Setting::ClusterPort),
+    ("cluster-require-full-coverage", Setting::ClusterRequireFullCoverage),
     ("databases", Setting::Fixed("16")),
     ("dir", Setting::Dir),
     ("lua-time-limit", Setting::ScriptTimeLimit),
@@ -173,6 +184,23 @@ fn value(engine: &Engine, acl: Option<&Acl>, setting: Setting) -> Option<Resp> {
                 .1;
             Resp::bulk(value)
         }
+        Setting::ClusterEnabled => {
+            Resp::bulk(if engine.cluster().is_enabled() { "yes" } else { "no" })
+        }
+        Setting::ClusterConfigFile => {
+            Resp::bulk(engine.cluster().config_file().display().to_string())
+        }
+        Setting::ClusterNodeTimeout => {
+            Resp::bulk(engine.cluster().node_timeout_ms().to_string())
+        }
+        Setting::ClusterPort => Resp::bulk(engine.cluster().configured_port().to_string()),
+        Setting::ClusterRequireFullCoverage => Resp::bulk(
+            if engine.cluster().require_full_coverage() {
+                "yes"
+            } else {
+                "no"
+            },
+        ),
     })
 }
 
@@ -288,7 +316,9 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             | Setting::ReplTimeout
             | Setting::MinReplicasToWrite
             | Setting::MinReplicasMaxLag
-            | Setting::Slowlog(_) => {}
+            | Setting::Slowlog(_)
+            | Setting::ClusterNodeTimeout
+            | Setting::ClusterRequireFullCoverage => {}
             Setting::RequirePass if acl.is_some() => {}
             // Redis fsyncs as it is told from one write to the next;
             // Cachyon's log is opened with its policy and keeps it.
@@ -319,6 +349,8 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
         MinReplicasToWrite(u64),
         MinReplicasMaxLag(u64),
         Slowlog(diagnostics::Setting),
+        ClusterNodeTimeout(u64),
+        ClusterRequireFullCoverage(bool),
     }
     let mut changes: Vec<Change<'_>> = Vec::new();
     for (pair, &setting) in args.chunks_exact(2).zip(&settings) {
@@ -378,9 +410,22 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             }
             continue;
         }
+        if setting == Setting::ClusterRequireFullCoverage {
+            let val = c_str(&pair[1]);
+            let enabled = if val.eq_ignore_ascii_case(b"yes") {
+                true
+            } else if val.eq_ignore_ascii_case(b"no") {
+                false
+            } else {
+                return Err(failed(name, "argument must be 'yes' or 'no'"));
+            };
+            changes.push(Change::ClusterRequireFullCoverage(enabled));
+            continue;
+        }
         let (least, most) = match setting {
             Setting::MaxClients => (1, i64::from(u32::MAX)),
             Setting::ReplPingReplicaPeriod | Setting::ReplTimeout => (1, i64::from(u32::MAX)),
+            Setting::ClusterNodeTimeout => (1, i64::MAX),
             _ => (0, i64::MAX),
         };
         let Some(value) = parse_i64(&pair[1]) else {
@@ -395,6 +440,7 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             Setting::ReplTimeout => Change::ReplTimeout(value as u64),
             Setting::MinReplicasToWrite => Change::MinReplicasToWrite(value as u64),
             Setting::MinReplicasMaxLag => Change::MinReplicasMaxLag(value as u64),
+            Setting::ClusterNodeTimeout => Change::ClusterNodeTimeout(value as u64),
             _ => Change::ScriptTimeLimit(value as u64),
         });
     }
@@ -419,6 +465,10 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             Change::MinReplicasToWrite(n) => engine.replication().set_min_replicas_to_write(n),
             Change::MinReplicasMaxLag(secs) => engine.replication().set_min_replicas_max_lag(secs),
             Change::Slowlog(setting) => engine.diagnostics().set(setting),
+            Change::ClusterNodeTimeout(ms) => engine.cluster().set_node_timeout_ms(ms),
+            Change::ClusterRequireFullCoverage(yes) => {
+                engine.cluster().set_require_full_coverage(yes)
+            }
         }
     }
     Ok(Resp::ok())

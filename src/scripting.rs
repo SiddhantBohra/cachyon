@@ -712,6 +712,8 @@ struct Held<'a, 'e> {
     read_only: bool,
     /// The script has called a command that writes.
     wrote: bool,
+    /// Hash slot locked in by the script's declared keys (in cluster mode).
+    cluster_slot: Option<u16>,
 }
 
 impl ScriptHost for Held<'_, '_> {
@@ -766,6 +768,9 @@ impl Held<'_, '_> {
             "SELECT" => {
                 return match database_index(&args[1]) {
                     Ok(db) => {
+                        if self.engine.cluster().is_enabled() && db != 0 {
+                            return Resp::error("ERR SELECT is not allowed in cluster mode");
+                        }
                         self.db = db;
                         Resp::ok()
                     }
@@ -790,6 +795,35 @@ impl Held<'_, '_> {
                 }
             }
             _ => {}
+        }
+        if self.engine.cluster().is_enabled() && !row.key_specs.is_empty() {
+            if let Ok(keys) = command::keys(row, args) {
+                if !keys.is_empty() {
+                    let is_write = !command::has_flag(row, "readonly");
+                    let is_restore_asking = row.name == "RESTORE-ASKING";
+                    match self.engine.cluster().check_keys(
+                        self.engine,
+                        &keys,
+                        is_write,
+                        is_restore_asking,
+                        false,
+                        false,
+                    ) {
+                        Ok(slot) => {
+                            if let Some(prev) = self.cluster_slot {
+                                if prev != slot {
+                                    return Resp::error(
+                                        "CROSSSLOT Keys in request don't hash to the same slot",
+                                    );
+                                }
+                            } else {
+                                self.cluster_slot = Some(slot);
+                            }
+                        }
+                        Err(err) => return err,
+                    }
+                }
+            }
         }
         // What the script reads is remembered for a connection that tracks.
         crate::tracking::remember_in_script(self.engine.store(), row, args);
@@ -887,6 +921,22 @@ impl Engine {
         if runner.read_only && flags.shebang && !flags.no_writes {
             return Resp::error(WRITE_FLAG_ON_RO);
         }
+        let cluster_slot = if self.cluster().is_enabled() && !request.keys.is_empty() {
+            let key_refs: Vec<&Bytes> = request.keys.iter().collect();
+            match self.cluster().check_keys(
+                self,
+                &key_refs,
+                !(runner.read_only || flags.no_writes),
+                false,
+                false,
+                false,
+            ) {
+                Ok(slot) => Some(slot),
+                Err(err) => return err,
+            }
+        } else {
+            None
+        };
         let mut host = Held {
             engine: self,
             running,
@@ -895,6 +945,7 @@ impl Engine {
             now,
             read_only: runner.read_only || flags.no_writes,
             wrote: false,
+            cluster_slot,
         };
         let _fieldsets =
             crate::commands::hashes::FieldsetScope::enter(Some(scripting.eval_fieldsets.clone()));
@@ -940,6 +991,22 @@ impl Engine {
             return Resp::error(WRITE_FLAG_ON_RO);
         }
         let (keys, arguments) = rest.split_at(numkeys as usize);
+        let cluster_slot = if self.cluster().is_enabled() && !keys.is_empty() {
+            let key_refs: Vec<&Bytes> = keys.iter().collect();
+            match self.cluster().check_keys(
+                self,
+                &key_refs,
+                !(caller.read_only || flags.no_writes),
+                false,
+                false,
+                false,
+            ) {
+                Ok(slot) => Some(slot),
+                Err(err) => return err,
+            }
+        } else {
+            None
+        };
         let mut host = Held {
             engine: self,
             running,
@@ -948,6 +1015,7 @@ impl Engine {
             now,
             read_only: caller.read_only || flags.no_writes,
             wrote: false,
+            cluster_slot,
         };
         *scripting.calling.lock() = Some((spelling, args.to_vec()));
         let _fieldsets =

@@ -57,6 +57,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "ARSCAN",
     "ARSEEK",
     "ARSET",
+    "ASKING",
     "AUTH",
     "BGREWRITEAOF",
     "BGSAVE",
@@ -100,6 +101,38 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "CLIENT|TRACKINGINFO",
     "CLIENT|UNBLOCK",
     "CLIENT|UNPAUSE",
+    "CLUSTER",
+    "CLUSTER|ADDSLOTS",
+    "CLUSTER|ADDSLOTSRANGE",
+    "CLUSTER|BUMPEPOCH",
+    "CLUSTER|COUNT-FAILURE-REPORTS",
+    "CLUSTER|COUNTKEYSINSLOT",
+    "CLUSTER|DELSLOTS",
+    "CLUSTER|DELSLOTSRANGE",
+    "CLUSTER|FAILOVER",
+    "CLUSTER|FLUSHSLOTS",
+    "CLUSTER|FORGET",
+    "CLUSTER|GETKEYSINSLOT",
+    "CLUSTER|HELP",
+    "CLUSTER|INFO",
+    "CLUSTER|KEYSLOT",
+    "CLUSTER|LINKS",
+    "CLUSTER|MEET",
+    "CLUSTER|MIGRATION",
+    "CLUSTER|MYID",
+    "CLUSTER|MYSHARDID",
+    "CLUSTER|NODES",
+    "CLUSTER|REPLICAS",
+    "CLUSTER|REPLICATE",
+    "CLUSTER|RESET",
+    "CLUSTER|SAVECONFIG",
+    "CLUSTER|SET-CONFIG-EPOCH",
+    "CLUSTER|SETSLOT",
+    "CLUSTER|SHARDS",
+    "CLUSTER|SLAVES",
+    "CLUSTER|SLOT-STATS",
+    "CLUSTER|SLOTS",
+    "CLUSTER|SYNCSLOTS",
     "COMMAND",
     "COMMAND|COUNT",
     "COMMAND|DOCS",
@@ -243,6 +276,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "MEMORY|STATS",
     "MEMORY|USAGE",
     "MGET",
+    "MIGRATE",
     "MONITOR",
     "MOVE",
     "MSET",
@@ -280,12 +314,15 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "PUNSUBSCRIBE",
     "QUIT",
     "RANDOMKEY",
+    "READONLY",
+    "READWRITE",
     "RENAME",
     "RENAMENX",
     "REPLCONF",
     "REPLICAOF",
     "RESET",
     "RESTORE",
+    "RESTORE-ASKING",
     "ROLE",
     "RPOP",
     "RPOPLPUSH",
@@ -354,6 +391,7 @@ pub(crate) static IMPLEMENTED: &[&str] = &[
     "SYNC",
     "TIME",
     "TOUCH",
+    "TRIMSLOTS",
     "TTL",
     "TYPE",
     "UNLINK",
@@ -486,7 +524,7 @@ pub(crate) fn of_words(name: &[u8], second: Option<&[u8]>) -> Option<&'static Co
     }
 }
 
-fn has_flag(command: &Command, flag: &str) -> bool {
+pub(crate) fn has_flag(command: &Command, flag: &str) -> bool {
     command.flags.contains(&flag)
 }
 
@@ -763,6 +801,12 @@ pub(crate) enum Shards<'a> {
 const KEYLESS_AND_STORELESS: &[&str] = &[
     "ACL|CAT", "ACL|DELUSER", "ACL|DRYRUN", "ACL|GENPASS", "ACL|GETUSER", "ACL|HELP", "ACL|LIST", "ACL|LOAD",
     "ACL|LOG", "ACL|SAVE", "ACL|SETUSER", "ACL|USERS", "ACL|WHOAMI",
+    "CLUSTER|ADDSLOTS", "CLUSTER|ADDSLOTSRANGE", "CLUSTER|BUMPEPOCH", "CLUSTER|COUNT-FAILURE-REPORTS",
+    "CLUSTER|DELSLOTS", "CLUSTER|DELSLOTSRANGE", "CLUSTER|FAILOVER", "CLUSTER|FLUSHSLOTS",
+    "CLUSTER|FORGET", "CLUSTER|HELP", "CLUSTER|INFO", "CLUSTER|KEYSLOT", "CLUSTER|LINKS",
+    "CLUSTER|MEET", "CLUSTER|MIGRATION", "CLUSTER|MYID", "CLUSTER|MYSHARDID", "CLUSTER|NODES",
+    "CLUSTER|REPLICAS", "CLUSTER|REPLICATE", "CLUSTER|SAVECONFIG", "CLUSTER|SET-CONFIG-EPOCH",
+    "CLUSTER|SETSLOT", "CLUSTER|SHARDS", "CLUSTER|SLAVES", "CLUSTER|SLOTS", "CLUSTER|SYNCSLOTS",
     "CONFIG|GET", "CONFIG|HELP", "CONFIG|REWRITE", "CONFIG|SET",
     "HIMPORT|DISCARD", "HIMPORT|DISCARDALL", "HIMPORT|PREPARE",
     "HOTKEYS|GET", "HOTKEYS|HELP",
@@ -1184,7 +1228,7 @@ mod tests {
         assert_eq!(find(b"get", None).unwrap().name, "GET");
         assert_eq!(find(b"Client", Some(b"setName")).unwrap().name, "CLIENT|SETNAME");
         assert!(find(b"client|setname", None).is_none());
-        assert!(find(b"cluster", Some(b"info")).is_none(), "in the table, not implemented");
+        assert!(find(b"backup", Some(b"list")).is_none(), "in the table, not implemented");
         assert!(find(&[b'x'; 100], None).is_none());
         assert!(find(b"", None).is_none());
     }
@@ -1200,7 +1244,8 @@ mod tests {
         let Resp::Array(names) = run(&e, "COMMAND LIST") else { panic!("not an array") };
         assert_eq!(names.len(), IMPLEMENTED.len());
         assert!(names.contains(&bulk("get")) && names.contains(&bulk("client|id")));
-        assert!(!names.contains(&bulk("cluster|info")) && !names.contains(&bulk("migrate")));
+        assert!(names.contains(&bulk("cluster|info")) && names.contains(&bulk("migrate")));
+        assert!(!names.contains(&bulk("backup|list")) && !names.contains(&bulk("bf.add")));
         assert_eq!(
             run(&e, "COMMAND LIST FILTERBY ACLCAT transaction"),
             bulks(&["discard", "exec", "multi", "unwatch", "watch"])
@@ -1239,7 +1284,7 @@ mod tests {
                    $4\r\nspec\r\n*2\r\n$5\r\nindex\r\n:1\r\n$9\r\nfind_keys\r\n*4\r\n$4\r\ntype\r\n\
                    $5\r\nrange\r\n$4\r\nspec\r\n*6\r\n$7\r\nlastkey\r\n:0\r\n$7\r\nkeystep\r\n:1\r\n\
                    $5\r\nlimit\r\n:0\r\n*0\r\n";
-        let reply = run(&e, "COMMAND INFO GET nosuch migrate cluster|info");
+        let reply = run(&e, "COMMAND INFO GET nosuch bf.add backup|list");
         let expected = format!("*4\r\n{get}$-1\r\n$-1\r\n$-1\r\n");
         assert_eq!(reply.to_bytes(), expected.as_bytes());
         // A subcommand by its full name, and a container with all of the
@@ -1294,7 +1339,7 @@ mod tests {
         }
         for (line, error) in [
             ("COMMAND GETKEYS nosuch", "ERR Invalid command specified"),
-            ("COMMAND GETKEYS migrate s 0 a b", "ERR Invalid command specified"),
+            ("COMMAND GETKEYS bf.add k v", "ERR Invalid command specified"),
             ("COMMAND GETKEYS eval s", "ERR Invalid number of arguments specified for command"),
             ("COMMAND GETKEYS script load x", "ERR The command has no key arguments"),
             ("COMMAND GETKEYS client bogus", "ERR Invalid command specified"),
@@ -1397,8 +1442,8 @@ mod tests {
         );
         // In the reference's table, but not implemented here.
         assert_eq!(
-            error("MIGRATE s 0 a b"),
-            Resp::error("ERR unknown command 'MIGRATE', with args beginning with: 's' '0' 'a' 'b' ")
+            error("BF.ADD k v"),
+            Resp::error("ERR unknown command 'BF.ADD', with args beginning with: 'k' 'v' ")
         );
         assert_eq!(error("GET"), Resp::error("ERR wrong number of arguments for 'get' command"));
         assert_eq!(error("get a b"), Resp::error("ERR wrong number of arguments for 'get' command"));

@@ -315,10 +315,24 @@ mod limits {
 pub(crate) fn dispatch(store: &Store, name: &[u8], args: &[Bytes], now: u64) -> Option<Reply> {
     let reply = match name {
         b"DUMP" => dump(store, args, now),
-        b"RESTORE" => restore(store, args, now),
+        b"RESTORE" => restore_with_name(store, "restore", args, now),
+        b"RESTORE-ASKING" => restore_with_name(store, "restore-asking", args, now),
         _ => return None,
     };
     Some(reply)
+}
+
+/// Dump `key`'s serialized RDB payload alongside its remaining relative TTL in
+/// milliseconds (`0` if the key has no expiry), or `None` if missing/expired.
+pub(crate) fn dump_with_pttl(store: &Store, key: &[u8], now: u64) -> Option<(u64, Vec<u8>)> {
+    let mut shard = store.lock(key);
+    let expires_at = shard.expiry(key, now)?;
+    let value = shard.get(key, now)?;
+    let pttl = match expires_at {
+        None => 0,
+        Some(at) => at.saturating_sub(now).max(1),
+    };
+    Some((pttl, encode(value, now)))
 }
 
 // ---------------------------------------------------------------------------
@@ -353,9 +367,9 @@ fn dump(store: &Store, args: &[Bytes], now: u64) -> Reply {
 /// The journal gets `RESTORE key deadline payload REPLACE ABSTTL` (or the
 /// `DEL` this amounted to), because a TTL counted from now would be counted
 /// again, from a later now, on replay.
-fn restore(store: &Store, args: &[Bytes], now: u64) -> Reply {
+fn restore_with_name(store: &Store, cmd_name: &str, args: &[Bytes], now: u64) -> Reply {
     let [key, ttl, payload, options @ ..] = args else {
-        return Err(wrong_arity("restore"));
+        return Err(wrong_arity(cmd_name));
     };
     let (mut replace, mut absolute) = (false, false);
     let (mut idle, mut frequency) = (false, false);
@@ -4547,6 +4561,6 @@ mod tests {
     fn commands_of_other_modules_are_not_claimed() {
         let store = Store::new(1);
         assert!(dispatch(&store, b"DUMPS", &[], NOW).is_none());
-        assert!(dispatch(&store, b"RESTORE-ASKING", &[], NOW).is_none());
+        assert!(dispatch(&store, b"RESTORE-ASKING", &[], NOW).is_some());
     }
 }

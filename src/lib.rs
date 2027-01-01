@@ -3,6 +3,7 @@
 pub(crate) mod acl;
 pub mod array;
 pub mod blocking;
+pub mod cluster;
 pub mod commands;
 pub mod diagnostics;
 pub mod engine;
