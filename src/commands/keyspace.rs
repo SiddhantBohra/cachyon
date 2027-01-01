@@ -683,6 +683,7 @@ fn encoding(key: &[u8], value: ValueRef<'_>) -> &'static str {
         ValueRef::Stream(_) => "stream",
         ValueRef::Array(_) => "sliced-array",
         ValueRef::VectorSet(_) => "raw",
+        ValueRef::Json(_) => "raw",
     }
 }
 

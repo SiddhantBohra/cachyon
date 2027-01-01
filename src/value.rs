@@ -1,6 +1,7 @@
 //! The data types a key can hold.
 
 use crate::array::Array;
+use crate::json::JsonValue;
 use crate::stream::Stream;
 use crate::vector::VectorSet;
 use bytes::Bytes;
@@ -18,6 +19,7 @@ pub enum Value {
     Stream(Box<Stream>),
     Array(Box<Array>),
     VectorSet(Box<VectorSet>),
+    Json(Box<JsonValue>),
 }
 
 impl Value {
@@ -44,6 +46,7 @@ impl Value {
             Value::Stream(s) => ValueRef::Stream(s),
             Value::Array(a) => ValueRef::Array(a),
             Value::VectorSet(v) => ValueRef::VectorSet(v),
+            Value::Json(j) => ValueRef::Json(j),
         }
     }
 }
@@ -61,6 +64,7 @@ pub enum ValueRef<'a> {
     Stream(&'a Stream),
     Array(&'a Array),
     VectorSet(&'a VectorSet),
+    Json(&'a JsonValue),
 }
 
 impl ValueRef<'_> {
@@ -75,6 +79,7 @@ impl ValueRef<'_> {
             ValueRef::Stream(_) => "stream",
             ValueRef::Array(_) => "array",
             ValueRef::VectorSet(_) => "vectorset",
+            ValueRef::Json(_) => "ReJSON-RL",
         }
     }
 
@@ -91,6 +96,8 @@ impl ValueRef<'_> {
             ValueRef::Stream(_) => false,
             ValueRef::Array(a) => a.is_empty(),
             ValueRef::VectorSet(v) => v.is_empty(),
+            // Empty JSON containers (`[]`, `{}`, `null`) remain live keys.
+            ValueRef::Json(_) => false,
         }
     }
 
@@ -131,6 +138,7 @@ impl ValueRef<'_> {
             ValueRef::Stream(s) => Value::Stream(Box::new(s.clone())),
             ValueRef::Array(a) => Value::Array(Box::new(a.clone())),
             ValueRef::VectorSet(v) => Value::VectorSet(Box::new(v.clone())),
+            ValueRef::Json(j) => Value::Json(Box::new(j.clone())),
         }
     }
 }

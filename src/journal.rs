@@ -1912,6 +1912,11 @@ fn dump_entry(
                     return Err(e);
                 }
             }
+            ValueRef::Json(doc) => {
+                let (prefix, plen) = make_prefix(b"JSON");
+                let encoded = doc.to_json_string();
+                chunk.push_prefixed(&prefix[..plen], &[encoded.as_bytes()])?;
+            }
         }
         if blessed {
             if let Some(db_str) = db_bytes {
@@ -2095,6 +2100,13 @@ pub(crate) fn load_record(engine: &Engine, record: &[Bytes]) -> io::Result<()> {
                 _ => return Err(corrupt_record("vector set without its header, or after another type")),
             }
         }
+        (b"JSON", None) => match data {
+            [raw] => {
+                let doc = crate::json::JsonValue::parse(raw).map_err(|_| corrupt_record("json"))?;
+                shard.set(key, Value::Json(Box::new(doc)), expiry);
+            }
+            _ => return Err(corrupt_record("json")),
+        },
         _ => return Err(corrupt_record("unknown type, or a key repeated")),
     }
     Ok(())
