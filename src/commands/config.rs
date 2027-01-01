@@ -97,6 +97,8 @@ enum Setting {
     ClusterNodeTimeout,
     ClusterPort,
     ClusterRequireFullCoverage,
+    /// Maximum remembered keys in the `CLIENT TRACKING` table (`0` = unlimited).
+    TrackingTableMaxKeys,
 }
 
 /// Every parameter `CONFIG` knows, by name. Two names may be one setting.
@@ -136,6 +138,7 @@ const PARAMETERS: &[(&str, Setting)] = &[
     ("slowlog-log-slower-than", Setting::Slowlog("slowlog-log-slower-than")),
     ("slowlog-max-len", Setting::Slowlog("slowlog-max-len")),
     ("timeout", Setting::Fixed("0")),
+    ("tracking-table-max-keys", Setting::TrackingTableMaxKeys),
 ];
 
 /// The parameter called `name`, compared without regard to case.
@@ -210,6 +213,9 @@ fn value(engine: &Engine, acl: Option<&Acl>, setting: Setting) -> Option<Resp> {
                 "no"
             },
         ),
+        Setting::TrackingTableMaxKeys => {
+            Resp::bulk(engine.store().tracking_table_max_keys().to_string())
+        }
     })
 }
 
@@ -326,7 +332,8 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             | Setting::MinReplicasMaxLag
             | Setting::Slowlog(_)
             | Setting::ClusterNodeTimeout
-            | Setting::ClusterRequireFullCoverage => {}
+            | Setting::ClusterRequireFullCoverage
+            | Setting::TrackingTableMaxKeys => {}
             Setting::RequirePass if acl.is_some() => {}
             // Redis fsyncs as it is told from one write to the next;
             // Cachyon's log is opened with its policy and keeps it.
@@ -359,6 +366,7 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
         Slowlog(diagnostics::Setting),
         ClusterNodeTimeout(u64),
         ClusterRequireFullCoverage(bool),
+        TrackingTableMaxKeys(u64),
     }
     let mut changes: Vec<Change<'_>> = Vec::new();
     for (pair, &setting) in args.chunks_exact(2).zip(&settings) {
@@ -449,6 +457,7 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             Setting::MinReplicasToWrite => Change::MinReplicasToWrite(value as u64),
             Setting::MinReplicasMaxLag => Change::MinReplicasMaxLag(value as u64),
             Setting::ClusterNodeTimeout => Change::ClusterNodeTimeout(value as u64),
+            Setting::TrackingTableMaxKeys => Change::TrackingTableMaxKeys(value as u64),
             _ => Change::ScriptTimeLimit(value as u64),
         });
     }
@@ -477,6 +486,7 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             Change::ClusterRequireFullCoverage(yes) => {
                 engine.cluster().set_require_full_coverage(yes)
             }
+            Change::TrackingTableMaxKeys(max) => engine.store().set_tracking_table_max_keys(max),
         }
     }
     Ok(Resp::ok())
@@ -566,6 +576,7 @@ fn rewrite(engine: &Engine, acl: Option<&Acl>) -> Reply {
         replicaof: current_replicaof(engine),
         cluster_node_timeout: engine.cluster().node_timeout_ms(),
         cluster_require_full_coverage: engine.cluster().require_full_coverage(),
+        tracking_table_max_keys: engine.store().tracking_table_max_keys(),
     };
     match config_file::rewrite_config_file(&path, &state) {
         Ok(()) => Ok(Resp::ok()),
@@ -600,6 +611,10 @@ mod tests {
         assert_eq!(run(&e, "CONFIG GET lua-time-limit"), bulks(&["lua-time-limit", "5000"]));
         assert_eq!(run(&e, "CONFIG GET busy-reply-threshold"), bulks(&["busy-reply-threshold", "5000"]));
         assert_eq!(run(&e, "CONFIG GET appendonly"), bulks(&["appendonly", "no"]));
+        assert_eq!(
+            run(&e, "CONFIG GET tracking-table-max-keys"),
+            bulks(&["tracking-table-max-keys", "1000000"])
+        );
         // A name is echoed as it was spelled, and reported once.
         assert_eq!(run(&e, "CONFIG GET MaxClients maxclients"), bulks(&["MaxClients", "10000"]));
         assert_eq!(run(&e, "CONFIG GET MAXCLIENT?"), bulks(&["maxclients", "10000"]));
@@ -711,6 +726,19 @@ mod tests {
             run(&e, "CONFIG GET maxclients lua-time-limit"),
             bulks(&["maxclients", "7", "lua-time-limit", "8"])
         );
+        assert_eq!(run(&e, "CONFIG SET tracking-table-max-keys 500"), Resp::ok());
+        assert_eq!(e.store().tracking_table_max_keys(), 500);
+        assert_eq!(
+            run(&e, "CONFIG GET tracking-table-max-keys"),
+            bulks(&["tracking-table-max-keys", "500"])
+        );
+        assert_eq!(run(&e, "CONFIG SET tracking-table-max-keys 0"), Resp::ok());
+        assert_eq!(e.store().tracking_table_max_keys(), 0);
+        assert_eq!(
+            run(&e, "CONFIG SET tracking-table-max-keys 9223372036854775807"),
+            Resp::ok()
+        );
+        assert_eq!(e.store().tracking_table_max_keys(), i64::MAX as u64);
     }
 
     #[test]
@@ -757,6 +785,21 @@ mod tests {
             (
                 "CONFIG SET lua-time-limit -1",
                 failed("lua-time-limit", "argument must be between 0 and 9223372036854775807 inclusive"),
+            ),
+            (
+                "CONFIG SET tracking-table-max-keys -1",
+                failed(
+                    "tracking-table-max-keys",
+                    "argument must be between 0 and 9223372036854775807 inclusive",
+                ),
+            ),
+            ("CONFIG SET tracking-table-max-keys abc", failed("tracking-table-max-keys", unparsed)),
+            ("CONFIG SET tracking-table-max-keys 1k", failed("tracking-table-max-keys", unparsed)),
+            ("CONFIG SET tracking-table-max-keys +5", failed("tracking-table-max-keys", unparsed)),
+            ("CONFIG SET tracking-table-max-keys 012", failed("tracking-table-max-keys", unparsed)),
+            (
+                "CONFIG SET tracking-table-max-keys 9223372036854775808",
+                failed("tracking-table-max-keys", unparsed),
             ),
             (
                 "CONFIG SET appendfsync always",

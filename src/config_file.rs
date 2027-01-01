@@ -21,6 +21,7 @@ use crate::replication::{
 use crate::server::DEFAULT_MAX_CLIENTS;
 use crate::store::EvictionPolicy;
 use crate::tls::ClientAuth;
+use crate::tracking::DEFAULT_TRACKING_TABLE_MAX_KEYS;
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -102,6 +103,7 @@ pub struct FileConfig {
     pub cluster_announce_port: Option<u16>,
     pub cluster_announce_bus_port: Option<u16>,
     pub cluster_require_full_coverage: Option<bool>,
+    pub tracking_table_max_keys: Option<u64>,
 }
 
 /// Parse a Redis memory size (`memtoll`): non-negative decimal bytes with an
@@ -787,6 +789,18 @@ fn apply_directive(
             })?;
             config.cluster_require_full_coverage = Some(yes);
         }
+        "tracking-table-max-keys" => {
+            let val = expect_one()?;
+            let max: i64 = val
+                .parse()
+                .map_err(|_| err(format!("invalid tracking-table-max-keys '{val}'")))?;
+            if max < 0 {
+                return Err(err(format!(
+                    "tracking-table-max-keys must be >= 0, not {max}"
+                )));
+            }
+            config.tracking_table_max_keys = Some(max as u64);
+        }
         other => {
             return Err(err(format!("unknown directive '{other}'")));
         }
@@ -820,6 +834,7 @@ pub struct RewriteState {
     pub replicaof: Option<(String, u16)>,
     pub cluster_node_timeout: u64,
     pub cluster_require_full_coverage: bool,
+    pub tracking_table_max_keys: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -843,9 +858,10 @@ enum MutableKey {
     ReplicaOf,
     ClusterNodeTimeout,
     ClusterRequireFullCoverage,
+    TrackingTableMaxKeys,
 }
 
-const ALL_MUTABLE_KEYS: [MutableKey; 19] = [
+const ALL_MUTABLE_KEYS: [MutableKey; 20] = [
     MutableKey::MaxClients,
     MutableKey::MaxMemory,
     MutableKey::MaxMemoryPolicy,
@@ -865,6 +881,7 @@ const ALL_MUTABLE_KEYS: [MutableKey; 19] = [
     MutableKey::ReplicaOf,
     MutableKey::ClusterNodeTimeout,
     MutableKey::ClusterRequireFullCoverage,
+    MutableKey::TrackingTableMaxKeys,
 ];
 
 impl MutableKey {
@@ -889,6 +906,7 @@ impl MutableKey {
             "replicaof" | "slaveof" => Some(MutableKey::ReplicaOf),
             "cluster-node-timeout" => Some(MutableKey::ClusterNodeTimeout),
             "cluster-require-full-coverage" => Some(MutableKey::ClusterRequireFullCoverage),
+            "tracking-table-max-keys" => Some(MutableKey::TrackingTableMaxKeys),
             _ => None,
         }
     }
@@ -926,6 +944,9 @@ impl MutableKey {
                 state.cluster_node_timeout == DEFAULT_NODE_TIMEOUT_MS
             }
             MutableKey::ClusterRequireFullCoverage => state.cluster_require_full_coverage,
+            MutableKey::TrackingTableMaxKeys => {
+                state.tracking_table_max_keys == DEFAULT_TRACKING_TABLE_MAX_KEYS
+            }
         }
     }
 
@@ -1025,6 +1046,10 @@ impl MutableKey {
                 .first()
                 .and_then(|v| parse_yes_no(v))
                 .is_some_and(|v| v == state.cluster_require_full_coverage && args.len() == 1),
+            MutableKey::TrackingTableMaxKeys => args
+                .first()
+                .and_then(|v| v.parse::<u64>().ok())
+                .is_some_and(|v| v == state.tracking_table_max_keys && args.len() == 1),
         }
     }
 
@@ -1088,6 +1113,10 @@ impl MutableKey {
                 } else {
                     "no"
                 }
+            )),
+            MutableKey::TrackingTableMaxKeys => Some(format!(
+                "tracking-table-max-keys {}",
+                state.tracking_table_max_keys
             )),
         }
     }
@@ -1345,6 +1374,7 @@ mod tests {
             min-replicas-max-lag 5
             metrics-port 9121
             metrics-bind 127.0.0.1
+            tracking-table-max-keys 250000
         "#;
         let parsed = parse_str("test.conf", conf).unwrap();
         assert_eq!(parsed.bind.as_deref(), Some("0.0.0.0"));
@@ -1378,6 +1408,7 @@ mod tests {
         assert_eq!(parsed.min_replicas_max_lag, Some(5));
         assert_eq!(parsed.metrics_port, Some(9121));
         assert_eq!(parsed.metrics_bind.as_deref(), Some("127.0.0.1"));
+        assert_eq!(parsed.tracking_table_max_keys, Some(250_000));
     }
 
     #[test]
@@ -1390,6 +1421,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err2.starts_with("/etc/cachyon.conf:1:"), "got: {err2}");
+        let err3 = parse_str("/etc/cachyon.conf", "tracking-table-max-keys -5\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err3.starts_with("/etc/cachyon.conf:1:"), "got: {err3}");
     }
 
     #[test]
@@ -1423,6 +1458,7 @@ slaveof 10.0.0.1 6379
             replicaof: None,
             cluster_node_timeout: DEFAULT_NODE_TIMEOUT_MS,
             cluster_require_full_coverage: true,
+            tracking_table_max_keys: DEFAULT_TRACKING_TABLE_MAX_KEYS,
         };
         let out = rewrite_config_text(orig, &state);
         assert!(out.contains("# Leading comment\nport 6379\n\n# Memory settings\n"));
@@ -1441,5 +1477,20 @@ slaveof 10.0.0.1 6379
         assert_eq!(reparsed.maxmemory_policy, Some(EvictionPolicy::AllKeysLru));
         assert_eq!(reparsed.requirepass.as_deref(), Some("p@ss word"));
         assert_eq!(reparsed.replicaof, None);
+        assert_eq!(reparsed.tracking_table_max_keys, None);
+
+        // Non-default tracking-table-max-keys is appended and updated in place.
+        let mut state2 = state.clone();
+        state2.tracking_table_max_keys = 12345;
+        let out2 = rewrite_config_text(&out, &state2);
+        assert!(out2.contains("tracking-table-max-keys 12345\n"));
+        assert_eq!(
+            parse_str("rewritten2.conf", &out2).unwrap().tracking_table_max_keys,
+            Some(12345)
+        );
+        state2.tracking_table_max_keys = 0;
+        let out3 = rewrite_config_text(&out2, &state2);
+        assert!(out3.contains("tracking-table-max-keys 0\n"));
+        assert!(!out3.contains("tracking-table-max-keys 12345"));
     }
 }

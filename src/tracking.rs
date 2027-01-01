@@ -49,11 +49,16 @@
 //! remembered when the next one comes. (Inside `EXEC` and in a script the
 //! shards are held, and once is enough.)
 //!
-//! # What is not done
+//! # Bounding remembered keys
 //!
-//! Redis forgets keys once it remembers more than `tracking-table-max-keys`
-//! of them (telling whoever cached them); here they are remembered until
-//! they are written.
+//! Total remembered keys across all shards are tracked in [`Table`] via an
+//! `AtomicUsize` and bounded by `tracking-table-max-keys` (default
+//! [`DEFAULT_TRACKING_TABLE_MAX_KEYS`] = 1,000,000; `0` means unlimited).
+//! Whenever remembering a new key exceeds the cap, or `CONFIG SET
+//! tracking-table-max-keys` lowers the limit below the current count, tracked
+//! keys are evicted down to the cap and every active non-`BCAST` connection
+//! that cached an evicted key receives a standard invalidation message
+//! (honoring `REDIRECT`, and not suppressed by `NOLOOP`, matching Redis 8).
 
 use crate::commands::command;
 use crate::commands::table::Command;
@@ -63,8 +68,12 @@ use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::{Mutex, RwLock};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+
+/// Default value of `tracking-table-max-keys`, matching Redis 8 (`1000000`).
+/// A value of `0` disables the cap (unlimited).
+pub const DEFAULT_TRACKING_TABLE_MAX_KEYS: u64 = 1_000_000;
 
 /// Tracking is on.
 pub(crate) const ON: u32 = 1;
@@ -183,9 +192,26 @@ pub(crate) struct Keys {
     keys: HashMap<Box<[u8]>, Vec<Arc<Tracker>>>,
 }
 
+/// Send eviction invalidations for `key` to every active non-`BCAST` reader.
+/// Unlike write-triggered invalidations in [`Keys::touched`], `NOLOOP` does
+/// not suppress eviction invalidations (verified against Redis 8.12.2:
+/// eviction drops server tracking state regardless of which client caused it).
+fn invalidate_evicted(key: &[u8], readers: Vec<Arc<Tracker>>) {
+    let mut keys_frame: Option<Bytes> = None;
+    for reader in readers {
+        let flags = reader.flags();
+        if flags & ON == 0 || flags & BCAST != 0 {
+            continue;
+        }
+        let frame = keys_frame.get_or_insert_with(|| frame(std::iter::once(key)));
+        reader.send(Some(frame));
+    }
+}
+
 impl Keys {
-    /// Remember that `tracker`'s connection read `key`.
-    pub(crate) fn remember(&mut self, key: &[u8], tracker: &Arc<Tracker>) {
+    /// Remember that `tracker`'s connection read `key`. Returns `true` if
+    /// `key` was newly inserted into this shard's tracking map.
+    pub(crate) fn remember(&mut self, key: &[u8], tracker: &Arc<Tracker>) -> bool {
         self.active = true;
         match self.keys.get_mut(key) {
             Some(readers) => {
@@ -194,9 +220,11 @@ impl Keys {
                     readers.retain(|reader| reader.flags() & GONE == 0);
                     readers.push(Arc::clone(tracker));
                 }
+                false
             }
             None => {
                 self.keys.insert(key.into(), vec![Arc::clone(tracker)]);
+                true
             }
         }
     }
@@ -208,11 +236,12 @@ impl Keys {
 
     /// `key` was written, removed or has expired: those who read it are
     /// told, and it is forgotten; `BCAST` connections are told when the
-    /// command has run ([`Scope`]).
+    /// command has run ([`Scope`]). Returns `true` if `key` was removed from
+    /// this shard's remembered-key map.
     #[cold]
-    pub(crate) fn touched(&mut self, key: &[u8]) {
+    pub(crate) fn touched(&mut self, key: &[u8]) -> bool {
         let writer = WRITER.get();
-        if let Some(readers) = self.keys.remove(key) {
+        let removed = if let Some(readers) = self.keys.remove(key) {
             let keys = frame(std::iter::once(key));
             for reader in readers {
                 let flags = reader.flags();
@@ -230,17 +259,69 @@ impl Keys {
             if self.keys.is_empty() {
                 self.active = self.broadcast;
             }
-        }
+            true
+        } else {
+            false
+        };
         if self.broadcast {
             PENDING.with(|pending| pending.borrow_mut().push((Bytes::copy_from_slice(key), writer)));
         }
+        removed
+    }
+
+    /// Evict up to `limit` remembered keys from this shard (skipping `avoid`
+    /// if provided), sending standard invalidation messages for each evicted
+    /// key. Returns how many keys were evicted.
+    #[cold]
+    pub(crate) fn evict_up_to(&mut self, limit: usize, avoid: Option<&[u8]>) -> usize {
+        if limit == 0 || self.keys.is_empty() {
+            return 0;
+        }
+        if limit == 1 {
+            let victim: Option<Box<[u8]>> = self
+                .keys
+                .keys()
+                .find(|k| avoid.is_none_or(|a| k.as_ref() != a))
+                .cloned();
+            let Some(key) = victim else {
+                return 0;
+            };
+            if let Some(readers) = self.keys.remove(&key) {
+                invalidate_evicted(&key, readers);
+                if self.keys.is_empty() {
+                    self.active = self.broadcast;
+                }
+                return 1;
+            }
+            return 0;
+        }
+        let victims: Vec<Box<[u8]>> = self
+            .keys
+            .keys()
+            .filter(|k| avoid.is_none_or(|a| k.as_ref() != a))
+            .take(limit)
+            .cloned()
+            .collect();
+        let mut evicted = 0;
+        for key in victims {
+            if let Some(readers) = self.keys.remove(&key) {
+                invalidate_evicted(&key, readers);
+                evicted += 1;
+            }
+        }
+        if self.keys.is_empty() {
+            self.active = self.broadcast;
+        }
+        evicted
     }
 
     /// Forget every key (`FLUSHALL`, `FLUSHDB`: the connections are told
-    /// by [`Table::flushed`]).
-    pub(crate) fn clear(&mut self) {
+    /// by [`Table::flushed`]). Returns how many keys were cleared.
+    pub(crate) fn clear(&mut self) -> usize {
+        let count = self.keys.len();
         self.keys.clear();
         self.active = self.broadcast;
+        count
     }
 
     /// Whether any connection is in `BCAST` mode.
@@ -250,7 +331,6 @@ impl Keys {
     }
 
     /// Number of keys remembered here.
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.keys.len()
     }
@@ -259,12 +339,17 @@ impl Keys {
 // ----------------------------------------------------------------- table
 
 /// The tracking connections of one store.
-#[derive(Default)]
 pub(crate) struct Table {
     /// How many connections have tracking on.
     on: AtomicUsize,
     /// How many of them are in `BCAST` mode.
     broadcasting: AtomicUsize,
+    /// Total distinct keys currently remembered across all shards.
+    total_keys: AtomicUsize,
+    /// Configured `tracking-table-max-keys` (`0` = unlimited).
+    max_keys: AtomicU64,
+    /// Round-robin starting shard index for tracking-table eviction.
+    evict_cursor: AtomicUsize,
     /// The connections with tracking on, by id: those `FLUSHALL` tells.
     /// Never held while a shard is locked for, or anything else of this
     /// table.
@@ -277,12 +362,65 @@ pub(crate) struct Table {
     pub(crate) sync: Mutex<()>,
 }
 
+impl Default for Table {
+    fn default() -> Table {
+        Table {
+            on: AtomicUsize::new(0),
+            broadcasting: AtomicUsize::new(0),
+            total_keys: AtomicUsize::new(0),
+            max_keys: AtomicU64::new(DEFAULT_TRACKING_TABLE_MAX_KEYS),
+            evict_cursor: AtomicUsize::new(0),
+            clients: Mutex::new(HashMap::new()),
+            prefixes: RwLock::new(BTreeMap::new()),
+            sync: Mutex::new(()),
+        }
+    }
+}
+
 impl Table {
     /// Whether any connection has tracking on. One load: what every
     /// command of a server asks first.
     #[inline]
     pub(crate) fn active(&self) -> bool {
         self.on.load(Ordering::Relaxed) != 0
+    }
+
+    /// Configured `tracking-table-max-keys` (`0` = unlimited).
+    #[inline]
+    pub(crate) fn max_keys(&self) -> u64 {
+        self.max_keys.load(Ordering::Relaxed)
+    }
+
+    /// Update `tracking-table-max-keys` (`0` = unlimited).
+    #[inline]
+    pub(crate) fn set_max_keys(&self, max: u64) {
+        self.max_keys.store(max, Ordering::Relaxed);
+    }
+
+    /// Total distinct remembered keys across all shards.
+    #[inline]
+    pub(crate) fn total_keys(&self) -> usize {
+        self.total_keys.load(Ordering::Relaxed)
+    }
+
+    /// Record one newly remembered key and return the new total.
+    #[inline]
+    pub(crate) fn add_key(&self) -> usize {
+        self.total_keys.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Record `n` remembered keys removed (touched, cleared, or evicted).
+    #[inline]
+    pub(crate) fn sub_keys(&self, n: usize) {
+        if n > 0 {
+            self.total_keys.fetch_sub(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Next round-robin starting shard index for tracking eviction.
+    #[inline]
+    pub(crate) fn next_evict_shard(&self, shards: usize) -> usize {
+        self.evict_cursor.fetch_add(1, Ordering::Relaxed) % shards.max(1)
     }
 
     /// Whether any connection is in `BCAST` mode.
@@ -699,5 +837,48 @@ mod tests {
         keys.touched(b"k");
         assert_eq!(drain(&mut a_events), ["broken 2"]);
         assert!(a.flags() & BROKEN != 0);
+    }
+
+    #[test]
+    fn eviction_notifies_even_noloop_and_respects_redirect_and_avoid() {
+        let table = Table::default();
+        assert_eq!(table.max_keys(), DEFAULT_TRACKING_TABLE_MAX_KEYS);
+        assert_eq!(table.total_keys(), 0);
+
+        let (a, mut a_events) = connection(1);
+        let (b, mut b_events) = connection(2);
+        let (target, mut target_events) = Mailbox::new(3);
+        table.enable(&a, NOLOOP, None, &[]);
+        table.enable(&b, NOLOOP, Some((3, Arc::downgrade(&target))), &[]);
+
+        let mut keys = Keys::default();
+        assert!(keys.remember(b"k1", &a));
+        assert!(!keys.remember(b"k1", &b));
+        assert!(keys.remember(b"k2", &a));
+        assert_eq!(keys.len(), 2);
+
+        // Even while WRITER == 1 (a's own command), eviction MUST still notify `a`
+        // (and redirect `b` to `target`), unlike write-triggered `touched`.
+        let _scope = Scope::enter(&table, 1, None);
+        assert_eq!(keys.evict_up_to(1, Some(b"k2")), 1);
+        assert_eq!(keys.len(), 1);
+        assert!(keys.active);
+        assert_eq!(drain(&mut a_events), ["*1 $2 k1 "]);
+        assert_eq!(drain(&mut target_events), ["redirected *1 $2 k1 "]);
+        assert!(drain(&mut b_events).is_empty());
+
+        // `avoid` prevents evicting `k2`; passing `None` evicts it and clears `active`.
+        assert_eq!(keys.evict_up_to(1, Some(b"k2")), 0);
+        assert_eq!(keys.evict_up_to(1, None), 1);
+        assert_eq!(keys.len(), 0);
+        assert!(!keys.active);
+        assert_eq!(drain(&mut a_events), ["*1 $2 k2 "]);
+
+        // Broken redirect during eviction sets BROKEN flag.
+        target.disconnected();
+        assert!(keys.remember(b"k3", &b));
+        assert_eq!(keys.evict_up_to(1, None), 1);
+        assert_eq!(drain(&mut b_events), ["broken 3"]);
+        assert!(b.flags() & BROKEN != 0);
     }
 }
