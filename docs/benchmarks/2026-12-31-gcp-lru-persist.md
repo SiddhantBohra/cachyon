@@ -1,20 +1,23 @@
-# GCP follow-up: `allkeys-lru` eviction overhead and NVMe persistence (`everysec`) (2026-12-31)
+# GCP Eviction (`allkeys-lru`) & Local NVMe Persistence (`everysec`) Benchmark
 
-Two follow-up suites on `main` (`dcc8a17`, after PRs #33–#38 landed `mimalloc`,
-seeded `XXH3`, 1-lookup `SET`, direct-write `GET`, growth-based snapshots,
-`rustls` TLS/mTLS, and `maxmemory` eviction):
+Two dedicated suites measuring runtime overhead of **`maxmemory` + `allkeys-lru`
+eviction** and **Local NVMe WAL/snapshot persistence (`--appendfsync everysec`)**
+on the same 16-vCPU GCP VM:
 
 1. **Suite 1 (`allkeys-lru` overhead):** `cachyon-t16` (default `maxmemory 0`,
    `noeviction`) vs `cachyon-t16-lru` (`CONFIG SET maxmemory 46gb`,
-   `CONFIG SET maxmemory-policy allkeys-lru`) across all 9 workloads, 3
-   alternating rounds.
+   `CONFIG SET maxmemory-policy allkeys-lru`) across 9 workloads, 3 alternating
+   rounds.
 2. **Suite 2 (NVMe `everysec` persistence):** `cachyon-persist` (WAL +
    growth-based snapshots, `--appendfsync everysec`) vs `redis-aof` (Redis
    8.12.2, 8 I/O threads, AOF `everysec`) vs `valkey-aof` (Valkey 9.2.2, 8 I/O
    threads, AOF `everysec`) on a 375 GB Local NVMe SSD (`/mnt/nvme`), 3
    alternating rounds across write and mixed workloads.
 
-## Machines
+Raw JSONL logs: [2026-12-31-gcp-lru.log](2026-12-31-gcp-lru.log) and
+[2026-12-31-gcp-persist.log](2026-12-31-gcp-persist.log).
+
+## Setup & Methodology
 
 | | Server VM | Client VM |
 |---|---|---|
@@ -23,21 +26,17 @@ seeded `XXH3`, 1-lookup `SET`, direct-write `GET`, growth-based snapshots,
 | Local storage | 375 GB Local NVMe SSD (ext4, `/mnt/nvme`, wiped per server/round) | – |
 | OS | Ubuntu 24.04 LTS, Linux `7.0.0-1022-gcp`, x86_64 | same |
 | Network | GCP VPC with gVNIC (`PREMIUM` tier); ~0.06–0.09 ms median PING RTT | same |
-| Software | `bench/gcp/server`: Cachyon (`dcc8a17`, Rust 1.96 LTO), Redis 8.12.2, Valkey 9.2.2, Debian 13; `--network=host -v /mnt/nvme:/mnt/nvme -e DATA_DIR=/mnt/nvme` | `bench/gcp/client`: `redis-benchmark` 8.12.2, `memtier_benchmark` 2.6.2, 16 threads, 400 connections (`25/thread`), `--network=host` |
+| Software | `bench/gcp/server`: Cachyon (Rust 1.96 LTO), Redis 8.12.2, Valkey 9.2.2, Debian 13; `--network=host -v /mnt/nvme:/mnt/nvme -e DATA_DIR=/mnt/nvme` | `bench/gcp/client`: `redis-benchmark` 8.12.2, `memtier_benchmark` 2.6.2, 16 threads, 400 connections (`25/thread`), `--network=host` |
 
-## Method
-
-- Same single-server-VM harness ([`control.py`](../../bench/gcp/server/control.py)
-  and [`fair.py`](../../bench/gcp/client/fair.py)) as the main GCP run: 3
-  alternating rounds (forward, reverse, forward), `DURATION=20s` per `memtier`
-  workload, `RB_P1=2,000,000`, `RB_P64=40,000,000`.
+- Single-server-VM harness ([`control.py`](../../bench/gcp/server/control.py)
+  and [`fair.py`](../../bench/gcp/client/fair.py)): 3 alternating rounds
+  (forward, reverse, forward), `DURATION=20s` per `memtier` workload,
+  `RB_P1=2,000,000`, `RB_P64=40,000,000`.
 - For Suite 2, each server's data directory under `/mnt/nvme/{cachyon,redis,valkey}`
   is deleted and recreated cleanly before every round start, and `FLUSHALL`
   runs between workloads.
 - After every server in every round, 2,000 keys with known values are written
   and verified with `MGET`.
-- Raw logs: [2026-12-31-gcp-lru.log](2026-12-31-gcp-lru.log) and
-  [2026-12-31-gcp-persist.log](2026-12-31-gcp-persist.log).
 
 ---
 
@@ -60,10 +59,6 @@ seeded `XXH3`, 1-lookup `SET`, direct-write `GET`, growth-based snapshots,
 Reply check: 6 checks of 2,000 keys (12,000 total), 0 wrong values, 0 errors.
 
 **Takeaways:**
-- **Zero regression on default `main`:** Sustained 20 s `memtier` throughput
-  matches the PR #33 post-optimization run (`5,078k` uniform, `5,029k` hot keys,
-  `2,175k` 1 KB) after merging TLS/mTLS, `maxmemory` eviction, and growth-based
-  snapshots.
 - **< 1% `allkeys-lru` overhead on sustained workloads:** Across all five 20 s
   `memtier` workloads, enabling `maxmemory 46gb` + `allkeys-lru` stays within
   **-0.7% to +0.5%** throughput with essentially identical p99 latency and
@@ -125,5 +120,4 @@ Reply check: 9 checks of 2,000 keys (18,000 total), 0 wrong values, 0 errors.
   (default `--snapshot-threshold 64m`) causes brief write pauses visible at
   extreme tail percentiles (`rb-set-p64` p99 `379 ms`, `mt-1to1-p16` p99.9
   `307 ms`), even while median and 1:1 p99 latency stay 4×–16× lower than
-  Redis/Valkey. Smoothing compaction pacing is the clearest next persistence
-  improvement.
+  Redis/Valkey.
