@@ -1,0 +1,15 @@
+apiVersion: v2
+name: cachyon
+description: Helm chart for Cachyon — high-performance, RESP-compatible in-memory data store
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/SiddhantBohra/cachyon
+sources:
+  - https://github.com/SiddhantBohra/cachyon
+keywords:
+  - cachyon
+  - redis
+  - cache
+  - database
+  - in-memory

@@ -6,11 +6,16 @@ use crate::diagnostics::Diagnostics;
 use crate::journal::{self, Journal};
 use crate::persist::Ticket;
 use crate::replication::Replication;
-use crate::resp::Resp;
+use crate::resp::{LargeOut, Resp, LARGE_BULK_THRESHOLD};
 use crate::scripting::{self, Scripting};
-use crate::store::{now_ms, EvictOutcome, EvictionPolicy, Hooks, Shard, Store, DATABASES};
+use crate::store::{
+    now_ms, EvictOutcome, EvictionPolicy, Hooks, Shard, Store, StringView, DATABASES, INLINE_MAX,
+};
 use crate::value::{Value, ValueRef};
 use bytes::{BufMut, Bytes, BytesMut};
+use parking_lot::Mutex;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -109,6 +114,13 @@ pub struct Engine {
     /// The slow log, the monitors and the latencies: see
     /// [`crate::diagnostics`].
     diagnostics: Diagnostics,
+    /// Config file loaded at startup (for `CONFIG REWRITE`).
+    config_file: Mutex<Option<PathBuf>>,
+    /// Serializes concurrent `CONFIG REWRITE` calls.
+    config_rewrite_lock: Mutex<()>,
+    /// Configured Prometheus metrics HTTP endpoint (`0` = disabled).
+    metrics_port: AtomicU16,
+    metrics_bind: Mutex<String>,
 }
 
 impl Default for Engine {
@@ -138,7 +150,43 @@ impl Engine {
             lifecycle: commands::persistence::Lifecycle::new(),
             stats: Arc::default(),
             diagnostics: Diagnostics::default(),
+            config_file: Mutex::new(None),
+            config_rewrite_lock: Mutex::new(()),
+            metrics_port: AtomicU16::new(0),
+            metrics_bind: Mutex::new(String::new()),
         }
+    }
+
+    /// Record the configuration file path loaded at startup so `CONFIG REWRITE`
+    /// can atomically persist runtime configuration changes.
+    pub fn set_config_file(&self, path: PathBuf) {
+        *self.config_file.lock() = Some(path);
+    }
+
+    /// Configuration file path loaded at startup, if any.
+    pub fn config_file(&self) -> Option<PathBuf> {
+        self.config_file.lock().clone()
+    }
+
+    /// Lock guard serializing concurrent `CONFIG REWRITE` operations.
+    pub(crate) fn lock_config_rewrite(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.config_rewrite_lock.lock()
+    }
+
+    /// Record the configured Prometheus metrics HTTP endpoint (`0` = disabled).
+    pub fn set_metrics_config(&self, bind: impl Into<String>, port: u16) {
+        *self.metrics_bind.lock() = bind.into();
+        self.metrics_port.store(port, AtomicOrdering::Relaxed);
+    }
+
+    /// Configured Prometheus metrics HTTP port (`0` = disabled).
+    pub fn metrics_port(&self) -> u16 {
+        self.metrics_port.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Configured Prometheus metrics HTTP bind address (empty if unset).
+    pub fn metrics_bind(&self) -> String {
+        self.metrics_bind.lock().clone()
     }
 
     /// The engine's replication coordinator: see [`crate::replication`].
@@ -346,6 +394,7 @@ impl Engine {
         resp3: bool,
         write: bool,
         output: &mut BytesMut,
+        large: &mut LargeOut,
     ) -> Option<Ticket> {
         debug_assert_eq!(args.len(), 2);
         let key = &args[1];
@@ -354,18 +403,33 @@ impl Engine {
         let mut run = || {
             let _counting = crate::store::count_lookups();
             let mut shard = store.lock(key);
-            match shard.get(key, now) {
-                None => {
+            match shard.get_string_view(key, now) {
+                Ok(None) => {
+                    drop(shard);
                     if write {
                         output.put_slice(if resp3 { b"_\r\n" } else { b"$-1\r\n" });
                     }
                 }
-                Some(ValueRef::String(value)) => {
+                Ok(Some(StringView::Inline(value))) => {
                     if write {
                         write_bulk_slice(output, value);
                     }
                 }
-                Some(_) => {
+                Ok(Some(StringView::Bytes(value))) => {
+                    // Drop the shard mutex immediately after the O(1) Bytes
+                    // clone so large-object reads never hold the lock during
+                    // encoding or copying.
+                    drop(shard);
+                    if write {
+                        if value.len() >= LARGE_BULK_THRESHOLD {
+                            large.push_bulk(output, value);
+                        } else {
+                            write_bulk_slice(output, &value);
+                        }
+                    }
+                }
+                Err(()) => {
+                    drop(shard);
                     if write {
                         output.put_u8(b'-');
                         output.put_slice(WRONG_TYPE.as_bytes());
@@ -644,16 +708,35 @@ impl Engine {
             expires_at = Some(at.filter(|_| amount > 0).ok_or_else(|| invalid_expire("set"))?);
         }
 
-        let mut shard = store.lock(key);
         // Only read the current value when GET or a value/digest condition
         // needs it; only inspect existence/expiry when NX, XX, or KEEPTTL
         // needs it.
         let reads_current = get || condition.is_some();
+        let immediate_expire = expires_at.is_some_and(|at| at <= now);
+        // For unconditional large writes (> INLINE_MAX), allocate and copy the
+        // payload before taking the shard lock so multi-megabyte copies run
+        // concurrently across threads without holding the shard mutex.
+        let prealloc = if value.len() > INLINE_MAX
+            && !reads_current
+            && !nx
+            && !xx
+            && !immediate_expire
+        {
+            Some(Box::new(Value::String(Bytes::copy_from_slice(value))))
+        } else {
+            None
+        };
+
+        let mut shard = store.lock(key);
         let (unset_reply, exists, allowed) = if reads_current {
             // With GET this is a read of the key, and counts as a hit or a miss.
             let _counting = get.then(crate::store::count_lookups);
-            match shard.get(key, now) {
-                Some(ValueRef::String(current)) => {
+            match shard.get_string_view(key, now) {
+                Ok(Some(view)) => {
+                    let current: &[u8] = match &view {
+                        StringView::Inline(s) => s,
+                        StringView::Bytes(b) => b,
+                    };
                     let allowed = match condition {
                         None => true,
                         Some((Condition::Equal, operand)) => current == operand.as_ref(),
@@ -669,14 +752,17 @@ impl Engine {
                         }
                     };
                     let reply = if get {
-                        Resp::Bulk(Bytes::copy_from_slice(current))
+                        Resp::Bulk(match view {
+                            StringView::Inline(s) => Bytes::copy_from_slice(s),
+                            StringView::Bytes(b) => b,
+                        })
                     } else {
                         Resp::Null
                     };
                     (reply, true, allowed)
                 }
-                Some(_) => return Err(Resp::error(WRONG_TYPE)),
-                None => {
+                Err(()) => return Err(Resp::error(WRONG_TYPE)),
+                Ok(None) => {
                     let allowed = match condition {
                         None => true,
                         Some((kind, _)) => matches!(kind, Condition::NotEqual | Condition::DigestNotEqual),
@@ -708,14 +794,23 @@ impl Engine {
         } else if shard.is_blessed(key) {
             shard.settle_expired(key, now);
         }
-        match expires_at {
+        let replaced = match expires_at {
             // An absolute time already reached: the key is set and expires at
             // once, which is the same as deleting it.
             Some(at) if at <= now => {
                 shard.remove(key, now);
+                None
             }
-            _ => shard.set_string(key, value, expires_at),
-        }
+            _ => match prealloc {
+                Some(boxed) => Some(shard.set_boxed(key, boxed, expires_at)),
+                None => {
+                    shard.set_string(key, value, expires_at);
+                    None
+                }
+            },
+        };
+        drop(shard);
+        drop(replaced);
         Ok(if get { unset_reply } else { Resp::ok() })
     }
 
@@ -723,10 +818,11 @@ impl Engine {
         let [key] = args else {
             return Err(wrong_arity("get"));
         };
-        match store.lock(key).get(key, now) {
-            None => Ok(Resp::Null),
-            Some(ValueRef::String(value)) => Ok(Resp::Bulk(Bytes::copy_from_slice(value))),
-            Some(_) => Err(Resp::error(WRONG_TYPE)),
+        match store.lock(key).get_string_view(key, now) {
+            Ok(None) => Ok(Resp::Null),
+            Ok(Some(StringView::Inline(value))) => Ok(Resp::Bulk(Bytes::copy_from_slice(value))),
+            Ok(Some(StringView::Bytes(value))) => Ok(Resp::Bulk(value)),
+            Err(()) => Err(Resp::error(WRONG_TYPE)),
         }
     }
 
@@ -833,10 +929,11 @@ impl Engine {
             return Err(wrong_arity("getdel"));
         };
         let mut shard = store.lock(key);
-        let value = match shard.get(key, now) {
-            None => return Ok(Resp::Null),
-            Some(ValueRef::String(value)) => Bytes::copy_from_slice(value),
-            Some(_) => return Err(Resp::error(WRONG_TYPE)),
+        let value = match shard.get_string_view(key, now) {
+            Ok(None) => return Ok(Resp::Null),
+            Ok(Some(StringView::Inline(value))) => Bytes::copy_from_slice(value),
+            Ok(Some(StringView::Bytes(value))) => value,
+            Err(()) => return Err(Resp::error(WRONG_TYPE)),
         };
         shard.remove(key, now);
         Ok(Resp::Bulk(value))
@@ -876,10 +973,11 @@ impl Engine {
         }
 
         let mut shard = store.lock(key);
-        let value = match shard.get(key, now) {
-            None => return Ok(Resp::Null),
-            Some(ValueRef::String(value)) => Bytes::copy_from_slice(value),
-            Some(_) => return Err(Resp::error(WRONG_TYPE)),
+        let value = match shard.get_string_view(key, now) {
+            Ok(None) => return Ok(Resp::Null),
+            Ok(Some(StringView::Inline(value))) => Bytes::copy_from_slice(value),
+            Ok(Some(StringView::Bytes(value))) => value,
+            Err(()) => return Err(Resp::error(WRONG_TYPE)),
         };
         if persist {
             shard.set_expiry(key, None, now);
@@ -4208,13 +4306,16 @@ mod tests {
 
         // Direct-write GET on `k_keep` refreshes its LRU clock so `k_evict` is oldest.
         let mut out = BytesMut::new();
+        let mut large = LargeOut::new();
         e.execute_get_into(
             0,
             &[Bytes::from_static(b"GET"), Bytes::from_static(b"k_keep")],
             false,
             true,
             &mut out,
+            &mut large,
         );
+        assert!(large.is_empty());
         assert!(out.starts_with(b"$200\r\n"));
 
         // Writing `k_new` evicts `k_evict`, keeps `k_keep`, and notifies the tracker!

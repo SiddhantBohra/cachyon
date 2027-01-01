@@ -23,6 +23,7 @@
 
 use super::keyspace::glob_match;
 use crate::acl::Acl;
+use crate::config_file::{self, parse_memory_bytes, RewriteState};
 use crate::diagnostics;
 use crate::engine::{c_str, error_from_bytes, parse_i64, wrong_arity, Engine, Reply, SYNTAX};
 use crate::persist::FsyncPolicy;
@@ -56,6 +57,10 @@ enum Setting {
     MaxMemory,
     /// Eviction policy when `used_memory > maxmemory`.
     MaxMemoryPolicy,
+    /// Prometheus metrics HTTP bind address (`--metrics-bind`).
+    MetricsBind,
+    /// Prometheus metrics HTTP port (`--metrics-port`, `0` = disabled).
+    MetricsPort,
     /// Milliseconds a script may run before the server answers that it is
     /// busy.
     ScriptTimeLimit,
@@ -112,6 +117,8 @@ const PARAMETERS: &[(&str, Setting)] = &[
     ("maxclients", Setting::MaxClients),
     ("maxmemory", Setting::MaxMemory),
     ("maxmemory-policy", Setting::MaxMemoryPolicy),
+    ("metrics-bind", Setting::MetricsBind),
+    ("metrics-port", Setting::MetricsPort),
     ("min-replicas-max-lag", Setting::MinReplicasMaxLag),
     ("min-replicas-to-write", Setting::MinReplicasToWrite),
     ("notify-keyspace-events", Setting::Fixed("")),
@@ -147,6 +154,8 @@ fn value(engine: &Engine, acl: Option<&Acl>, setting: Setting) -> Option<Resp> {
         Setting::MaxClients => Resp::bulk(engine.stats().max_clients().to_string()),
         Setting::MaxMemory => Resp::bulk(engine.store().maxmemory().to_string()),
         Setting::MaxMemoryPolicy => Resp::bulk(engine.store().maxmemory_policy().as_str()),
+        Setting::MetricsBind => Resp::bulk(engine.metrics_bind()),
+        Setting::MetricsPort => Resp::bulk(engine.metrics_port().to_string()),
         Setting::ScriptTimeLimit => Resp::bulk(engine.script_time_limit().as_millis().to_string()),
         Setting::AppendOnly => Resp::bulk(if engine.journal().is_some() { "yes" } else { "no" }),
         Setting::AppendFsync => Resp::bulk(match engine.journal()?.policy() {
@@ -224,8 +233,7 @@ pub(crate) fn config_with_acl(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]
         }
         b"REWRITE" => {
             no_arguments("config|rewrite")?;
-            // Which is true: there is no such file to rewrite.
-            Err(Resp::error("ERR The server is running without a config file"))
+            rewrite(engine, acl)
         }
         b"HELP" => {
             no_arguments("config|help")?;
@@ -474,42 +482,95 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
     Ok(Resp::ok())
 }
 
-/// Parse a Redis memory size (`memtoll`): non-negative decimal bytes with an
-/// optional case-insensitive unit suffix (`b`, `k`, `kb`, `m`, `mb`, `g`,
-/// `gb`). Matches Redis units: `k`/`m`/`g` are powers of 1000, while
-/// `kb`/`mb`/`gb` are powers of 1024.
-fn parse_memory_bytes(raw: &[u8]) -> Option<u64> {
-    if raw.is_empty() {
-        return None;
+/// Apply startup slowlog settings parsed from `cachyon.conf` or CLI flags.
+pub fn apply_slowlog_settings(
+    engine: &Engine,
+    slower_than: Option<i64>,
+    max_len: Option<u64>,
+    entry_max_argc: Option<u64>,
+    entry_max_string_len: Option<u64>,
+) {
+    let apply = |name: &[u8], val: String| {
+        if let Some(Ok(parsed)) = diagnostics::Setting::parse(name, val.as_bytes()) {
+            engine.diagnostics().set(parsed);
+        }
+    };
+    if let Some(v) = slower_than {
+        apply(b"slowlog-log-slower-than", v.to_string());
     }
-    let split = raw
-        .iter()
-        .position(|byte| !byte.is_ascii_digit())
-        .unwrap_or(raw.len());
-    if split == 0 {
-        return None;
+    if let Some(v) = max_len {
+        apply(b"slowlog-max-len", v.to_string());
     }
-    let digits = std::str::from_utf8(&raw[..split]).ok()?;
-    let amount: u64 = digits.parse().ok()?;
-    let unit = &raw[split..];
-    let multiplier: u64 = if unit.is_empty() || unit.eq_ignore_ascii_case(b"b") {
-        1
-    } else if unit.eq_ignore_ascii_case(b"k") {
-        1_000
-    } else if unit.eq_ignore_ascii_case(b"kb") {
-        1024
-    } else if unit.eq_ignore_ascii_case(b"m") {
-        1_000_000
-    } else if unit.eq_ignore_ascii_case(b"mb") {
-        1024 * 1024
-    } else if unit.eq_ignore_ascii_case(b"g") {
-        1_000_000_000
-    } else if unit.eq_ignore_ascii_case(b"gb") {
-        1024 * 1024 * 1024
-    } else {
+    if let Some(v) = entry_max_argc {
+        apply(b"slowlog-entry-max-argc", v.to_string());
+    }
+    if let Some(v) = entry_max_string_len {
+        apply(b"slowlog-entry-max-string-len", v.to_string());
+    }
+}
+
+fn current_replicaof(engine: &Engine) -> Option<(String, u16)> {
+    let Resp::Array(items) = engine.replication().role_reply() else {
         return None;
     };
-    amount.checked_mul(multiplier)
+    let [Resp::Bulk(role), Resp::Bulk(host), Resp::Integer(port), ..] = items.as_slice() else {
+        return None;
+    };
+    if role.as_ref() == b"slave" {
+        let host = String::from_utf8_lossy(host).into_owned();
+        let port = u16::try_from(*port).ok()?;
+        Some((host, port))
+    } else {
+        None
+    }
+}
+
+fn rewrite(engine: &Engine, acl: Option<&Acl>) -> Reply {
+    let Some(path) = engine.config_file() else {
+        return Err(Resp::error("ERR The server is running without a config file"));
+    };
+    let _guard = engine.lock_config_rewrite();
+    let diag = engine.diagnostics().settings();
+    let diag_val = |name: &str| {
+        diag.iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let state = RewriteState {
+        maxclients: engine.stats().max_clients(),
+        maxmemory: engine.store().maxmemory(),
+        maxmemory_policy: engine.store().maxmemory_policy(),
+        lua_time_limit: engine.script_time_limit().as_millis() as u64,
+        requirepass: acl
+            .map(|a| String::from_utf8_lossy(&a.requirepass()).into_owned())
+            .unwrap_or_default(),
+        masterauth: engine.replication().masterauth(),
+        replica_read_only: engine.replication().replica_read_only(),
+        repl_backlog_size: engine.replication().repl_backlog_size(),
+        repl_ping_replica_period: engine.replication().repl_ping_replica_period(),
+        repl_timeout: engine.replication().repl_timeout(),
+        min_replicas_to_write: engine.replication().min_replicas_to_write(),
+        min_replicas_max_lag: engine.replication().min_replicas_max_lag(),
+        slowlog_log_slower_than: diag_val("slowlog-log-slower-than")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(config_file::DEFAULT_SLOWLOG_SLOWER_THAN),
+        slowlog_max_len: diag_val("slowlog-max-len")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(config_file::DEFAULT_SLOWLOG_MAX_LEN),
+        slowlog_entry_max_argc: diag_val("slowlog-entry-max-argc")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(config_file::DEFAULT_SLOWLOG_ENTRY_MAX_ARGC),
+        slowlog_entry_max_string_len: diag_val("slowlog-entry-max-string-len")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(config_file::DEFAULT_SLOWLOG_ENTRY_MAX_STRING_LEN),
+        replicaof: current_replicaof(engine),
+        cluster_node_timeout: engine.cluster().node_timeout_ms(),
+        cluster_require_full_coverage: engine.cluster().require_full_coverage(),
+    };
+    match config_file::rewrite_config_file(&path, &state) {
+        Ok(()) => Ok(Resp::ok()),
+        Err(err) => Err(Resp::error(format!("ERR Rewriting config file: {err}"))),
+    }
 }
 
 #[cfg(test)]

@@ -27,6 +27,14 @@ use std::ptr::NonNull;
 /// memory a refcounted buffer costs.
 pub const INLINE_MAX: usize = 512;
 
+/// Borrowed view of a stored string that preserves a boxed string's
+/// reference-counted [`Bytes`] buffer so callers can clone it in O(1) without
+/// copying the payload while holding a shard lock.
+pub enum StringView<'a> {
+    Inline(&'a [u8]),
+    Bytes(Bytes),
+}
+
 /// Fixed per-key memory accounting overhead (table slot + block header),
 /// matching `commands::memory::KEY_OVERHEAD`.
 pub const KEY_OVERHEAD: usize = 24;
@@ -364,6 +372,23 @@ impl Block {
             unsafe { &*self.boxed_ptr(shape) }.view()
         } else {
             ValueRef::String(self.bytes(shape.payload_at, shape.payload_len))
+        }
+    }
+
+    /// If this block holds a string, return either its inline slice or an
+    /// O(1)-cloned [`Bytes`] handle. Returns `Err(())` for non-string values.
+    #[inline]
+    pub fn string_or_bytes(&self) -> Result<StringView<'_>, ()> {
+        let shape = self.shape();
+        if shape.boxed {
+            // SAFETY: the box is owned by this block and only mutated
+            // through `&mut self`, so it may be shared for `self`'s borrow.
+            match unsafe { &*self.boxed_ptr(shape) } {
+                Value::String(b) => Ok(StringView::Bytes(b.clone())),
+                _ => Err(()),
+            }
+        } else {
+            Ok(StringView::Inline(self.bytes(shape.payload_at, shape.payload_len)))
         }
     }
 

@@ -8,29 +8,43 @@ work with it unchanged.
 
 ## What works today
 
-301 Redis-compatible commands, differential-tested against real Redis 8.12.2
-(`tests/compat.rs`) in both RESP2 and RESP3:
+338 Redis-compatible top-level commands (478 command + subcommand entries),
+differential-tested against real Redis 8.12.2 (`tests/compat.rs`) in both RESP2
+and RESP3:
 
 - **Strings, counters, bitmaps and expiry:** `GET`, `SET` (with its options),
   `INCR`, `EXPIRE`, `TTL`, `MGET`, `MSET`, `APPEND`, `LCS`, `BITFIELD` and more.
-- **Rich data structures:** hashes (with per-field expiry and `HIMPORT`
-  fieldsets: `HEXPIRE`, `HTTL`, `HGETEX`, `HSETEX`, `HIMPORT`), lists, sets
-  (with per-member expiry), sorted sets, streams, HyperLogLog, Geo, sliced
-  arrays (`AR*`) and vector sets (`V*`, HNSW search with `FILTER` and
-  `DUMP`/`RESTORE`).
+- **Rich data structures & RedisJSON:** hashes (with per-field expiry and
+  `HIMPORT` fieldsets: `HEXPIRE`, `HTTL`, `HGETEX`, `HSETEX`, `HIMPORT`), lists,
+  sets (with per-member expiry), sorted sets, streams, HyperLogLog, Geo, sliced
+  arrays (`AR*`), vector sets (`V*`, HNSW search with `FILTER` and
+  `DUMP`/`RESTORE`), and native **RedisJSON** (all 25 `JSON.*` commands with
+  RFC 8259 parsing, JSONPath selectors/filters, RFC 7396 `JSON.MERGE`, CBOR
+  encoding, `DUMP`/`RESTORE`, WAL/snapshot persistence, and replication).
 - **Key-space commands:** `DEL`, `EXISTS`, `TYPE`, `RENAME`, `COPY`, `KEYS`,
-  `SCAN`, `SORT`, `DUMP`, `RESTORE`, `BLESS`, `DBSIZE`, `SELECT`, `FLUSHALL`.
+  `SCAN`, `SORT`, `DUMP`, `RESTORE`, `RESTORE-ASKING`, `MIGRATE`, `TRIMSLOTS`,
+  `BLESS`, `DBSIZE`, `SELECT`, `FLUSHALL`.
 - **Transactions, blocking, pub/sub and scripting:** `MULTI`/`EXEC`/`WATCH`,
   blocking commands (`BLPOP`, `BZPOPMIN`, `XREAD BLOCK`, `CLIENT UNBLOCK`),
   pub/sub (including sharded channels), Lua scripting (`EVAL`, `EVALSHA`,
   `SCRIPT`) and `FUNCTION`/`FCALL`.
-- **Security, memory limits, persistence and diagnostics:** TLS/mTLS
-  (`--tls-port`, `--tls-cert-file`, `--tls-key-file`, `--tls-ca-cert-file`,
-  `--tls-auth-clients`), `ACL`, `AUTH`, `--requirepass`, `--aclfile`,
-  `maxmemory` eviction (`noeviction`, `allkeys-lru`, `volatile-lru`,
-  `allkeys-random`, `volatile-random`, `volatile-ttl` via `CONFIG SET`, with
-  `BLESS` protection), `CLIENT TRACKING`/`PAUSE`/`LIST`/`INFO`, `SAVE`,
-  `BGSAVE`, `BGREWRITEAOF`, `LASTSAVE`, `SHUTDOWN`, `WAIT`, `WAITAOF`,
+- **Primary-replica replication & multi-node clustering:** streaming sliced-COW
+  `PSYNC`/`SYNC` replication (`REPLICAOF`/`SLAVEOF`, `REPLCONF`, `WAIT`,
+  `WAITAOF`, PSYNC2 partial resync, chained replicas, TLS replication) and
+  Redis-compatible **Cluster Mode** (all 31 `CLUSTER` subcommands, `ASKING`,
+  `READONLY`, `READWRITE`, CRC16-XMODEM hash slots with `{hash_tag}`, TCP
+  cluster bus gossip & heartbeats, `MOVED`/`ASK`/`TRYAGAIN`/`CROSSSLOT`/
+  `CLUSTERDOWN` routing, live online slot migration via `SETSLOT` + `MIGRATE`,
+  `CLUSTER FAILOVER`, and `nodes.conf` persistence).
+- **Security, memory limits, persistence, operability and diagnostics:**
+  TLS/mTLS (`--tls-port`, `--tls-cert-file`, `--tls-key-file`,
+  `--tls-ca-cert-file`, `--tls-auth-clients`), `ACL`, `AUTH`, `--requirepass`,
+  `--aclfile`, `maxmemory` eviction (`noeviction`, `allkeys-lru`,
+  `volatile-lru`, `allkeys-random`, `volatile-random`, `volatile-ttl` via
+  `CONFIG SET`, with `BLESS` protection), `cachyon.conf` + atomic
+  `CONFIG REWRITE`, Prometheus `/metrics` + `/healthz` + `/readyz` HTTP
+  endpoint, Docker/Compose/systemd/Helm packaging, `CLIENT TRACKING`/`PAUSE`/
+  `LIST`/`INFO`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `LASTSAVE`, `SHUTDOWN`,
   introspection (`INFO`, `CONFIG`, `MEMORY`, `ROLE`, `LOLWUT`, `HOTKEYS`) and
   diagnostics (`SLOWLOG`, `LATENCY`, `MONITOR`, `DEBUG`).
 
@@ -53,8 +67,8 @@ work with it unchanged.
 
 ## Planned
 
-A semantic cache for LLM responses, durable queues, multi-tenancy, and
-multi-node clustering/replication. See [PLAN.md](PLAN.md).
+A semantic cache for LLM responses, durable queues, and multi-tenancy. See
+[PLAN.md](PLAN.md).
 
 ## Build and run
 
@@ -80,6 +94,48 @@ the server loses no acknowledged write, and an OS crash or power failure can
 lose up to about a second of them. A data directory is locked: a second server
 cannot use it at the same time.
 
+## Configuration, Metrics & Deployment
+
+### Configuration file (`cachyon.conf`) & `CONFIG REWRITE`
+
+Start Cachyon with a Redis-style configuration file (see
+[cachyon.conf.example](cachyon.conf.example)); CLI flags override file directives:
+
+```sh
+cachyon /etc/cachyon/cachyon.conf --port 6380 --metrics-port 9121
+# or explicitly:
+cachyon --config /etc/cachyon/cachyon.conf
+```
+
+Standard `#` comments, single/double-quoted strings (with `\"`, `\n`, `\r`, `\t`,
+`\\`, `\xHH` escapes), `include <path>` (up to depth 16 with cycle detection),
+and Redis memory units (`k`/`kb`, `m`/`mb`, `g`/`gb`) are supported. When started
+with a config file, `CONFIG REWRITE` atomically persists runtime `CONFIG SET` and
+`REPLICAOF` changes in place while preserving comments and unmodified lines.
+
+### Prometheus Metrics & Health Probes
+
+Enable the opt-in HTTP/1.1 observability endpoint with `--metrics-port PORT`
+(and optional `--metrics-bind ADDR`, defaulting to `--bind`):
+
+```sh
+cachyon --port 6379 --metrics-port 9121
+curl -s http://127.0.0.1:9121/metrics   # Prometheus text exposition 0.0.4
+curl -s http://127.0.0.1:9121/healthz   # 200 OK liveness probe
+curl -s http://127.0.0.1:9121/readyz    # 200 OK on master/synced replica, 503 on unsynced replica
+```
+
+### Docker, systemd & Kubernetes (Helm)
+
+- **Docker / Compose:** `docker build -t cachyon .` (multi-stage non-root image
+  with `cachyon` and `cachyon-cli`, ports `6379` and `9121`, `/data` volume) or
+  `docker compose up` for a primary + replica pair with healthchecks and metrics.
+- **systemd:** hardened unit file in
+  [deploy/systemd/cachyon.service](deploy/systemd/cachyon.service).
+- **Kubernetes:** starter StatefulSet Helm chart in
+  [deploy/helm/cachyon/](deploy/helm/cachyon/) with `/healthz` & `/readyz` probes,
+  ConfigMap config generation, PVC persistence, and Prometheus annotations.
+
 ## Command-line client
 
 ```sh
@@ -91,7 +147,7 @@ printf 'SET a 1\nINCR a\n' | ./target/release/cachyon-cli   # commands from a pi
 
 `cachyon://[USER]:PASSWORD@HOST:PORT/DB` (or `redis://...`), `-a PASSWORD`,
 `--user USER` and `-n DB` authenticate and select database `DB` after
-connecting. The prompt completes all 301 command names with Tab, shows each
+connecting. The prompt completes all 338 command names with Tab, shows each
 command's arguments as you type, and has `help`, `help <command>` and
 `help @<group>`. Output is readable on a terminal and plain when piped;
 `--raw`, `--no-raw` and `--json` choose explicitly. The exit status is 0 on

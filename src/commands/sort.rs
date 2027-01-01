@@ -375,7 +375,8 @@ fn attempt_sort(
                 | ValueRef::Hash(_)
                 | ValueRef::Stream(_)
                 | ValueRef::Array(_)
-                | ValueRef::VectorSet(_),
+                | ValueRef::VectorSet(_)
+                | ValueRef::Json(_),
         ) => 0,
     };
     let (start, end) = limit_range(options.limit, len);

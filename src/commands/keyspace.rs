@@ -115,10 +115,11 @@ fn getset(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Err(wrong_arity("getset"));
     };
     let mut shard = store.lock(key);
-    let old = match shard.get(key, now) {
-        None => Resp::Null,
-        Some(ValueRef::String(old)) => Resp::Bulk(Bytes::copy_from_slice(old)),
-        Some(_) => return Err(Resp::error(WRONG_TYPE)),
+    let old = match shard.get_string_view(key, now) {
+        Ok(None) => Resp::Null,
+        Ok(Some(crate::store::StringView::Inline(old))) => Resp::Bulk(Bytes::copy_from_slice(old)),
+        Ok(Some(crate::store::StringView::Bytes(old))) => Resp::Bulk(old),
+        Err(()) => return Err(Resp::error(WRONG_TYPE)),
     };
     shard.set_string(key, value, None);
     Ok(old)
@@ -147,9 +148,22 @@ fn setex(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let expires_at = deadline(seconds, 1000, now)
         .filter(|_| seconds > 0)
         .ok_or_else(|| invalid_expire("setex"))?;
+    let prealloc = if value.len() > crate::store::INLINE_MAX {
+        Some(Box::new(Value::String(Bytes::copy_from_slice(value))))
+    } else {
+        None
+    };
     let mut shard = store.lock(key);
     shard.settle_expired(key, now);
-    shard.set_string(key, value, Some(expires_at));
+    let replaced = match prealloc {
+        Some(boxed) => Some(shard.set_boxed(key, boxed, Some(expires_at))),
+        None => {
+            shard.set_string(key, value, Some(expires_at));
+            None
+        }
+    };
+    drop(shard);
+    drop(replaced);
     Ok(Resp::ok())
 }
 
@@ -161,8 +175,11 @@ fn mget(store: &Store, keys: &[Bytes], now: u64) -> Reply {
     let mut locked = store.lock_many(keys);
     let values = keys
         .iter()
-        .map(|key| match locked.shard(key).get(key, now) {
-            Some(ValueRef::String(value)) => Resp::Bulk(Bytes::copy_from_slice(value)),
+        .map(|key| match locked.shard(key).get_string_view(key, now) {
+            Ok(Some(crate::store::StringView::Inline(value))) => {
+                Resp::Bulk(Bytes::copy_from_slice(value))
+            }
+            Ok(Some(crate::store::StringView::Bytes(value))) => Resp::Bulk(value),
             _ => Resp::Null,
         })
         .collect();
@@ -666,6 +683,7 @@ fn encoding(key: &[u8], value: ValueRef<'_>) -> &'static str {
         ValueRef::Stream(_) => "stream",
         ValueRef::Array(_) => "sliced-array",
         ValueRef::VectorSet(_) => "raw",
+        ValueRef::Json(_) => "raw",
     }
 }
 

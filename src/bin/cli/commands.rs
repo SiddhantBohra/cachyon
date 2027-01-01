@@ -39,6 +39,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("hll", "HyperLogLog"),
     ("array", "Sparse arrays"),
     ("vector", "Vector sets"),
+    ("json", "JSON documents"),
     ("pubsub", "Pub/Sub"),
     ("transaction", "Transactions"),
     ("scripting", "Lua scripts and functions"),
@@ -473,6 +474,33 @@ pub const COMMANDS: &[Command] = &[
     c("VRANDMEMBER", "key [count]", "vector", "Random elements from a vector set"),
     c("VRANGE", "key start end [count]", "vector", "Elements of a vector set in lexicographical range"),
 
+    // JSON documents
+    c("JSON.SET", "key path value [NX|XX]", "json", "Set the JSON value at path in key"),
+    c("JSON.GET", "key [INDENT s] [NEWLINE s] [SPACE s] [NOESCAPE] [path ...]", "json", "Return the JSON value at path(s) in key"),
+    c("JSON.DEL", "key [path]", "json", "Delete a value at path in key"),
+    c("JSON.FORGET", "key [path]", "json", "Delete a value at path in key (alias of JSON.DEL)"),
+    c("JSON.MGET", "key [key ...] path", "json", "Return the values at path from multiple keys"),
+    c("JSON.MSET", "key path value [key path value ...]", "json", "Set or update one or more JSON values atomically"),
+    c("JSON.MERGE", "key path value", "json", "Merge a given JSON value into matching paths (RFC 7396)"),
+    c("JSON.TYPE", "key [path]", "json", "Report the type of JSON value at path"),
+    c("JSON.STRLEN", "key [path]", "json", "Report the length of the JSON string at path"),
+    c("JSON.STRAPPEND", "key [path] value", "json", "Append a JSON string to the string value(s) at path"),
+    c("JSON.ARRLEN", "key [path]", "json", "Report the length of the JSON array at path"),
+    c("JSON.ARRAPPEND", "key [path] value [value ...]", "json", "Append JSON values into the array at path"),
+    c("JSON.ARRINDEX", "key path value [start [stop]]", "json", "Search for the first occurrence of a JSON value in an array"),
+    c("JSON.ARRINSERT", "key path index value [value ...]", "json", "Insert JSON values into the array at path before index"),
+    c("JSON.ARRPOP", "key [path [index]]", "json", "Remove and return an element from the index in the array"),
+    c("JSON.ARRTRIM", "key path start stop", "json", "Trim an array so that it contains only the specified inclusive range"),
+    c("JSON.OBJKEYS", "key [path]", "json", "Return the keys in the object referenced by path"),
+    c("JSON.OBJLEN", "key [path]", "json", "Report the number of keys in the JSON object at path"),
+    c("JSON.NUMINCRBY", "key path value", "json", "Increment the number value stored at path by value"),
+    c("JSON.NUMMULTBY", "key path value", "json", "Multiply the number value stored at path by value"),
+    c("JSON.NUMPOWBY", "key path value", "json", "Raise the number value stored at path to the power of value"),
+    c("JSON.TOGGLE", "key path", "json", "Toggle a boolean value stored at path"),
+    c("JSON.CLEAR", "key [path]", "json", "Clear container values and set numeric values to 0"),
+    c("JSON.RESP", "key [path]", "json", "Return the JSON in key in Redis Serialization Protocol (RESP)"),
+    c("JSON.DEBUG", "MEMORY key [path]|HELP", "json", "Report a value's memory usage in bytes or show help"),
+
     // Pub/Sub
     c("PUBLISH", "channel message", "pubsub", "Post a message to a channel"),
     c("SPUBLISH", "shardchannel message", "pubsub", "Post a message to a shard channel"),
@@ -685,7 +713,9 @@ mod tests {
     fn names_are_unique_and_upper_case() {
         let mut names: Vec<_> = COMMANDS.iter().map(|c| c.name).collect();
         assert!(names.iter().all(|n| {
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_uppercase() || b == b'_' || b == b'-')
+            !n.is_empty()
+                && n.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b == b'_' || b == b'.' || b == b'-')
         }));
         names.sort_unstable();
         let len = names.len();

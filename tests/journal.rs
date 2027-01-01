@@ -132,6 +132,7 @@ fn contents_of(engine: &Engine, db: u32, all: &mut Contents) {
                 ValueRef::Stream(stream) => format!("stream {stream:?}"),
                 ValueRef::Array(array) => format!("array {array:?}"),
                 ValueRef::VectorSet(set) => format!("vectorset {set:?}"),
+                ValueRef::Json(doc) => format!("json {}", doc.to_json_string()),
             };
             if shard.is_blessed(key) {
                 text.push_str(" [NO-EVICT]");

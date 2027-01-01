@@ -215,6 +215,7 @@
 
 use crate::commands::zsets::{format_score, parse_score};
 use crate::engine::{NOT_INTEGER, Reply, SYNTAX, c_str, invalid_expire, parse_i64, wrong_arity};
+use crate::json::{self, JsonValue};
 use crate::resp::Resp;
 use crate::store::Store;
 use crate::stream::{Consumer, Group, NodeView, Stream, StreamId};
@@ -282,6 +283,9 @@ const NODE_PACKED: u64 = 2;
 /// `RDB_TYPE_MODULE_2` module ID for `"vectorset"` (nine 6-bit chars in bits
 /// `63..10`) at encoding version `0` (bits `9..0`).
 const VECTORSET_MODULE_ID: u64 = 0xbde7_2da2_bb1e_b400;
+/// `RDB_TYPE_MODULE_2` module ID for `"ReJSON-RL"` at encoding version `4`
+/// (CBOR payload in Redis 8.12.2).
+const REJSON_MODULE_ID: u64 = 0x45e2_5238_df91_2c04;
 /// RDB module opcodes (`RDB_MODULE_OPCODE_*`; `1` is SINT, `3` FLOAT, `4` DOUBLE).
 const MODULE_OPCODE_EOF: u64 = 0;
 const MODULE_OPCODE_UINT: u64 = 2;
@@ -933,6 +937,7 @@ fn encode(value: ValueRef<'_>, now: u64) -> Vec<u8> {
         ValueRef::Stream(stream) => write_stream(&mut out, stream, now),
         ValueRef::Array(array) => crate::commands::arrays::write_dump(&mut out, array),
         ValueRef::VectorSet(set) => write_vector_dump(&mut out, set),
+        ValueRef::Json(doc) => write_json_dump(&mut out, doc),
     }
     seal(out)
 }
@@ -1019,6 +1024,16 @@ fn write_module_uint(out: &mut Vec<u8>, value: u64) {
 fn write_module_string(out: &mut Vec<u8>, bytes: &[u8]) {
     write_len(out, MODULE_OPCODE_STRING);
     write_string(out, bytes);
+}
+
+/// Write `doc` as Redis 8.12's `ReJSON-RL` module (type 7, encver 4, CBOR).
+fn write_json_dump(out: &mut Vec<u8>, doc: &JsonValue) {
+    out.push(TYPE_MODULE_2);
+    write_len(out, REJSON_MODULE_ID);
+    let mut cbor = Vec::new();
+    json::encode_cbor(doc, &mut cbor);
+    write_module_string(out, &cbor);
+    write_len(out, MODULE_OPCODE_EOF);
 }
 
 /// Write `set` as Redis 8.12's `vectorset` module (type 7, encver 0) does.
@@ -1660,7 +1675,11 @@ fn decode(payload: &[u8], now: u64) -> Decoded<Value> {
         kind @ (TYPE_STREAM | TYPE_STREAM_2 | TYPE_STREAM_3 | TYPE_STREAM_IDMP | TYPE_STREAM_NACK) => {
             Value::Stream(Box::new(read_stream(kind, &mut reader, now)?))
         }
-        TYPE_MODULE_2 => Value::VectorSet(Box::new(read_vector_dump(&mut reader)?)),
+        TYPE_MODULE_2 => match reader.plain_len()? {
+            VECTORSET_MODULE_ID => Value::VectorSet(Box::new(read_vector_dump(&mut reader)?)),
+            REJSON_MODULE_ID => Value::Json(Box::new(read_json_dump(&mut reader)?)),
+            _ => return Err(Malformed),
+        },
         crate::commands::arrays::TYPE_ARRAY => Value::Array(Box::new(crate::commands::arrays::read_dump(&mut reader)?)),
         _ => return Err(Malformed),
     };
@@ -1799,11 +1818,17 @@ fn read_stream(kind: u8, reader: &mut Reader<'_>, now: u64) -> Decoded<Stream> {
     Ok(stream)
 }
 
-/// Read a `RDB_TYPE_MODULE_2` `vectorset` (encver 0) value after its type byte.
-fn read_vector_dump(reader: &mut Reader<'_>) -> Decoded<VectorSet> {
-    if reader.plain_len()? != VECTORSET_MODULE_ID {
+/// Read a `RDB_TYPE_MODULE_2` `ReJSON-RL` (encver 4) value after its module ID.
+fn read_json_dump(reader: &mut Reader<'_>) -> Decoded<JsonValue> {
+    let cbor = reader.module_string()?;
+    if reader.plain_len()? != MODULE_OPCODE_EOF {
         return Err(Malformed);
     }
+    json::decode_cbor(&cbor).map_err(|_| Malformed)
+}
+
+/// Read a `RDB_TYPE_MODULE_2` `vectorset` (encver 0) value after its module ID.
+fn read_vector_dump(reader: &mut Reader<'_>) -> Decoded<VectorSet> {
     let dim = reader.module_uint()?;
     if dim == 0 || dim > MAX_VECTOR_DIM {
         return Err(Malformed);
