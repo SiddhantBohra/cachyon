@@ -6,6 +6,7 @@ the scripts in [`bench/`](../../bench).
 
 | Date | Where | What | Report |
 |---|---|---|---|
+| 2027-01-01 | GCP: **one server VM** + one client VM, 16 vCPU each (`c2d-standard-16`, 30.6 Gbit/s, `io_uring`) | **PR #48 (`a26aee1`) bottleneck follow-up.** Re-measured `EVALSHA`, `MSET 10`, single-key `SADD`, `GET 4 MB`, plus 8 non-regression anchors × 2 alternating rounds across all 5 servers (`20,000 / 20,000` verified exact, 0 errors) | [gcp-all-commands §5](2027-01-01-gcp-all-commands.md#5-follow-up-pr-48-bottleneck-fixes-a26aee1-2027-01-01) ([raw log](2027-01-01-gcp-pr48-followup.log)) |
 | 2027-01-01 | GCP: **one server VM** + one client VM, 16 vCPU each (`c2d-standard-16`, 30.8 Gbit/s, `io_uring`) | **All-commands & LLM KV-Cache suite.** 44 workloads across 12 Redis command families (Strings, 16 KB–4 MB KV-Cache blobs, Hashes, Lists, Sets, ZSets, Streams, HLL/Bitmap/Geo, `JSON.*`, Vector `VSIM`, `EVALSHA`, Keyspace) × 2 alternating rounds (`cachyon-t16`, `cachyon-t8`, `redis-io8` + `rejson.so`, `valkey-io8`, `dragonfly-t16`) | [gcp-all-commands](2027-01-01-gcp-all-commands.md) ([raw log](2027-01-01-gcp-all-commands.log)) |
 | 2026-12-31 | GCP: **one server VM** + one client VM, 16 vCPU each (`c2d-standard-16`, 31 Gbit/s, `io_uring`) | **Baseline fair run (`caef708`).** Cachyon vs Redis 8.12, Valkey 9.2, Dragonfly (`io_uring`); `redis-benchmark` and `memtier`; 9 workloads × 3 rounds; Cachyon 1–16 thread sweep | [fair-gcp](2026-12-31-fair-gcp.md) ([raw log](2026-12-31-fair-gcp.log)) |
 | 2026-12-31 | Same GCP pair + 375 GB Local NVMe SSD (`/mnt/nvme`) | **Post-merge (`dcc8a17`) follow-up.** `allkeys-lru` (`maxmemory 46gb`) overhead vs default, plus `everysec` NVMe persistence (`cachyon-persist` vs `redis-aof` vs `valkey-aof`, 3 rounds) | [gcp-lru-persist](2026-12-31-gcp-lru-persist.md) ([LRU log](2026-12-31-gcp-lru.log), [persist log](2026-12-31-gcp-persist.log)) |
@@ -33,11 +34,19 @@ efficiency, and p99 latencies are in
 | HLL / Bitmap / Geo: PFADD / BITCOUNT / GEOSEARCH | **3.95M / 5.22M / 1.04M** | 3.37M / 5.04M / 811k | 822k / 1.86M / 141k | 721k / 1.75M / 141k | 2.14M / 2.79M / 615k |
 | JSON: JSON.GET `$.score` / JSON.SET | **4.61M / 2.76M** | 4.02M / 2.14M | 434k / 629k | n/a | 39k / 40k |
 | Vector Sets: VSIM 32-dim k-NN, p=4 | **220k** | 170k | 12k | n/a | n/a |
+| Scripting: EVALSHA atomic INCR, p=16 *(PR #48)* | **2.59M** (`5.6 ms` p99) | 2.21M (`6.9 ms` p99) | 541k | 437k | 1.11M |
+| Strings: MSET 10 keys, p=8 *(PR #48)* | 304k | **477k** (`4.97` vCPU) | 232k | 264k | 442k (`13.3` vCPU) |
 | Keyspace: EXISTS (LMCache lookup) | 5.12M | **5.26M** | 2.11M | 1.95M | 3.29M |
 
-Cachyon leads or saturates the 30.8 Gbit/s NIC on **40 of 44 workloads** (and
-trails on 4: `EVALSHA` 169k vs 1.12M, `MSET 10` 172k–211k vs 448k, single-key
-`SADD` 854k–980k vs 1.61M, and `GET 4 MB p=1` 22.8–23.9 vs 30.1 Gbit/s).
+After **PR #48 (`a26aee1`)**, Cachyon leads or saturates the 30.6–30.8 Gbit/s
+NIC on **42 of 44 workloads** — `EVALSHA` jumped **15.3×** to **2.59M ops/s**
+(`2.3×` Dragonfly, `4.8×` Redis), `MSET 10 keys` jumped **2.26×** on 8 threads
+to **477k ops/s** (#1 overall), single-key `SADD` rose **+36%** to **1.33M**
+(beating Dragonfly's `1.05M`, within 5% of Redis `1.40M` and 14% of Valkey
+`1.55M`), and `GET 4 MB p=1` rose **+12%** to **25.96 Gbit/s** at `0.64` server
+vCPUs (vs `30.0`–`30.2 Gbit/s` for Redis/Dragonfly at `1.1`–`2.1` vCPUs). See
+[2027-01-01-gcp-all-commands.md §5](2027-01-01-gcp-all-commands.md#5-follow-up-pr-48-bottleneck-fixes-a26aee1-2027-01-01)
+for the full before/after and non-regression tables.
 
 ### GCP fair run (2026-12-31, baseline `caef708`)
 

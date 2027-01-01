@@ -169,8 +169,55 @@ of 16)**:
 - **Core data structures (Hashes, Lists, Sets, ZSets, Streams, HLL, Bitmap, Geo):** Both 16-thread and 8-thread Cachyon lead across every multi-key structure workload — **2×–10× faster than Redis 8.12 & Valkey 9.2** and **1.3×–2.3× faster than 16-thread Dragonfly (`io_uring`)** (e.g., `HGET` 4.90M, `LPUSH:RPOP` 4.25M, `SISMEMBER` 5.04M, `ZSCORE` 4.87M, `ZINCRBY` 3.68M, `XADD` 2.99M, `XRANGE 50` 249k, `PFADD` 3.95M, `BITCOUNT` 5.22M, `GEOSEARCH` 1.04M).
 - **Large LLM KV-Cache (16 KB – 4 MB):** Full **30–32 Gbit/s (3.76–4.03 GB/s)** saturation on 16 KB, 256 KB, 1 MB GET/SET, and 4 MB SET at **0.79–1.10 server vCPUs** for 256 KB / 1 MB reads.
 
-### The 4 workloads where Cachyon trails (tracked for next optimization wave)
-1. **`EVALSHA` (169k–177k vs Redis 513k / Valkey 448k / Dragonfly 1.12M):** Cachyon currently acquires a global 128-shard `Store::hold()` and a single global Lua VM mutex per script; moving stateless `EVAL`/`EVALSHA` to a per-worker VM pool + `KEYS`-scoped shard locks (with static check + full-hold fallback) addresses this directly.
-2. **`MSET 10 keys` (172k–211k vs Redis 236k / Valkey 262k / Dragonfly 448k):** Locking 10 random shards out of 128 simultaneously across 16 threads causes birthday-paradox mutex contention (`3.65` active server vCPUs), compounded by heap-allocating `lock_many` vectors and re-hashing each key 5 times under lock.
-3. **`SADD` (`redis-benchmark -t sadd`: 854k–980k vs Dragonfly 1.04M / Redis 1.41M / Valkey 1.61M):** `redis-benchmark -t sadd` hammers one single key (`myset`), exposing single-key double lookup (`read_set` + `get_or_insert_with`), SipHash `HashMap`, and lack of compact `IntSet` encoding.
-4. **`GET 4 MB, p=1, 16 conns` (22.8–23.9 Gbit/s vs 29.5–30.1 Gbit/s):** Exceeding kernel `tcp_wmem` splits each 4 MB reply across ~8–12 `EPOLLOUT` wakeups; draining `try_write_vectored` in a tight loop per `writable().await` will eliminate the per-wakeup scheduler round-trips.
+### The 4 workloads targeted in PR #48 (see Section 5 for post-fix results)
+On the `63c7ac8` baseline above, Cachyon trailed on 4 workloads:
+1. **`EVALSHA` (`169k`–`177k` vs `1.12M`):** Fixed in PR #48 (`a26aee1`) — jumped **15.3×** to **2.59M ops/s** (16 thr) / **2.21M ops/s** (8 thr), now **#1 overall** (`2.3×` Dragonfly, `4.8×` Redis).
+2. **`MSET 10 keys` (`172k`–`211k` vs `448k`):** Fixed in PR #48 (`a26aee1`) — jumped **2.26×** on 8 thr to **477k ops/s** (`4.97` vCPU), now **#1 overall** ahead of Dragonfly (`442k`, `13.27` vCPU), Valkey (`264k`), and Redis (`232k`).
+3. **`SADD` (`redis-benchmark -t sadd` single key `myset`: `854k`–`980k` vs `1.61M`):** Improved **+32%–+36%** in PR #48 to **1.33M** (8 thr) / **1.13M** (16 thr) — now beats Dragonfly (`1.05M`), within 5% of Redis (`1.40M`) and 14% of Valkey (`1.55M`), where single-key mutex contention remains the last difference vs single-threaded execution.
+4. **`GET 4 MB, p=1, 16 conns` (`22.8`–`23.9` vs `30.1 Gbit/s`):** Improved **+9%–+12%** in PR #48 to **25.96 Gbit/s** (8 thr, `0.64` vCPU) / **25.58 Gbit/s** (16 thr, `0.67` vCPU) with `-20%` p99 latency, still ~14% below Redis (`30.04 Gbit/s`) / Dragonfly (`30.20 Gbit/s`) on single-flight `p=1` 4 MB sends.
+
+---
+
+## 5. Follow-up: PR #48 Bottleneck Fixes (`a26aee1`, 2027-01-01)
+
+After merging PR #48 (`a26aee1`: 32-slot lazy per-worker Lua VM pool + static
+`KEYS`-scoped concurrent `EVAL`/`EVALSHA`, `SHARDS_PER_CORE = 16` up to `256` +
+stack-allocated single-hash `MSET`/`MGET`, `RandomXxh3` `Set` + duplicate-hit
+`SADD` fast path, and synchronous `try_write_vectored` drain loop), we re-ran
+the 4 targeted workloads plus 8 non-regression anchor workloads on a fresh
+colocated `2 × c2d-standard-16` pair in `us-central1-a` (`30.57 Gbit/s`
+`iperf3`, Linux 7.0 `io_uring`, 2 alternating rounds, `0` errors across all 120
+measurements, **20,000 / 20,000 replies verified exact**).
+
+Raw JSONL log: [2027-01-01-gcp-pr48-followup.log](2027-01-01-gcp-pr48-followup.log).
+
+### Targeted 4 Workloads: Before (`63c7ac8`) vs After PR #48 (`a26aee1`)
+
+| Workload | Cachyon 16 thr (before → **after**) | Cachyon 8 thr (before → **after**) | Redis 8.12 (8 I/O) | Valkey 9.2 (8 I/O) | Dragonfly 16 thr (`io_uring`) |
+|---|---:|---:|---:|---:|---:|
+| `EVALSHA` atomic INCR, p=16 (ops/s) | 169k → **2.59M** (**+15.3×**) | 177k → **2.21M** (**+12.5×**) | 541k | 437k | 1.11M |
+| `EVALSHA` atomic INCR, p=16 (p99 ms) | 90.88 → **5.58** (**-16.3×**) | 89.60 → **6.86** (**-13.1×**) | 14.72 | 17.21 | 23.49 |
+| `MSET` 10 keys, p=8 (ops/s) | 172k → **304k** (+77%) | 211k → **477k** (**+2.26×**, #1) | 232k | 264k | 442k |
+| `MSET` 10 keys, p=8 (p99 ms) | 45.31 → **25.28** (-44%) | 38.91 → **16.89** (-57%) | 26.88 | 18.11 | **14.62** |
+| `SADD`, p=64 *(single key `myset`)* (ops/s) | 854k → **1.13M** (+32%) | 980k → **1.33M** (+36%) | 1.40M | **1.55M** | 1.05M |
+| `SADD`, p=64 (p99 ms) | 77.73 → **62.78** (-19%) | 70.62 → **56.88** (-19%) | **23.13** | 29.29 | 35.52 |
+| `GET` 4 MB KV block, p=1, 16 conns (Gbit/s) | 22.79 → **25.58** (`0.67` vCPU) | 23.85 → **25.96** (`0.64` vCPU) | 30.04 (`1.06` vCPU) | 28.95 (`2.25` vCPU) | **30.20** (`2.05` vCPU) |
+| `GET` 4 MB KV block, p=1, 16 conns (p99 ms) | 91.65 → **73.22** (-20%) | 100.09 → **80.38** (-20%) | 45.18 | 51.07 | **34.81** |
+
+With PR #48, Cachyon now leads or saturates the NIC on **42 of 44 workloads**
+(turning both `EVALSHA` and `MSET 10 keys` into #1 leads, pushing single-key
+`SADD` past Dragonfly to within 5% of Redis, and narrowing `GET 4 MB p=1` while
+using 3× less server CPU than Valkey and Dragonfly).
+
+### Non-Regression Anchor Checks (same PR #48 run, 2-round medians)
+
+| Workload | Cachyon 16 thr | Cachyon 8 thr | Redis 8.12 (8 I/O) | Valkey 9.2 (8 I/O) | Dragonfly 16 thr (`io_uring`) |
+|---|---:|---:|---:|---:|---:|
+| SET, p=64 (64 B) | 4.96M | **5.17M** | 1.39M | 1.28M | 3.33M |
+| GET, p=64 (64 B) | **5.32M** | 5.29M | 1.72M | 2.02M | 3.80M |
+| 1:10 SET:GET, p=16 (64 B) | **5.09M** | 4.99M | 1.53M | 1.59M | 2.85M |
+| MGET 10 keys, p=8 (64 B) | 2.81M | **2.99M** | 1.17M | 1.37M | 1.81M |
+| GET 1 MB KV block, p=2 (32 conns) | 30.14 Gbit/s (`0.76` vCPU) | **30.23 Gbit/s** (`0.79` vCPU) | 30.10 Gbit/s (`0.99` vCPU) | 30.03 Gbit/s (`3.21` vCPU) | 30.22 Gbit/s (`2.21` vCPU) |
+| SET 4 MB KV block, p=1 (16 conns) | 29.97 Gbit/s (`3.69` vCPU) | 30.09 Gbit/s (`3.77` vCPU) | **30.35 Gbit/s** (`2.90` vCPU) | 29.77 Gbit/s (`4.43` vCPU) | 28.92 Gbit/s (`9.72` vCPU) |
+| SISMEMBER (50-member set), p=16 | 4.91M | **5.02M** | 1.74M | 1.33M | 3.18M |
+| JSON.GET `$.score`, p=16 | **4.67M** | 3.97M | 433k | n/a | 42k |

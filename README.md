@@ -51,11 +51,11 @@ and RESP3:
 ## Architecture
 
 - **Sharded multi-core store:** keys are partitioned across independent shards
-  (default 8 per CPU core, configurable via `--shards`), each behind its own
-  mutex. Multi-key commands and transactions lock involved shards in ascending
-  index order for atomicity without a global lock. 16 logical databases
-  (`SELECT 0`–`15`), lazy + background expiry sweeps, and `maxmemory` eviction
-  are built in.
+  (default 16 per CPU core up to 256, configurable via `--shards`), each behind
+  its own mutex. Multi-key commands and transactions lock involved shards in
+  ascending index order for atomicity without a global lock. 16 logical
+  databases (`SELECT 0`–`15`), lazy + background expiry sweeps, and `maxmemory`
+  eviction are built in.
 - **Compact storage and hot path:** per-shard open-addressing hash tables
   indexed by randomly seeded 64-bit `XXH3`, single-allocation compact inline
   blocks for keys and short strings (up to 512 B inline; larger values and
@@ -196,7 +196,8 @@ persistence off, all replies verified (`20,000 / 20,000` exact, 0 errors).
 |---|---:|---:|---:|---:|---:|
 | Strings: SET / GET, p=64 | **5.13M** / 4.97M | **5.13M** / **5.49M** | 1.38M / 1.72M | 1.34M / 2.00M | 3.26M / 3.90M |
 | Strings: 1:10 SET:GET, p=16 | **5.22M** | 5.04M | 1.65M | 1.57M | 2.90M |
-| Strings: MGET (10) / INCR | 2.92M / **5.18M** | **3.06M** / 4.81M | 1.22M / 1.76M | 1.29M / 1.70M | 1.83M / 3.07M |
+| Strings: MSET (10) / MGET (10) *(PR #48)* | 304k / 2.81M | **477k / 2.99M** | 232k / 1.17M | 264k / 1.37M | 442k / 1.81M |
+| Strings: INCR, p=16 | **5.18M** | 4.81M | 1.76M | 1.70M | 3.07M |
 | KV-Cache: 16 KB 1:10 SET:GET | 32.2 Gbit/s (4.03 GB/s) | 32.1 Gbit/s (4.02 GB/s) | 33.2 Gbit/s | 32.3 Gbit/s | 33.1 Gbit/s |
 | KV-Cache: 256 KB GET (32 conns) | **30.1 Gbit/s** (`1.09` vCPU) | 29.8 Gbit/s (`1.10` vCPU) | 30.2 Gbit/s (`1.62` vCPU) | 30.2 Gbit/s (`2.99` vCPU) | 30.3 Gbit/s (`3.36` vCPU) |
 | KV-Cache: 1 MB GET (32 conns) | **30.2 Gbit/s** (`0.79` vCPU) | 30.1 Gbit/s (`0.82` vCPU) | 30.1 Gbit/s (`1.10` vCPU) | 30.0 Gbit/s (`2.20` vCPU) | 30.2 Gbit/s (`2.23` vCPU) |
@@ -208,17 +209,20 @@ persistence off, all replies verified (`20,000 / 20,000` exact, 0 errors).
 | HLL / Bitmap / Geo: PFADD / BITCOUNT / GEOSEARCH | **3.95M / 5.22M / 1.04M** | 3.37M / 5.04M / 811k | 822k / 1.86M / 141k | 721k / 1.75M / 141k | 2.14M / 2.79M / 615k |
 | JSON: JSON.GET `$.score` / JSON.SET | **4.61M / 2.76M** | 4.02M / 2.14M | 434k / 629k | n/a | 39k / 40k |
 | Vector Sets: VSIM 32-dim k-NN | **220k** (`2.0 ms` p99) | 170k (`2.7 ms` p99) | 12k (`29.1 ms` p99) | n/a | n/a |
+| Scripting: EVALSHA atomic INCR *(PR #48)* | **2.59M** (`5.6 ms` p99) | 2.21M (`6.9 ms` p99) | 541k (`14.7 ms` p99) | 437k (`17.2 ms` p99) | 1.11M (`23.5 ms` p99) |
 | Keyspace: EXISTS (LMCache lookup) | 5.12M | **5.26M** | 2.11M | 1.95M | 3.29M |
 
-Cachyon leads or saturates the 30.8 Gbit/s NIC on **40 of 44 workloads** — even
-at **8 threads (`cachyon-t8`)**, it beats 8-I/O-thread Redis 8.12 & Valkey 9.2
-by **2×–11×** across data structures & JSON, beats Redis 8.12 Vector Sets by
-**14×–18×**, beats 16-thread Dragonfly (`io_uring`) by **1.3×–2.3×** across core
-data structures (**100×+** on `JSON.*`), and saturates **30+ Gbit/s (3.76–4.03
-GB/s)** on 16 KB–1 MB LLM KV-cache tensors using **under 1.1 server vCPUs** for
-256 KB / 1 MB reads (3× less CPU than Valkey and Dragonfly). Cachyon currently
-trails on 4 workloads (`EVALSHA`, `MSET 10`, single-key `SADD`, and `GET 4 MB p=1`);
-see the full 44-workload report in
+Cachyon leads or saturates the 30.6–30.8 Gbit/s NIC on **42 of 44 workloads** —
+even at **8 threads (`cachyon-t8`)**, it beats 8-I/O-thread Redis 8.12 & Valkey
+9.2 by **2×–11×** across data structures, JSON, and Lua `EVALSHA`, beats Redis
+8.12 Vector Sets by **14×–18×**, beats 16-thread Dragonfly (`io_uring`) by
+**1.3×–2.3×** across core data structures and `EVALSHA` (**100×+** on `JSON.*`),
+and saturates **30+ Gbit/s (3.76–4.03 GB/s)** on 16 KB–1 MB LLM KV-cache tensors
+using **under 1.1 server vCPUs** for 256 KB / 1 MB reads (3× less CPU than
+Valkey and Dragonfly). Only 2 workloads remain slightly behind (`SADD` on a
+single hot key `myset`: `1.33M` on 8 thr vs Dragonfly `1.05M` / Redis `1.40M` /
+Valkey `1.55M`; and `GET 4 MB p=1`: `25.96 Gbit/s` at `0.64` vCPU vs
+`29.0`–`30.2 Gbit/s`); see the full 44-workload report and PR #48 follow-up in
 [docs/benchmarks/2027-01-01-gcp-all-commands.md](docs/benchmarks/2027-01-01-gcp-all-commands.md).
 
 **`allkeys-lru` eviction & NVMe persistence (`dcc8a17`):**
