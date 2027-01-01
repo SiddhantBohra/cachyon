@@ -344,3 +344,38 @@ async fn tls_large_object_roundtrip() {
     task.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn concurrent_4mb_get_vectored_roundtrip() {
+    let (addr, stop, task) = start_tcp_server().await;
+    let payload = pattern(4 * 1024 * 1024, 99);
+    {
+        let mut setup = Client::new(TcpStream::connect(addr).await.unwrap());
+        assert_eq!(setup.send_cmd(&[b"SET", b"kv:4m", &payload]).await, Resp::ok());
+    }
+
+    let expected = Arc::new(payload);
+    let mut joins = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let expected = Arc::clone(&expected);
+        joins.push(tokio::spawn(async move {
+            let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+            for _ in 0..3 {
+                let reply = c.send_cmd(&[b"GET", b"kv:4m"]).await;
+                match reply {
+                    Resp::Bulk(got) => {
+                        assert_eq!(got.len(), expected.len());
+                        assert_eq!(&got[..], &expected[..]);
+                    }
+                    other => panic!("expected 4 MB bulk reply, got {other:?}"),
+                }
+            }
+        }));
+    }
+    for j in joins {
+        j.await.unwrap();
+    }
+
+    let _ = stop.send(());
+    task.await.unwrap();
+}

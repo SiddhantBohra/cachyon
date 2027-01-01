@@ -522,7 +522,7 @@ impl<'a> IntoIterator for &'a Hash {
 #[derive(Clone, Default)]
 pub struct Set {
     members: Vec<Bytes>,
-    positions: HashMap<Bytes, usize>,
+    positions: HashMap<Bytes, usize, crate::xxh3::RandomXxh3>,
     /// `None` until a member is first given an expiry, and kept from then
     /// on, even when no member has one any more: Redis's encoding of a
     /// small set (`listpackex`) records the same history.
@@ -532,6 +532,17 @@ pub struct Set {
 impl Set {
     pub fn new() -> Set {
         Set::default()
+    }
+
+    pub fn with_capacity(capacity: usize) -> Set {
+        Set {
+            members: Vec::with_capacity(capacity),
+            positions: HashMap::with_capacity_and_hasher(
+                capacity,
+                crate::xxh3::RandomXxh3::default(),
+            ),
+            expiring: None,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -556,6 +567,19 @@ impl Set {
                 true
             }
         }
+    }
+
+    /// Add `member` from a borrowed slice, allocating a `Bytes` only when it
+    /// is not already present. Returns true if it was not already present.
+    pub fn insert_slice(&mut self, member: &[u8]) -> bool {
+        if self.positions.contains_key(member) {
+            return false;
+        }
+        let owned = Bytes::copy_from_slice(member);
+        let idx = self.members.len();
+        self.members.push(owned.clone());
+        self.positions.insert(owned, idx);
+        true
     }
 
     /// Remove `member`, and its expiry with it. Returns true if it was

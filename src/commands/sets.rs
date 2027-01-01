@@ -146,20 +146,35 @@ fn sadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
         return Err(wrong_arity("sadd"));
     }
     let mut shard = store.lock(key);
-    // Check the type before creating anything, so a wrong-type key is left
-    // alone.
-    read_set(&mut shard, key, now)?;
-    let Value::Set(set) = shard.get_or_insert_with(key, now, || Value::Set(Set::new())) else {
-        return Err(Resp::error(WRONG_TYPE));
-    };
-    let added = members
-        .iter()
-        .filter(|member| !set.contains(member) && set.insert(owned(member)))
-        .count();
-    if added > 0 {
-        shard.mark_changed();
+    match read_set(&mut shard, key, now)? {
+        Some(set) => {
+            let Some(first_new) = members.iter().position(|member| !set.contains(member)) else {
+                return Ok(Resp::Integer(0));
+            };
+            let Some(Value::Set(set)) = shard.get_mut(key, now) else {
+                unreachable!("just read as a live Set under the same shard lock");
+            };
+            let mut added = 0usize;
+            for member in &members[first_new..] {
+                if set.insert_slice(member) {
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                shard.mark_changed();
+            }
+            Ok(Resp::Integer(added as i64))
+        }
+        None => {
+            let mut set = Set::with_capacity(members.len());
+            for member in members {
+                set.insert_slice(member);
+            }
+            let added = set.len();
+            shard.set(key, Value::Set(set), None);
+            Ok(Resp::Integer(added as i64))
+        }
     }
-    Ok(Resp::Integer(added as i64))
 }
 
 /// `SREM key member [member ...]`
@@ -2048,7 +2063,7 @@ mod tests {
         assert_eq!(
             std::mem::size_of::<Set>(),
             std::mem::size_of::<Vec<bytes::Bytes>>()
-                + std::mem::size_of::<HashMap<bytes::Bytes, usize>>()
+                + std::mem::size_of::<HashMap<bytes::Bytes, usize, crate::xxh3::RandomXxh3>>()
                 + std::mem::size_of::<usize>()
         );
         let e = engine();
@@ -2415,4 +2430,42 @@ mod tests {
         assert_eq!(subexpiry(&e, NOW + 100).as_deref(), Some("0"));
     }
 
+    #[test]
+    fn sadd_duplicate_fast_path_mixed_wrongtype_and_watch() {
+        use bytes::Bytes;
+
+        let e = engine();
+        // Brand-new set with duplicates in the same command.
+        assert_eq!(run(&e, "SADD s a b a c b"), Resp::Integer(3));
+        assert_eq!(run(&e, "SCARD s"), Resp::Integer(3));
+
+        // All-duplicate SADD fast path returns 0 and does not trip WATCH.
+        let mut watches = Vec::new();
+        e.watch(&[Bytes::from_static(b"s")], &mut watches);
+        assert_eq!(run(&e, "SADD s a b c"), Resp::Integer(0));
+        let (exec_ok, _) = e.exec_at(
+            &[vec![Bytes::from_static(b"SCARD"), Bytes::from_static(b"s")]],
+            &mut watches,
+            |_| None,
+            NOW,
+        );
+        assert_eq!(exec_ok, Resp::Array(vec![Resp::Integer(3)]));
+
+        // Mixed duplicate + new member trips WATCH and adds only the new members.
+        e.watch(&[Bytes::from_static(b"s")], &mut watches);
+        assert_eq!(run(&e, "SADD s a d b e d"), Resp::Integer(2));
+        let (exec_aborted, _) = e.exec_at(
+            &[vec![Bytes::from_static(b"SCARD"), Bytes::from_static(b"s")]],
+            &mut watches,
+            |_| None,
+            NOW,
+        );
+        assert_eq!(exec_aborted, Resp::NullArray);
+        assert_eq!(run(&e, "SCARD s"), Resp::Integer(5));
+
+        // WRONGTYPE leaves existing key untouched.
+        assert_eq!(run(&e, "SET str hello"), Resp::ok());
+        assert_eq!(run(&e, "SADD str a"), Resp::error("WRONGTYPE Operation against a key holding the wrong kind of value"));
+        assert_eq!(run(&e, "GET str"), bulk("hello"));
+    }
 }

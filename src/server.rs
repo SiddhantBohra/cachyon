@@ -491,41 +491,64 @@ impl ConnectionStream for TcpStream {
         let mut seg_idx = 0usize;
         let mut seg_off = 0usize;
         while seg_idx < total_segs {
-            let mut slices = [io::IoSlice::new(&[]); MAX_IOV];
-            let mut count = 0usize;
-            let mut scan_idx = seg_idx;
-            let mut scan_off = seg_off;
-            while scan_idx < total_segs && count < MAX_IOV {
-                let s = vectored_segment(buf, chunks, scan_idx);
-                if scan_off < s.len() {
-                    slices[count] = io::IoSlice::new(&s[scan_off..]);
-                    count += 1;
-                }
-                scan_idx += 1;
-                scan_off = 0;
-            }
-            if count == 0 {
-                break;
-            }
-            let n = self.write_vectored(&slices[..count]).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "write zero byte into vectored writer",
-                ));
-            }
-            let mut rem = n;
-            while rem > 0 && seg_idx < total_segs {
-                let s = vectored_segment(buf, chunks, seg_idx);
-                let avail = s.len() - seg_off;
-                if rem >= avail {
-                    rem -= avail;
-                    seg_idx += 1;
-                    seg_off = 0;
+            let outcome = {
+                let mut small = [io::IoSlice::new(&[]); 4];
+                let mut big;
+                let slices: &mut [io::IoSlice<'_>] = if total_segs - seg_idx <= 4 {
+                    &mut small
                 } else {
-                    seg_off += rem;
-                    rem = 0;
+                    big = [io::IoSlice::new(&[]); MAX_IOV];
+                    &mut big
+                };
+                let cap = slices.len();
+                let mut count = 0usize;
+                let mut scan_idx = seg_idx;
+                let mut scan_off = seg_off;
+                while scan_idx < total_segs && count < cap {
+                    let s = vectored_segment(buf, chunks, scan_idx);
+                    if scan_off < s.len() {
+                        slices[count] = io::IoSlice::new(&s[scan_off..]);
+                        count += 1;
+                    }
+                    scan_idx += 1;
+                    scan_off = 0;
                 }
+                if count == 0 {
+                    break;
+                }
+                if count == 1 {
+                    self.try_write(&slices[0])
+                } else {
+                    self.try_write_vectored(&slices[..count])
+                }
+            };
+            match outcome {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero byte into vectored writer",
+                    ));
+                }
+                Ok(n) => {
+                    let mut rem = n;
+                    while rem > 0 && seg_idx < total_segs {
+                        let s = vectored_segment(buf, chunks, seg_idx);
+                        let avail = s.len() - seg_off;
+                        if rem >= avail {
+                            rem -= avail;
+                            seg_idx += 1;
+                            seg_off = 0;
+                        } else {
+                            seg_off += rem;
+                            rem = 0;
+                        }
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.writable().await?;
+                }
+                Err(e) => return Err(e),
             }
         }
         Ok(())

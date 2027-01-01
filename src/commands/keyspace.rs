@@ -172,17 +172,61 @@ fn mget(store: &Store, keys: &[Bytes], now: u64) -> Reply {
     if keys.is_empty() {
         return Err(wrong_arity("mget"));
     }
-    let mut locked = store.lock_many(keys);
-    let values = keys
-        .iter()
-        .map(|key| match locked.shard(key).get_string_view(key, now) {
+    if keys.len() <= 16 {
+        let mut hashes = [(0u64, 0usize); 16];
+        let mut unique = [0usize; 16];
+        for (i, key) in keys.iter().enumerate() {
+            let (hash, shard_idx) = store.hash_and_index(key);
+            hashes[i] = (hash, shard_idx);
+            unique[i] = shard_idx;
+        }
+        let sorted = &mut unique[..keys.len()];
+        sorted.sort_unstable();
+        let mut u = 0usize;
+        for i in 0..sorted.len() {
+            if u == 0 || sorted[i] != sorted[u - 1] {
+                sorted[u] = sorted[i];
+                u += 1;
+            }
+        }
+        let unique = &sorted[..u];
+        let mut locked = store.lock_sorted_indexes(unique);
+        let mut values = Vec::with_capacity(keys.len());
+        for (key, &(hash, shard_idx)) in keys.iter().zip(&hashes[..keys.len()]) {
+            let slot = unique.binary_search(&shard_idx).expect("locked");
+            let reply = match locked.shard_at(slot, key, hash).get_string_view(key, now) {
+                Ok(Some(crate::store::StringView::Inline(value))) => {
+                    Resp::Bulk(Bytes::copy_from_slice(value))
+                }
+                Ok(Some(crate::store::StringView::Bytes(value))) => Resp::Bulk(value),
+                _ => Resp::Null,
+            };
+            values.push(reply);
+        }
+        return Ok(Resp::Array(values));
+    }
+    let mut hashes: Vec<(u64, usize)> = Vec::with_capacity(keys.len());
+    let mut unique: Vec<usize> = Vec::with_capacity(keys.len());
+    for key in keys {
+        let (hash, shard_idx) = store.hash_and_index(key);
+        hashes.push((hash, shard_idx));
+        unique.push(shard_idx);
+    }
+    unique.sort_unstable();
+    unique.dedup();
+    let mut locked = store.lock_sorted_indexes(&unique);
+    let mut values = Vec::with_capacity(keys.len());
+    for (key, &(hash, shard_idx)) in keys.iter().zip(&hashes) {
+        let slot = unique.binary_search(&shard_idx).expect("locked");
+        let reply = match locked.shard_at(slot, key, hash).get_string_view(key, now) {
             Ok(Some(crate::store::StringView::Inline(value))) => {
                 Resp::Bulk(Bytes::copy_from_slice(value))
             }
             Ok(Some(crate::store::StringView::Bytes(value))) => Resp::Bulk(value),
             _ => Resp::Null,
-        })
-        .collect();
+        };
+        values.push(reply);
+    }
     Ok(Resp::Array(values))
 }
 
@@ -220,12 +264,59 @@ fn mset(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if args.is_empty() || !args.len().is_multiple_of(2) {
         return Err(wrong_arity("mset"));
     }
-    let keys: Vec<&Bytes> = args.iter().step_by(2).collect();
-    let mut locked = store.lock_many(&keys);
-    for pair in args.chunks_exact(2) {
-        let shard = locked.shard(&pair[0]);
-        shard.settle_expired(&pair[0], now);
-        shard.set_string(&pair[0], &pair[1], None);
+    let pairs = args.len() / 2;
+    if pairs <= 16 {
+        let mut hashes = [(0u64, 0usize); 16];
+        let mut unique = [0usize; 16];
+        for p in 0..pairs {
+            let (hash, shard_idx) = store.hash_and_index(&args[p * 2]);
+            hashes[p] = (hash, shard_idx);
+            unique[p] = shard_idx;
+        }
+        let sorted = &mut unique[..pairs];
+        sorted.sort_unstable();
+        let mut u = 0usize;
+        for i in 0..sorted.len() {
+            if u == 0 || sorted[i] != sorted[u - 1] {
+                sorted[u] = sorted[i];
+                u += 1;
+            }
+        }
+        let unique = &sorted[..u];
+        let mut locked = store.lock_sorted_indexes(unique);
+        // Walk pairs in exact left-to-right argument order so duplicate-key
+        // overwrites and `CLIENT TRACKING` invalidations match Redis.
+        for (p, &(hash, shard_idx)) in hashes[..pairs].iter().enumerate() {
+            let slot = unique.binary_search(&shard_idx).expect("locked");
+            let key = &args[p * 2];
+            let val = &args[p * 2 + 1];
+            let shard = locked.shard_at(slot, key, hash);
+            if shard.is_blessed(key) {
+                shard.settle_expired(key, now);
+            }
+            shard.set_string(key, val, None);
+        }
+        return Ok(Resp::ok());
+    }
+    let mut hashes: Vec<(u64, usize)> = Vec::with_capacity(pairs);
+    let mut unique: Vec<usize> = Vec::with_capacity(pairs);
+    for p in 0..pairs {
+        let (hash, shard_idx) = store.hash_and_index(&args[p * 2]);
+        hashes.push((hash, shard_idx));
+        unique.push(shard_idx);
+    }
+    unique.sort_unstable();
+    unique.dedup();
+    let mut locked = store.lock_sorted_indexes(&unique);
+    for (p, &(hash, shard_idx)) in hashes.iter().enumerate() {
+        let slot = unique.binary_search(&shard_idx).expect("locked");
+        let key = &args[p * 2];
+        let val = &args[p * 2 + 1];
+        let shard = locked.shard_at(slot, key, hash);
+        if shard.is_blessed(key) {
+            shard.settle_expired(key, now);
+        }
+        shard.set_string(key, val, None);
     }
     Ok(Resp::ok())
 }
@@ -3790,5 +3881,47 @@ mod tests {
         let Resp::Array(mut keys) = scan_reply[1].clone() else { panic!("expected keys") };
         keys.sort_by_key(|k| format!("{k:?}"));
         assert_eq!(keys, vec![bulk("rest_rep"), bulk("src")]);
+    }
+
+    #[test]
+    fn mset_duplicate_keys_large_batches_and_blessed_expiry() {
+        let e = engine();
+        // Stack path (<= 16 pairs): duplicate keys must overwrite left-to-right.
+        assert_eq!(run(&e, "MSET a 1 b 2 a 3 c 4 a 5"), Resp::ok());
+        assert_eq!(
+            run(&e, "MGET a b c missing"),
+            Resp::Array(vec![bulk("5"), bulk("2"), bulk("4"), Resp::Null])
+        );
+
+        // Heap path (> 16 pairs): duplicate keys and distinct keys across shards.
+        let mut args: Vec<Bytes> = vec![Bytes::from_static(b"MSET")];
+        for i in 0..24 {
+            args.push(Bytes::from(format!("k:{i}")));
+            args.push(Bytes::from(format!("v1:{i}")));
+        }
+        // Overwrite a couple of keys later in the same MSET.
+        args.push(Bytes::from_static(b"k:0"));
+        args.push(Bytes::from_static(b"final:0"));
+        args.push(Bytes::from_static(b"k:17"));
+        args.push(Bytes::from_static(b"final:17"));
+        assert_eq!(e.execute_at(&args, NOW), Resp::ok());
+
+        let mut mget_args: Vec<Bytes> = vec![Bytes::from_static(b"MGET")];
+        for i in 0..24 {
+            mget_args.push(Bytes::from(format!("k:{i}")));
+        }
+        let Resp::Array(vals) = e.execute_at(&mget_args, NOW) else {
+            panic!("expected MGET array");
+        };
+        assert_eq!(vals[0], bulk("final:0"));
+        assert_eq!(vals[17], bulk("final:17"));
+        assert_eq!(vals[5], bulk("v1:5"));
+
+        // Overwriting an already-expired blessed key via MSET clears NO-EVICT.
+        assert_eq!(run(&e, "SET bk old PX 100"), Resp::ok());
+        assert_eq!(run(&e, "BLESS SET bk NO-EVICT"), Resp::Integer(1));
+        assert_eq!(run_at(&e, NOW + 200, "MSET bk fresh other x"), Resp::ok());
+        assert_eq!(run_at(&e, NOW + 200, "GET bk"), bulk("fresh"));
+        assert_eq!(run_at(&e, NOW + 200, "BLESS GET bk"), bulks(&[]));
     }
 }

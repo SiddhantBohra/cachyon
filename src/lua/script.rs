@@ -68,7 +68,7 @@ pub struct Limits {
 
 /// How many scripts that `EVAL` compiled are kept, as the reference keeps
 /// them: the 500 run most lately.
-const EVAL_SCRIPTS: usize = 500;
+pub(crate) const EVAL_SCRIPTS: usize = 500;
 
 /// A compiled script that is kept.
 struct Kept {
@@ -92,7 +92,7 @@ struct Place {
 /// The scripts `EVAL` compiled, in the order they were last run: a doubly
 /// linked list laid out in a vector, so that a run moves its script to the
 /// newest end in constant time.
-struct Recent {
+pub(crate) struct Recent {
     places: Vec<Place>,
     free: Vec<u32>,
     oldest: u32,
@@ -101,8 +101,12 @@ struct Recent {
 }
 
 impl Recent {
-    fn new() -> Recent {
+    pub(crate) fn new() -> Recent {
         Recent { places: Vec::new(), free: Vec::new(), oldest: NOWHERE, newest: NOWHERE, len: 0 }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
     }
 
     fn link_newest(&mut self, at: u32) {
@@ -133,7 +137,7 @@ impl Recent {
     }
 
     /// Adds a script as the newest; gives its place.
-    fn add(&mut self, sha: [u8; 20]) -> u32 {
+    pub(crate) fn add(&mut self, sha: [u8; 20]) -> u32 {
         let place = Place { sha, older: NOWHERE, newer: NOWHERE };
         let at = match self.free.pop() {
             Some(at) => {
@@ -151,7 +155,7 @@ impl Recent {
     }
 
     /// The script at `at` was run: it is the newest now.
-    fn touch(&mut self, at: u32) {
+    pub(crate) fn touch(&mut self, at: u32) {
         if self.newest != at {
             self.unlink(at);
             self.link_newest(at);
@@ -159,7 +163,7 @@ impl Recent {
     }
 
     /// Takes the script run longest ago out of the list.
-    fn take_oldest(&mut self) -> Option<[u8; 20]> {
+    pub(crate) fn take_oldest(&mut self) -> Option<[u8; 20]> {
         let at = self.oldest;
         if at == NOWHERE {
             return None;
@@ -170,7 +174,7 @@ impl Recent {
         Some(self.places[at as usize].sha)
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         *self = Recent::new();
     }
 }
@@ -201,39 +205,59 @@ impl Default for ScriptEnv {
 
 /// The SHA-1 of `data`.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+    fn compress(h: &mut [u32; 5], blocks: &[u8]) {
+        for block in blocks.chunks_exact(64) {
+            let mut w = [0u32; 80];
+            for (i, word) in block.chunks_exact(4).enumerate() {
+                w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = *h;
+            for (i, wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | (!b & d), 0x5A827999),
+                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                    _ => (b ^ c ^ d, 0xCA62C1D6u32),
+                };
+                let t = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(*wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = t;
+            }
+            for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+                *x = x.wrapping_add(y);
+            }
+        }
     }
-    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in msg.chunks(64) {
-        let mut w = [0u32; 80];
-        for (i, word) in block.chunks(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = ((data.len() as u64) * 8).to_be_bytes();
+    if data.len() <= 119 {
+        let mut buf = [0u8; 128];
+        let padded_len = if data.len() <= 55 { 64 } else { 128 };
+        buf[..data.len()].copy_from_slice(data);
+        buf[data.len()] = 0x80;
+        buf[padded_len - 8..padded_len].copy_from_slice(&bit_len);
+        compress(&mut h, &buf[..padded_len]);
+    } else {
+        let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+        msg.extend_from_slice(data);
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
         }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | (!b & d), 0x5A827999),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
-                _ => (b ^ c ^ d, 0xCA62C1D6u32),
-            };
-            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = t;
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
-            *x = x.wrapping_add(y);
-        }
+        msg.extend_from_slice(&bit_len);
+        compress(&mut h, &msg);
     }
     let mut out = [0u8; 20];
     for (i, x) in h.iter().enumerate() {

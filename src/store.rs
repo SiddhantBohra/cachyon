@@ -202,11 +202,11 @@ pub const SWEEP_TIME_BUDGET: Duration = Duration::from_millis(25);
 
 /// Default shards per CPU core. With one shard per core, threads that pick
 /// shards at random collide on a lock often enough that throughput stops
-/// rising well before every core is busy (on an 11-core machine, the P0
-/// benchmark peaked at 6 threads and fell after); with 8 per core it keeps
-/// rising to the last core. Extra shards cost little: a few hundred bytes
-/// each, and one more lock for commands that lock every shard.
-pub const SHARDS_PER_CORE: usize = 8;
+/// rising well before every core is busy; with 16 per core (capped at 256 in
+/// [`Store::with_default_shards`]), multi-key commands such as 10-key `MSET`
+/// have far fewer birthday-paradox shard collisions while full-store cuts stay
+/// fast.
+pub const SHARDS_PER_CORE: usize = 16;
 
 /// How many logical databases there are (`SELECT 0` to `SELECT 15`), as in
 /// a Redis started with its default `databases 16`.
@@ -3438,10 +3438,11 @@ impl Store {
         self.shards.as_ptr()
     }
 
-    /// A store with [`SHARDS_PER_CORE`] shards per available CPU core.
+    /// A store with [`SHARDS_PER_CORE`] shards per available CPU core (capped
+    /// at 256 so full-store cuts stay bounded on high-core hosts).
     pub fn with_default_shards() -> Store {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Store::new(cores * SHARDS_PER_CORE)
+        Store::new((cores * SHARDS_PER_CORE).clamp(SHARDS_PER_CORE, 256))
     }
 
     pub fn shard_count(&self) -> usize {
@@ -3450,6 +3451,13 @@ impl Store {
 
     pub fn shard_index(&self, key: &[u8]) -> usize {
         self.index_of(self.hasher.hash_one(key))
+    }
+
+    /// Hash `key` once and return `(full_hash, shard_index)`.
+    #[inline]
+    pub(crate) fn hash_and_index(&self, key: &[u8]) -> (u64, usize) {
+        let hash = self.hasher.hash_one(key);
+        (hash, self.index_of(hash))
     }
 
     fn index_of(&self, hash: u64) -> usize {
@@ -3499,10 +3507,26 @@ impl Store {
     /// command. Never call this, or [`Store::lock`], while already holding a
     /// shard lock.
     pub fn lock_many<K: AsRef<[u8]>>(&self, keys: &[K]) -> Locked<'_> {
+        if keys.len() <= 16 {
+            let mut buf = [0usize; 16];
+            for (slot, k) in buf.iter_mut().zip(keys.iter()) {
+                *slot = self.shard_index(k.as_ref());
+            }
+            let slice = &mut buf[..keys.len()];
+            slice.sort_unstable();
+            let mut unique = 0usize;
+            for i in 0..slice.len() {
+                if unique == 0 || slice[i] != slice[unique - 1] {
+                    slice[unique] = slice[i];
+                    unique += 1;
+                }
+            }
+            return self.lock_sorted_indexes(&slice[..unique]);
+        }
         let mut indexes: Vec<usize> = keys.iter().map(|k| self.shard_index(k.as_ref())).collect();
         indexes.sort_unstable();
         indexes.dedup();
-        self.lock_indexes(indexes)
+        self.lock_sorted_indexes(&indexes)
     }
 
     /// Lock shard number `index` for background snapshot capture, bypassing
@@ -3550,7 +3574,7 @@ impl Store {
     }
 
     /// `indexes` must be ascending and free of duplicates.
-    fn lock_indexes(&self, indexes: Vec<usize>) -> Locked<'_> {
+    pub(crate) fn lock_sorted_indexes(&self, indexes: &[usize]) -> Locked<'_> {
         if HOLDING.get() {
             if let Some(locked) = self.borrow_held_many(indexes.iter().copied()) {
                 return locked;
@@ -3558,10 +3582,15 @@ impl Store {
         }
         let mut locked = Locked::empty(self, true);
         locked.shards.reserve_exact(indexes.len());
-        for index in indexes {
+        for &index in indexes {
             locked.push_locked(index, patiently(&self.shards[index]));
         }
         locked
+    }
+
+    /// `indexes` must be ascending and free of duplicates.
+    fn lock_indexes(&self, indexes: Vec<usize>) -> Locked<'_> {
+        self.lock_sorted_indexes(&indexes)
     }
 
     // ---- what INFO reports ----------------------------------------------------
@@ -3901,23 +3930,52 @@ impl Store {
     /// # Panics
     /// If this thread already has a hold.
     pub fn hold(&self, mut indexes: Vec<usize>) -> Hold<'_> {
-        assert!(!HOLDING.get(), "a thread holds shards for one transaction at a time");
         indexes.sort_unstable();
         indexes.dedup();
-        // Locked exactly as `lock_many` locks (ascending, with the
-        // `locked` hook), then handed over to the thread-local.
-        let mut locked = self.lock_indexes(indexes);
-        let shards = std::mem::take(&mut locked.shards)
-            .into_iter()
-            .map(|(index, shard)| HeldShard { index, shard, borrowed: false })
-            .collect();
+        self.hold_sorted_indexes(&indexes)
+    }
+
+    /// Hold every shard that owns one of `keys`, using a stack buffer for up
+    /// to 16 keys and reusing this thread's `HELD.shards` capacity.
+    pub(crate) fn hold_keys<K: AsRef<[u8]>>(&self, keys: &[K]) -> Hold<'_> {
+        if keys.len() <= 16 {
+            let mut buf = [0usize; 16];
+            for (slot, k) in buf.iter_mut().zip(keys.iter()) {
+                *slot = self.shard_index(k.as_ref());
+            }
+            let slice = &mut buf[..keys.len()];
+            slice.sort_unstable();
+            let mut unique = 0usize;
+            for i in 0..slice.len() {
+                if unique == 0 || slice[i] != slice[unique - 1] {
+                    slice[unique] = slice[i];
+                    unique += 1;
+                }
+            }
+            return self.hold_sorted_indexes(&slice[..unique]);
+        }
+        let mut indexes: Vec<usize> = keys.iter().map(|k| self.shard_index(k.as_ref())).collect();
+        indexes.sort_unstable();
+        indexes.dedup();
+        self.hold_sorted_indexes(&indexes)
+    }
+
+    /// Lock `indexes` (which must be strictly ascending) into this thread's
+    /// [`Hold`], reusing `HELD.shards` capacity without intermediate vectors.
+    fn hold_sorted_indexes(&self, indexes: &[usize]) -> Hold<'_> {
+        assert!(!HOLDING.get(), "a thread holds shards for one transaction at a time");
         HELD.with(|held| {
-            *held.borrow_mut() = Holding {
-                store: self.identity(),
-                shards,
-                borrows: 0,
-                unheld: 0,
-            };
+            let mut held = held.borrow_mut();
+            held.store = self.identity();
+            held.shards.clear();
+            held.shards.reserve(indexes.len());
+            held.borrows = 0;
+            held.unheld = 0;
+            for &index in indexes {
+                let guard = patiently(&self.shards[index]);
+                let shard = NonNull::from(MutexGuard::leak(guard));
+                held.shards.push(HeldShard { index, shard, borrowed: false });
+            }
         });
         HOLDING.set(true);
         Hold {
@@ -4572,6 +4630,20 @@ impl<'a> Locked<'a> {
         unsafe { shard.as_mut() }
     }
 
+    /// The shard at `slot` in this lock's ascending shard slice, opening the
+    /// store's database and priming the cached hash for `key` without
+    /// re-hashing or binary-searching.
+    #[inline]
+    pub(crate) fn shard_at(&mut self, slot: usize, key: &[u8], hash: u64) -> &mut Shard {
+        debug_assert!(slot < self.shards.len());
+        // SAFETY: as in `shard_in`; `slot` names a locked shard and `&mut self`
+        // makes this the exclusive borrow.
+        let shard = unsafe { self.shards[slot].1.as_mut() };
+        shard.open(self.store.db);
+        shard.remember(key, hash);
+        shard
+    }
+
     /// The shard that owns `key`, with the store's database open.
     ///
     /// # Panics
@@ -4844,7 +4916,7 @@ impl Drop for Hold<'_> {
     fn drop(&mut self) {
         // From here on this thread locks as usual again.
         HOLDING.set(false);
-        let shards = HELD.with(|held| {
+        let mut shards = HELD.with(|held| {
             let mut held = held.borrow_mut();
             held.store = std::ptr::null();
             std::mem::take(&mut held.shards)
@@ -4857,10 +4929,42 @@ impl Drop for Hold<'_> {
             eprintln!("cachyon: a shard guard outlived its transaction");
             std::process::abort();
         }
-        // The shards go back to an ordinary lock, which reports whatever
-        // was left unreported and releases them.
-        let mut locked = Locked::empty(self.store, true);
-        locked.shards = shards.into_iter().map(|shard| (shard.index, shard.shard)).collect();
+        if self.store.counters.watches.load(Ordering::Relaxed) != 0 {
+            for held in &mut shards {
+                // SAFETY: this thread holds the shard's mutex until unlocked below.
+                unsafe { held.shard.as_mut() }.end_hold();
+            }
+        }
+        if let Some(hooks) = self.store.hooks() {
+            if shards
+                .iter()
+                .any(|held| unsafe { held.shard.as_ref() }.needs_unlock_hook())
+            {
+                let indexes: Vec<usize> = shards.iter().map(|held| held.index).collect();
+                let mut refs: Vec<&mut Shard> = shards
+                    .iter_mut()
+                    .map(|held| unsafe { held.shard.as_mut() })
+                    .collect();
+                hooks.unlocking(&indexes, &mut refs);
+            }
+        }
+        for held in &shards {
+            // SAFETY: this thread locked the mutex (`hold_sorted_indexes` leaked
+            // the lock's own guard) and nothing has released it since; the
+            // shard is not used after this. `Hold` is not `Send`, so this is
+            // the thread that locked it.
+            unsafe {
+                self.store.shards[held.index]
+                    .force_unlock(parking_lot::lock_api::GuardNoSend::new());
+            }
+        }
+        shards.clear();
+        HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            if held.shards.is_empty() && held.store.is_null() {
+                held.shards = shards;
+            }
+        });
     }
 }
 
