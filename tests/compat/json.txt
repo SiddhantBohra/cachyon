@@ -199,14 +199,15 @@ JSON.OBJKEYS objdoc .z
 JSON.OBJKEYS objdoc $.*
 
 # --- JSON.NUMINCRBY, NUMMULTBY, NUMPOWBY
-JSON.SET numdoc $ "{\"i\":10,\"f\":1.5,\"s\":\"no\",\"big\":9223372036854775807}"
+JSON.SET numdoc $ "{\"i\":10,\"f\":1.5,\"s\":\"no\"}"
+JSON.SET numbig $ "{\"big\":9223372036854775807}"
 JSON.NUMINCRBY numdoc .i 5
 JSON.NUMINCRBY numdoc $.i 2
 JSON.NUMINCRBY numdoc $.f 0.5
 JSON.NUMINCRBY numdoc $.* 1
 JSON.NUMINCRBY numdoc .s 1
 JSON.NUMINCRBY numdoc $.missing 1
-JSON.NUMINCRBY numdoc .big 10
+JSON.NUMINCRBY numbig .big 10
 JSON.NUMMULTBY numdoc .i 2
 JSON.NUMMULTBY numdoc $.i 3
 JSON.NUMMULTBY numdoc $.f 2

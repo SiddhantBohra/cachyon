@@ -1272,32 +1272,34 @@ fn json_numop(store: &Store, args: &[Bytes], now: u64, op: NumOp) -> Reply {
 
     let paths = path.select_paths(doc);
     if path.is_v2 {
-        let mut changed = false;
+        // Compute and validate all results before mutating any slot so an
+        // overflow/NaN error never leaves a partial mutation or marks the
+        // shard changed (which would log a failing command to the WAL).
+        let mut updates: Vec<(usize, JsonValue)> = Vec::new();
         let mut json_results: Vec<JsonValue> = Vec::with_capacity(paths.len());
         let mut resp3_results: Vec<Resp> = Vec::with_capacity(paths.len());
-        for p in &paths {
+        for (idx, p) in paths.iter().enumerate() {
             match get_mut_at(doc, p) {
                 Some(
                     slot @ (JsonValue::Int(_) | JsonValue::UInt(_) | JsonValue::Float(_)),
-                ) => match op.apply(slot, &by) {
-                    Ok(next) => {
-                        if *slot != next {
-                            *slot = next.clone();
-                            changed = true;
-                        }
-                        resp3_results.push(num_to_resp3(&next));
-                        json_results.push(next);
-                    }
-                    Err(e) => {
-                        if changed {
-                            shard.mark_changed();
-                        }
-                        return Err(Resp::error(e.message()));
-                    }
-                },
+                ) => {
+                    let next = op.apply(slot, &by).map_err(|e| Resp::error(e.message()))?;
+                    resp3_results.push(num_to_resp3(&next));
+                    json_results.push(next.clone());
+                    updates.push((idx, next));
+                }
                 _ => {
                     json_results.push(JsonValue::Null);
                     resp3_results.push(Resp::Null);
+                }
+            }
+        }
+        let mut changed = false;
+        for (idx, next) in updates {
+            if let Some(slot) = get_mut_at(doc, &paths[idx]) {
+                if *slot != next {
+                    *slot = next;
+                    changed = true;
                 }
             }
         }

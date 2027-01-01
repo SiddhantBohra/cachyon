@@ -1129,6 +1129,7 @@ struct PathParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> PathParser<'a> {
@@ -1137,7 +1138,18 @@ impl<'a> PathParser<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            depth: 0,
         }
+    }
+
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("ERR max JSONPath filter depth exceeded".to_string());
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     fn peek(&self) -> Option<u8> {
@@ -1301,7 +1313,7 @@ impl<'a> PathParser<'a> {
                 if has_paren {
                     self.pos += 1;
                 }
-                let expr = self.parse_filter_or()?;
+                let expr = self.with_depth(Self::parse_filter_or)?;
                 self.skip_ws();
                 if has_paren {
                     if self.peek() != Some(b')') {
@@ -1451,7 +1463,7 @@ impl<'a> PathParser<'a> {
         self.skip_ws();
         if self.peek() == Some(b'!') && !self.bytes[self.pos..].starts_with(b"!=") {
             self.pos += 1;
-            let inner = self.parse_filter_not()?;
+            let inner = self.with_depth(Self::parse_filter_not)?;
             return Ok(FilterExpr::Not(Box::new(inner)));
         }
         self.parse_filter_cmp()
@@ -1542,12 +1554,12 @@ impl<'a> PathParser<'a> {
         if self.peek() == Some(b'-') && !matches!(self.bytes.get(self.pos + 1), Some(b'0'..=b'9'))
         {
             self.pos += 1;
-            let inner = self.parse_filter_unary()?;
+            let inner = self.with_depth(Self::parse_filter_unary)?;
             return Ok(FilterExpr::UnaryNeg(Box::new(inner)));
         }
         if self.peek() == Some(b'+') {
             self.pos += 1;
-            return self.parse_filter_unary();
+            return self.with_depth(Self::parse_filter_unary);
         }
         self.parse_filter_primary()
     }
@@ -1557,7 +1569,7 @@ impl<'a> PathParser<'a> {
         match self.peek() {
             Some(b'(') => {
                 self.pos += 1;
-                let expr = self.parse_filter_or()?;
+                let expr = self.with_depth(Self::parse_filter_or)?;
                 self.skip_ws();
                 if self.peek() != Some(b')') {
                     return Err("expected `)` in filter".to_string());
@@ -1567,12 +1579,12 @@ impl<'a> PathParser<'a> {
             }
             Some(b'@') => {
                 self.pos += 1;
-                let segs = self.parse_segments()?;
+                let segs = self.with_depth(Self::parse_segments)?;
                 Ok(FilterExpr::Current(segs))
             }
             Some(b'$') => {
                 self.pos += 1;
-                let segs = self.parse_segments()?;
+                let segs = self.with_depth(Self::parse_segments)?;
                 Ok(FilterExpr::Root(segs))
             }
             Some(q @ (b'\'' | b'"')) => {

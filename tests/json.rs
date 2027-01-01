@@ -355,6 +355,25 @@ fn jsonpath_selectors_and_filters() {
     );
 }
 
+#[test]
+fn jsonpath_filter_depth_limit() {
+    let e = Engine::new(Store::new(4));
+    assert_eq!(cmd(&e, &["JSON.SET", "k", "$", r#"[{"a":1}]"#]), Resp::ok());
+
+    // Deeply nested parentheses, logical NOTs, unary negations, and nested filters must error cleanly.
+    let deep_parens = format!("$[?({}@.a == 1{})]", "(".repeat(200), ")".repeat(200));
+    assert!(matches!(cmd(&e, &["JSON.GET", "k", &deep_parens]), Resp::Error(_)));
+
+    let deep_not = format!("$[?({}@.a)]", "!".repeat(200));
+    assert!(matches!(cmd(&e, &["JSON.GET", "k", &deep_not]), Resp::Error(_)));
+
+    let deep_neg = format!("$[?({}@.a == 1)]", "- ".repeat(200));
+    assert!(matches!(cmd(&e, &["JSON.GET", "k", &deep_neg]), Resp::Error(_)));
+
+    let deep_nested_filter = format!("${}1{}", "[?(@".repeat(150), ")]".repeat(150));
+    assert!(matches!(cmd(&e, &["JSON.GET", "k", &deep_nested_filter]), Resp::Error(_)));
+}
+
 // ---------------------------------------------------------------------------
 // 4. MULTI/EXEC and WATCH
 // ---------------------------------------------------------------------------
@@ -510,6 +529,41 @@ fn wal_replay_snapshot_and_noop_suppression() {
 
     let (recovered2, journal2) = open_journaled(dir.path());
     assert_eq!(snapshot_contents(&recovered2), expected2);
+    journal2.close().unwrap();
+}
+
+#[test]
+fn wal_multi_path_overflow_leaves_doc_and_wal_clean() {
+    let dir = TempDir::new("wal_num_overflow");
+    let (engine, journal) = open_journaled(dir.path());
+
+    assert_eq!(
+        cmd(&engine, &["JSON.SET", "doc", "$", r#"{"a":1,"b":9223372036854775807}"#]),
+        Resp::ok()
+    );
+    let records_before = journal.dir().wal().stats().records;
+
+    // Multi-path overflow must fail atomically: neither `a` nor `b` changes,
+    // and no failing command is appended to the WAL.
+    assert!(is_err(
+        &cmd(&engine, &["JSON.NUMINCRBY", "doc", "$.*", "10"]),
+        "ERR numeric overflow"
+    ));
+    assert_eq!(cmd(&engine, &["JSON.GET", "doc", ".a"]), bulk("1"));
+    assert_eq!(
+        journal.dir().wal().stats().records,
+        records_before,
+        "failed multi-path NUMINCRBY must not write a WAL record"
+    );
+
+    // Reopening from the WAL must succeed with the pre-error document intact.
+    let expected = snapshot_contents(&engine);
+    journal.close().unwrap();
+    drop((engine, journal));
+
+    let (recovered, journal2) = open_journaled(dir.path());
+    assert_eq!(snapshot_contents(&recovered), expected);
+    assert_eq!(cmd(&recovered, &["JSON.GET", "doc", ".a"]), bulk("1"));
     journal2.close().unwrap();
 }
 
