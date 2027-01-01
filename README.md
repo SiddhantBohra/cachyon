@@ -61,9 +61,10 @@ and RESP3:
   blocks for keys and short strings (up to 512 B inline; larger values and
   collections boxed), a 1-lookup `SET` fast path, zero-allocation direct-write
   `GET`, and `mimalloc` as the server global allocator.
-- **Opt-in durability and TLS:** write-ahead log (WAL) plus growth-based
-  snapshot compaction when `--dir` is set (`--appendfsync everysec` or `always`
-  with startup replay), and pure-Rust `rustls` TLS/mTLS via `--tls-port`.
+- **Opt-in durability and TLS:** per-record `XXH3-64` checksummed write-ahead
+  log (WAL) plus paced growth-based snapshot compaction when `--dir` is set
+  (`--appendfsync everysec` or `always` with startup replay and V1 backward
+  compatibility), and pure-Rust `rustls` TLS/mTLS via `--tls-port`.
 
 ## Planned
 
@@ -251,19 +252,20 @@ Dragonfly (`io_uring`)** across every compute-bound workload.
 - Enabling `CONFIG SET maxmemory 46gb` + `maxmemory-policy allkeys-lru` adds
   **< 1% overhead** on sustained 20 s `memtier` workloads (`5.04M` vs `5.08M`
   ops/s uniform; `5.04M` vs `5.03M` hot keys; `2.17M` vs `2.18M` 1 KB).
-- With `--appendfsync everysec` on a 375 GB Local NVMe SSD (`c2d-standard-16`,
-  3-round medians):
+- With `--appendfsync everysec` (per-record `XXH3-64` checksums) on a 375 GB
+  Local NVMe SSD (`c2d-standard-16`, 3-round medians):
 
 | Persisted workload (`everysec`) | Cachyon 16 thr | Redis 8.12 AOF (8 I/O) | Valkey 9.2 AOF (8 I/O) |
 |---|---:|---:|---:|
-| SET, unbatched | **348k** | 307k | 266k |
-| SET, batches of 64 | **2.07M** | 768k | 726k |
-| 1:10 SET:GET, batches of 16 | **4.53M** | 1.38M | 1.20M |
-| 1:1 SET:GET, batches of 16 | **2.65M** | 890k | 782k |
+| SET, unbatched | **363k** (`1.92 ms` p99) | 320k (`3.22 ms` p99) | 258k (`5.29 ms` p99) |
+| SET, batches of 64 | **3.19M** (`9.33 ms` p99) | 768k (`137.3 ms` p99) | 706k (`314.1 ms` p99) |
+| 1:10 SET:GET, batches of 16 | **4.62M** (`4.16 ms` p99) | 1.39M (`8.38 ms` p99) | 1.28M (`19.1 ms` p99) |
+| 1:1 SET:GET, batches of 16 | **3.67M** (`3.92 ms` p99) | 888k (`30.2 ms` p99) | 781k (`68.6 ms` p99) |
 
-Cachyon retains **89%** of its no-persistence speed on 1:10 mixed (`4.53M`
-ops/s, `4.89 ms` p99) and leads Redis/Valkey AOF by **2.7×–3.8×** on batched
-workloads. Full methodology, hardware specs, and raw reproducible logs are in
+Cachyon retains **91%** of its no-persistence speed on 1:10 mixed (`4.62M`
+ops/s, `4.16 ms` p99 / `5.57 ms` p99.9) and leads Redis/Valkey AOF by
+**3.3×–4.7×** on batched workloads (`3.92 ms` p99 / `5.18 ms` p99.9 on 1:1
+mixed). Full methodology, hardware specs, and raw reproducible logs are in
 [docs/benchmarks/README.md](docs/benchmarks/README.md).
 
 ## Test
