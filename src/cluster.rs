@@ -76,6 +76,10 @@ type PeerEndpoint = (String, u16, u16);
 const BUS_MAGIC: &[u8; 4] = b"CCHB";
 const BUS_VERSION: u8 = 1;
 const BUS_MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
+/// Maximum payload size for cluster bus `MSG_PUBLISH` / `MSG_SPUBLISH` frames
+/// (large enough to carry any message up to `pubsub::MAILBOX_LIMIT` plus channel
+/// and header while keeping gossip frames bounded by [`BUS_MAX_FRAME_LEN`]).
+const BUS_MAX_PUBLISH_FRAME_LEN: usize = 64 * 1024 * 1024;
 
 // Cluster bus message types.
 const MSG_MEET: u8 = 1;
@@ -83,6 +87,8 @@ const MSG_PING: u8 = 2;
 const MSG_PONG: u8 = 3;
 const MSG_FAIL: u8 = 4;
 const MSG_UPDATE: u8 = 5;
+const MSG_PUBLISH: u8 = 6;
+const MSG_SPUBLISH: u8 = 7;
 
 // Node flag bits on the wire.
 const WIRE_FLAG_MASTER: u16 = 1 << 0;
@@ -415,16 +421,26 @@ pub struct ClusterStats {
     pub meet_sent: u64,
     pub fail_sent: u64,
     pub update_sent: u64,
+    pub publish_sent: u64,
+    pub spublish_sent: u64,
     pub ping_received: u64,
     pub pong_received: u64,
     pub meet_received: u64,
     pub fail_received: u64,
     pub update_received: u64,
+    pub publish_received: u64,
+    pub spublish_received: u64,
 }
 
 impl ClusterStats {
     pub fn total_sent(&self) -> u64 {
-        self.ping_sent + self.pong_sent + self.meet_sent + self.fail_sent + self.update_sent
+        self.ping_sent
+            + self.pong_sent
+            + self.meet_sent
+            + self.fail_sent
+            + self.update_sent
+            + self.publish_sent
+            + self.spublish_sent
     }
 
     pub fn total_received(&self) -> u64 {
@@ -433,6 +449,8 @@ impl ClusterStats {
             + self.meet_received
             + self.fail_received
             + self.update_received
+            + self.publish_received
+            + self.spublish_received
     }
 }
 
@@ -804,6 +822,11 @@ enum BusCommand {
     },
     BroadcastUpdate,
     BroadcastFail(String),
+    BroadcastPublish {
+        kind: crate::pubsub::Kind,
+        channel: Bytes,
+        message: Bytes,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -824,6 +847,7 @@ pub struct Cluster {
     active_links: AtomicUsize,
     state: RwLock<ClusterState>,
     engine: Mutex<Option<Weak<Engine>>>,
+    hub: Mutex<Option<Weak<crate::pubsub::Hub>>>,
     bus_tx: Mutex<Option<mpsc::UnboundedSender<BusCommand>>>,
 }
 
@@ -846,8 +870,16 @@ impl Cluster {
             active_links: AtomicUsize::new(0),
             state: RwLock::new(ClusterState::new(&cfg)),
             engine: Mutex::new(None),
+            hub: Mutex::new(None),
             bus_tx: Mutex::new(None),
         }
+    }
+
+    /// Attach a weak pointer to the server's pub/sub [`crate::pubsub::Hub`] so
+    /// inbound `MSG_PUBLISH` / `MSG_SPUBLISH` frames on the cluster bus deliver
+    /// to local subscribers.
+    pub(crate) fn attach_hub(&self, hub: &Arc<crate::pubsub::Hub>) {
+        *self.hub.lock() = Some(Arc::downgrade(hub));
     }
 
     /// Hot-path lock-free check: is cluster mode enabled?
@@ -1005,6 +1037,43 @@ impl Cluster {
         }
     }
 
+    /// Broadcast a `PUBLISH` (`Kind::Channel`) to all cluster peers or an
+    /// `SPUBLISH` (`Kind::Shard`) to peers in the same shard over the TCP
+    /// cluster bus.
+    pub(crate) fn broadcast_publish(
+        &self,
+        kind: crate::pubsub::Kind,
+        channel: &[u8],
+        message: &[u8],
+    ) {
+        let Some(payload_len) = 40usize
+            .checked_add(4)
+            .and_then(|n| n.checked_add(channel.len()))
+            .and_then(|n| n.checked_add(4))
+            .and_then(|n| n.checked_add(message.len()))
+        else {
+            return;
+        };
+        if payload_len > BUS_MAX_PUBLISH_FRAME_LEN
+            || u32::try_from(channel.len()).is_err()
+            || u32::try_from(message.len()).is_err()
+        {
+            tracing::warn!(
+                channel_len = channel.len(),
+                message_len = message.len(),
+                "dropping oversized cluster bus publish frame"
+            );
+            return;
+        }
+        if let Some(tx) = self.bus_tx.lock().as_ref() {
+            let _ = tx.send(BusCommand::BroadcastPublish {
+                kind,
+                channel: Bytes::copy_from_slice(channel),
+                message: Bytes::copy_from_slice(message),
+            });
+        }
+    }
+
     pub fn detach_bus(&self) {
         *self.bus_tx.lock() = None;
         self.active_links.store(0, Ordering::Relaxed);
@@ -1151,6 +1220,42 @@ impl Cluster {
         Ok(())
     }
 
+    /// Check shard-slot routing for `SPUBLISH` and `SSUBSCRIBE`.
+    /// Allows execution on either the owning primary or any replica of that
+    /// primary (even without `READONLY`).
+    pub fn check_shard_slot(&self, channels: &[Bytes]) -> Result<u16, Resp> {
+        debug_assert!(!channels.is_empty());
+        let req_full = self.require_full_coverage();
+        let st = self.state.read();
+        let (_assigned, _ok, _pfail, fail, state_ok) = st.slot_health(req_full);
+        if !state_ok && req_full {
+            return Err(Resp::error("CLUSTERDOWN The cluster is down"));
+        }
+        let slot = key_hash_slot(&channels[0]);
+        for ch in &channels[1..] {
+            if key_hash_slot(ch) != slot {
+                return Err(Resp::error(
+                    "CROSSSLOT Keys in request don't hash to the same slot",
+                ));
+            }
+        }
+        let Some(owner_id) = st.slot_owners[usize::from(slot)].as_deref() else {
+            return Err(Resp::error("CLUSTERDOWN Hash slot not served"));
+        };
+        if (!state_ok && fail > 0) || st.nodes.get(owner_id).is_none_or(|n| n.fail) {
+            return Err(Resp::error("CLUSTERDOWN Hash slot not served"));
+        }
+        let allowed = match &st.me().role {
+            NodeRole::Master => owner_id == st.my_id.as_str(),
+            NodeRole::Replica(my_master_id) => owner_id == my_master_id.as_str(),
+        };
+        if allowed {
+            Ok(slot)
+        } else {
+            Err(moved_error(&st, slot, owner_id))
+        }
+    }
+
     /// Check routing for a full client command `args`.
     /// Returns `Ok(Option<u16>)` (the slot if the command touched keys) or
     /// `Err(Resp)` if rejected/redirected.
@@ -1171,7 +1276,22 @@ impl Cluster {
         // Special commands that bypass slot routing.
         match row.name {
             "MIGRATE" | "TRIMSLOTS" | "ASKING" | "READONLY" | "READWRITE" | "FLUSHALL"
-            | "FLUSHDB" | "DBSIZE" | "KEYS" | "SCAN" | "RANDOMKEY" | "SWAPDB" | "SELECT" => {
+            | "FLUSHDB" | "DBSIZE" | "KEYS" | "SCAN" | "RANDOMKEY" | "SWAPDB" | "SELECT"
+            | "SUNSUBSCRIBE" => {
+                return Ok(None);
+            }
+            "SPUBLISH" => {
+                if args.len() >= 2 {
+                    let slot = self.check_shard_slot(&args[1..2])?;
+                    return Ok(Some(slot));
+                }
+                return Ok(None);
+            }
+            "SSUBSCRIBE" => {
+                if args.len() >= 2 {
+                    let slot = self.check_shard_slot(&args[1..])?;
+                    return Ok(Some(slot));
+                }
                 return Ok(None);
             }
             "WATCH" => {
@@ -1306,6 +1426,32 @@ impl Cluster {
         frame_packet(MSG_FAIL, &payload)
     }
 
+    fn build_publish_packet(
+        &self,
+        msg_type: u8,
+        channel: &[u8],
+        message: &[u8],
+    ) -> Option<Vec<u8>> {
+        let ch_len = u32::try_from(channel.len()).ok()?;
+        let msg_len = u32::try_from(message.len()).ok()?;
+        let payload_len = 40usize
+            .checked_add(4)?
+            .checked_add(channel.len())?
+            .checked_add(4)?
+            .checked_add(message.len())?;
+        if payload_len > BUS_MAX_PUBLISH_FRAME_LEN {
+            return None;
+        }
+        let my_id = self.my_id();
+        let mut payload = Vec::with_capacity(payload_len);
+        write_fixed_40(&mut payload, &my_id);
+        payload.extend_from_slice(&ch_len.to_be_bytes());
+        payload.extend_from_slice(channel);
+        payload.extend_from_slice(&msg_len.to_be_bytes());
+        payload.extend_from_slice(message);
+        Some(frame_packet(msg_type, &payload))
+    }
+
     /// Process a received cluster bus message. Returns newly discovered peers
     /// to immediately `MEET` (if any) and sender's node ID.
     fn handle_packet(
@@ -1328,6 +1474,44 @@ impl Cluster {
                 }
             }
             return Some((reporter, Vec::new()));
+        }
+
+        if matches!(msg_type, MSG_PUBLISH | MSG_SPUBLISH) {
+            let mut cur = payload;
+            let sender_id = read_fixed_40(&mut cur)?;
+            let ch_len = read_u32(&mut cur)? as usize;
+            let channel_bytes = read_bytes(&mut cur, ch_len)?;
+            let msg_len = read_u32(&mut cur)? as usize;
+            let message_bytes = read_bytes(&mut cur, msg_len)?;
+            if !cur.is_empty() {
+                return None;
+            }
+            {
+                let mut st = self.state.write();
+                if sender_id == st.my_id {
+                    return None;
+                }
+                st.prune_blacklist();
+                if st.is_blacklisted(&sender_id) {
+                    return None;
+                }
+                if msg_type == MSG_SPUBLISH {
+                    st.stats.spublish_received += 1;
+                } else {
+                    st.stats.publish_received += 1;
+                }
+            }
+            let hub = self.hub.lock().as_ref().and_then(Weak::upgrade);
+            if let Some(hub) = hub {
+                let channel = Bytes::copy_from_slice(channel_bytes);
+                let message = Bytes::copy_from_slice(message_bytes);
+                if msg_type == MSG_SPUBLISH {
+                    hub.publish_shard(&channel, &message);
+                } else {
+                    hub.publish(&channel, &message);
+                }
+            }
+            return Some((sender_id, Vec::new()));
         }
 
         let pkt = decode_packet(payload)?;
@@ -1625,6 +1809,8 @@ impl Cluster {
             MSG_PONG => st.stats.pong_sent += 1,
             MSG_FAIL => st.stats.fail_sent += 1,
             MSG_UPDATE => st.stats.update_sent += 1,
+            MSG_PUBLISH => st.stats.publish_sent += 1,
+            MSG_SPUBLISH => st.stats.spublish_sent += 1,
             _ => {}
         }
     }
@@ -1752,6 +1938,11 @@ fn read_u16(cur: &mut &[u8]) -> Option<u16> {
     Some(u16::from_be_bytes(b))
 }
 
+fn read_u32(cur: &mut &[u8]) -> Option<u32> {
+    let b: [u8; 4] = read_bytes(cur, 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(b))
+}
+
 fn read_u64(cur: &mut &[u8]) -> Option<u64> {
     let b: [u8; 8] = read_bytes(cur, 8)?.try_into().ok()?;
     Some(u64::from_be_bytes(b))
@@ -1842,7 +2033,12 @@ async fn read_frame(stream: &mut TcpStream) -> io::Result<Option<(u8, Vec<u8>)>>
     }
     let msg_type = hdr[5];
     let len = u32::from_be_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
-    if len > BUS_MAX_FRAME_LEN {
+    let max_len = if matches!(msg_type, MSG_PUBLISH | MSG_SPUBLISH) {
+        BUS_MAX_PUBLISH_FRAME_LEN
+    } else {
+        BUS_MAX_FRAME_LEN
+    };
+    if len > max_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "cluster bus frame too large",
@@ -1971,6 +2167,33 @@ pub fn spawn_bus(
                                 });
                             }
                         }
+                        BusCommand::BroadcastPublish {
+                            kind,
+                            channel,
+                            message,
+                        } => {
+                            let (msg_type, targets) = match kind {
+                                crate::pubsub::Kind::Shard => {
+                                    (MSG_SPUBLISH, shard_peer_targets(&engine_cron))
+                                }
+                                _ => (MSG_PUBLISH, peer_targets(&engine_cron)),
+                            };
+                            if !targets.is_empty() {
+                                if let Some(frame) = engine_cron
+                                    .cluster()
+                                    .build_publish_packet(msg_type, &channel, &message)
+                                {
+                                    let frame = Arc::new(frame);
+                                    for (_id, ip, bus_port) in targets {
+                                        let eng = Arc::clone(&engine_cron);
+                                        let frame = Arc::clone(&frame);
+                                        outbound_tasks.spawn(async move {
+                                            send_raw(&eng, &ip, bus_port, msg_type, &frame).await;
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 _ = tick.tick() => {
@@ -2018,6 +2241,30 @@ fn peer_targets(engine: &Engine) -> Vec<(String, String, u16)> {
     st.nodes
         .values()
         .filter(|n| n.id != st.my_id && !n.handshake && n.bus_port != 0)
+        .map(|n| (n.id.clone(), n.ip.clone(), n.bus_port))
+        .collect()
+}
+
+fn same_shard(st: &ClusterState, n: &ClusterNode) -> bool {
+    let me = st.me();
+    if !me.shard_id.is_empty() && n.shard_id == me.shard_id {
+        return true;
+    }
+    match (&me.role, &n.role) {
+        (NodeRole::Master, NodeRole::Replica(m)) => m == &st.my_id,
+        (NodeRole::Replica(my_master), NodeRole::Master) => &n.id == my_master,
+        (NodeRole::Replica(my_master), NodeRole::Replica(other_master)) => {
+            other_master == my_master
+        }
+        (NodeRole::Master, NodeRole::Master) => false,
+    }
+}
+
+fn shard_peer_targets(engine: &Engine) -> Vec<(String, String, u16)> {
+    let st = engine.cluster().state_read();
+    st.nodes
+        .values()
+        .filter(|n| n.id != st.my_id && !n.handshake && n.bus_port != 0 && same_shard(&st, n))
         .map(|n| (n.id.clone(), n.ip.clone(), n.bus_port))
         .collect()
 }
@@ -2258,5 +2505,172 @@ mod tests {
         assert_eq!(loaded.nodes[&peer_id].slots.count(), 10923);
         assert_eq!(loaded.slot_owners[0].as_deref(), Some(my_id.as_str()));
         assert_eq!(loaded.slot_owners[16383].as_deref(), Some(peer_id.as_str()));
+    }
+
+    #[test]
+    fn publish_packet_roundtrip_and_safety() {
+        let sender = Cluster::new_disabled();
+        sender.enable_for_test("127.0.0.1", 7001, 17001);
+        let receiver = Cluster::new_disabled();
+        receiver.enable_for_test("127.0.0.1", 7002, 17002);
+
+        let hub = Arc::new(crate::pubsub::Hub::default());
+        receiver.attach_hub(&hub);
+        let (mb, mut rx) = crate::pubsub::Mailbox::new(1);
+        hub.subscribe(crate::pubsub::Kind::Channel, &Bytes::from_static(b"ch"), &mb);
+        hub.subscribe(crate::pubsub::Kind::Shard, &Bytes::from_static(b"sch"), &mb);
+
+        // MSG_PUBLISH roundtrip
+        let frame = sender
+            .build_publish_packet(MSG_PUBLISH, b"ch", b"hello")
+            .unwrap();
+        assert_eq!(&frame[0..4], BUS_MAGIC);
+        assert_eq!(frame[5], MSG_PUBLISH);
+        let payload = &frame[10..];
+        let res = receiver.handle_packet(MSG_PUBLISH, payload, "127.0.0.1");
+        assert_eq!(res.as_ref().map(|(id, _)| id.as_str()), Some(sender.my_id().as_str()));
+        assert!(matches!(rx.try_recv(), Ok(crate::pubsub::Event::Push(_))));
+        assert_eq!(receiver.state_read().stats.publish_received, 1);
+
+        // MSG_SPUBLISH roundtrip
+        let sframe = sender
+            .build_publish_packet(MSG_SPUBLISH, b"sch", b"shard-msg")
+            .unwrap();
+        let res = receiver.handle_packet(MSG_SPUBLISH, &sframe[10..], "127.0.0.1");
+        assert_eq!(res.as_ref().map(|(id, _)| id.as_str()), Some(sender.my_id().as_str()));
+        assert!(matches!(rx.try_recv(), Ok(crate::pubsub::Event::Push(_))));
+        assert_eq!(receiver.state_read().stats.spublish_received, 1);
+
+        // Self-sender is ignored
+        assert!(sender.handle_packet(MSG_PUBLISH, payload, "127.0.0.1").is_none());
+
+        // Truncated or trailing-garbage payloads are rejected
+        assert!(receiver
+            .handle_packet(MSG_PUBLISH, &payload[..payload.len() - 1], "127.0.0.1")
+            .is_none());
+        let mut with_extra = payload.to_vec();
+        with_extra.push(0);
+        assert!(receiver
+            .handle_packet(MSG_PUBLISH, &with_extra, "127.0.0.1")
+            .is_none());
+    }
+
+    #[test]
+    fn shard_pubsub_routing_primary_replica_and_errors() {
+        let engine = Engine::new(crate::store::Store::new(2));
+        let cluster = engine.cluster();
+        cluster.enable_for_test("127.0.0.1", 7001, 17001);
+
+        let args = |parts: &[&str]| -> Vec<Bytes> {
+            parts.iter().map(|s| Bytes::copy_from_slice(s.as_bytes())).collect()
+        };
+
+        // Incomplete cluster -> CLUSTERDOWN
+        let err = cluster
+            .check_command(&engine, &args(&["SPUBLISH", "foo", "m"]), false, false)
+            .unwrap_err();
+        assert_eq!(err, Resp::error("CLUSTERDOWN The cluster is down"));
+        let err = cluster
+            .check_command(&engine, &args(&["SSUBSCRIBE", "foo"]), false, false)
+            .unwrap_err();
+        assert_eq!(err, Resp::error("CLUSTERDOWN The cluster is down"));
+
+        // Partial coverage: unowned slot -> CLUSTERDOWN Hash slot not served
+        cluster.set_require_full_coverage(false);
+        let my_id = cluster.my_id();
+        let peer_id = random_node_id();
+        {
+            let mut st = cluster.state_write();
+            st.nodes.insert(
+                peer_id.clone(),
+                ClusterNode {
+                    id: peer_id.clone(),
+                    shard_id: peer_id.clone(),
+                    ip: "127.0.0.1".to_string(),
+                    port: 7002,
+                    bus_port: 17002,
+                    role: NodeRole::Master,
+                    config_epoch: 1,
+                    slots: SlotBitmap::default(),
+                    link_state: LinkState::Connected,
+                    pfail: false,
+                    fail: false,
+                    handshake: false,
+                    noaddr: false,
+                    fail_reports: HashMap::new(),
+                    ping_sent: 0,
+                    pong_received: 0,
+                    last_pong: Instant::now(),
+                    repl_offset: 0,
+                },
+            );
+            st.set_slot_owner(key_hash_slot(b"foo"), &my_id);
+            st.set_slot_owner(key_hash_slot(b"bar"), &peer_id);
+        }
+        let err = cluster
+            .check_command(&engine, &args(&["SPUBLISH", "hello", "m"]), false, false)
+            .unwrap_err();
+        assert_eq!(err, Resp::error("CLUSTERDOWN Hash slot not served"));
+
+        // Multi-channel CROSSSLOT on SSUBSCRIBE
+        let err = cluster
+            .check_command(&engine, &args(&["SSUBSCRIBE", "foo", "bar"]), false, false)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            Resp::error("CROSSSLOT Keys in request don't hash to the same slot")
+        );
+
+        // Owning primary allowed for SPUBLISH and SSUBSCRIBE (same-slot hash tag)
+        assert_eq!(
+            cluster.check_command(&engine, &args(&["SPUBLISH", "{foo}:1", "m"]), false, false),
+            Ok(Some(key_hash_slot(b"foo")))
+        );
+        assert_eq!(
+            cluster.check_command(
+                &engine,
+                &args(&["SSUBSCRIBE", "{foo}:1", "{foo}:2"]),
+                false,
+                false
+            ),
+            Ok(Some(key_hash_slot(b"foo")))
+        );
+
+        // Wrong shard -> MOVED
+        let bar_slot = key_hash_slot(b"bar");
+        assert_eq!(
+            cluster
+                .check_command(&engine, &args(&["SPUBLISH", "bar", "m"]), false, false)
+                .unwrap_err(),
+            Resp::error(format!("MOVED {bar_slot} 127.0.0.1:7002"))
+        );
+
+        // Replica of peer_id allowed for peer_id's slots even without READONLY,
+        // and redirected for other slots; SUNSUBSCRIBE always allowed.
+        {
+            let mut st = cluster.state_write();
+            st.me_mut().role = NodeRole::Replica(peer_id.clone());
+            st.me_mut().shard_id = peer_id.clone();
+            st.my_shard_id = peer_id.clone();
+        }
+        assert_eq!(
+            cluster.check_command(&engine, &args(&["SPUBLISH", "bar", "m"]), false, false),
+            Ok(Some(bar_slot))
+        );
+        assert_eq!(
+            cluster.check_command(&engine, &args(&["SSUBSCRIBE", "bar"]), false, false),
+            Ok(Some(bar_slot))
+        );
+        assert_eq!(
+            cluster.check_command(&engine, &args(&["SUNSUBSCRIBE", "foo"]), false, false),
+            Ok(None)
+        );
+        let foo_slot = key_hash_slot(b"foo");
+        assert_eq!(
+            cluster
+                .check_command(&engine, &args(&["SSUBSCRIBE", "foo"]), false, false)
+                .unwrap_err(),
+            Resp::error(format!("MOVED {foo_slot} 127.0.0.1:7001"))
+        );
     }
 }

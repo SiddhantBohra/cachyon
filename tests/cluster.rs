@@ -1217,3 +1217,481 @@ async fn failure_detection_pfail_fail_and_takeover() {
     n3.shutdown().await;
     rep.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn six_node_cluster_pubsub_and_sharded_pubsub() {
+    let p1 = ClusterNodeHandle::start("ps-p1", 3000).await;
+    let p2 = ClusterNodeHandle::start("ps-p2", 3000).await;
+    let p3 = ClusterNodeHandle::start("ps-p3", 3000).await;
+    let r1 = ClusterNodeHandle::start("ps-r1", 3000).await;
+    let r2 = ClusterNodeHandle::start("ps-r2", 3000).await;
+    let r3 = ClusterNodeHandle::start("ps-r3", 3000).await;
+
+    let mut cp1 = p1.client().await;
+    let mut cp2 = p2.client().await;
+    let mut cp3 = p3.client().await;
+    let mut cr1 = r1.client().await;
+    let mut cr2 = r2.client().await;
+    let mut cr3 = r3.client().await;
+
+    // Assign all 16,384 slots across the 3 primaries.
+    assert_eq!(
+        cp1.cmd(&["CLUSTER", "ADDSLOTSRANGE", "0", "5460"]).await,
+        Resp::ok()
+    );
+    assert_eq!(
+        cp2.cmd(&["CLUSTER", "ADDSLOTSRANGE", "5461", "10922"]).await,
+        Resp::ok()
+    );
+    assert_eq!(
+        cp3.cmd(&["CLUSTER", "ADDSLOTSRANGE", "10923", "16383"]).await,
+        Resp::ok()
+    );
+
+    // Chain MEET so gossip converges all 6 nodes.
+    let p1_port = p1.addr.port().to_string();
+    let p1_bus = p1.bus_port.to_string();
+    for c in [&mut cp2, &mut cp3, &mut cr1, &mut cr2, &mut cr3] {
+        assert_eq!(
+            c.cmd(&["CLUSTER", "MEET", "127.0.0.1", &p1_port, &p1_bus])
+                .await,
+            Resp::ok()
+        );
+    }
+
+    let all_nodes = [&p1, &p2, &p3, &r1, &r2, &r3];
+    wait_until(Duration::from_secs(8), "6-node cluster convergence", || async {
+        for node in all_nodes {
+            let st = node.engine.cluster().state_read();
+            if st.nodes.values().filter(|n| !n.handshake).count() < 6 || !st.slot_health(true).4 {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+
+    // Attach replicas r1 -> p1, r2 -> p2, r3 -> p3.
+    let id_p1 = bulk_str(&cp1.cmd(&["CLUSTER", "MYID"]).await);
+    let id_p2 = bulk_str(&cp2.cmd(&["CLUSTER", "MYID"]).await);
+    let id_p3 = bulk_str(&cp3.cmd(&["CLUSTER", "MYID"]).await);
+    assert_eq!(cr1.cmd(&["CLUSTER", "REPLICATE", &id_p1]).await, Resp::ok());
+    assert_eq!(cr2.cmd(&["CLUSTER", "REPLICATE", &id_p2]).await, Resp::ok());
+    assert_eq!(cr3.cmd(&["CLUSTER", "REPLICATE", &id_p3]).await, Resp::ok());
+
+    // Wait for topology + live replication streams on all 3 shards.
+    wait_until(Duration::from_secs(8), "replicas propagate across all 6 nodes", || async {
+        for node in all_nodes {
+            let st = node.engine.cluster().state_read();
+            let has_r1 = st.nodes.values().any(|n| n.master_id() == Some(id_p1.as_str()));
+            let has_r2 = st.nodes.values().any(|n| n.master_id() == Some(id_p2.as_str()));
+            let has_r3 = st.nodes.values().any(|n| n.master_id() == Some(id_p3.as_str()));
+            if !(has_r1 && has_r2 && has_r3) {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+
+    let probe1 = key_in_range("probe1", 0, 5460);
+    let probe2 = key_in_range("probe2", 5461, 10922);
+    let probe3 = key_in_range("probe3", 10923, 16383);
+    assert_eq!(cp1.cmd(&["SET", &probe1, "ok1"]).await, Resp::ok());
+    assert_eq!(cp2.cmd(&["SET", &probe2, "ok2"]).await, Resp::ok());
+    assert_eq!(cp3.cmd(&["SET", &probe3, "ok3"]).await, Resp::ok());
+
+    let mut cr1_ro = r1.client().await;
+    let mut cr2_ro = r2.client().await;
+    let mut cr3_ro = r3.client().await;
+    assert_eq!(cr1_ro.cmd(&["READONLY"]).await, Resp::ok());
+    assert_eq!(cr2_ro.cmd(&["READONLY"]).await, Resp::ok());
+    assert_eq!(cr3_ro.cmd(&["READONLY"]).await, Resp::ok());
+    let repl_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if cr1_ro.cmd(&["GET", &probe1]).await == Resp::bulk("ok1")
+            && cr2_ro.cmd(&["GET", &probe2]).await == Resp::bulk("ok2")
+            && cr3_ro.cmd(&["GET", &probe3]).await == Resp::bulk("ok3")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < repl_deadline,
+            "timed out waiting for replication streams active"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // -----------------------------------------------------------------
+    // 1. Cross-primary PUBLISH -> SUBSCRIBE & PSUBSCRIBE across all 6 nodes
+    //    (verifying exact single delivery on publisher's own replica r1!)
+    // -----------------------------------------------------------------
+    let mut sub_p1 = p1.client().await;
+    let mut sub_r1 = r1.client().await;
+    let mut sub_p2 = p2.client().await;
+    let mut sub_r2 = r2.client().await;
+    let mut sub_p3 = p3.client().await;
+    let mut sub_r3 = r3.client().await;
+
+    assert_eq!(
+        sub_p1.cmd(&["SUBSCRIBE", "chan:global"]).await,
+        Resp::Array(vec![
+            Resp::bulk("subscribe"),
+            Resp::bulk("chan:global"),
+            Resp::Integer(1),
+        ])
+    );
+    assert_eq!(
+        sub_r1.cmd(&["SUBSCRIBE", "chan:global"]).await,
+        Resp::Array(vec![
+            Resp::bulk("subscribe"),
+            Resp::bulk("chan:global"),
+            Resp::Integer(1),
+        ])
+    );
+    assert_eq!(
+        sub_r1.cmd(&["PSUBSCRIBE", "chan:*"]).await,
+        Resp::Array(vec![
+            Resp::bulk("psubscribe"),
+            Resp::bulk("chan:*"),
+            Resp::Integer(2),
+        ])
+    );
+    assert_eq!(
+        sub_p2.cmd(&["SUBSCRIBE", "chan:global"]).await,
+        Resp::Array(vec![
+            Resp::bulk("subscribe"),
+            Resp::bulk("chan:global"),
+            Resp::Integer(1),
+        ])
+    );
+    assert_eq!(
+        sub_r2.cmd(&["PSUBSCRIBE", "chan:*"]).await,
+        Resp::Array(vec![
+            Resp::bulk("psubscribe"),
+            Resp::bulk("chan:*"),
+            Resp::Integer(1),
+        ])
+    );
+    assert_eq!(
+        sub_p3.cmd(&["SUBSCRIBE", "chan:global"]).await,
+        Resp::Array(vec![
+            Resp::bulk("subscribe"),
+            Resp::bulk("chan:global"),
+            Resp::Integer(1),
+        ])
+    );
+    assert_eq!(
+        sub_p3.cmd(&["PSUBSCRIBE", "chan:*"]).await,
+        Resp::Array(vec![
+            Resp::bulk("psubscribe"),
+            Resp::bulk("chan:*"),
+            Resp::Integer(2),
+        ])
+    );
+    assert_eq!(
+        sub_r3.cmd(&["SUBSCRIBE", "chan:global"]).await,
+        Resp::Array(vec![
+            Resp::bulk("subscribe"),
+            Resp::bulk("chan:global"),
+            Resp::Integer(1),
+        ])
+    );
+
+    // Publish from p1
+    assert_eq!(
+        cp1.cmd(&["PUBLISH", "chan:global", "hello-from-p1"]).await,
+        Resp::Integer(1)
+    );
+
+    let expected_msg = Resp::Array(vec![
+        Resp::bulk("message"),
+        Resp::bulk("chan:global"),
+        Resp::bulk("hello-from-p1"),
+    ]);
+    let expected_pmsg = Resp::Array(vec![
+        Resp::bulk("pmessage"),
+        Resp::bulk("chan:*"),
+        Resp::bulk("chan:global"),
+        Resp::bulk("hello-from-p1"),
+    ]);
+
+    assert_eq!(sub_p1.read_reply().await, expected_msg);
+    assert_eq!(sub_r1.read_reply().await, expected_msg);
+    assert_eq!(sub_r1.read_reply().await, expected_pmsg);
+    assert_eq!(sub_p2.read_reply().await, expected_msg);
+    assert_eq!(sub_r2.read_reply().await, expected_pmsg);
+    assert_eq!(sub_p3.read_reply().await, expected_msg);
+    assert_eq!(sub_p3.read_reply().await, expected_pmsg);
+    assert_eq!(sub_r3.read_reply().await, expected_msg);
+
+    // Verify ZERO duplicate delivery on publisher's own replica r1 (and others):
+    // wait briefly so any spurious replication-stream delivery would arrive before PING.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for (idx, sub) in [
+        &mut sub_p1,
+        &mut sub_r1,
+        &mut sub_p2,
+        &mut sub_r2,
+        &mut sub_p3,
+        &mut sub_r3,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tag = format!("nodup-p1-{idx}");
+        assert_eq!(
+            sub.cmd(&["PING", &tag]).await,
+            Resp::Array(vec![Resp::bulk("pong"), Resp::bulk(tag)]),
+            "unexpected extra pubsub delivery on subscriber {idx}"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // 2. PUBLISH from replica r2 -> reaches all primaries & replicas once
+    // -----------------------------------------------------------------
+    assert_eq!(
+        cr2.cmd(&["PUBLISH", "chan:global", "hello-from-r2"]).await,
+        Resp::Integer(1)
+    );
+    let expected_msg2 = Resp::Array(vec![
+        Resp::bulk("message"),
+        Resp::bulk("chan:global"),
+        Resp::bulk("hello-from-r2"),
+    ]);
+    let expected_pmsg2 = Resp::Array(vec![
+        Resp::bulk("pmessage"),
+        Resp::bulk("chan:*"),
+        Resp::bulk("chan:global"),
+        Resp::bulk("hello-from-r2"),
+    ]);
+
+    assert_eq!(sub_p1.read_reply().await, expected_msg2);
+    assert_eq!(sub_r1.read_reply().await, expected_msg2);
+    assert_eq!(sub_r1.read_reply().await, expected_pmsg2);
+    assert_eq!(sub_p2.read_reply().await, expected_msg2);
+    assert_eq!(sub_r2.read_reply().await, expected_pmsg2);
+    assert_eq!(sub_p3.read_reply().await, expected_msg2);
+    assert_eq!(sub_p3.read_reply().await, expected_pmsg2);
+    assert_eq!(sub_r3.read_reply().await, expected_msg2);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        sub_p2.cmd(&["PING", "nodup-r2-p2"]).await,
+        Resp::Array(vec![Resp::bulk("pong"), Resp::bulk("nodup-r2-p2")])
+    );
+    assert_eq!(
+        sub_r2.cmd(&["PING", "nodup-r2-r2"]).await,
+        Resp::Array(vec![Resp::bulk("pong"), Resp::bulk("nodup-r2-r2")])
+    );
+
+    // -----------------------------------------------------------------
+    // 3. Sharded Pub/Sub: MOVED, CROSSSLOT, intra-shard primary<->replica
+    //    delivery (without READONLY), Lua SPUBLISH routing, no cross-shard leak
+    // -----------------------------------------------------------------
+    let tag1 = key_in_range("sh1", 0, 5460);
+    let s1_slot = key_hash_slot(tag1.as_bytes());
+    let s1_a = format!("{{{tag1}}}:a");
+    let s1_b = format!("{{{tag1}}}:b");
+    let s1_other_slot = (0..10_000)
+        .map(|i| format!("sh1other:{i}"))
+        .find(|k| {
+            let s = key_hash_slot(k.as_bytes());
+            s <= 5460 && s != s1_slot
+        })
+        .unwrap();
+    let s2_a = key_in_range("sh2", 5461, 10922);
+
+    // Wrong-shard MOVED on both primaries and replicas
+    let expected_moved = format!("MOVED {s1_slot} 127.0.0.1:{}", p1.addr.port());
+    assert_eq!(err_str(&cp2.cmd(&["SSUBSCRIBE", &s1_a]).await), expected_moved);
+    assert_eq!(err_str(&cr2.cmd(&["SSUBSCRIBE", &s1_a]).await), expected_moved);
+    assert_eq!(
+        err_str(&cp2.cmd(&["SPUBLISH", &s1_a, "nope"]).await),
+        expected_moved
+    );
+    assert_eq!(
+        err_str(&cr3.cmd(&["SPUBLISH", &s1_a, "nope"]).await),
+        expected_moved
+    );
+    // Lua SPUBLISH on wrong shard also respects shard-slot routing
+    let lua_err = err_str(
+        &cp2.cmd(&[
+            "EVAL",
+            "return redis.call('SPUBLISH', ARGV[1], ARGV[2])",
+            "0",
+            &s1_a,
+            "lua-wrong",
+        ])
+        .await,
+    );
+    assert!(
+        lua_err.contains(&expected_moved),
+        "expected MOVED in Lua SPUBLISH error, got: {lua_err}"
+    );
+
+    // Multi-channel CROSSSLOT on SSUBSCRIBE (even within same shard!)
+    assert_eq!(
+        err_str(&cp1.cmd(&["SSUBSCRIBE", &s1_a, &s1_other_slot]).await),
+        "CROSSSLOT Keys in request don't hash to the same slot"
+    );
+    assert_eq!(
+        err_str(&cp1.cmd(&["SSUBSCRIBE", &s1_a, &s2_a]).await),
+        "CROSSSLOT Keys in request don't hash to the same slot"
+    );
+
+    // Subscribe to s1_a & s1_b on BOTH p1 and r1 (r1 WITHOUT READONLY!)
+    let mut ssub_p1 = p1.client().await;
+    let mut ssub_r1 = r1.client().await;
+    let mut ssub_p2 = p2.client().await;
+    let mut reg_p2 = p2.client().await;
+
+    assert_eq!(
+        ssub_p1.cmd(&["SSUBSCRIBE", &s1_a, &s1_b]).await,
+        Resp::Array(vec![
+            Resp::bulk("ssubscribe"),
+            Resp::bulk(s1_a.clone()),
+            Resp::Integer(1),
+        ])
+    );
+    assert_eq!(
+        ssub_p1.read_reply().await,
+        Resp::Array(vec![
+            Resp::bulk("ssubscribe"),
+            Resp::bulk(s1_b.clone()),
+            Resp::Integer(2),
+        ])
+    );
+
+    assert_eq!(
+        ssub_r1.cmd(&["SSUBSCRIBE", &s1_a, &s1_b]).await,
+        Resp::Array(vec![
+            Resp::bulk("ssubscribe"),
+            Resp::bulk(s1_a.clone()),
+            Resp::Integer(1),
+        ])
+    );
+    assert_eq!(
+        ssub_r1.read_reply().await,
+        Resp::Array(vec![
+            Resp::bulk("ssubscribe"),
+            Resp::bulk(s1_b.clone()),
+            Resp::Integer(2),
+        ])
+    );
+
+    // Also subscribe on shard 2 to verify no leakage.
+    assert_eq!(
+        ssub_p2.cmd(&["SSUBSCRIBE", &s2_a]).await,
+        Resp::Array(vec![
+            Resp::bulk("ssubscribe"),
+            Resp::bulk(s2_a.clone()),
+            Resp::Integer(1),
+        ])
+    );
+    assert_eq!(
+        reg_p2.cmd(&["SUBSCRIBE", &s1_a]).await,
+        Resp::Array(vec![
+            Resp::bulk("subscribe"),
+            Resp::bulk(s1_a.clone()),
+            Resp::Integer(1),
+        ])
+    );
+
+    // SPUBLISH from primary p1 -> reaches p1 & r1 exactly once
+    assert_eq!(
+        cp1.cmd(&["SPUBLISH", &s1_a, "shard1-from-p1"]).await,
+        Resp::Integer(1)
+    );
+    let smsg1 = Resp::Array(vec![
+        Resp::bulk("smessage"),
+        Resp::bulk(s1_a.clone()),
+        Resp::bulk("shard1-from-p1"),
+    ]);
+    assert_eq!(ssub_p1.read_reply().await, smsg1);
+    assert_eq!(ssub_r1.read_reply().await, smsg1);
+
+    // SPUBLISH from replica r1 (without READONLY!) -> reaches r1 & p1 exactly once
+    assert_eq!(
+        cr1.cmd(&["SPUBLISH", &s1_b, "shard1-from-r1"]).await,
+        Resp::Integer(1)
+    );
+    let smsg2 = Resp::Array(vec![
+        Resp::bulk("smessage"),
+        Resp::bulk(s1_b.clone()),
+        Resp::bulk("shard1-from-r1"),
+    ]);
+    assert_eq!(ssub_r1.read_reply().await, smsg2);
+    assert_eq!(ssub_p1.read_reply().await, smsg2);
+
+    // Lua SPUBLISH on owning primary p1 -> reaches p1 & r1
+    assert_eq!(
+        cp1.cmd(&[
+            "EVAL",
+            "return redis.call('SPUBLISH', ARGV[1], ARGV[2])",
+            "0",
+            &s1_a,
+            "shard1-from-lua",
+        ])
+        .await,
+        Resp::Integer(1)
+    );
+    let smsg3 = Resp::Array(vec![
+        Resp::bulk("smessage"),
+        Resp::bulk(s1_a.clone()),
+        Resp::bulk("shard1-from-lua"),
+    ]);
+    assert_eq!(ssub_p1.read_reply().await, smsg3);
+    assert_eq!(ssub_r1.read_reply().await, smsg3);
+
+    // Verify no duplicates on shard 1 and zero leakage to shards 2 & 3!
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        ssub_p1.cmd(&["PING", "shard-ok-p1"]).await,
+        Resp::Array(vec![Resp::bulk("pong"), Resp::bulk("shard-ok-p1")])
+    );
+    assert_eq!(
+        ssub_r1.cmd(&["PING", "shard-ok-r1"]).await,
+        Resp::Array(vec![Resp::bulk("pong"), Resp::bulk("shard-ok-r1")])
+    );
+    assert_eq!(
+        ssub_p2.cmd(&["PING", "no-leak-p2"]).await,
+        Resp::Array(vec![Resp::bulk("pong"), Resp::bulk("no-leak-p2")])
+    );
+    assert_eq!(
+        reg_p2.cmd(&["PING", "no-leak-reg-p2"]).await,
+        Resp::Array(vec![Resp::bulk("pong"), Resp::bulk("no-leak-reg-p2")])
+    );
+    for (name, node) in [("p2", &p2), ("r2", &r2), ("p3", &p3), ("r3", &r3)] {
+        assert_eq!(
+            node.engine.cluster().state_read().stats.spublish_received,
+            0,
+            "node {name} in another shard should not receive MSG_SPUBLISH"
+        );
+    }
+
+    // SUNSUBSCRIBE on replica r1 works cleanly without MOVED
+    assert_eq!(
+        ssub_r1.cmd(&["SUNSUBSCRIBE", &s1_a, &s1_b]).await,
+        Resp::Array(vec![
+            Resp::bulk("sunsubscribe"),
+            Resp::bulk(s1_a.clone()),
+            Resp::Integer(1),
+        ])
+    );
+    assert_eq!(
+        ssub_r1.read_reply().await,
+        Resp::Array(vec![
+            Resp::bulk("sunsubscribe"),
+            Resp::bulk(s1_b.clone()),
+            Resp::Integer(0),
+        ])
+    );
+
+    p1.shutdown().await;
+    p2.shutdown().await;
+    p3.shutdown().await;
+    r1.shutdown().await;
+    r2.shutdown().await;
+    r3.shutdown().await;
+}

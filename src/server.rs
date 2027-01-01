@@ -272,6 +272,7 @@ pub async fn serve_until(
     engine.diagnostics().enable_debug_command(options.enable_debug_command);
     engine.replication().attach_engine(&engine);
     engine.replication().attach_hub(&shared.hub);
+    engine.cluster().attach_hub(&shared.hub);
     if let Some(pw) = options.masterauth.clone() {
         engine.replication().set_masterauth(pw);
     }
@@ -2057,7 +2058,17 @@ fn called_by_script(engine: &Engine, shared: &Shared, args: &[Bytes]) -> Option<
         6 if is(b"CLIENT") => Ok(Resp::Array(CLIENT_HELP.iter().map(|line| Resp::simple(line)).collect())),
         6 if is(b"PUBSUB") => pubsub(&shared.hub, args),
         7 if is(b"PUBLISH") => publish(engine, &shared.hub, Kind::Channel, rest),
-        8 if is(b"SPUBLISH") => publish(engine, &shared.hub, Kind::Shard, rest),
+        8 if is(b"SPUBLISH") => {
+            if engine.cluster().is_enabled() {
+                let (readonly, asking) = crate::cluster::current_client_flags();
+                if let Err(redirect) =
+                    engine.cluster().check_command(engine, args, readonly, asking)
+                {
+                    return Some(redirect);
+                }
+            }
+            publish(engine, &shared.hub, Kind::Shard, rest)
+        }
         _ => return None,
     };
     Some(reply.unwrap_or_else(|error| error))
@@ -3794,7 +3805,9 @@ fn publish(engine: &Engine, hub: &Hub, kind: Kind, args: &[Bytes]) -> Reply {
         Kind::Shard => hub.publish_shard(channel, message),
         _ => hub.publish(channel, message),
     };
-    if engine.replication().is_streaming()
+    if engine.cluster().is_enabled() {
+        engine.cluster().broadcast_publish(kind, channel, message);
+    } else if engine.replication().is_streaming()
         && !engine.replication().is_replica()
         && !crate::transaction::note_running_publish(kind, channel, message)
     {
