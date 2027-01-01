@@ -1689,12 +1689,25 @@ impl Shard {
         (hash, self.table.find(hash, key))
     }
 
-    /// The slot of `key` if it is live. An expired key is removed.
+    /// Whether this store is currently operating as a replica (lazy expiry on
+    /// reads reports expired keys as missing without deleting them; only
+    /// primary `DEL`/`HDEL`/`SREM` removes them).
+    #[inline]
+    fn is_replica(&self) -> bool {
+        self.counters.mem_config.is_replica.load(Ordering::Relaxed)
+    }
+
+    /// The slot of `key` if it is live. On a primary an expired key is
+    /// removed; on a replica it reads as missing without being deleted
+    /// (matching Redis ≥ 3.2 so a later TTL extension from the primary does
+    /// not land on a missing key).
     fn find_live(&mut self, key: &[u8], now: u64) -> Option<usize> {
         let (_, at) = self.locate(key);
         let at = at?;
         if self.table.block(at).expired(now) {
-            self.remove_expired_at(at);
+            if !self.is_replica() {
+                self.remove_expired_at(at);
+            }
             return None;
         }
         if !self.fields.is_empty() && !self.settle_fields(at, now) {
@@ -1708,6 +1721,9 @@ impl Shard {
     /// went with its last one; otherwise the slot is as it was.
     #[inline(never)]
     fn settle_fields(&mut self, at: usize, now: u64) -> bool {
+        if self.is_replica() {
+            return !self.table.block(at).value().all_parts_expired(now);
+        }
         if self.table.block(at).value().has_expired_part(now) {
             !self.reap_fields(at, now, usize::MAX).1
         } else {
@@ -2446,6 +2462,16 @@ impl Shard {
         self.changed || !self.expired.is_empty() || !self.expired_fields.is_empty()
     }
 
+    /// Enable or disable per-shard change/expiry tracking for hooks.
+    pub(crate) fn set_journaled(&mut self, enabled: bool) {
+        self.journaled = enabled;
+        if enabled {
+            self.changed = false;
+            self.expired.clear();
+            self.expired_fields.clear();
+        }
+    }
+
     // ---- watched keys ------------------------------------------------------
     //
     // `WATCH` needs to know whether one key was touched, which `changed`
@@ -3145,6 +3171,28 @@ struct MemoryConfig {
     /// (`allkeys-lru` or `volatile-lru`). False under `noeviction` and
     /// non-LRU policies so `GET` and `SET` perform zero LRU clock updates.
     lru_active: AtomicBool,
+    /// Whether installed [`Hooks`] are active (journal or replication).
+    /// Checked on a read-mostly cache line so standalone servers pay zero
+    /// hook dispatch overhead.
+    hooks_active: AtomicBool,
+    /// Whether this server is currently a replica (suppresses lazy expiry
+    /// deletions on client reads and background sweeps).
+    is_replica: AtomicBool,
+}
+
+/// Handle allowing [`crate::replication::Replication`] to toggle the store's
+/// replica-mode flag directly without holding an `Arc<Engine>`.
+#[derive(Clone)]
+pub(crate) struct ReplicaFlag(Arc<Counters>);
+
+impl ReplicaFlag {
+    #[inline]
+    pub(crate) fn set(&self, is_replica: bool) {
+        self.0
+            .mem_config
+            .is_replica
+            .store(is_replica, Ordering::Release);
+    }
 }
 
 /// Approximate keyspace memory bytes across all shards and databases, isolated
@@ -3197,6 +3245,11 @@ struct Counters {
     /// in-process equivalent of Linux fork-COW pages). Only touched while a
     /// snapshot is in progress, so zero hot-path overhead otherwise.
     cow_memory: AtomicU64,
+    /// Serializes COW snapshot epochs on this store so background disk
+    /// compaction (`Journal::snapshot`) and replication full-resync snapshots
+    /// (`Replication::start_streaming_snapshot`) never overlap on per-shard
+    /// `CowOverlay` state.
+    snapshot_cow_lock: Mutex<()>,
 }
 
 impl Counters {
@@ -3259,16 +3312,76 @@ impl Store {
     pub fn set_hooks(&mut self, hooks: Arc<dyn Hooks>) {
         for shard in self.shards.iter() {
             let mut shard = shard.0.lock();
-            shard.journaled = true;
-            shard.changed = false;
-            shard.expired.clear();
-            shard.expired_fields.clear();
+            shard.set_journaled(true);
         }
+        self.counters.mem_config.hooks_active.store(true, Ordering::Release);
         self.hooks = Some(hooks);
     }
 
+    /// Install `hooks` without activating them yet. Call [`Store::activate_hooks`]
+    /// (or [`Store::set_hooks_active`] under `lock_all`) once a journal or
+    /// replication stream needs notifications.
+    pub(crate) fn set_lazy_hooks(&mut self, hooks: Arc<dyn Hooks>) {
+        self.hooks = Some(hooks);
+    }
+
+    /// Serialize COW snapshot epochs on this store so disk compaction and
+    /// replication full-resync snapshots never touch per-shard COW overlays
+    /// concurrently.
+    pub(crate) fn lock_snapshot_cow(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.counters.snapshot_cow_lock.lock()
+    }
+
+    /// Whether the current thread currently holds shard locks inside a
+    /// transaction/script [`Hold`].
+    #[inline]
+    pub(crate) fn is_holding(&self) -> bool {
+        HOLDING.get()
+    }
+
+    /// Activate lazily installed hooks across all shards, discarding prior
+    /// unrecorded changes.
+    pub(crate) fn activate_hooks(&self) {
+        let mut all = self.lock_all();
+        for shard in all.shards_mut() {
+            shard.set_journaled(true);
+        }
+        self.counters.mem_config.hooks_active.store(true, Ordering::Release);
+    }
+
+    /// Handle to toggle this store's replica-mode flag.
+    pub(crate) fn replica_flag(&self) -> ReplicaFlag {
+        ReplicaFlag(Arc::clone(&self.counters))
+    }
+
+    /// Toggle whether lazily installed hooks are dispatched. Callers enabling
+    /// this must have already enabled `shard.set_journaled(true)` under `lock_all`.
+    #[inline]
+    pub(crate) fn set_hooks_active(&self, active: bool) {
+        self.counters.mem_config.hooks_active.store(active, Ordering::Release);
+    }
+
+    /// Whether hooks are currently active.
+    #[inline]
+    pub(crate) fn hooks_active(&self) -> bool {
+        self.counters.mem_config.hooks_active.load(Ordering::Relaxed)
+    }
+
+    /// Reference to the shared `hooks_active` flag so `journal::record_with`
+    /// can check whether recording is active *after* a command acquires its
+    /// shard lock, closing any race with the first replica's `PSYNC` cut.
+    #[inline]
+    pub(crate) fn hooks_active_flag(&self) -> &AtomicBool {
+        &self.counters.mem_config.hooks_active
+    }
+
+    #[inline]
     fn hooks(&self) -> Option<&dyn Hooks> {
-        self.hooks.as_deref()
+        if self.counters.mem_config.hooks_active.load(Ordering::Relaxed) {
+            self.hooks.as_deref()
+        } else {
+            None
+        }
     }
 
     /// What tells this key space from another: its shards, which the
@@ -3510,6 +3623,9 @@ impl Store {
     /// maxmemory` or no expired keys remain. Returns how many keys/subkeys
     /// were reaped.
     pub(crate) fn reap_expired_for_oom(&self, now: u64) -> usize {
+        if self.counters.mem_config.is_replica.load(Ordering::Relaxed) {
+            return 0;
+        }
         let held = self.evictable_shards();
         let count = held.as_ref().map_or(self.shards.len(), Vec::len);
         let mut garbage = Vec::new();
@@ -3886,7 +4002,7 @@ impl Store {
     /// out the next call resumes with the next shard in line. At least one
     /// batch is swept per call.
     pub fn sweep(&self, now: u64, batch: usize) -> usize {
-        if batch == 0 {
+        if batch == 0 || self.counters.mem_config.is_replica.load(Ordering::Relaxed) {
             return 0;
         }
         let deadline = Instant::now() + SWEEP_TIME_BUDGET;

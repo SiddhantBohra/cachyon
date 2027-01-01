@@ -12,6 +12,7 @@ pub(crate) mod pause;
 pub mod persist;
 pub mod pubsub;
 pub mod regex;
+pub mod replication;
 pub mod resp;
 pub mod scripting;
 pub mod server;

@@ -749,6 +749,11 @@ impl ScriptHost for Held<'_, '_> {
 impl Held<'_, '_> {
     /// Run `args`, which is the command `row` and may be called.
     fn run(&mut self, row: &crate::commands::table::Command, writes: bool, args: &[Bytes], resp3: bool) -> Resp {
+        if writes && self.engine.replication().write_guard_active() {
+            if let Some(refusal) = self.engine.replication().write_refusal_for_write() {
+                return refusal;
+            }
+        }
         if writes && !self.wrote {
             if !self.engine.scripting().writes() {
                 // Killed between two looks: the script hears of it here.
@@ -780,7 +785,7 @@ impl Held<'_, '_> {
             "LATENCY|HELP" => return self.engine.diagnostics().latency(args).unwrap_or_else(|error| error),
             // What only a server with connections can answer.
             name if name.starts_with("PUB") || name == "SPUBLISH" || name == "CLIENT|HELP" || name == "ACL|HELP" => {
-                if let Some(reply) = (self.outside)(args) {
+                if let Some(reply) = self.running.run_outside(|| (self.outside)(args)) {
                     return reply;
                 }
             }
@@ -793,10 +798,7 @@ impl Held<'_, '_> {
         let _protocol = ProtocolScope::set(resp3);
         let (engine, db, now) = (self.engine, self.db, self.now);
         let run = || engine.dispatch_held(db, args, now);
-        match self.running.log.as_mut() {
-            Some((journal, log)) => journal.step(log, &mut self.running.hold, db, args, now, run),
-            None => run(),
-        }
+        self.running.step(db, args, now, run)
     }
 }
 
@@ -827,7 +829,7 @@ impl Engine {
         if let Some(error) = refused {
             return (error, None);
         }
-        on_script_stack(move || {
+        let (reply, ticket, repl_offset) = on_script_stack(move || {
             let store = self.store();
             let turn = self.scripting().turn();
             let mut running = self.running(store.hold((0..store.shard_count()).collect()));
@@ -837,14 +839,18 @@ impl Engine {
                 Kind::Run(runner) => self.run_script(&mut running, runner, db, args, resp3, outside, now),
                 Kind::Script | Kind::Function => unreachable!("answered above"),
             };
-            let ticket = running.commit();
+            let (ticket, repl_offset) = running.commit_with_offset();
             drop(running);
             drop(turn);
             // Once the script is over and the shards are released, those
             // blocked on keys it gave something are served.
             self.serve_blocked();
-            (reply, ticket)
-        })
+            (reply, ticket, repl_offset)
+        });
+        if let Some(off) = repl_offset {
+            crate::replication::note_last_write_offset(off);
+        }
+        (reply, ticket)
     }
 
     /// Run the script `args` asks for under `running`, which holds every
@@ -959,22 +965,40 @@ impl Engine {
     fn function_command(&self, db: u32, args: &[Bytes], now: Option<u64>) -> (Resp, Option<Ticket>) {
         let run = move || {
             let now = now.unwrap_or_else(now_ms);
-            match self.journal() {
-                None => (self.dispatch(db, args, now), None),
-                Some(journal) => journal.record(db, args, now, || self.dispatch(db, args, now)),
-            }
+            let active = self.store().hooks_active_flag();
+            crate::journal::record_with(db, args, now, Some(active), || {
+                self.dispatch(db, args, now)
+            })
         };
-        if runs_a_library(args) {
+        let (reply, ticket, repl_offset) = if runs_a_library(args) {
             on_script_stack(run)
         } else {
             run()
+        };
+        if let Some(off) = repl_offset {
+            crate::replication::note_last_write_offset(off);
         }
+        (reply, ticket)
     }
 
     /// A `FUNCTION` command read back from the log, which must do again
     /// what it did, however long it takes.
     pub(crate) fn replay_function(&self, args: &[Bytes]) -> Resp {
         on_script_stack(|| self.function(&args[1..], None).unwrap_or_else(|error| error))
+    }
+
+    /// Flush every Lua function library without marking shard 0 changed
+    /// (used when replacing state from a replication snapshot before
+    /// compacting the local journal).
+    pub(crate) fn flush_libraries_for_snapshot(&self) {
+        let scripting = self.scripting();
+        let _libraries = self.store().lock_shard(0);
+        let mut env = patiently(&scripting.functions);
+        scripting.func_fieldsets.clear();
+        if env.counts().0 != 0 {
+            env.flush();
+            scripting.count(&env);
+        }
     }
 
     /// The library `code`, read back from a snapshot.

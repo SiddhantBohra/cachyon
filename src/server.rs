@@ -49,6 +49,9 @@ use crate::engine::Engine;
 use crate::pause::{self, Pause};
 use crate::persist::Ticket;
 use crate::pubsub::{Event, Hub, Kind, Mailbox};
+use crate::replication::{
+    BacklogRead, ReplicaMeta, ReplicaState, SyncBufferDrain, REPL_CAPA_SNAP1, REPL_STREAM_HEADER,
+};
 use crate::resp::{CommandParser, ParseError, Resp};
 use crate::scripting;
 use crate::store::{now_ms, Watch};
@@ -140,7 +143,7 @@ impl From<TcpListener> for Listeners {
 }
 
 /// How a server runs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Options {
     /// Most clients connected at once; further clients are refused.
     pub max_clients: usize,
@@ -159,6 +162,28 @@ pub struct Options {
     /// Who may send `DEBUG` (`enable-debug-command`): nobody, unless this
     /// says otherwise, as on the reference.
     pub enable_debug_command: DebugCommand,
+    /// Start as a replica of `(host, port)` (`--replicaof`).
+    pub replicaof: Option<(String, u16)>,
+    /// Password used to authenticate with the primary (`--masterauth`).
+    pub masterauth: Option<String>,
+    /// Optional TLS connector for outbound replica -> primary TLS connections.
+    pub tls_connector: Option<tokio_rustls::TlsConnector>,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("max_clients", &self.max_clients)
+            .field("shutdown_grace", &self.shutdown_grace)
+            .field("tls_handshake_timeout", &self.tls_handshake_timeout)
+            .field("requirepass", &self.requirepass.as_ref().map(|_| "<redacted>"))
+            .field("aclfile", &self.aclfile)
+            .field("enable_debug_command", &self.enable_debug_command)
+            .field("replicaof", &self.replicaof)
+            .field("masterauth", &self.masterauth.as_ref().map(|_| "<redacted>"))
+            .field("tls_connector", &self.tls_connector.is_some())
+            .finish()
+    }
 }
 
 impl Default for Options {
@@ -170,6 +195,9 @@ impl Default for Options {
             requirepass: None,
             aclfile: None,
             enable_debug_command: DebugCommand::No,
+            replicaof: None,
+            masterauth: None,
+            tls_connector: None,
         }
     }
 }
@@ -219,8 +247,21 @@ pub async fn serve_until(
     stats.set_max_clients(options.max_clients);
     if let Some(Ok(address)) = tcp_listener.as_ref().map(TcpListener::local_addr) {
         stats.listen(address);
+    } else if let Some(Ok(address)) = tls_pair.as_ref().map(|(l, _)| l.local_addr()) {
+        stats.listen(address);
     }
     engine.diagnostics().enable_debug_command(options.enable_debug_command);
+    engine.replication().attach_engine(&engine);
+    engine.replication().attach_hub(&shared.hub);
+    if let Some(pw) = options.masterauth.clone() {
+        engine.replication().set_masterauth(pw);
+    }
+    if let Some(connector) = options.tls_connector.clone() {
+        engine.replication().set_tls_connector(Some(connector));
+    }
+    if let Some((host, port)) = options.replicaof.clone() {
+        engine.replication().set_replicaof(host, port);
+    }
     let handshake_timeout = options.tls_handshake_timeout;
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
@@ -251,9 +292,9 @@ pub async fn serve_until(
                 let stop = stop_rx.clone();
                 connections.spawn(async move {
                     let _slot = slot;
-                    let mut socket = socket;
-                    match handle(&mut socket, &engine, &shared, stop).await {
-                        Ok(how) => close(socket, how).await,
+                    match handle(socket, &engine, &shared, stop).await {
+                        Ok(Some((socket, how))) => close(socket, how).await,
+                        Ok(None) => {}
                         Err(error) => {
                             tracing::debug!(%peer, %error, "connection ended with an error");
                         }
@@ -293,7 +334,7 @@ pub async fn serve_until(
                     }
                     let mut stop_wait = stop.clone();
                     let handshake = acceptor.accept(socket);
-                    let mut stream = tokio::select! {
+                    let stream = tokio::select! {
                         biased;
                         _ = stop_wait.wait_for(|&stopping| stopping) => {
                             tracing::debug!(%peer, "server shutting down during TLS handshake");
@@ -311,8 +352,9 @@ pub async fn serve_until(
                             }
                         }
                     };
-                    match handle(&mut stream, &engine, &shared, stop).await {
-                        Ok(how) => close(stream, how).await,
+                    match handle(stream, &engine, &shared, stop).await {
+                        Ok(Some((stream, how))) => close(stream, how).await,
+                        Ok(None) => {}
                         Err(error) => {
                             tracing::debug!(%peer, %error, "TLS connection ended with an error");
                         }
@@ -326,6 +368,7 @@ pub async fn serve_until(
 
     drop(tcp_listener);
     drop(tls_pair);
+    engine.replication().shutdown();
     stop_tx.send_replace(true);
     let finish = async { while connections.join_next().await.is_some() {} };
     if tokio::time::timeout(options.shutdown_grace, finish)
@@ -524,7 +567,8 @@ pub async fn sweep_expired(engine: Arc<Engine>) {
     loop {
         tick.tick().await;
         // `DEBUG SET-ACTIVE-EXPIRE 0`: keys expire only when they are read.
-        if !engine.diagnostics().active_expire() {
+        // Replicas never actively expire keys; the primary replicates `DEL`s.
+        if !engine.diagnostics().active_expire() || engine.replication().is_replica() {
             continue;
         }
         let engine = Arc::clone(&engine);
@@ -537,15 +581,17 @@ pub async fn sweep_expired(engine: Arc<Engine>) {
     }
 }
 
-/// Serve one client until it disconnects, quits, breaks the protocol or the
-/// server shuts down. Returns `Ok` when the replies owed have all been
-/// written and the connection should be closed.
-async fn handle<S: ConnectionStream + Send>(
-    socket: &mut S,
-    engine: &Engine,
+/// Serve one client until it disconnects, quits, breaks the protocol,
+/// transitions to a replica stream (`PSYNC`/`SYNC`), or the server shuts down.
+/// Returns `Ok(Some((socket, how)))` when the connection should be closed after
+/// `Session` and `Connected` drop, or `Ok(None)` when `serve_replica` already
+/// consumed and closed the socket.
+async fn handle<S: ConnectionStream + Send + 'static>(
+    mut socket: S,
+    engine: &Arc<Engine>,
     shared: &Arc<Shared>,
     stop: watch::Receiver<bool>,
-) -> io::Result<Close> {
+) -> io::Result<Option<(S, Close)>> {
     socket.tcp_ref().set_nodelay(true)?;
     // The parser keeps its place between reads; each finished command leaves
     // `input` as a shared slice of its buffer, so `input` holds the
@@ -575,7 +621,7 @@ async fn handle<S: ConnectionStream + Send>(
     let mut stop_wait = stop.clone();
     let stopping = stop_wait.wait_for(|&stopping| stopping);
     tokio::pin!(stopping);
-    loop {
+    let close_how = loop {
         // Run every complete command already received, then send the replies
         // together: a pipelined batch costs one write.
         loop {
@@ -583,9 +629,16 @@ async fn handle<S: ConnectionStream + Send>(
             // flag is only ever set once, so "changed" means "stopping"; this
             // is a single atomic load.
             if stop.has_changed().unwrap_or(true) {
+                // Only linger if this connection had unread input or queued
+                // replies (stopped mid-batch); an idle connection that never
+                // sent anything closes at once instead of waiting `LINGER`.
+                let had_data = !input.is_empty() || !output.is_empty();
                 engine.durable(unsynced.take()).await;
-                socket.write_reply(&output).await?;
-                return Ok(Close::Linger);
+                if !output.is_empty() {
+                    socket.write_reply(&output).await?;
+                }
+                let how = if had_data { Close::Linger } else { Close::Now };
+                return Ok(Some((socket, how)));
             }
             match parser.next(&mut input) {
                 Ok(Some(args)) => {
@@ -600,7 +653,7 @@ async fn handle<S: ConnectionStream + Send>(
                         session.client.publish();
                         if while_paused(&mut session.client, args, &mut output, &mut stopping).await {
                             socket.write_reply(&output).await?;
-                            return Ok(Close::Now);
+                            return Ok(Some((socket, Close::Now)));
                         }
                     }
                     if name.eq_ignore_ascii_case(b"QUIT") {
@@ -613,7 +666,67 @@ async fn handle<S: ConnectionStream + Send>(
                         session.client.leave_all();
                         engine.durable(unsynced.take()).await;
                         socket.write_reply(&output).await?;
-                        return Ok(Close::Linger);
+                        return Ok(Some((socket, Close::Linger)));
+                    }
+                    // `PSYNC <replid> <offset>` or legacy `SYNC` outside MULTI:
+                    // hand this connection over to the replica streaming loop.
+                    if session.client.multi.is_none()
+                        && ((name.len() == 5 && name.eq_ignore_ascii_case(b"PSYNC"))
+                            || (name.len() == 4 && name.eq_ignore_ascii_case(b"SYNC")))
+                    {
+                        let is_psync = name.len() == 5;
+                        let mut refused = if !session.client.access.free() {
+                            access::gate(engine, &mut session.client, args)
+                        } else {
+                            None
+                        };
+                        let mut psync_req: Option<(Bytes, i64)> = None;
+                        if refused.is_none() {
+                            if is_psync {
+                                if args.len() < 3 {
+                                    refused = Some(wrong_arity("psync"));
+                                } else if let Some(off) = parse_i64(&args[2]) {
+                                    psync_req = Some((owned(&args[1]), off));
+                                } else {
+                                    refused = Some(Resp::error(NOT_INTEGER));
+                                }
+                            } else if args.len() != 1 {
+                                refused = Some(wrong_arity("sync"));
+                            }
+                        }
+                        if refused.is_none()
+                            && !session.client.replica_meta.has_capability(REPL_CAPA_SNAP1)
+                        {
+                            refused = Some(Resp::error(
+                                "ERR Incompatible replica: Cachyon replication requires 'REPLCONF capa cachyon-snap1' (Redis RDB snapshots are not supported)",
+                            ));
+                        }
+                        if let Some(err) = refused {
+                            let next = session.client.answered(&err, &mut output);
+                            if next == Next::Close {
+                                engine.durable(unsynced.take()).await;
+                                socket.write_reply(&output).await?;
+                                return Ok(Some((socket, Close::Linger)));
+                            }
+                            continue;
+                        }
+                        if !output.is_empty() {
+                            engine.durable(unsynced.take()).await;
+                            socket.write_reply(&output).await?;
+                            session.client.wrote(&mut output);
+                        }
+                        serve_replica(
+                            socket,
+                            engine,
+                            &mut session.client,
+                            is_psync,
+                            psync_req,
+                            input,
+                            parser,
+                            &mut stopping,
+                        )
+                        .await?;
+                        return Ok(None);
                     }
                     // One load, unless a script is running: then the
                     // command may have to wait for it, or be refused.
@@ -640,12 +753,12 @@ async fn handle<S: ConnectionStream + Send>(
                         engine.durable(unsynced.take()).await;
                         socket.write_reply(&output).await?;
                         if next == Next::Close {
-                            return Ok(Close::Linger);
+                            return Ok(Some((socket, Close::Linger)));
                         }
                         session.client.wrote(&mut output);
                         session.client.publish();
                         let blocked = Blocking {
-                            socket: &mut *socket,
+                            socket: &mut socket,
                             engine,
                             client: &mut session.client,
                             input: &mut input,
@@ -653,7 +766,7 @@ async fn handle<S: ConnectionStream + Send>(
                             output: &mut output,
                         };
                         if let Some(how) = blocked.wait(&mut stopping).await? {
-                            return Ok(how);
+                            return Ok(Some((socket, how)));
                         }
                     }
                     if output.len() >= FLUSH_AT {
@@ -670,7 +783,7 @@ async fn handle<S: ConnectionStream + Send>(
                     Resp::error(format!("ERR Protocol error: {reason}")).encode(&mut output);
                     engine.durable(unsynced.take()).await;
                     socket.write_reply(&output).await?;
-                    return Ok(Close::Linger);
+                    return Ok(Some((socket, Close::Linger)));
                 }
             }
         }
@@ -697,22 +810,22 @@ async fn handle<S: ConnectionStream + Send>(
             Woken::Read(read) => {
                 let read = read?;
                 if read == 0 {
-                    return Ok(Close::Now);
+                    break Close::Now;
                 }
                 counted.meter().read(read);
                 session.client.traffic.net_in += read as u64;
             }
             // Shutting down while waiting for a client: nothing is running
             // and every reply has been sent.
-            Woken::Stopping | Woken::Timeout => return Ok(Close::Now),
+            Woken::Stopping | Woken::Timeout => break Close::Now,
             // A message for this connection, or the order to close it. Take
             // everything that waits, and send it at once.
             Woken::Mail(event) => {
-                let Some(event) = event else { return Ok(Close::Now) };
+                let Some(event) = event else { break Close::Now };
                 session.client.take_event(event, &mut output);
                 session.client.deliver(&mut output);
                 if session.client.mode & CLOSING != 0 {
-                    return Ok(Close::Now);
+                    break Close::Now;
                 }
                 // A subscriber that does not read would hold this write
                 // forever while its mailbox filled; the mailbox closing is
@@ -721,12 +834,281 @@ async fn handle<S: ConnectionStream + Send>(
                 tokio::select! {
                     biased;
                     written = socket.write_reply(&output) => written?,
-                    () = mailbox.killed() => return Ok(Close::Now),
+                    () = mailbox.killed() => break Close::Now,
                 }
                 session.client.wrote(&mut output);
             }
         }
+    };
+    Ok(Some((socket, close_how)))
+}
+
+/// Extract the IP portion of a formatted `SocketAddr` (`127.0.0.1:54321` or `[::1]:54321`).
+fn peer_ip_from_addr(addr: &str) -> String {
+    if let Some(rest) = addr.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].to_string();
+        }
     }
+    addr.rsplit_once(':')
+        .map_or_else(|| addr.to_string(), |(ip, _)| ip.to_string())
+}
+
+/// Serve a replica connection after `PSYNC` or `SYNC`: send either `+CONTINUE`
+/// (partial resync) or `+FULLRESYNC` + lossless snapshot payload, then stream
+/// live backlog bytes while concurrently reading `REPLCONF ACK` feedback.
+#[allow(clippy::too_many_arguments)]
+async fn serve_replica<S: ConnectionStream + Send + 'static>(
+    mut socket: S,
+    engine: &Arc<Engine>,
+    client: &mut Client,
+    is_psync: bool,
+    psync_req: Option<(Bytes, i64)>,
+    mut input: BytesMut,
+    mut parser: CommandParser,
+    mut stopping: impl Future + Unpin,
+) -> io::Result<()> {
+    client.is_replica = true;
+    client.changed();
+
+    let peer_ip = peer_ip_from_addr(&client.peer.addr);
+    let handle = engine.replication().register_replica(
+        peer_ip,
+        &client.replica_meta,
+        Arc::clone(&client.peer.mailbox),
+    );
+    let replica_id = handle.id();
+
+    let partial = psync_req
+        .as_ref()
+        .and_then(|(id, off)| engine.replication().try_partial_resync(id, *off));
+
+    enum InitialStream {
+        Backlog(u64),
+        SyncBuffer,
+    }
+
+    let initial = if let Some((replid, start_cursor)) = partial {
+        let header = format!("+CONTINUE {replid}\r\n");
+        socket.write_reply(header.as_bytes()).await?;
+        handle.set_state(ReplicaState::Online);
+        InitialStream::Backlog(start_cursor)
+    } else {
+        if !engine.replication().try_acquire_full_sync_slot() {
+            tracing::warn!(replica_id, "full resync rate limit exceeded, rejecting replica");
+            let mut err_buf = BytesMut::new();
+            Resp::error("ERR Full resync rate limit exceeded, try again later")
+                .encode(&mut err_buf);
+            let _ = socket.write_reply(&err_buf).await;
+            return Ok(());
+        }
+        handle.set_state(ReplicaState::SendBulk);
+        let mut snap = engine
+            .replication()
+            .start_streaming_snapshot(Arc::clone(engine), replica_id);
+        let (replid, snapshot_offset, header_chunk) = snap.wait_init().await?;
+        let mut preamble = Vec::with_capacity(128);
+        if is_psync {
+            preamble.extend_from_slice(
+                format!("+FULLRESYNC {replid} {snapshot_offset}\r\n").as_bytes(),
+            );
+        }
+        preamble.extend_from_slice(REPL_STREAM_HEADER);
+        preamble.extend_from_slice(b"\r\n");
+        if !header_chunk.is_empty() {
+            preamble.extend_from_slice(format!("${}\r\n", header_chunk.len()).as_bytes());
+            preamble.extend_from_slice(&header_chunk);
+        }
+        let write_timeout = Duration::from_secs(engine.replication().repl_timeout());
+        tokio::time::timeout(write_timeout, socket.write_reply(&preamble))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replica snapshot write timeout"))??;
+        engine.replication().touch_replica_io(replica_id);
+
+        let frame_max = engine.replication().snapshot_frame_bytes();
+        while let Some(chunk) = snap.next_chunk().await? {
+            if engine.replication().is_sync_buffer_overflowed(replica_id) {
+                tracing::warn!(
+                    replica_id,
+                    "replica sync catchup buffer overflowed during snapshot transfer, aborting without terminator"
+                );
+                return Ok(());
+            }
+            let bytes = chunk.as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            for frame in bytes.chunks(frame_max) {
+                if engine.replication().is_sync_buffer_overflowed(replica_id) {
+                    tracing::warn!(
+                        replica_id,
+                        "replica sync catchup buffer overflowed during snapshot transfer, aborting without terminator"
+                    );
+                    return Ok(());
+                }
+                let len_hdr = format!("${}\r\n", frame.len());
+                let write_timeout = Duration::from_secs(engine.replication().repl_timeout());
+                tokio::time::timeout(write_timeout, socket.write_reply(len_hdr.as_bytes()))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "replica snapshot write timeout")
+                    })??;
+                tokio::time::timeout(write_timeout, socket.write_reply(frame))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "replica snapshot write timeout")
+                    })??;
+                engine.replication().touch_replica_io(replica_id);
+            }
+        }
+        if engine.replication().is_sync_buffer_overflowed(replica_id) {
+            tracing::warn!(
+                replica_id,
+                "replica sync catchup buffer overflowed before snapshot terminator, aborting"
+            );
+            return Ok(());
+        }
+        let write_timeout = Duration::from_secs(engine.replication().repl_timeout());
+        tokio::time::timeout(write_timeout, socket.write_reply(b"$0\r\n"))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "replica snapshot write timeout"))??;
+        engine.replication().touch_replica_io(replica_id);
+        // Stay in `ReplicaState::SendBulk` until the replica finishes loading
+        // the snapshot and sends its first `REPLCONF ACK` (`record_ack` promotes
+        // it to `Online`).
+        InitialStream::SyncBuffer
+    };
+
+    let (mut reader, mut writer) = tokio::io::split(socket);
+    let repl_w = Arc::clone(engine.replication());
+    let mut offset_rx = repl_w.subscribe_offset();
+
+    let write_loop = async move {
+        let mut cursor = match initial {
+            InitialStream::Backlog(c) => c,
+            InitialStream::SyncBuffer => loop {
+                match repl_w.drain_sync_buffer(replica_id) {
+                    SyncBufferDrain::Bytes(bytes) => {
+                        let write_timeout = Duration::from_secs(repl_w.repl_timeout());
+                        tokio::time::timeout(write_timeout, async {
+                            writer.write_all(&bytes).await?;
+                            writer.flush().await
+                        })
+                        .await
+                        .map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "replica sync buffer write timeout",
+                            )
+                        })??;
+                    }
+                    SyncBufferDrain::Done(end_offset) => break end_offset,
+                    SyncBufferDrain::Overflowed => {
+                        tracing::warn!(
+                            replica_id,
+                            "replica sync catchup buffer overflowed, closing"
+                        );
+                        return Ok::<(), io::Error>(());
+                    }
+                }
+            },
+        };
+
+        let mut keepalive_tick = tokio::time::interval(Duration::from_millis(500));
+        keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive_tick.tick().await;
+
+        loop {
+            match repl_w.read_backlog_chunk(cursor, 64 * 1024) {
+                BacklogRead::Data(bytes, next_cursor) => {
+                    let write_timeout = Duration::from_secs(repl_w.repl_timeout());
+                    tokio::time::timeout(write_timeout, async {
+                        writer.write_all(&bytes).await?;
+                        writer.flush().await
+                    })
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "replica stream write timeout")
+                    })??;
+                    cursor = next_cursor;
+                }
+                BacklogRead::Evicted => {
+                    tracing::warn!(replica_id, "replica fell behind replication backlog, closing");
+                    return Ok::<(), io::Error>(());
+                }
+                BacklogRead::UpToDate => {
+                    tokio::select! {
+                        res = offset_rx.wait_for(|&off| off > cursor) => {
+                            if res.is_err() {
+                                return Ok(());
+                            }
+                        }
+                        _ = keepalive_tick.tick() => {
+                            repl_w.maybe_ping_replicas();
+                            if repl_w.is_replica_timed_out(replica_id) {
+                                tracing::warn!(
+                                    replica_id,
+                                    "replica timed out without ACK (repl-timeout), closing"
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let repl_r = Arc::clone(engine.replication());
+    let read_loop = async move {
+        let mut input_grown = false;
+        loop {
+            loop {
+                match parser.next(&mut input) {
+                    Ok(Some(args)) => {
+                        if args.len() >= 3
+                            && args[0].eq_ignore_ascii_case(b"REPLCONF")
+                            && args[1].eq_ignore_ascii_case(b"ACK")
+                        {
+                            if let Some(off) =
+                                parse_i64(&args[2]).and_then(|v| u64::try_from(v).ok())
+                            {
+                                repl_r.record_ack(replica_id, off);
+                            }
+                        }
+                    }
+                    Ok(None) | Err(ParseError::Incomplete) => break,
+                    Err(ParseError::Invalid(reason)) => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+                    }
+                }
+            }
+            shrink_input(&mut input, &mut input_grown);
+            make_room(&mut input, &mut input_grown);
+            let n = reader.read_buf(&mut input).await?;
+            if n == 0 {
+                return Ok::<(), io::Error>(());
+            }
+        }
+    };
+
+    let mailbox = Arc::clone(&client.peer.mailbox);
+    tokio::select! {
+        biased;
+        _ = &mut stopping => {}
+        () = mailbox.killed() => {}
+        res = write_loop => {
+            if let Err(error) = res {
+                tracing::debug!(replica_id, %error, "replica stream write ended");
+            }
+        }
+        res = read_loop => {
+            if let Err(error) = res {
+                tracing::debug!(replica_id, %error, "replica stream read ended");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What ended a connection's wait for input.
@@ -784,6 +1166,7 @@ impl<S: ConnectionStream + Send> Blocking<'_, S> {
         };
         let waiter = Arc::clone(&blocked.waiter);
         let mut deadline = blocked.deadline;
+        let repl_wait = blocked.repl_wait;
         let reply = loop {
             make_room(input, input_grown);
             let timeout = async {
@@ -802,7 +1185,10 @@ impl<S: ConnectionStream + Send> Blocking<'_, S> {
                 _ = &mut stopping => Woken::Stopping,
             };
             match woken {
-                Woken::Mail(Some(Event::Unblocked(reply, ticket))) => {
+                Woken::Mail(Some(Event::Unblocked(reply, ticket, repl_offset))) => {
+                    if let Some(off) = repl_offset {
+                        client.last_write_offset = client.last_write_offset.max(off);
+                    }
                     engine.durable(ticket).await;
                     break reply;
                 }
@@ -827,6 +1213,18 @@ impl<S: ConnectionStream + Send> Blocking<'_, S> {
                     // If it has just been served instead, the reply is on
                     // its way and is waited for without a timeout.
                     if engine.unblock(&waiter) {
+                        if let Some(info) = repl_wait {
+                            if let Some(id) = info.waiter_id {
+                                engine.replication().remove_waiter(id);
+                            }
+                            let acked = engine.replication().count_acks(info.target_offset) as i64;
+                            break match info.local {
+                                None => Resp::Integer(acked),
+                                Some(local) => {
+                                    Resp::Array(vec![Resp::Integer(local), Resp::Integer(acked)])
+                                }
+                            };
+                        }
                         break waiter.timeout_reply();
                     }
                     deadline = None;
@@ -1265,7 +1663,25 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
     }
     let started = Instant::now();
     let queueing = client.multi.is_some();
+    // Single relaxed load on standalone primaries; rejects client writes on a
+    // read-only replica (`READONLY`) or primary below `min-replicas-to-write`
+    // (`NOREPLICAS`). Commands inside `MULTI` are checked per command in `EXEC`.
+    if !queueing && engine.replication().write_guard_active() {
+        if let Some(refusal) = engine.replication().write_refusal(args) {
+            return (refusal, None);
+        }
+    }
+    if engine.replication().is_streaming() {
+        let _ = crate::replication::take_last_write_offset();
+    }
     let done = run_unobserved(engine, client, args);
+    // Re-check `is_streaming()` after execution so a write racing with the
+    // first replica's `PSYNC` activation still records `last_write_offset`.
+    if engine.replication().is_streaming() {
+        if let Some(off) = crate::replication::take_last_write_offset() {
+            client.last_write_offset = client.last_write_offset.max(off);
+        }
+    }
     // What a transaction queued, or refused to queue, has not run: EXEC
     // observes each command as it runs it.
     if queueing {
@@ -1332,7 +1748,7 @@ fn script_command(
     // A monitor is shown the script before the commands it calls.
     client.show_script(engine, args);
     let shared = &client.shared;
-    let mut outside = |args: &[Bytes]| called_by_script(shared, args);
+    let mut outside = |args: &[Bytes]| called_by_script(engine, shared, args);
     engine.script_command(kind, client.db, args, client.mode & RESP3 != 0, &mut outside, None)
 }
 
@@ -1340,15 +1756,15 @@ fn script_command(
 /// subscribers, which the engine knows nothing of, and `CLIENT HELP`. (The
 /// script has been refused the other connection commands by then, and its
 /// `SELECT` is its own.) The command has the right number of arguments.
-fn called_by_script(shared: &Shared, args: &[Bytes]) -> Option<Resp> {
+fn called_by_script(engine: &Engine, shared: &Shared, args: &[Bytes]) -> Option<Resp> {
     let (name, rest) = args.split_first()?;
     let is = |command: &[u8]| name.eq_ignore_ascii_case(command);
     let reply = match name.len() {
         3 if is(b"ACL") => Ok(access::help()),
         6 if is(b"CLIENT") => Ok(Resp::Array(CLIENT_HELP.iter().map(|line| Resp::simple(line)).collect())),
         6 if is(b"PUBSUB") => pubsub(&shared.hub, args),
-        7 if is(b"PUBLISH") => publish(&shared.hub, Kind::Channel, rest),
-        8 if is(b"SPUBLISH") => publish(&shared.hub, Kind::Shard, rest),
+        7 if is(b"PUBLISH") => publish(engine, &shared.hub, Kind::Channel, rest),
+        8 if is(b"SPUBLISH") => publish(engine, &shared.hub, Kind::Shard, rest),
         _ => return None,
     };
     Some(reply.unwrap_or_else(|error| error))
@@ -1373,10 +1789,10 @@ fn blocking_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Re
             // Whoever serves the command calls this, on its own thread and
             // with no lock held: the reply goes to the connection's mailbox.
             let peer: Weak<Peer> = Arc::downgrade(peer);
-            Box::new(move |reply, ticket| {
+            Box::new(move |reply, ticket, repl_offset| {
                 if let Some(peer) = peer.upgrade() {
                     peer.blocked.lock().take();
-                    peer.mailbox.unblocked(reply, ticket);
+                    peer.mailbox.unblocked(reply, ticket, repl_offset);
                 }
             })
         },
@@ -1390,7 +1806,7 @@ fn blocking_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Re
             let deadline = (timeout > 0)
                 .then(|| Instant::now().checked_add(Duration::from_millis(timeout)))
                 .flatten();
-            client.blocked = Some(Blocked { waiter, deadline });
+            client.blocked = Some(Blocked { waiter, deadline, repl_wait: None });
             client.mode |= BLOCKED;
             (Resp::Several(Vec::new()), None)
         }
@@ -1550,6 +1966,14 @@ fn transaction_step(
         multi.failed = true;
         return reply(refusal);
     }
+    // Reject write commands at queue time on a read-only replica (or primary
+    // below `min-replicas-to-write`) so `EXEC` aborts with `EXECABORT`, matching Redis.
+    if kind.is_none() && engine.replication().write_guard_active() {
+        if let Some(refusal) = engine.replication().write_refusal(args) {
+            multi.failed = true;
+            return reply(refusal);
+        }
+    }
     match kind {
         Some(TransactionCommand::Exec) => {
             let multi = client.multi.take()?;
@@ -1609,6 +2033,15 @@ fn transaction_step(
                         return Turn::Answered(refusal);
                     }
                 }
+                if engine.replication().write_guard_active() {
+                    if let Some(refusal) = engine.replication().write_refusal(args) {
+                        ran += 1;
+                        if !written.is_empty() {
+                            written.push(client.mode & RESP3 | if client.replies == Replies::Off { SILENT } else { 0 });
+                        }
+                        return Turn::Answered(refusal);
+                    }
+                }
                 client.show_script(engine, args);
                 // No command is refused here for the connection having
                 // subscriptions (it was accepted when it was queued), but
@@ -1654,7 +2087,7 @@ fn transaction_step(
                 }
                 reply.map_or(Turn::Run(client.db), Turn::Answered)
             };
-            let mut outside = |args: &[Bytes]| called_by_script(&shared, args);
+            let mut outside = |args: &[Bytes]| called_by_script(engine, &shared, args);
             let (mut reply, ticket) =
                 engine.exec_for(&multi.queue, &mut watches, db, run, &mut outside, now_ms());
             if let (Some(started), Some(last)) = (step, ran.checked_sub(1)) {
@@ -1662,6 +2095,11 @@ fn transaction_step(
                 client.take_lines(last, &mut shown);
             }
             client.executing = None;
+            // What a queued REPLICAOF NO ONE on a replica deferred until the
+            // transaction released its shard hold.
+            if engine.replication().take_pending_promote() {
+                engine.replication().promote_to_master();
+            }
             // What a queued CLIENT TRACKING could not tell the shards.
             if std::mem::take(&mut client.sync_pending) {
                 engine.store().sync_broadcast();
@@ -1671,7 +2109,7 @@ fn transaction_step(
             for (peer, waiter, reply) in std::mem::take(&mut client.unblocking) {
                 if engine.unblock(&waiter) {
                     if let Some(reply) = reply {
-                        peer.mailbox.unblocked(reply, None);
+                        peer.mailbox.unblocked(reply, None, None);
                     }
                 }
             }
@@ -1731,7 +2169,7 @@ fn transaction_step(
 /// so that several servers (in tests, say) do not see each other's clients.
 #[derive(Default)]
 pub(crate) struct Shared {
-    hub: Hub,
+    hub: Arc<Hub>,
     /// The users, and what each may do.
     acl: Arc<Acl>,
     /// `CLIENT PAUSE`.
@@ -1762,6 +2200,8 @@ struct Peer {
     /// UNBLOCK and CLIENT KILL. Taken by whoever ends the wait. Never held
     /// while anything else is locked.
     blocked: Mutex<Option<Arc<Waiter>>>,
+    /// Replication wait metadata for `CLIENT UNBLOCK <id> TIMEOUT` and cleanup.
+    repl_wait: Mutex<Option<ReplWaitInfo>>,
     /// `CLIENT TRACKING`, as the shards that remember keys for the
     /// connection see it: see [`crate::tracking`].
     tracker: Arc<Tracker>,
@@ -1871,6 +2311,8 @@ struct Status {
     no_touch: bool,
     /// It is monitoring (`MONITOR`).
     monitor: bool,
+    /// It is a connected replica streaming from this primary.
+    replica: bool,
     /// The database selected.
     db: u32,
     /// Channels, patterns and shard channels subscribed to.
@@ -1901,6 +2343,9 @@ impl Peer {
         let mut flags = String::new();
         if status.monitor {
             flags.push('O');
+        }
+        if status.replica {
+            flags.push('S');
         }
         if status.subscriptions.iter().any(|&count| count > 0) {
             flags.push('P');
@@ -2086,6 +2531,20 @@ struct Client {
     seen: DiagSeen,
     /// Prepared `HIMPORT` fieldsets, kept per connection until `RESET` or close.
     fieldsets: Option<crate::commands::hashes::Fieldsets>,
+    /// Highest replication offset produced by a write on this connection (`WAIT`/`WAITAOF`).
+    last_write_offset: u64,
+    /// Metadata reported by a replica via `REPLCONF` prior to `PSYNC`/`SYNC`.
+    replica_meta: ReplicaMeta,
+    /// Whether this connection has transitioned into a replica stream.
+    is_replica: bool,
+}
+
+/// Extra state attached to a connection blocked in `WAIT` or `WAITAOF`.
+#[derive(Clone, Copy)]
+pub(super) struct ReplWaitInfo {
+    pub(super) waiter_id: Option<u64>,
+    pub(super) target_offset: u64,
+    pub(super) local: Option<i64>,
 }
 
 /// A connection's place in the queues of the keys it waits for, and when it
@@ -2094,6 +2553,8 @@ struct Blocked {
     waiter: Arc<Waiter>,
     /// `None` waits for as long as it takes.
     deadline: Option<Instant>,
+    /// Set for `WAIT` / `WAITAOF` so timeout computes real replica ACKs.
+    repl_wait: Option<ReplWaitInfo>,
 }
 
 /// Where the next connection id comes from. Redis hands them out in order from
@@ -2139,6 +2600,7 @@ impl Client {
             watching: AtomicUsize::new(0),
             status: Mutex::new(Status { user: Bytes::from_static(b"default"), ..Status::default() }),
             blocked: Mutex::new(None),
+            repl_wait: Mutex::new(None),
         });
         shared.clients.lock().insert(id, Arc::clone(&peer));
         Client {
@@ -2168,6 +2630,9 @@ impl Client {
             monitoring: None,
             seen: DiagSeen::default(),
             fieldsets: None,
+            last_write_offset: 0,
+            replica_meta: ReplicaMeta::default(),
+            is_replica: false,
         }
     }
 
@@ -2254,6 +2719,7 @@ impl Client {
             no_evict: self.no_evict,
             no_touch: self.no_touch,
             monitor: self.mode & MONITOR != 0,
+            replica: self.is_replica,
             db: self.db,
             subscriptions: [0, 1, 2].map(|slot| self.subscriptions[slot].len()),
             user: self.access.user.name.clone(),
@@ -2374,6 +2840,9 @@ impl Client {
     /// the queues, if it is still in them. For every way a wait ends.
     fn end_block(&mut self, engine: &Engine) {
         if let Some(blocked) = &self.blocked {
+            if let Some(id) = blocked.repl_wait.and_then(|r| r.waiter_id) {
+                engine.replication().remove_waiter(id);
+            }
             engine.unblock(&blocked.waiter);
         }
         self.unblocked();
@@ -2384,6 +2853,7 @@ impl Client {
     fn unblocked(&mut self) {
         self.blocked = None;
         self.peer.blocked.lock().take();
+        self.peer.repl_wait.lock().take();
         self.mode &= !BLOCKED;
     }
 
@@ -2545,7 +3015,7 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
     let reply = match name.len() {
         3 if is(b"ACL") => access::acl_command(engine, client, args),
         4 if is(b"AUTH") => access::auth(client, name, rest),
-        5 if is(b"HELLO") => hello(client, name, rest),
+        5 if is(b"HELLO") => hello(engine, client, name, rest),
         5 if is(b"RESET") => reset(engine, client, rest),
         5 if is(b"DEBUG") => {
             diagnostics::debug(engine, client.db, args, client.peer.local, client.executing.is_some())
@@ -2559,8 +3029,9 @@ fn connection_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> O
         7 if is(b"SLOWLOG") => engine.diagnostics().slowlog(args),
         7 if is(b"LATENCY") => engine.diagnostics().latency(args),
         7 if is(b"MONITOR") => monitor(engine, client, rest),
-        7 if is(b"PUBLISH") => publish(&client.shared.hub, Kind::Channel, rest),
-        8 if is(b"SPUBLISH") => publish(&client.shared.hub, Kind::Shard, rest),
+        7 if is(b"PUBLISH") => publish(engine, &client.shared.hub, Kind::Channel, rest),
+        8 if is(b"SPUBLISH") => publish(engine, &client.shared.hub, Kind::Shard, rest),
+        8 if is(b"REPLCONF") => engine.replication().cmd_replconf(Some(&mut client.replica_meta), rest),
         9 if is(b"SUBSCRIBE") => subscribe(client, Kind::Channel, rest),
         10 if is(b"PSUBSCRIBE") => subscribe(client, Kind::Pattern, rest),
         10 if is(b"SSUBSCRIBE") => subscribe(client, Kind::Shard, rest),
@@ -2592,7 +3063,7 @@ fn select(client: &mut Client, args: &[Bytes]) -> Reply {
 /// The reply describes the connection and the server, its version the one INFO
 /// reports. `HELLO 3` makes the connection speak RESP3 from this reply on, and
 /// `HELLO 2` RESP2 again; with no version it keeps the protocol it speaks.
-fn hello(client: &mut Client, command: &[u8], args: &[Bytes]) -> Reply {
+fn hello(engine: &Engine, client: &mut Client, command: &[u8], args: &[Bytes]) -> Reply {
     let mut options = args;
     let mut resp3 = client.mode & RESP3 != 0;
     if let Some((version, rest)) = args.split_first() {
@@ -2648,12 +3119,12 @@ fn hello(client: &mut Client, command: &[u8], args: &[Bytes]) -> Reply {
     }
     client.mode = (client.mode & !RESP3) | if resp3 { RESP3 } else { 0 };
     client.changed();
-    Ok(hello_reply(client))
+    Ok(hello_reply(engine, client))
 }
 
 /// HELLO's reply: what Redis sends, with no modules loaded. A map, which a
 /// RESP2 connection gets as a flat array.
-fn hello_reply(client: &Client) -> Resp {
+fn hello_reply(engine: &Engine, client: &Client) -> Resp {
     Resp::Map(vec![
         Resp::bulk("server"),
         Resp::bulk("redis"),
@@ -2666,7 +3137,7 @@ fn hello_reply(client: &Client) -> Resp {
         Resp::bulk("mode"),
         Resp::bulk("standalone"),
         Resp::bulk("role"),
-        Resp::bulk("master"),
+        Resp::bulk(if engine.replication().is_replica() { "replica" } else { "master" }),
         Resp::bulk("modules"),
         Resp::Array(Vec::new()),
     ])
@@ -2837,7 +3308,7 @@ fn unsubscribe(client: &mut Client, kind: Kind, names: &[Bytes]) -> Resp {
 /// `PUBLISH channel message` and `SPUBLISH shardchannel message`: the number
 /// of subscriptions the message was delivered to. Delivered means put in a
 /// mailbox: see [`crate::pubsub`].
-fn publish(hub: &Hub, kind: Kind, args: &[Bytes]) -> Reply {
+fn publish(engine: &Engine, hub: &Hub, kind: Kind, args: &[Bytes]) -> Reply {
     let [channel, message] = args else {
         return Err(wrong_arity(if kind == Kind::Shard { "spublish" } else { "publish" }));
     };
@@ -2845,6 +3316,12 @@ fn publish(hub: &Hub, kind: Kind, args: &[Bytes]) -> Reply {
         Kind::Shard => hub.publish_shard(channel, message),
         _ => hub.publish(channel, message),
     };
+    if engine.replication().is_streaming()
+        && !engine.replication().is_replica()
+        && !crate::transaction::note_running_publish(kind, channel, message)
+    {
+        engine.replication().feed_publish(kind, channel, message);
+    }
     Ok(Resp::Integer(receivers as i64))
 }
 
@@ -3163,6 +3640,12 @@ fn client_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> Reply
             let peer = u64::try_from(id).ok().and_then(|id| client.shared.clients.lock().get(&id).cloned());
             let reply = if reason.first().is_some_and(|reason| is_word(reason, "error")) {
                 Resp::error("UNBLOCKED client unblocked via CLIENT UNBLOCK")
+            } else if let Some(info) = peer.as_ref().and_then(|peer| *peer.repl_wait.lock()) {
+                let acked = engine.replication().count_acks(info.target_offset) as i64;
+                match info.local {
+                    None => Resp::Integer(acked),
+                    Some(local) => Resp::Array(vec![Resp::Integer(local), Resp::Integer(acked)]),
+                }
             } else {
                 // What the command answers when its time runs out.
                 let blocked = peer.as_ref().and_then(|peer| peer.blocked.lock().clone());
@@ -3191,6 +3674,11 @@ fn unblock(engine: &Engine, client: &mut Client, peer: &Arc<Peer>, reply: Option
     let Some(waiter) = peer.blocked.lock().take() else {
         return false;
     };
+    if let Some(info) = peer.repl_wait.lock().take() {
+        if let Some(id) = info.waiter_id {
+            engine.replication().remove_waiter(id);
+        }
+    }
     if client.executing.is_some() {
         waiter.revoke();
         client.unblocking.push((Arc::clone(peer), waiter, reply));
@@ -3201,7 +3689,7 @@ fn unblock(engine: &Engine, client: &mut Client, peer: &Arc<Peer>, reply: Option
         return false;
     }
     if let Some(reply) = reply {
-        peer.mailbox.unblocked(reply, None);
+        peer.mailbox.unblocked(reply, None, None);
     }
     true
 }
@@ -3213,7 +3701,8 @@ fn unblock(engine: &Engine, client: &mut Client, peer: &Arc<Peer>, reply: Option
 enum ClientType {
     Normal,
     Pubsub,
-    Replication,
+    Replica,
+    Master,
 }
 
 impl ClientType {
@@ -3222,8 +3711,10 @@ impl ClientType {
             Ok(ClientType::Normal)
         } else if is_word(name, "pubsub") {
             Ok(ClientType::Pubsub)
-        } else if ["master", "replica", "slave"].iter().any(|word| is_word(name, word)) {
-            Ok(ClientType::Replication)
+        } else if is_word(name, "replica") || is_word(name, "slave") {
+            Ok(ClientType::Replica)
+        } else if is_word(name, "master") {
+            Ok(ClientType::Master)
         } else {
             let message = [b"ERR Unknown client type '", c_str(name), b"'"].concat();
             Err(error_from_bytes(&message))
@@ -3232,9 +3723,10 @@ impl ClientType {
 
     fn fits(self, status: &Status) -> bool {
         match self {
-            ClientType::Normal => !Peer::is_pubsub(status),
+            ClientType::Normal => !Peer::is_pubsub(status) && !status.replica,
             ClientType::Pubsub => Peer::is_pubsub(status),
-            ClientType::Replication => false,
+            ClientType::Replica => status.replica,
+            ClientType::Master => false,
         }
     }
 }
@@ -5150,6 +5642,9 @@ mod tests {
         ("SLOWLOG|HELP", &[], "SLOWLOG HELP"),
         ("SLOWLOG|LEN", &[], "SLOWLOG LEN"),
         ("SLOWLOG|RESET", &[], "SLOWLOG RESET"),
+        ("REPLCONF", &[], "REPLCONF listening-port 6379"),
+        ("REPLICAOF", &[], "REPLICAOF NO ONE"),
+        ("SLAVEOF", &[], "SLAVEOF NO ONE"),
     ];
 
     /// Implemented commands with no sample: a container is run through its
@@ -5159,7 +5654,7 @@ mod tests {
         "LATENCY", "MEMORY", "MULTI", "OBJECT", "PUBSUB", "QUIT", "RESET", "SCRIPT", "SLOWLOG",
         "WATCH", "XGROUP", "XINFO",
         // Refused inside a transaction, as on the reference.
-        "SAVE", "SHUTDOWN",
+        "PSYNC", "SAVE", "SHUTDOWN", "SYNC",
     ];
 
     /// Samples allowed to reply with an error (CONFIG REWRITE has no file

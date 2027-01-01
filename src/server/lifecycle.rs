@@ -4,7 +4,7 @@
 //! need none, and inside `EXEC` or a script all of them are the engine's,
 //! where nothing waits.)
 
-use super::{Blocked, Client, BLOCKED, CLOSING};
+use super::{Blocked, Client, ReplWaitInfo, BLOCKED, CLOSING};
 use crate::commands::persistence::{self, Sent, Wait, WaitAof};
 use crate::engine::Engine;
 use crate::persist::Ticket;
@@ -66,37 +66,104 @@ pub(super) fn run(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp
             client.mode |= CLOSING;
             Resp::Several(Vec::new())
         }),
-        Command::Wait => Wait::parse(rest, now_ms()).map(|wait| {
-            let nothing = Resp::Integer(0);
-            if wait.waits {
-                block(engine, client, args, wait.timeout, nothing)
+        Command::Wait => Wait::parse(rest, now_ms()).and_then(|wait| {
+            if engine.replication().is_replica() {
+                return Err(Resp::error(crate::replication::WAIT_ON_REPLICA_ERROR));
+            }
+            let target = client.last_write_offset;
+            let acked = engine.replication().count_acks(target);
+            if !wait.waits || acked >= wait.numreplicas {
+                Ok(Resp::Integer(acked as i64))
             } else {
-                nothing
+                Ok(block_repl(
+                    engine,
+                    client,
+                    args,
+                    wait.timeout,
+                    target,
+                    wait.numreplicas,
+                    None,
+                ))
             }
         }),
-        Command::WaitAof => WaitAof::parse(engine, rest, now_ms()).map(|wait| {
-            let nothing = wait.reply(engine);
-            if wait.waits {
-                block(engine, client, args, wait.timeout, nothing)
+        Command::WaitAof => WaitAof::parse(engine, rest, now_ms()).and_then(|wait| {
+            if engine.replication().is_replica() {
+                return Err(Resp::error(crate::replication::WAITAOF_ON_REPLICA_ERROR));
+            }
+            let local = wait.sync_local(engine);
+            let target = client.last_write_offset;
+            let acked = engine.replication().count_acks(target);
+            if !wait.waits || acked >= wait.numreplicas {
+                Ok(Resp::Array(vec![Resp::Integer(local), Resp::Integer(acked as i64)]))
             } else {
-                nothing
+                Ok(block_repl(
+                    engine,
+                    client,
+                    args,
+                    wait.timeout,
+                    target,
+                    wait.numreplicas,
+                    Some(local),
+                ))
             }
         }),
     };
     (reply.unwrap_or_else(|error| error), None)
 }
 
-/// Keep the connection waiting in `args` for replicas that will not come:
-/// for `timeout` milliseconds (0: for ever), or until `CLIENT UNBLOCK`.
-/// Either way it is then answered `nothing`. See [`super::Blocking`].
-fn block(engine: &Engine, client: &mut Client, args: &[Bytes], timeout: u64, nothing: Resp) -> Resp {
+/// Keep the connection waiting in `WAIT` / `WAITAOF` until `numreplicas`
+/// online replicas acknowledge `>= target_offset`, `timeout` expires (0 = forever),
+/// or `CLIENT UNBLOCK` ends the wait.
+fn block_repl(
+    engine: &Engine,
+    client: &mut Client,
+    args: &[Bytes],
+    timeout: u64,
+    target_offset: u64,
+    numreplicas: usize,
+    local: Option<i64>,
+) -> Resp {
+    let nothing = match local {
+        None => Resp::Integer(0),
+        Some(local) => Resp::Array(vec![Resp::Integer(local), Resp::Integer(0)]),
+    };
     let waiter = engine.wait_for_nothing(client.db, args, nothing);
     *client.peer.blocked.lock() = Some(Arc::clone(&waiter));
+
+    let wake_engine = engine.replication().engine_weak();
+    let wake_peer = Arc::downgrade(&client.peer);
+    let wake_waiter = Arc::clone(&waiter);
+    let on_ready: Box<dyn FnOnce(Resp) + Send> = Box::new(move |reply| {
+        if let (Some(eng), Some(peer)) = (wake_engine.upgrade(), wake_peer.upgrade()) {
+            if eng.unblock(&wake_waiter) {
+                peer.blocked.lock().take();
+                peer.mailbox.unblocked(reply, None, None);
+            }
+        }
+    });
+    let waiter_id = engine
+        .replication()
+        .add_waiter(target_offset, numreplicas, local, on_ready);
+
+    let info = ReplWaitInfo {
+        waiter_id,
+        target_offset,
+        local,
+    };
+    *client.peer.repl_wait.lock() = Some(info);
+
+    // Trigger immediate ACKs from all online replicas (throttled per tick).
+    engine.replication().request_acks(target_offset);
+
     // A time too far off to be told is never.
     let deadline = (timeout > 0)
         .then(|| Instant::now().checked_add(Duration::from_millis(timeout)))
         .flatten();
-    client.blocked = Some(Blocked { waiter, deadline });
+    client.blocked = Some(Blocked {
+        waiter,
+        deadline,
+        repl_wait: Some(info),
+    });
     client.mode |= BLOCKED;
     Resp::Several(Vec::new())
 }

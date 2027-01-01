@@ -47,11 +47,80 @@ use crate::commands::command::{self, Shards};
 use crate::engine::{wrong_arity, Engine, Reply};
 use crate::journal::{transaction_fits, Journal, TransactionLog};
 use crate::persist::Ticket;
+use crate::pubsub::Kind as PubSubKind;
 use crate::resp::Resp;
 use crate::scripting::{self, Kind, Outside};
 use crate::store::{now_ms, Hold, UnheldShard, Watch};
 use bytes::Bytes;
+use std::cell::RefCell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+/// One ordered entry in a transaction's or script's replication stream.
+/// Keyspace mutations are also written to the on-disk [`TransactionLog`];
+/// `PUBLISH`/`SPUBLISH` entries are replicated in exact execution order without
+/// polluting the persistent WAL.
+pub(crate) enum ReplTxEntry {
+    Record(Vec<Bytes>),
+    Publish(Vec<Bytes>),
+}
+
+thread_local! {
+    /// Captures `PUBLISH`/`SPUBLISH` executed inside an active [`Running`]
+    /// transaction or script so they are appended to the replication stream in
+    /// exact order with surrounding keyspace writes.
+    static RUNNING_PUBLISHES: RefCell<Option<Vec<Vec<Bytes>>>> = const { RefCell::new(None) };
+}
+
+/// If the current thread is executing inside a streaming [`Running`] scope
+/// (`MULTI`/`EXEC` or a Lua script), record `PUBLISH`/`SPUBLISH` in order and
+/// return `true` so the caller does not emit it prematurely out of order.
+pub(crate) fn note_running_publish(kind: PubSubKind, channel: &[u8], message: &[u8]) -> bool {
+    RUNNING_PUBLISHES.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(buf) = guard.as_mut() else {
+            return false;
+        };
+        let cmd = if kind == PubSubKind::Shard {
+            Bytes::from_static(b"SPUBLISH")
+        } else {
+            Bytes::from_static(b"PUBLISH")
+        };
+        buf.push(vec![
+            cmd,
+            Bytes::copy_from_slice(channel),
+            Bytes::copy_from_slice(message),
+        ]);
+        true
+    })
+}
+
+struct RunningPublishScope {
+    prev: Option<Vec<Vec<Bytes>>>,
+}
+
+impl RunningPublishScope {
+    fn enter() -> Self {
+        let prev = RUNNING_PUBLISHES.with(|cell| cell.borrow_mut().replace(Vec::new()));
+        RunningPublishScope { prev }
+    }
+
+    fn finish(mut self) -> Vec<Vec<Bytes>> {
+        let captured = RUNNING_PUBLISHES
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_default();
+        let prev = self.prev.take();
+        std::mem::forget(self);
+        RUNNING_PUBLISHES.with(|cell| *cell.borrow_mut() = prev);
+        captured
+    }
+}
+
+impl Drop for RunningPublishScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        RUNNING_PUBLISHES.with(|cell| *cell.borrow_mut() = prev);
+    }
+}
 
 /// What `EXEC` replies when a queued command was refused at queue time.
 pub(crate) const EXEC_ABORT: &str = "EXECABORT Transaction discarded because of previous errors.";
@@ -222,9 +291,10 @@ impl Engine {
         let mut replies = Vec::with_capacity(queue.len());
         for args in queue {
             // Asked before the step, so that the step knows the database
-            // of what it logs. (What the connection answers itself changes
-            // nothing in the store.)
-            let turn = connection(args);
+            // of what it logs. Wrap in `run_outside` so connection-handled
+            // `PUBLISH`/`SPUBLISH` commands record into `repl_log` in exact
+            // transaction order rather than flushing ahead of earlier writes.
+            let turn = running.run_outside(|| connection(args));
             let db = match &turn {
                 Turn::Run(db) => *db,
                 Turn::Answered(_) => 0,
@@ -250,20 +320,27 @@ impl Engine {
                 Turn::Answered(reply) => reply,
                 Turn::Run(db) => self.dispatch_held(db, args, now),
             };
-            replies.push(match running.log.as_mut() {
-                Some((journal, log)) => journal.step(log, &mut running.hold, db, args, now, run),
-                None => run(),
-            });
+            replies.push(running.step(db, args, now, run));
         }
-        let ticket = running.commit();
+        let (ticket, repl_offset) = running.commit_with_offset();
+        if let Some(off) = repl_offset {
+            crate::replication::note_last_write_offset(off);
+        }
         (Resp::Array(replies), ticket)
     }
 
-    /// What is run under `hold`, with its record if there is a journal.
+    /// What is run under `hold`, with its record if there is a journal or
+    /// active replication stream.
     pub(crate) fn running<'a>(&'a self, hold: Hold<'a>) -> Running<'a> {
+        let journal = self.journal().map(|journal| &**journal);
+        let replication = self.replication();
+        let repl_stream = replication.is_streaming() && !replication.is_replica();
         Running {
             hold,
-            log: self.journal().map(|journal| (&**journal, TransactionLog::new())),
+            journal,
+            replication,
+            log: journal.map(|_| TransactionLog::new()),
+            repl_log: repl_stream.then(Vec::new),
         }
     }
 
@@ -305,14 +382,80 @@ impl Engine {
 /// transaction of one command (see [`crate::blocking`]).
 pub(crate) struct Running<'a> {
     pub(crate) hold: Hold<'a>,
-    pub(crate) log: Option<(&'a Journal, TransactionLog)>,
+    journal: Option<&'a Journal>,
+    replication: &'a crate::replication::Replication,
+    pub(crate) log: Option<TransactionLog>,
+    repl_log: Option<Vec<ReplTxEntry>>,
 }
 
 impl Running<'_> {
-    /// Log the transaction; the ticket is `None` if it changed nothing.
+    /// Run one command under this hold, capturing its deterministic effects if
+    /// persistence or replication is active.
+    pub(crate) fn step(
+        &mut self,
+        db: u32,
+        args: &[Bytes],
+        now: u64,
+        execute: impl FnOnce() -> Resp,
+    ) -> Resp {
+        if self.log.is_none() && self.repl_log.is_none() {
+            return execute();
+        }
+        let pub_scope = self.repl_log.is_some().then(RunningPublishScope::enter);
+        let reply = crate::journal::step_log(
+            self.log.as_mut(),
+            self.repl_log.as_mut(),
+            &mut self.hold,
+            db,
+            args,
+            now,
+            execute,
+        );
+        if let Some(scope) = pub_scope {
+            let publishes = scope.finish();
+            if let Some(rlog) = self.repl_log.as_mut() {
+                for cmd in publishes {
+                    rlog.push(ReplTxEntry::Publish(cmd));
+                }
+            }
+        }
+        reply
+    }
+
+    /// Run a server-level helper called by a script (such as `PUBLISH` /
+    /// `SPUBLISH`) while capturing any pub/sub commands in exact order with
+    /// surrounding keyspace writes in this transaction's replication log.
+    pub(crate) fn run_outside<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        let pub_scope = self.repl_log.is_some().then(RunningPublishScope::enter);
+        let reply = f();
+        if let Some(scope) = pub_scope {
+            let publishes = scope.finish();
+            if let Some(rlog) = self.repl_log.as_mut() {
+                for cmd in publishes {
+                    rlog.push(ReplTxEntry::Publish(cmd));
+                }
+            }
+        }
+        reply
+    }
+
+    /// Log and replicate the transaction; returns the durability ticket if any.
     pub(crate) fn commit(&mut self) -> Option<Ticket> {
-        let (journal, log) = self.log.take()?;
-        journal.commit(log, &self.hold)
+        self.commit_with_offset().0
+    }
+
+    /// Log and replicate the transaction, returning both the durability ticket
+    /// and the resulting replication stream offset.
+    pub(crate) fn commit_with_offset(&mut self) -> (Option<Ticket>, Option<u64>) {
+        let ticket = self
+            .log
+            .take()
+            .and_then(|log| self.journal.and_then(|j| j.commit_ref(&log, &self.hold)));
+        let repl_offset = self
+            .repl_log
+            .take()
+            .and_then(|entries| self.replication.feed_repl_tx(&entries));
+        (ticket, repl_offset)
     }
 }
 

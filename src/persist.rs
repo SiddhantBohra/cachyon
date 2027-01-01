@@ -1693,6 +1693,11 @@ impl SnapshotChunk {
         }
     }
 
+    /// Raw encoded RESP snapshot records accumulated in this chunk.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Append one record, applying the same validation and escaping as
     /// [`SnapshotWriter::write`].
     pub fn push<B: AsRef<[u8]>>(&mut self, record: &[B]) -> io::Result<()> {

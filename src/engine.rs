@@ -4,12 +4,13 @@ use crate::commands;
 use crate::diagnostics::Diagnostics;
 use crate::journal::{self, Journal};
 use crate::persist::Ticket;
+use crate::replication::Replication;
 use crate::resp::Resp;
 use crate::scripting::{self, Scripting};
-use crate::store::{now_ms, EvictOutcome, EvictionPolicy, Store, DATABASES};
+use crate::store::{now_ms, EvictOutcome, EvictionPolicy, Hooks, Shard, Store, DATABASES};
 use crate::value::{Value, ValueRef};
 use bytes::{BufMut, Bytes, BytesMut};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A command either produces a reply or fails with an error reply; using
@@ -59,10 +60,42 @@ const MAX_COMMAND_NAME: usize = 32;
 /// names, and a blocked command is run again in the database it was sent
 /// in. Choosing the store is one array index, so a command in database 0
 /// costs what it did when there was no other.
+/// Composite store hook that fans out lock/unlock notifications to an
+/// optional on-disk [`Journal`] and the [`Replication`] stream. Installed
+/// lazily on `Store` so standalone servers with neither persistence nor
+/// replicas never invoke it.
+struct EngineHooks {
+    journal: OnceLock<Arc<Journal>>,
+    replication: Arc<Replication>,
+}
+
+impl Hooks for EngineHooks {
+    fn unlocking(&self, indexes: &[usize], shards: &mut [&mut Shard]) {
+        let records = journal::extract_unlock_records(shards);
+        if records.is_empty() {
+            return;
+        }
+        let lane = match indexes {
+            [index] => Some(*index),
+            _ => None,
+        };
+        let ticket = self
+            .journal
+            .get()
+            .and_then(|journal| journal.submit_records(lane, &records));
+        let repl_offset = self.replication.feed_records(&records);
+        journal::note_unlock_outcome(ticket, repl_offset);
+    }
+}
+
 pub struct Engine {
     /// The store of each database, by index.
     databases: Box<[Store]>,
     journal: Option<Arc<Journal>>,
+    /// Composite store hooks shared by all 16 database views.
+    hooks: Arc<EngineHooks>,
+    /// Primary -> replica replication coordinator.
+    replication: Arc<Replication>,
     /// The script interpreter and what is known of the script it runs.
     scripting: Scripting,
     /// When the engine started, and whether `SHUTDOWN` has asked it to stop.
@@ -82,15 +115,32 @@ impl Default for Engine {
 }
 
 impl Engine {
-    pub fn new(store: Store) -> Engine {
+    pub fn new(mut store: Store) -> Engine {
+        let replication = Arc::new(Replication::new_with_flag(
+            store.shard_count(),
+            Some(store.replica_flag()),
+        ));
+        let hooks = Arc::new(EngineHooks {
+            journal: OnceLock::new(),
+            replication: Arc::clone(&replication),
+        });
+        store.set_lazy_hooks(Arc::clone(&hooks) as _);
         Engine {
             databases: (0..DATABASES as u32).map(|db| store.database(db)).collect(),
             journal: None,
+            hooks,
+            replication,
             scripting: Scripting::new(),
             lifecycle: commands::persistence::Lifecycle::new(),
             stats: Arc::default(),
             diagnostics: Diagnostics::default(),
         }
+    }
+
+    /// The engine's replication coordinator: see [`crate::replication`].
+    #[inline]
+    pub fn replication(&self) -> &Arc<Replication> {
+        &self.replication
     }
 
     /// When the engine started, and whether `SHUTDOWN` has asked whoever
@@ -132,11 +182,10 @@ impl Engine {
 
     /// From now on, log every change to `journal` (see [`crate::journal`]).
     pub fn set_journal(&mut self, journal: Arc<Journal>) {
-        for store in self.databases.iter_mut() {
-            store.set_hooks(Arc::clone(&journal) as _);
-        }
         // A snapshot keeps the libraries of functions too.
         journal.set_libraries(self.scripting.libraries());
+        let _ = self.hooks.journal.set(Arc::clone(&journal));
+        self.databases[0].activate_hooks();
         self.journal = Some(journal);
     }
 
@@ -178,16 +227,16 @@ impl Engine {
             reply.make_resp2();
             return reply;
         }
-        let mut reply = match &self.journal {
-            None => self.dispatch(db, args, now),
-            Some(journal) => {
-                let (reply, ticket) = journal.record(db, args, now, || self.dispatch(db, args, now));
-                if let Some(ticket) = ticket {
-                    journal.wait_blocking(ticket);
-                }
-                reply
-            }
-        };
+        // Always install the stack-only TLS recording scope (zero heap
+        // allocations) gated by `hooks_active_flag()`, so an in-flight write
+        // that races with the first replica's `PSYNC` cut never drops its
+        // mutation when `Hooks::unlocking` runs.
+        let active = self.store().hooks_active_flag();
+        let (mut reply, ticket, _) =
+            journal::record_with(db, args, now, Some(active), || self.dispatch(db, args, now));
+        if let (Some(ticket), Some(journal)) = (ticket, &self.journal) {
+            journal.wait_blocking(ticket);
+        }
         self.serve_blocked();
         reply.make_resp2();
         reply
@@ -209,15 +258,67 @@ impl Engine {
             return self.script_command(kind, db, args, crate::resp::for_resp3(), &mut scripting::nobody, None);
         }
         let now = now_ms();
-        let done = match &self.journal {
-            None => (self.dispatch(db, args, now), None),
-            Some(journal) => journal.record(db, args, now, || self.dispatch(db, args, now)),
-        };
+        let active = self.store().hooks_active_flag();
+        let (reply, ticket, _) =
+            journal::record_with(db, args, now, Some(active), || self.dispatch(db, args, now));
         // The command's locks are released: whoever was blocked on a key it
         // gave something is served before its own client is answered. (One
         // load when nobody is blocked; see `crate::blocking`.)
         self.serve_blocked();
-        done
+        (reply, ticket)
+    }
+
+    /// Apply one replicated command from the primary at `REPLAY_NOW = 0`
+    /// without blocking on WAL fsync (the caller awaits durability once per
+    /// batch). Wraps `FUNCTION` and `PEXPIREAT` in `journal::record_with` so
+    /// the replica's own local WAL persists them as well.
+    pub(crate) fn execute_replicated_in(&self, db: u32, args: &[Bytes]) -> (Resp, Option<Ticket>) {
+        let active = self.store().hooks_active_flag();
+        if args
+            .first()
+            .is_some_and(|n| n.eq_ignore_ascii_case(b"FUNCTION"))
+        {
+            let (reply, ticket, _) = journal::record_with(
+                db,
+                args,
+                journal::REPLAY_NOW,
+                Some(active),
+                || self.replay_function(args),
+            );
+            return (reply, ticket);
+        }
+        if let [name, key, at] = args {
+            if name.eq_ignore_ascii_case(b"PEXPIREAT") {
+                if let Some(at) = std::str::from_utf8(at)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    let (reply, ticket, _) = journal::record_with(
+                        db,
+                        args,
+                        journal::REPLAY_NOW,
+                        Some(active),
+                        || {
+                            let ok = self
+                                .database(db)
+                                .lock(key)
+                                .set_expiry(key, Some(at), journal::REPLAY_NOW);
+                            Resp::Integer(i64::from(ok))
+                        },
+                    );
+                    return (reply, ticket);
+                }
+            }
+        }
+        let (reply, ticket, _) = journal::record_with(
+            db,
+            args,
+            journal::REPLAY_NOW,
+            Some(active),
+            || self.dispatch(db, args, journal::REPLAY_NOW),
+        );
+        self.serve_blocked();
+        (reply, ticket)
     }
 
     /// Direct-write fast path for `GET key`: writes the RESP2 or RESP3 reply
@@ -263,18 +364,15 @@ impl Engine {
                 }
             }
         };
-        let ticket = match &self.journal {
-            None => {
+        let ticket = if self.journal.is_some() || self.replication.is_streaming() {
+            let (_, ticket, _) = journal::record_with(db, args, now, None, || {
                 run();
-                None
-            }
-            Some(journal) => {
-                let (_, ticket) = journal.record(db, args, now, || {
-                    run();
-                    Resp::Null
-                });
-                ticket
-            }
+                Resp::Null
+            });
+            ticket
+        } else {
+            run();
+            None
         };
         self.serve_blocked();
         ticket
@@ -316,8 +414,12 @@ impl Engine {
         };
         // Enforce `maxmemory` only when configured (> 0) and exceeded. When
         // `maxmemory == 0` (the default), this is a single relaxed load on a
-        // read-only cache line.
-        if store.maxmemory() != 0 && store.used_memory() > store.maxmemory() {
+        // read-only cache line. Commands arriving on a replica's master link
+        // bypass maxmemory enforcement (matching Redis `replica-ignore-maxmemory yes`).
+        if store.maxmemory() != 0
+            && store.used_memory() > store.maxmemory()
+            && !crate::replication::in_master_link()
+        {
             if let Err(oom) = self.enforce_maxmemory(upper, rest, now) {
                 return oom;
             }
@@ -371,6 +473,23 @@ impl Engine {
             b"FUNCTION" => self.function(rest, Some(scripting::LOAD_TIMEOUT)),
             b"INFO" | b"CONFIG" | b"MEMORY" | b"HOTKEYS" | b"ROLE" | b"LOLWUT" => {
                 commands::stats::dispatch(self, store, upper, rest, now)
+            }
+            b"REPLICAOF" => self.replication.cmd_replicaof("replicaof", rest),
+            b"SLAVEOF" => self.replication.cmd_replicaof("slaveof", rest),
+            b"REPLCONF" => self.replication.cmd_replconf(None, rest),
+            b"PSYNC" => {
+                if rest.len() < 2 {
+                    Err(wrong_arity("psync"))
+                } else {
+                    Err(Resp::error("ERR PSYNC requires a network connection"))
+                }
+            }
+            b"SYNC" => {
+                if !rest.is_empty() {
+                    Err(wrong_arity("sync"))
+                } else {
+                    Err(Resp::error("ERR SYNC requires a network connection"))
+                }
             }
             other => commands::dispatch(store, other, rest, now)
                 .or_else(|| commands::persistence::dispatch(self, other, rest, now))

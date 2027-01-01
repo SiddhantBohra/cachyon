@@ -552,6 +552,11 @@ pub const COMMANDS: &[Command] = &[
     c("INFO", "[section ...]", "server", "Server information and statistics"),
     c("TIME", "", "server", "Current server Unix time as [seconds, microseconds]"),
     c("ROLE", "", "server", "Replication role of the server"),
+    c("REPLICAOF", "host port|NO ONE", "server", "Make the server a replica of another instance, or promote it to primary"),
+    c("SLAVEOF", "host port|NO ONE", "server", "Alias for REPLICAOF"),
+    c("REPLCONF", "option value [option value ...]", "server", "Internal replication configuration and ACK handshake"),
+    c("PSYNC", "replicationid offset", "server", "Internal replication partial/full synchronization"),
+    c("SYNC", "", "server", "Internal legacy full replication synchronization"),
     c("MEMORY", "USAGE key [SAMPLES count]|STATS|DOCTOR|MALLOC-STATS|PURGE|HELP", "server", "Inspect memory usage"),
     c("SLOWLOG", "GET [count]|LEN|RESET|HELP", "server", "Inspect or reset the slow queries log"),
     c(

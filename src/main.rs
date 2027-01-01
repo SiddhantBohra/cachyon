@@ -22,9 +22,11 @@ const MAX_SHARDS: usize = 1024;
 const USAGE: &str = "\
 Usage: cachyon [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
                [--requirepass PASSWORD] [--aclfile PATH]
+               [--replicaof HOST PORT] [--masterauth PASSWORD]
                [--enable-debug-command no|local|yes]
                [--tls-port PORT --tls-cert-file PATH --tls-key-file PATH
                  [--tls-ca-cert-file PATH] [--tls-auth-clients yes|optional|no]]
+               [--tls-replication yes|no]
                [--dir PATH [--appendfsync always|everysec] [--snapshot-threshold SIZE]]
 
   --bind ADDR       address to listen on (default 127.0.0.1)
@@ -37,6 +39,13 @@ Usage: cachyon [--bind ADDR] [--port PORT] [--shards N] [--maxclients N]
                     with it before anything else (default: none)
   --aclfile PATH    the file ACL SAVE writes the users to and ACL LOAD reads
                     them from; read at startup if it exists
+  --replicaof HOST PORT
+                    start as a replica of the primary at HOST:PORT
+  --masterauth PASSWORD
+                    password used to authenticate with the primary
+  --tls-replication yes|no
+                    use TLS for outbound replication connections (requires
+                    --tls-ca-cert-file; default: no)
   --enable-debug-command no|local|yes
                     who may send DEBUG: nobody (default), connections from
                     this machine, or everybody
@@ -86,6 +95,12 @@ struct Config {
     max_clients: usize,
     requirepass: Option<String>,
     aclfile: Option<PathBuf>,
+    replicaof: Option<(String, u16)>,
+    masterauth: Option<String>,
+    tls_replication: bool,
+    tls_ca_cert_file: Option<PathBuf>,
+    tls_cert_file: Option<PathBuf>,
+    tls_key_file: Option<PathBuf>,
     debug_command: DebugCommand,
     dir: Option<PathBuf>,
     fsync: FsyncPolicy,
@@ -119,6 +134,12 @@ fn parse_args() -> Result<Config> {
         max_clients: server::DEFAULT_MAX_CLIENTS,
         requirepass: None,
         aclfile: None,
+        replicaof: None,
+        masterauth: None,
+        tls_replication: false,
+        tls_ca_cert_file: None,
+        tls_cert_file: None,
+        tls_key_file: None,
         debug_command: DebugCommand::No,
         dir: None,
         fsync: FsyncPolicy::EverySec,
@@ -175,6 +196,20 @@ fn parse_args() -> Result<Config> {
             }
             "--requirepass" => config.requirepass = Some(value()?),
             "--aclfile" => config.aclfile = Some(PathBuf::from(value()?)),
+            "--replicaof" => {
+                let host = args.next().context("--replicaof needs HOST PORT")?;
+                let port_str = args.next().context("--replicaof needs HOST PORT")?;
+                let port: u16 = port_str.parse().context("invalid --replicaof port")?;
+                config.replicaof = Some((host, port));
+            }
+            "--masterauth" => config.masterauth = Some(value()?),
+            "--tls-replication" => {
+                config.tls_replication = match value()?.to_ascii_lowercase().as_str() {
+                    "yes" => true,
+                    "no" => false,
+                    other => bail!("--tls-replication must be yes or no, not '{other}'"),
+                };
+            }
             "--enable-debug-command" => {
                 config.debug_command = match value()?.to_ascii_lowercase().as_str() {
                     "no" => DebugCommand::No,
@@ -208,8 +243,14 @@ fn parse_args() -> Result<Config> {
     if let (Some(flag), None) = (needs_dir, &config.dir) {
         bail!("{flag} needs --dir");
     }
-    if let (Some(flag), false) = (needs_tls_port, tls_port_given) {
+    if let (Some(flag), false) = (needs_tls_port, tls_port_given || config.tls_replication) {
         bail!("{flag} needs --tls-port");
+    }
+    config.tls_ca_cert_file = tls_ca_cert_file.clone();
+    config.tls_cert_file = tls_cert_file.clone();
+    config.tls_key_file = tls_key_file.clone();
+    if config.tls_replication && config.tls_ca_cert_file.is_none() {
+        bail!("--tls-replication yes requires --tls-ca-cert-file");
     }
     if let Some(tls_port) = config.tls_port {
         if config.port != 0 && config.port == tls_port {
@@ -302,6 +343,22 @@ async fn run() -> Result<()> {
         Some(tls_cfg) => Some(tls::build_acceptor(tls_cfg).context("cannot initialize TLS")?),
         None => None,
     };
+    let tls_connector = if config.tls_replication {
+        let ca = config
+            .tls_ca_cert_file
+            .as_deref()
+            .context("--tls-replication yes requires --tls-ca-cert-file")?;
+        Some(
+            tls::build_connector(
+                ca,
+                config.tls_cert_file.as_deref(),
+                config.tls_key_file.as_deref(),
+            )
+            .context("cannot initialize TLS replication connector")?,
+        )
+    } else {
+        None
+    };
     let shutdown = shutdown_signals()?;
     let store = match config.shards {
         Some(shards) => Store::new(shards),
@@ -388,6 +445,9 @@ async fn run() -> Result<()> {
         requirepass: config.requirepass.clone(),
         aclfile: config.aclfile.clone(),
         enable_debug_command: config.debug_command,
+        replicaof: config.replicaof.clone(),
+        masterauth: config.masterauth.clone(),
+        tls_connector,
         ..Options::default()
     };
     let listeners = Listeners { tcp: tcp_listener, tls: tls_pair };

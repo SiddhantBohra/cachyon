@@ -238,7 +238,7 @@ pub const DEFAULT_SNAPSHOT_THRESHOLD: u64 = 64 * 1024 * 1024;
 
 /// The clock replay runs at: before every expiry, so replay never expires a
 /// key itself (the log says when keys were removed).
-const REPLAY_NOW: u64 = 0;
+pub(crate) const REPLAY_NOW: u64 = 0;
 
 /// The wall clock, in seconds since the Unix epoch.
 fn unix_seconds() -> u64 {
@@ -294,16 +294,30 @@ struct Current {
     logged: bool,
     /// The last record submitted for this command.
     ticket: Option<Ticket>,
+    /// The replication stream offset after feeding this command's effects, if
+    /// replication is streaming.
+    repl_offset: Option<u64>,
+    /// Optional flag indicating whether hooks (journal or replication) are
+    /// active. `None` means unconditionally active (`Journal::record` /
+    /// `step_log`). `Some(ptr)` points to `Store::hooks_active_flag()` which
+    /// outlives `record_with`.
+    active: Option<*const AtomicBool>,
 }
 
 thread_local! {
     static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
 }
 
-/// Whether a command on this thread is being journaled, so it should report
-/// its effect with [`set_effect`] if it has to.
+/// Whether a command on this thread is being journaled or replicated, so it
+/// should report its effect with [`set_effect`] if it has to.
 pub fn recording() -> bool {
-    CURRENT.with(|current| current.borrow().is_some())
+    CURRENT.with(|current| {
+        current.borrow().as_ref().is_some_and(|c| match c.active {
+            None => true,
+            // SAFETY: `flag` outlives `record_with`, matching `args`.
+            Some(flag) => unsafe { (*flag).load(Ordering::Relaxed) },
+        })
+    })
 }
 
 /// Log `records` for the running command instead of the command itself.
@@ -314,6 +328,183 @@ pub fn set_effect(records: Vec<Vec<Bytes>>) {
             current.effect = Some(records);
         }
     });
+}
+
+/// Run `execute` inside a thread-local recording scope so [`Hooks::unlocking`]
+/// can capture deterministic effects for both the WAL and replication.
+///
+/// When `active` is `Some(flag)`, [`recording`] checks `flag` dynamically
+/// (while the command holds its shard lock) so standalone servers skip
+/// `set_effect` allocations while concurrent writes racing with the first
+/// replica's `PSYNC` cut never miss `CURRENT`.
+pub(crate) fn record_with<R>(
+    db: u32,
+    args: &[Bytes],
+    now: u64,
+    active: Option<&AtomicBool>,
+    execute: impl FnOnce() -> R,
+) -> (R, Option<Ticket>, Option<u64>) {
+    CURRENT.with(|current| {
+        let mut current = current.borrow_mut();
+        debug_assert!(current.is_none(), "record_with is not re-entrant");
+        *current = Some(Current {
+            args: args as *const [Bytes],
+            db,
+            now,
+            effect: None,
+            logged: false,
+            ticket: None,
+            repl_offset: None,
+            active: active.map(|f| f as *const AtomicBool),
+        });
+    });
+    let clear = ClearCurrent;
+    let reply = execute();
+    let (ticket, repl_offset) = CURRENT.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .map_or((None, None), |c| (c.ticket, c.repl_offset))
+    });
+    drop(clear);
+    (reply, ticket, repl_offset)
+}
+
+/// Extract all deterministic mutation records (expired subkeys, expired keys,
+/// and the running command's own effect, if any) from `shards` while their
+/// locks are still held, using the active [`CURRENT`] scope.
+pub(crate) fn extract_unlock_records(shards: &mut [&mut Shard]) -> Vec<Vec<Bytes>> {
+    let mut changed = false;
+    let mut expired = Vec::new();
+    let mut expired_fields = Vec::new();
+    for shard in shards.iter_mut() {
+        changed |= shard.take_changed();
+        expired.append(&mut shard.take_expired());
+        expired_fields.append(&mut shard.take_expired_fields());
+    }
+    let mut out = field_deletes(&expired_fields);
+    out.extend(key_deletes(&expired));
+    CURRENT.with(|current| {
+        let mut current = current.borrow_mut();
+        let Some(current) = current.as_mut() else {
+            if changed {
+                tracing::debug!("a change outside any command was not logged");
+            }
+            return;
+        };
+        if changed && !current.logged {
+            current.logged = true;
+            // SAFETY: `args` is valid while `CURRENT` is set; see `record_with`.
+            let args = unsafe { &*current.args };
+            let db = current.db;
+            match current.effect.take() {
+                Some(records) => {
+                    for record in records {
+                        out.push(in_database(db, record));
+                    }
+                }
+                None => match effect_of(args, current.now) {
+                    Some(record) => out.push(in_database(db, record)),
+                    None => out.push(in_database(db, args.to_vec())),
+                },
+            }
+        } else if changed {
+            tracing::error!("a command changed the store under two separate locks");
+        }
+    });
+    out
+}
+
+/// Record the durability ticket and replication offset produced for the
+/// current command's unlock hook.
+pub(crate) fn note_unlock_outcome(ticket: Option<Ticket>, repl_offset: Option<u64>) {
+    CURRENT.with(|current| {
+        if let Some(current) = current.borrow_mut().as_mut() {
+            current.ticket = ticket.or(current.ticket);
+            if let Some(off) = repl_offset {
+                current.repl_offset = Some(current.repl_offset.map_or(off, |prev| prev.max(off)));
+            }
+        }
+    });
+}
+
+/// Like [`Journal::step`], without requiring a [`Journal`] instance (used when
+/// replication is streaming with or without on-disk persistence).
+pub(crate) fn step_log(
+    mut log: Option<&mut TransactionLog>,
+    mut repl_log: Option<&mut Vec<crate::transaction::ReplTxEntry>>,
+    hold: &mut Hold<'_>,
+    db: u32,
+    args: &[Bytes],
+    now: u64,
+    execute: impl FnOnce() -> Resp,
+) -> Resp {
+    CURRENT.with(|current| {
+        let mut current = current.borrow_mut();
+        debug_assert!(current.is_none(), "step_log is not re-entrant");
+        *current = Some(Current {
+            args: args as *const [Bytes],
+            db,
+            now,
+            effect: None,
+            logged: false,
+            ticket: None,
+            repl_offset: None,
+            active: None,
+        });
+    });
+    let clear = ClearCurrent;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute));
+    let effect = CURRENT.with(|current| current.borrow_mut().as_mut().and_then(|c| c.effect.take()));
+    drop(clear);
+
+    let mut changed = false;
+    let mut expired = Vec::new();
+    let mut expired_fields = Vec::new();
+    hold.each(|_, shard| {
+        changed |= shard.take_changed();
+        expired.append(&mut shard.take_expired());
+        expired_fields.append(&mut shard.take_expired_fields());
+    });
+    let mut push_record = |record: Vec<Bytes>| {
+        if let Some(jlog) = log.as_deref_mut() {
+            jlog.push(&record);
+        }
+        if let Some(rlog) = repl_log.as_deref_mut() {
+            rlog.push(crate::transaction::ReplTxEntry::Record(record));
+        }
+    };
+    for record in field_deletes(&expired_fields) {
+        push_record(record);
+    }
+    for record in key_deletes(&expired) {
+        push_record(record);
+    }
+    if changed {
+        match effect {
+            Some(records) => {
+                for record in records {
+                    push_record(in_database(db, record));
+                }
+            }
+            None => match effect_of(args, now) {
+                Some(rewritten) => push_record(in_database(db, rewritten)),
+                None if db == 0 => {
+                    if let Some(jlog) = log {
+                        jlog.push(args);
+                    }
+                    if let Some(rlog) = repl_log {
+                        rlog.push(crate::transaction::ReplTxEntry::Record(args.to_vec()));
+                    }
+                }
+                None => push_record(in_database(db, args.to_vec())),
+            },
+        }
+    }
+    match outcome {
+        Ok(reply) => reply,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 /// Clears [`CURRENT`] even if the command panics.
@@ -456,22 +647,7 @@ impl Journal {
         now: u64,
         execute: impl FnOnce() -> Resp,
     ) -> (Resp, Option<Ticket>) {
-        CURRENT.with(|current| {
-            let mut current = current.borrow_mut();
-            debug_assert!(current.is_none(), "Journal::record is not re-entrant");
-            *current = Some(Current {
-                args: args as *const [Bytes],
-                db,
-                now,
-                effect: None,
-                logged: false,
-                ticket: None,
-            })
-        });
-        let clear = ClearCurrent;
-        let reply = execute();
-        let ticket = CURRENT.with(|current| current.borrow().as_ref().and_then(|c| c.ticket));
-        drop(clear);
+        let (reply, ticket, _) = record_with(db, args, now, None, execute);
         (reply, ticket)
     }
 
@@ -498,64 +674,19 @@ impl Journal {
         now: u64,
         execute: impl FnOnce() -> Resp,
     ) -> Resp {
-        CURRENT.with(|current| {
-            let mut current = current.borrow_mut();
-            debug_assert!(current.is_none(), "Journal::step is not re-entrant");
-            // As in `record`: `args` outlives this call, and `ClearCurrent`
-            // clears the pointer on every way out.
-            *current = Some(Current {
-                args: args as *const [Bytes],
-                db,
-                now,
-                effect: None,
-                logged: false,
-                ticket: None,
-            })
-        });
-        let clear = ClearCurrent;
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(execute));
-        let effect = CURRENT.with(|current| current.borrow_mut().as_mut().and_then(|c| c.effect.take()));
-        drop(clear);
-
-        let mut changed = false;
-        let mut expired = Vec::new();
-        let mut expired_fields = Vec::new();
-        hold.each(|_, shard| {
-            changed |= shard.take_changed();
-            expired.append(&mut shard.take_expired());
-            expired_fields.append(&mut shard.take_expired_fields());
-        });
-        // Fields and keys a command found expired were gone before it ran.
-        for record in field_deletes(&expired_fields) {
-            log.push(&record);
-        }
-        for record in key_deletes(&expired) {
-            log.push(&record);
-        }
-        if changed {
-            match effect {
-                Some(records) => {
-                    for record in records {
-                        log.push(&in_database(db, record));
-                    }
-                }
-                None => match effect_of(args, now) {
-                    Some(rewritten) => log.push(&in_database(db, rewritten)),
-                    None if db == 0 => log.push(args),
-                    None => log.push(&in_database(db, args.to_vec())),
-                },
-            }
-        }
-        match outcome {
-            Ok(reply) => reply,
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
+        step_log(Some(log), None, hold, db, args, now, execute)
     }
 
     /// Log the transaction `log` as one record, while `hold` still holds
     /// the shards it changed. Returns the ticket to wait for before
     /// replying, or `None` if the transaction changed nothing.
     pub fn commit(&self, log: TransactionLog, hold: &Hold<'_>) -> Option<Ticket> {
+        self.commit_ref(&log, hold)
+    }
+
+    /// Like [`Journal::commit`], borrowing `log` so callers can also feed
+    /// the same effects to replication.
+    pub(crate) fn commit_ref(&self, log: &TransactionLog, hold: &Hold<'_>) -> Option<Ticket> {
         if log.record.is_empty() {
             return None;
         }
@@ -602,6 +733,15 @@ impl Journal {
                 }
             }
         }
+    }
+
+    /// Submit already-extracted records on `lane` and return the final ticket.
+    pub(crate) fn submit_records(&self, lane: Option<usize>, records: &[Vec<Bytes>]) -> Option<Ticket> {
+        let mut ticket = None;
+        for record in records {
+            ticket = self.submit(lane, record).or(ticket);
+        }
+        ticket
     }
 
     /// Log `record`. `lane` is the shard it changed, if it changed only
@@ -756,6 +896,10 @@ impl Journal {
             }
         }
 
+        // Serialize COW snapshot epochs with any concurrent replication
+        // full-resync snapshot on the same `Store` (released right after all
+        // shards are disarmed, before `snapshot.commit()` fsync).
+        let cow_epoch = store.lock_snapshot_cow();
         let cut = Instant::now();
         let (cut_snapshot, libraries) = {
             let mut all = store.lock_all();
@@ -772,7 +916,7 @@ impl Journal {
         };
         let pause = cut.elapsed();
         // However this ends, disarm COW on any shards not yet captured.
-        let mut stop_cow = StopCow { store, next: 0 };
+        let mut stop_cow = StopCow::new(store);
 
         let mut snapshot = cut_snapshot.finish()?;
         let mut records = 0u64;
@@ -781,56 +925,24 @@ impl Journal {
             snapshot.write(&[Bytes::from_static(LIBRARY), code])?;
             records += 1;
         }
-        // Bound work per shard lock hold so large shards never stall writers
-        // for milliseconds at a time.
-        const SLICE_ENTRIES: usize = 256;
-        const SLICE_BYTES: usize = 64 * 1024;
         let mut chunk = SnapshotChunk::with_capacity(256 * 1024);
         for index in 0..store.shard_count() {
-            let mut capture = ShardCapture::new();
-            let cow = loop {
-                let (slice_res, hold) = store.with_shard_for_snapshot(index, |shard| {
-                    let copy = Instant::now();
-                    let mut db_cache: Option<(u32, Decimal)> = None;
-                    let res = shard.capture_snapshot_slice(
-                        &mut capture,
-                        SLICE_ENTRIES,
-                        |pre_cut_db, key, value, expiry, blessed| {
-                            let db_bytes = if pre_cut_db == 0 {
-                                None
-                            } else {
-                                if db_cache.as_ref().is_none_or(|(d, _)| *d != pre_cut_db) {
-                                    db_cache = Some((pre_cut_db, Decimal::from_u64(u64::from(pre_cut_db))));
-                                }
-                                db_cache.as_ref().map(|(_, dec)| dec.as_bytes())
-                            };
-                            dump_entry(db_bytes, key, value, expiry, blessed, &mut chunk)?;
-                            Ok(chunk.bytes_len() < SLICE_BYTES)
-                        },
-                    );
-                    (res, copy.elapsed())
-                });
-                longest_copy = longest_copy.max(hold);
-                let slice = slice_res?;
-                if !chunk.is_empty() {
-                    snapshot.write_chunk(&chunk)?;
+            let (hold, _) = capture_shard_cow_slices(
+                store,
+                index,
+                &mut stop_cow,
+                &mut chunk,
+                || true,
+                |chunk| {
+                    snapshot.write_chunk(chunk)?;
                     records += chunk.records();
-                    chunk.clear();
-                }
-                if let CaptureSlice::Done(cow) = slice {
-                    stop_cow.next = index + 1;
-                    break cow;
-                }
-            };
-            if let Some(cow) = cow {
-                dump_cow_overlay(*cow, &mut chunk)?;
-                if !chunk.is_empty() {
-                    snapshot.write_chunk(&chunk)?;
-                    records += chunk.records();
-                    chunk.clear();
-                }
-            }
+                    Ok(true)
+                },
+            )?;
+            longest_copy = longest_copy.max(hold);
         }
+        drop(stop_cow);
+        drop(cow_epoch);
         snapshot.commit()?;
         let bytes = self.dir.snapshot_bytes();
         self.base_snapshot_size.store(bytes, Ordering::Release);
@@ -862,9 +974,17 @@ impl Journal {
 
 /// Disarms copy-on-write snapshot overlays on any remaining shards if a
 /// snapshot aborts early.
-struct StopCow<'a> {
+/// Guard that disarms snapshot COW on any shard not yet captured if a
+/// snapshot (disk compaction or replication full resync) exits early.
+pub(crate) struct StopCow<'a> {
     store: &'a Store,
     next: usize,
+}
+
+impl<'a> StopCow<'a> {
+    pub(crate) fn new(store: &'a Store) -> Self {
+        StopCow { store, next: 0 }
+    }
 }
 
 impl Drop for StopCow<'_> {
@@ -873,6 +993,82 @@ impl Drop for StopCow<'_> {
             self.store.disarm_snapshot_cow(self.next);
         }
     }
+}
+
+/// Capture one shard's live entries and COW overlay in bounded slices
+/// (`SLICE_ENTRIES = 256`, `SLICE_BYTES = 64 KiB`), releasing the shard lock
+/// between slices so concurrent writers never stall for milliseconds at a time.
+///
+/// `before_slice` runs outside the shard lock before each slice (and before
+/// dumping the overlay); returning `false` aborts early so `stop_cow` disarms
+/// any remaining shards. `emit` receives each non-empty chunk outside the
+/// shard lock; returning `Ok(false)` likewise aborts early.
+pub(crate) fn capture_shard_cow_slices(
+    store: &Store,
+    index: usize,
+    stop_cow: &mut StopCow<'_>,
+    chunk: &mut SnapshotChunk,
+    mut before_slice: impl FnMut() -> bool,
+    mut emit: impl FnMut(&mut SnapshotChunk) -> io::Result<bool>,
+) -> io::Result<(Duration, bool)> {
+    const SLICE_ENTRIES: usize = 256;
+    const SLICE_BYTES: usize = 64 * 1024;
+    let mut longest_copy = Duration::ZERO;
+    let mut capture = ShardCapture::new();
+    let cow = loop {
+        if !before_slice() {
+            return Ok((longest_copy, false));
+        }
+        let (slice_res, hold) = store.with_shard_for_snapshot(index, |shard| {
+            let copy = Instant::now();
+            let mut db_cache: Option<(u32, Decimal)> = None;
+            let res = shard.capture_snapshot_slice(
+                &mut capture,
+                SLICE_ENTRIES,
+                |pre_cut_db, key, value, expiry, blessed| {
+                    let db_bytes = if pre_cut_db == 0 {
+                        None
+                    } else {
+                        if db_cache.as_ref().is_none_or(|(d, _)| *d != pre_cut_db) {
+                            db_cache = Some((
+                                pre_cut_db,
+                                Decimal::from_u64(u64::from(pre_cut_db)),
+                            ));
+                        }
+                        db_cache.as_ref().map(|(_, dec)| dec.as_bytes())
+                    };
+                    dump_entry(db_bytes, key, value, expiry, blessed, chunk)?;
+                    Ok(chunk.bytes_len() < SLICE_BYTES)
+                },
+            );
+            (res, copy.elapsed())
+        });
+        longest_copy = longest_copy.max(hold);
+        let slice = slice_res?;
+        if matches!(slice, CaptureSlice::Done(_)) {
+            stop_cow.next = index + 1;
+        }
+        if !chunk.is_empty() {
+            let cont = emit(chunk)?;
+            chunk.clear();
+            if !cont {
+                return Ok((longest_copy, false));
+            }
+        }
+        if let CaptureSlice::Done(cow) = slice {
+            break cow;
+        }
+    };
+    if let Some(cow) = cow {
+        if !before_slice() {
+            return Ok((longest_copy, false));
+        }
+        let cont = dump_cow_overlay_sliced(*cow, chunk, SLICE_BYTES, &mut before_slice, &mut emit)?;
+        if !cont {
+            return Ok((longest_copy, false));
+        }
+    }
+    Ok((longest_copy, true))
 }
 
 impl std::fmt::Debug for Journal {
@@ -1008,7 +1204,7 @@ fn in_database(db: u32, record: Vec<Bytes>) -> Vec<Bytes> {
 /// The database `record` is about and the record itself, undoing
 /// [`in_database`]. `None` if it names a database there is not, or nothing
 /// after it.
-fn database_of(record: &[Bytes]) -> Option<(u32, &[Bytes])> {
+pub(crate) fn database_of(record: &[Bytes]) -> Option<(u32, &[Bytes])> {
     match record {
         [name, db, rest @ ..] if name.as_ref() == DATABASE => {
             let db = std::str::from_utf8(db).ok()?.parse::<u32>().ok()?;
@@ -1426,7 +1622,7 @@ fn replay(engine: &Engine, record: &[Bytes]) -> Resp {
 
 /// The first element of the snapshot record that holds a library of
 /// functions; the second is the library's text.
-const LIBRARY: &[u8] = b"LIBRARY";
+pub(crate) const LIBRARY: &[u8] = b"LIBRARY";
 
 /// Stack-formatted decimal `u64` (or empty when `start == 20`).
 struct Decimal {
@@ -1459,9 +1655,17 @@ impl Decimal {
 }
 
 /// Encode into `chunk` every pre-cut entry preserved in `cow` (called outside
-/// the shard lock). `cow` is dropped when this returns, releasing the overlay
+/// the shard lock), flushing periodically whenever `chunk` reaches `slice_bytes`
+/// so a large `FrozenDb` (e.g. after `FLUSHALL`) never builds an unbounded
+/// chunk buffer. `cow` is dropped when this returns, releasing the overlay
 /// blocks and decrementing `used_memory_cow`.
-fn dump_cow_overlay(cow: CowOverlay, chunk: &mut SnapshotChunk) -> io::Result<()> {
+fn dump_cow_overlay_sliced(
+    cow: CowOverlay,
+    chunk: &mut SnapshotChunk,
+    slice_bytes: usize,
+    before_flush: &mut impl FnMut() -> bool,
+    emit: &mut impl FnMut(&mut SnapshotChunk) -> io::Result<bool>,
+) -> io::Result<bool> {
     for (db, cow_db) in cow.iter_dbs() {
         let db_num = (db != 0).then(|| Decimal::from_u64(u64::from(db)));
         let db_bytes: Option<&[u8]> = db_num.as_ref().map(Decimal::as_bytes);
@@ -1472,15 +1676,48 @@ fn dump_cow_overlay(cow: CowOverlay, chunk: &mut SnapshotChunk) -> io::Result<()
                     continue;
                 }
                 dump_entry(db_bytes, key, value, expiry, blessed, chunk)?;
+                if chunk.bytes_len() >= slice_bytes {
+                    if !before_flush() {
+                        chunk.clear();
+                        return Ok(false);
+                    }
+                    let cont = emit(chunk)?;
+                    chunk.clear();
+                    if !cont {
+                        return Ok(false);
+                    }
+                }
             }
         }
         for entry in cow_db.keys.values() {
             if let Some((key, value, expiry, blessed)) = entry.as_present() {
                 dump_entry(db_bytes, key, value, expiry, blessed, chunk)?;
+                if chunk.bytes_len() >= slice_bytes {
+                    if !before_flush() {
+                        chunk.clear();
+                        return Ok(false);
+                    }
+                    let cont = emit(chunk)?;
+                    chunk.clear();
+                    if !cont {
+                        return Ok(false);
+                    }
+                }
             }
         }
     }
-    Ok(())
+    if !chunk.is_empty() {
+        if !before_flush() {
+            chunk.clear();
+            return Ok(false);
+        }
+        let cont = emit(chunk)?;
+        chunk.clear();
+        if !cont {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Encode one key's snapshot record(s) (and optional `BLESS`) into `chunk`.
@@ -1687,7 +1924,7 @@ fn dump_entry(
 }
 
 /// Apply one snapshot record to `engine`'s store (not yet journaled).
-fn load_record(engine: &Engine, record: &[Bytes]) -> io::Result<()> {
+pub(crate) fn load_record(engine: &Engine, record: &[Bytes]) -> io::Result<()> {
     if let [kind, code] = record {
         if kind.as_ref() == LIBRARY {
             return engine.restore_library(code).map_err(|refused| match refused {
