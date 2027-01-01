@@ -10,14 +10,17 @@
 //!
 //! Once a Cachyon replica connects (`REPLCONF capa cachyon-snap1` + `PSYNC` / `SYNC`):
 //!
-//! 1. **Streaming consistent snapshot (`+FULLRESYNC`)**: acquires
-//!    `master_apply_lock` and `Store::lock_all` briefly to activate the
-//!    replication backlog, attach a bounded per-replica catchup buffer at the
-//!    exact cut offset `snapshot_offset`, reset the stream DB marker, enable
-//!    shard change hooks, and arm per-shard copy-on-write flags (identical to
-//!    [`crate::journal`]). Each shard is dumped losslessly via
-//!    [`crate::journal::dump_database`] and streamed chunk-by-chunk over
-//!    `$CACHYON-STREAM` as chunks are produced, avoiding 2x snapshot buffering.
+//! 1. **Streaming sliced COW snapshot (`+FULLRESYNC`)**: acquires the shared
+//!    `Store::lock_snapshot_cow` epoch lock (serializing with background disk
+//!    compaction `Journal::snapshot`), `master_apply_lock`, and `Store::lock_all`
+//!    briefly to activate the replication backlog, attach a bounded per-replica
+//!    catchup buffer at the exact cut offset `snapshot_offset`, reset the stream
+//!    DB marker, enable shard change hooks, and arm per-shard copy-on-write
+//!    overlays (`Shard::begin_snapshot_cow`). Each shard is then captured
+//!    losslessly in bounded slices (~256 entries / 64 KiB per shard-lock hold via
+//!    [`crate::journal::capture_shard_cow_slices`]) and streamed chunk-by-chunk
+//!    over `$CACHYON-STREAM`, keeping shard lock holds to tens of microseconds
+//!    and avoiding 2x snapshot buffering.
 //! 2. **Live streaming & backlog ring buffer**: on a primary, mutations
 //!    extracted in `Hooks::unlocking` and `Running::commit` (plus `PUBLISH` /
 //!    `SPUBLISH`) are encoded as standard RESP2 command arrays (with
@@ -50,7 +53,7 @@ use crate::journal::{self, LIBRARY, REPLAY_NOW};
 use crate::persist::{SnapshotChunk, Ticket};
 use crate::pubsub::{Hub, Kind as PubSubKind, Mailbox};
 use crate::resp::{self, CommandParser, ParseError, Resp};
-use crate::store::{ReplicaFlag, Shard};
+use crate::store::ReplicaFlag;
 use crate::transaction::ReplTxEntry;
 use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::{Condvar, Mutex};
@@ -703,8 +706,6 @@ struct HotFlags {
     write_guard: AtomicBool,
     /// True when this server is currently a replica.
     is_replica: AtomicBool,
-    /// True while a full-resync CoW snapshot is copying shards.
-    dumping: AtomicBool,
     /// Current primary replication offset (lock-free mirror of `Backlog::current_offset`).
     master_offset: AtomicU64,
     /// Current replica processed offset (kept equal to `master_offset` on replicas).
@@ -720,17 +721,11 @@ impl Default for HotFlags {
             streaming: AtomicBool::new(false),
             write_guard: AtomicBool::new(false),
             is_replica: AtomicBool::new(false),
-            dumping: AtomicBool::new(false),
             master_offset: AtomicU64::new(0),
             replica_offset: AtomicU64::new(0),
             replica_db: AtomicU32::new(0),
         }
     }
-}
-
-struct ActiveDump {
-    tx: mpsc::UnboundedSender<io::Result<SnapshotChunk>>,
-    bp: Arc<ChunkBackpressure>,
 }
 
 /// Replication coordinator owned by an [`Engine`].
@@ -786,10 +781,8 @@ pub struct Replication {
     waiters: Mutex<Vec<ReplWaiter>>,
     next_waiter_id: AtomicU64,
 
-    /// Per-shard copy-on-write snapshot state for `FULLRESYNC`.
+    /// Serializes concurrent `FULLRESYNC` snapshot tasks on this coordinator.
     snapshotting: Mutex<()>,
-    pending: Box<[AtomicBool]>,
-    dumps: Mutex<Option<ActiveDump>>,
 
     /// Sliding-window timestamps for full-sync rate limiting.
     full_sync_times: Mutex<VecDeque<Instant>>,
@@ -800,12 +793,12 @@ pub struct Replication {
 }
 
 impl Replication {
-    pub fn new(shard_count: usize) -> Replication {
-        Self::new_with_flag(shard_count, None)
+    pub fn new(_shard_count: usize) -> Replication {
+        Self::new_with_flag(0, None)
     }
 
     pub(crate) fn new_with_flag(
-        shard_count: usize,
+        _shard_count: usize,
         replica_flag: Option<ReplicaFlag>,
     ) -> Replication {
         let (offset_tx, _) = watch::channel(0u64);
@@ -842,10 +835,6 @@ impl Replication {
             waiters: Mutex::new(Vec::new()),
             next_waiter_id: AtomicU64::new(1),
             snapshotting: Mutex::new(()),
-            pending: (0..shard_count.max(1))
-                .map(|_| AtomicBool::new(false))
-                .collect(),
-            dumps: Mutex::new(None),
             full_sync_times: Mutex::new(VecDeque::new()),
             full_syncs: AtomicU64::new(0),
             partial_syncs: AtomicU64::new(0),
@@ -902,11 +891,6 @@ impl Replication {
     #[inline(always)]
     pub fn is_replica(&self) -> bool {
         self.hot.is_replica.load(Ordering::Relaxed)
-    }
-
-    #[inline(always)]
-    pub(crate) fn is_dumping(&self) -> bool {
-        self.hot.dumping.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1508,57 +1492,12 @@ impl Replication {
         Some((replid, cursor))
     }
 
-    /// Copy-on-write hook called by `EngineHooks::locked` when a shard is
-    /// locked during a `FULLRESYNC` snapshot. Never blocks. Flushes chunks
-    /// between databases once they reach `snapshot_frame_bytes` (and
-    /// `serve_replica` slices any larger single-DB chunk into wire frames).
-    pub(crate) fn locked(&self, index: usize, shard: &mut Shard) {
-        if !self.hot.dumping.load(Ordering::Acquire) {
-            return;
-        }
-        if !self.pending[index].swap(false, Ordering::AcqRel) {
-            return;
-        }
-        let flush_at = self.snapshot_frame_bytes();
-        let mut chunks: Vec<io::Result<SnapshotChunk>> = Vec::new();
-        let mut chunk = SnapshotChunk::new();
-        let mut result = Ok(());
-        shard.each_database(|db, shard| {
-            if result.is_ok() {
-                result = journal::dump_database(shard, db, &mut chunk);
-                if result.is_ok() && chunk.as_bytes().len() >= flush_at {
-                    chunks.push(Ok(std::mem::replace(&mut chunk, SnapshotChunk::new())));
-                }
-            }
-        });
-        match result {
-            Ok(()) => {
-                if !chunk.is_empty() {
-                    chunks.push(Ok(chunk));
-                }
-            }
-            Err(error) => {
-                chunks.push(Err(error));
-            }
-        }
-        if chunks.is_empty() {
-            return;
-        }
-        if let Some(active) = &*self.dumps.lock() {
-            for item in chunks {
-                if active.tx.send(item).is_ok() {
-                    active.bp.inc();
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
     /// Start a streaming lossless RESP snapshot of `engine` for `FULLRESYNC`
-    /// or `SYNC` for `replica_id`. Chunks are streamed as each shard is dumped
-    /// while a bounded per-replica catchup buffer captures all concurrent
-    /// writes from the exact snapshot cut offset.
+    /// or `SYNC` for `replica_id`. Acquires the store's shared COW snapshot
+    /// epoch lock (serializing with background disk compaction), arms
+    /// per-shard COW overlays under a microsecond `lock_all` cut, and streams
+    /// bounded slices (~64 KiB) as each shard is captured while a bounded
+    /// per-replica catchup buffer captures all concurrent writes from the cut.
     pub(crate) fn start_streaming_snapshot(
         self: &Arc<Self>,
         engine: Arc<Engine>,
@@ -1573,6 +1512,12 @@ impl Replication {
         tokio::task::spawn_blocking(move || {
             let _one = repl.snapshotting.lock();
             let store = engine.store();
+            // Serialize COW snapshot epochs with `Journal::snapshot` so disk
+            // compaction and replication full resync never overlap on shard
+            // COW overlays. Lock order:
+            //   snapshotting -> snapshot_cow_lock -> master_apply_lock
+            //   -> store shards -> role -> backlog.
+            let _cow_epoch = store.lock_snapshot_cow();
 
             let (replid, snapshot_offset, header_chunk) = {
                 // Hold `master_apply_lock` across the cut so a chained replica
@@ -1609,14 +1554,9 @@ impl Replication {
                     }
                     store.set_hooks_active(true);
                 }
-                *repl.dumps.lock() = Some(ActiveDump {
-                    tx: chunk_tx.clone(),
-                    bp: Arc::clone(&bp_prod),
-                });
-                for p in repl.pending.iter() {
-                    p.store(true, Ordering::Relaxed);
+                for shard in all.shards_mut() {
+                    shard.begin_snapshot_cow();
                 }
-                repl.hot.dumping.store(true, Ordering::Release);
                 let libs = (engine.scripting().libraries())();
                 let mut header = Vec::new();
                 encode_resp_command(&mut header, &[REPL_SNAPSHOT_MAGIC, REPL_SNAPSHOT_VERSION]);
@@ -1632,33 +1572,57 @@ impl Replication {
                 }
                 (replid, offset, header)
             };
+            // However this ends (early replica disconnect or error), disarm COW
+            // on every shard not yet captured before `_cow_epoch` drops.
+            let mut stop_cow = journal::StopCow::new(store);
 
-            struct StopReplDumping<'a>(&'a Replication);
-            impl Drop for StopReplDumping<'_> {
-                fn drop(&mut self) {
-                    self.0.hot.dumping.store(false, Ordering::Release);
-                    *self.0.dumps.lock() = None;
-                }
-            }
-            let _stop = StopReplDumping(&repl);
-
-            if init_tx.send(Ok((replid, snapshot_offset, header_chunk))).is_err() {
+            if init_tx
+                .send(Ok((replid, snapshot_offset, header_chunk)))
+                .is_err()
+            {
                 return;
             }
 
+            let mut chunk = SnapshotChunk::with_capacity(128 * 1024);
+            let mut completed = true;
             for index in 0..store.shard_count() {
-                if chunk_tx.is_closed() {
-                    break;
+                let res = journal::capture_shard_cow_slices(
+                    store,
+                    index,
+                    &mut stop_cow,
+                    &mut chunk,
+                    || {
+                        bp_prod.wait_below(SNAPSHOT_CHUNK_WINDOW, || chunk_tx.is_closed());
+                        !chunk_tx.is_closed()
+                    },
+                    |chunk| {
+                        let owned =
+                            std::mem::replace(chunk, SnapshotChunk::with_capacity(128 * 1024));
+                        if chunk_tx.send(Ok(owned)).is_ok() {
+                            bp_prod.inc();
+                            Ok(true)
+                        } else {
+                            Ok(false)
+                        }
+                    },
+                );
+                match res {
+                    Ok((_, true)) => {}
+                    Ok((_, false)) => {
+                        completed = false;
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = chunk_tx.send(Err(err));
+                        completed = false;
+                        break;
+                    }
                 }
-                bp_prod.wait_below(SNAPSHOT_CHUNK_WINDOW, || chunk_tx.is_closed());
-                if chunk_tx.is_closed() {
-                    break;
-                }
-                drop(store.lock_shard(index));
             }
-            repl.hot.dumping.store(false, Ordering::Release);
-            *repl.dumps.lock() = None;
-            repl.full_syncs.fetch_add(1, Ordering::Relaxed);
+            drop(stop_cow);
+            if completed {
+                repl.full_syncs.fetch_add(1, Ordering::Relaxed);
+            }
         });
 
         SnapshotStream {

@@ -3245,6 +3245,11 @@ struct Counters {
     /// in-process equivalent of Linux fork-COW pages). Only touched while a
     /// snapshot is in progress, so zero hot-path overhead otherwise.
     cow_memory: AtomicU64,
+    /// Serializes COW snapshot epochs on this store so background disk
+    /// compaction (`Journal::snapshot`) and replication full-resync snapshots
+    /// (`Replication::start_streaming_snapshot`) never overlap on per-shard
+    /// `CowOverlay` state.
+    snapshot_cow_lock: Mutex<()>,
 }
 
 impl Counters {
@@ -3318,6 +3323,13 @@ impl Store {
     /// replication stream needs notifications.
     pub(crate) fn set_lazy_hooks(&mut self, hooks: Arc<dyn Hooks>) {
         self.hooks = Some(hooks);
+    }
+
+    /// Serialize COW snapshot epochs on this store so disk compaction and
+    /// replication full-resync snapshots never touch per-shard COW overlays
+    /// concurrently.
+    pub(crate) fn lock_snapshot_cow(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.counters.snapshot_cow_lock.lock()
     }
 
     /// Whether the current thread currently holds shard locks inside a

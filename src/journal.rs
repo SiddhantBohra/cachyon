@@ -896,6 +896,10 @@ impl Journal {
             }
         }
 
+        // Serialize COW snapshot epochs with any concurrent replication
+        // full-resync snapshot on the same `Store` (released right after all
+        // shards are disarmed, before `snapshot.commit()` fsync).
+        let cow_epoch = store.lock_snapshot_cow();
         let cut = Instant::now();
         let (cut_snapshot, libraries) = {
             let mut all = store.lock_all();
@@ -912,7 +916,7 @@ impl Journal {
         };
         let pause = cut.elapsed();
         // However this ends, disarm COW on any shards not yet captured.
-        let mut stop_cow = StopCow { store, next: 0 };
+        let mut stop_cow = StopCow::new(store);
 
         let mut snapshot = cut_snapshot.finish()?;
         let mut records = 0u64;
@@ -921,56 +925,24 @@ impl Journal {
             snapshot.write(&[Bytes::from_static(LIBRARY), code])?;
             records += 1;
         }
-        // Bound work per shard lock hold so large shards never stall writers
-        // for milliseconds at a time.
-        const SLICE_ENTRIES: usize = 256;
-        const SLICE_BYTES: usize = 64 * 1024;
         let mut chunk = SnapshotChunk::with_capacity(256 * 1024);
         for index in 0..store.shard_count() {
-            let mut capture = ShardCapture::new();
-            let cow = loop {
-                let (slice_res, hold) = store.with_shard_for_snapshot(index, |shard| {
-                    let copy = Instant::now();
-                    let mut db_cache: Option<(u32, Decimal)> = None;
-                    let res = shard.capture_snapshot_slice(
-                        &mut capture,
-                        SLICE_ENTRIES,
-                        |pre_cut_db, key, value, expiry, blessed| {
-                            let db_bytes = if pre_cut_db == 0 {
-                                None
-                            } else {
-                                if db_cache.as_ref().is_none_or(|(d, _)| *d != pre_cut_db) {
-                                    db_cache = Some((pre_cut_db, Decimal::from_u64(u64::from(pre_cut_db))));
-                                }
-                                db_cache.as_ref().map(|(_, dec)| dec.as_bytes())
-                            };
-                            dump_entry(db_bytes, key, value, expiry, blessed, &mut chunk)?;
-                            Ok(chunk.bytes_len() < SLICE_BYTES)
-                        },
-                    );
-                    (res, copy.elapsed())
-                });
-                longest_copy = longest_copy.max(hold);
-                let slice = slice_res?;
-                if !chunk.is_empty() {
-                    snapshot.write_chunk(&chunk)?;
+            let (hold, _) = capture_shard_cow_slices(
+                store,
+                index,
+                &mut stop_cow,
+                &mut chunk,
+                || true,
+                |chunk| {
+                    snapshot.write_chunk(chunk)?;
                     records += chunk.records();
-                    chunk.clear();
-                }
-                if let CaptureSlice::Done(cow) = slice {
-                    stop_cow.next = index + 1;
-                    break cow;
-                }
-            };
-            if let Some(cow) = cow {
-                dump_cow_overlay(*cow, &mut chunk)?;
-                if !chunk.is_empty() {
-                    snapshot.write_chunk(&chunk)?;
-                    records += chunk.records();
-                    chunk.clear();
-                }
-            }
+                    Ok(true)
+                },
+            )?;
+            longest_copy = longest_copy.max(hold);
         }
+        drop(stop_cow);
+        drop(cow_epoch);
         snapshot.commit()?;
         let bytes = self.dir.snapshot_bytes();
         self.base_snapshot_size.store(bytes, Ordering::Release);
@@ -1002,9 +974,17 @@ impl Journal {
 
 /// Disarms copy-on-write snapshot overlays on any remaining shards if a
 /// snapshot aborts early.
-struct StopCow<'a> {
+/// Guard that disarms snapshot COW on any shard not yet captured if a
+/// snapshot (disk compaction or replication full resync) exits early.
+pub(crate) struct StopCow<'a> {
     store: &'a Store,
     next: usize,
+}
+
+impl<'a> StopCow<'a> {
+    pub(crate) fn new(store: &'a Store) -> Self {
+        StopCow { store, next: 0 }
+    }
 }
 
 impl Drop for StopCow<'_> {
@@ -1013,6 +993,86 @@ impl Drop for StopCow<'_> {
             self.store.disarm_snapshot_cow(self.next);
         }
     }
+}
+
+/// Capture one shard's live entries and COW overlay in bounded slices
+/// (`SLICE_ENTRIES = 256`, `SLICE_BYTES = 64 KiB`), releasing the shard lock
+/// between slices so concurrent writers never stall for milliseconds at a time.
+///
+/// `before_slice` runs outside the shard lock before each slice (and before
+/// dumping the overlay); returning `false` aborts early so `stop_cow` disarms
+/// any remaining shards. `emit` receives each non-empty chunk outside the
+/// shard lock; returning `Ok(false)` likewise aborts early.
+pub(crate) fn capture_shard_cow_slices(
+    store: &Store,
+    index: usize,
+    stop_cow: &mut StopCow<'_>,
+    chunk: &mut SnapshotChunk,
+    mut before_slice: impl FnMut() -> bool,
+    mut emit: impl FnMut(&mut SnapshotChunk) -> io::Result<bool>,
+) -> io::Result<(Duration, bool)> {
+    const SLICE_ENTRIES: usize = 256;
+    const SLICE_BYTES: usize = 64 * 1024;
+    let mut longest_copy = Duration::ZERO;
+    let mut capture = ShardCapture::new();
+    let cow = loop {
+        if !before_slice() {
+            return Ok((longest_copy, false));
+        }
+        let (slice_res, hold) = store.with_shard_for_snapshot(index, |shard| {
+            let copy = Instant::now();
+            let mut db_cache: Option<(u32, Decimal)> = None;
+            let res = shard.capture_snapshot_slice(
+                &mut capture,
+                SLICE_ENTRIES,
+                |pre_cut_db, key, value, expiry, blessed| {
+                    let db_bytes = if pre_cut_db == 0 {
+                        None
+                    } else {
+                        if db_cache.as_ref().is_none_or(|(d, _)| *d != pre_cut_db) {
+                            db_cache = Some((
+                                pre_cut_db,
+                                Decimal::from_u64(u64::from(pre_cut_db)),
+                            ));
+                        }
+                        db_cache.as_ref().map(|(_, dec)| dec.as_bytes())
+                    };
+                    dump_entry(db_bytes, key, value, expiry, blessed, chunk)?;
+                    Ok(chunk.bytes_len() < SLICE_BYTES)
+                },
+            );
+            (res, copy.elapsed())
+        });
+        longest_copy = longest_copy.max(hold);
+        let slice = slice_res?;
+        if matches!(slice, CaptureSlice::Done(_)) {
+            stop_cow.next = index + 1;
+        }
+        if !chunk.is_empty() {
+            let cont = emit(chunk)?;
+            chunk.clear();
+            if !cont {
+                return Ok((longest_copy, false));
+            }
+        }
+        if let CaptureSlice::Done(cow) = slice {
+            break cow;
+        }
+    };
+    if let Some(cow) = cow {
+        if !before_slice() {
+            return Ok((longest_copy, false));
+        }
+        dump_cow_overlay(*cow, chunk)?;
+        if !chunk.is_empty() {
+            let cont = emit(chunk)?;
+            chunk.clear();
+            if !cont {
+                return Ok((longest_copy, false));
+            }
+        }
+    }
+    Ok((longest_copy, true))
 }
 
 impl std::fmt::Debug for Journal {

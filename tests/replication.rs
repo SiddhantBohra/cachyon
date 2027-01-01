@@ -2076,3 +2076,169 @@ async fn demoted_primary_partial_resyncs_with_promoted_replica() {
     b.shutdown().await;
     a.shutdown().await;
 }
+
+#[tokio::test]
+async fn concurrent_disk_compaction_and_psync_full_resync_stay_exact() {
+    let dir = std::env::temp_dir().join(format!(
+        "cachyon-repl-compact-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut primary_engine = Engine::new(Store::new(4));
+    // Low threshold (64 KiB) so automatic background compactions run repeatedly
+    // alongside concurrent PSYNC full resyncs.
+    let (journal, _) = Journal::open(&primary_engine, &dir, FsyncPolicy::EverySec, 64 * 1024).unwrap();
+    primary_engine.set_journal(Arc::clone(&journal));
+    let primary_engine = Arc::new(primary_engine);
+    journal.start(Arc::clone(&primary_engine)).unwrap();
+
+    let primary = TestNode::start_with_engine(
+        Arc::clone(&primary_engine),
+        Options::default(),
+        Some(Arc::clone(&journal)),
+        None,
+    )
+    .await;
+
+    // Seed initial dataset across DB 0 and DB 1.
+    let mut pc = primary.client().await;
+    for i in 0..300usize {
+        assert_eq!(
+            pc.cmd(&["SET", &format!("seed:{i}"), &"s".repeat(128)]).await,
+            Resp::ok()
+        );
+    }
+    assert_eq!(pc.cmd(&["SELECT", "1"]).await, Resp::ok());
+    for i in 0..50usize {
+        assert_eq!(
+            pc.cmd(&["HSET", &format!("db1:h:{i}"), "f1", "v1", "f2", "v2"]).await,
+            Resp::Integer(2)
+        );
+    }
+    assert_eq!(pc.cmd(&["SELECT", "0"]).await, Resp::ok());
+
+    // 4 concurrent writers driving mutations + periodic BGSAVE compactions.
+    let p_addr = primary.addr;
+    let mut writers = Vec::new();
+    for w in 0..4usize {
+        writers.push(tokio::spawn(async move {
+            let mut c = Client::connect(p_addr).await;
+            for i in 0..150usize {
+                let k = format!("storm:{w}:{i}");
+                let v = format!("v:{w}:{i}:{}", "p".repeat(128));
+                assert_eq!(c.cmd(&["SET", &k, &v]).await, Resp::ok());
+                let ctr = format!("storm:ctr:{w}");
+                let _ = c.cmd(&["INCR", &ctr]).await;
+                if i % 25 == 0 {
+                    // Delete some seeded keys and trigger explicit BGSAVE
+                    // concurrently with automatic threshold compactions.
+                    let _ = c.cmd(&["DEL", &format!("seed:{}", w * 50 + i / 25)]).await;
+                    let _ = c.cmd(&["BGSAVE"]).await;
+                }
+                if i % 15 == 0 {
+                    assert_eq!(c.cmd(&["MULTI"]).await, Resp::ok());
+                    assert_eq!(
+                        c.cmd(&["SET", &format!("storm:tx:{w}:{i}"), "ok"]).await,
+                        Resp::simple("QUEUED")
+                    );
+                    assert_eq!(c.cmd(&["INCR", &ctr]).await, Resp::simple("QUEUED"));
+                    let _ = c.cmd(&["EXEC"]).await;
+                }
+            }
+        }));
+    }
+
+    // Attach two replicas right in the middle of active writes + compactions
+    // so Journal::snapshot and Replication::start_streaming_snapshot collide.
+    let replica1 = TestNode::start(Options::default()).await;
+    let replica2 = TestNode::start(Options::default()).await;
+    let mut rc1 = replica1.client().await;
+    let mut rc2 = replica2.client().await;
+    let port_str = primary.addr.port().to_string();
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(rc1.cmd(&["REPLICAOF", "127.0.0.1", &port_str]).await, Resp::ok());
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(rc2.cmd(&["REPLICAOF", "127.0.0.1", &port_str]).await, Resp::ok());
+
+    for h in writers {
+        h.await.unwrap();
+    }
+    wait_link_up(&mut rc1).await;
+    wait_link_up(&mut rc2).await;
+
+    assert_eq!(pc.cmd(&["SET", "storm:sentinel", "done"]).await, Resp::ok());
+    assert_eq!(pc.cmd(&["WAIT", "2", "5000"]).await, Resp::Integer(2));
+
+    // Wait for any in-flight background compaction to finish before checking
+    // `cow_memory() == 0`, and confirm at least 1 real disk compaction ran.
+    wait_until(Duration::from_secs(5), || {
+        let j = Arc::clone(&journal);
+        async move { !j.saving() && j.snapshots() >= 1 }
+    })
+    .await;
+    assert_eq!(
+        primary.engine.store().cow_memory(),
+        0,
+        "COW overlay memory must return to 0 after snapshots finish"
+    );
+
+    // 1. Exact equality across primary, replica1, and replica2.
+    let p_dbsize = pc.cmd(&["DBSIZE"]).await;
+    assert_eq!(rc1.cmd(&["DBSIZE"]).await, p_dbsize);
+    assert_eq!(rc2.cmd(&["DBSIZE"]).await, p_dbsize);
+    for w in 0..4usize {
+        let ctr = format!("storm:ctr:{w}");
+        let expected = pc.cmd(&["GET", &ctr]).await;
+        assert_eq!(rc1.cmd(&["GET", &ctr]).await, expected);
+        assert_eq!(rc2.cmd(&["GET", &ctr]).await, expected);
+        for i in 0..150usize {
+            let k = format!("storm:{w}:{i}");
+            let expected = pc.cmd(&["GET", &k]).await;
+            assert_eq!(rc1.cmd(&["GET", &k]).await, expected);
+            assert_eq!(rc2.cmd(&["GET", &k]).await, expected);
+        }
+    }
+    assert_eq!(rc1.cmd(&["SELECT", "1"]).await, Resp::ok());
+    assert_eq!(rc2.cmd(&["SELECT", "1"]).await, Resp::ok());
+    assert_eq!(rc1.cmd(&["DBSIZE"]).await, Resp::Integer(50));
+    assert_eq!(rc2.cmd(&["DBSIZE"]).await, Resp::Integer(50));
+    assert_eq!(rc1.cmd(&["HGET", "db1:h:42", "f2"]).await, Resp::bulk("v2"));
+    assert_eq!(rc2.cmd(&["HGET", "db1:h:42", "f2"]).await, Resp::bulk("v2"));
+
+    // 2. Shut down primary and recover its data directory into a fresh Engine,
+    //    verifying disk snapshot + WAL recovery matches replica1 exactly.
+    drop(pc);
+    drop(journal);
+    drop(primary_engine);
+    primary.shutdown().await;
+
+    let mut recovered = Engine::new(Store::new(4));
+    let (rec_journal, _) = Journal::open(&recovered, &dir, FsyncPolicy::EverySec, 0).unwrap();
+    recovered.set_journal(Arc::clone(&rec_journal));
+    let recovered = Arc::new(recovered);
+    let rec_node =
+        TestNode::start_with_engine(recovered, Options::default(), Some(rec_journal), Some(dir))
+            .await;
+    let mut rec_c = rec_node.client().await;
+    assert_eq!(rc1.cmd(&["SELECT", "0"]).await, Resp::ok());
+    assert_eq!(rec_c.cmd(&["DBSIZE"]).await, p_dbsize);
+    assert_eq!(rec_c.cmd(&["GET", "storm:sentinel"]).await, Resp::bulk("done"));
+    for w in 0..4usize {
+        let ctr = format!("storm:ctr:{w}");
+        assert_eq!(rec_c.cmd(&["GET", &ctr]).await, rc1.cmd(&["GET", &ctr]).await);
+        for i in 0..150usize {
+            let k = format!("storm:{w}:{i}");
+            assert_eq!(rec_c.cmd(&["GET", &k]).await, rc1.cmd(&["GET", &k]).await);
+        }
+    }
+    assert_eq!(rec_c.cmd(&["SELECT", "1"]).await, Resp::ok());
+    assert_eq!(rec_c.cmd(&["DBSIZE"]).await, Resp::Integer(50));
+    assert_eq!(rec_c.cmd(&["HGET", "db1:h:42", "f2"]).await, Resp::bulk("v2"));
+
+    rec_node.shutdown().await;
+    replica2.shutdown().await;
+    replica1.shutdown().await;
+}

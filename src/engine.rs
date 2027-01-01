@@ -70,15 +70,6 @@ struct EngineHooks {
 }
 
 impl Hooks for EngineHooks {
-    fn locked(&self, index: usize, shard: &mut Shard) {
-        if let Some(journal) = self.journal.get() {
-            journal.locked(index, shard);
-        }
-        if self.replication.is_dumping() {
-            self.replication.locked(index, shard);
-        }
-    }
-
     fn unlocking(&self, indexes: &[usize], shards: &mut [&mut Shard]) {
         let records = journal::extract_unlock_records(shards);
         if records.is_empty() {
