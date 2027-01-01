@@ -124,13 +124,18 @@
 //! A snapshot that fails or is dropped after step 1 leaves the log cut in two
 //! files; that is the first row, and the next snapshot simply covers both.
 //!
-//! # Limits
+//! # Checksums and V1 compatibility
 //!
-//! Records carry no checksum (the format is plain RESP), so replay detects
-//! damage only when the bytes stop being valid RESP: a flipped bit inside a
-//! value, or the loss of a whole number of records, goes unnoticed. A tail of
-//! garbage that is not a valid RESP prefix (some file systems can leave one
-//! after power loss) is reported as corruption rather than repaired.
+//! Every new record written by [`Wal`], [`SnapshotWriter`] or [`SnapshotChunk`]
+//! carries a 19-byte ASCII prefix `!<16-lowercase-hex-xxh3_64>\r\n` immediately
+//! before `*<N>\r\n...`, where the 64-bit XXH3 hash covers the exact encoded
+//! RESP record bytes. [`replay`] verifies the checksum of every `!` record while
+//! continuing to accept legacy V1 un-checksummed `*` records; [`load_snapshot`]
+//! writes V2 (`"2"`) snapshots and requires every record inside a V2 snapshot
+//! (header, body records, footer) to carry a valid `!` checksum frame while
+//! continuing to accept legacy V1 (`"1"`) snapshots cleanly. A tail of garbage
+//! that is not a valid `!` or `*` prefix is reported as corruption rather than
+//! repaired.
 
 use crate::resp::{self, ParseError};
 use bytes::Bytes;
@@ -160,7 +165,17 @@ const SNAPSHOT_END: &[u8] = b"CACHYON-SNAPSHOT-END";
 /// Prefixed to a data record whose first element is [`SNAPSHOT_END`] or this
 /// marker, so that no data record can ever be read as the footer.
 const SNAPSHOT_ESCAPE: &[u8] = b"CACHYON-SNAPSHOT-ESCAPED";
-const SNAPSHOT_VERSION: &[u8] = b"1";
+const SNAPSHOT_VERSION_V1: &[u8] = b"1";
+const SNAPSHOT_VERSION_V2: &[u8] = b"2";
+
+/// Byte length of the V2 per-record checksum header `!<16-lowercase-hex>\r\n`.
+const CHECKSUM_FRAME_LEN: usize = 19;
+/// Non-blocking WAL writeback window (`2 MiB`) so dirty pages never pile up into
+/// 100+ MiB cliffs before `fdatasync` or `Item::Rotate`.
+const WAL_WRITEBACK_WINDOW: u64 = 2 * 1024 * 1024;
+/// Step size (`32 MiB`) for incrementally truncating retired WAL files before
+/// unlinking them in [`Snapshot::commit`].
+const WAL_TRUNCATE_STEP: u64 = 32 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Errors and small helpers
@@ -382,25 +397,56 @@ fn write_resp_bulk(out: &mut Vec<u8>, part: &[u8]) {
     out.extend_from_slice(b"\r\n");
 }
 
-/// Append the RESP encoding of `record` (an array of bulk strings) to `out`,
-/// copying the bytes: nothing of `record` is kept.
-fn encode_parts_into<B: AsRef<[u8]>>(record: &[B], out: &mut Vec<u8>) {
-    let size: usize = record.iter().map(|part| part.as_ref().len() + 16).sum::<usize>() + 16;
-    out.reserve(size);
-    write_resp_header(out, b'*', record.len());
-    for part in record {
-        write_resp_bulk(out, part.as_ref());
-    }
+#[inline]
+fn xxh3_64(input: &[u8]) -> u64 {
+    crate::xxh3::xxh3_64_with_seed(input, 0)
 }
 
-/// Append the RESP encoding of `record` (an array of bulk strings) to `out`,
-/// copying the bytes: nothing of `record` is kept.
+/// Reserve 19 bytes at the end of `out`, run `write_resp(out)` to append the
+/// encoded RESP record bytes immediately after, compute [`xxh3_64`] over those
+/// RESP bytes, and backfill `!<16-lowercase-hex-xxh3_64>\r\n` in place with
+/// zero extra heap allocations or copies.
+#[inline]
+fn frame_checksummed(
+    out: &mut Vec<u8>,
+    reserve_hint: usize,
+    write_resp: impl FnOnce(&mut Vec<u8>),
+) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let rec_start = out.len();
+    out.reserve(CHECKSUM_FRAME_LEN.saturating_add(reserve_hint));
+    out.extend_from_slice(&[0u8; CHECKSUM_FRAME_LEN]);
+    write_resp(out);
+    let hash = xxh3_64(&out[rec_start + CHECKSUM_FRAME_LEN..]);
+    let header = &mut out[rec_start..rec_start + CHECKSUM_FRAME_LEN];
+    header[0] = b'!';
+    for i in 0..16 {
+        header[1 + i] = HEX[((hash >> (60 - 4 * i)) & 0xf) as usize];
+    }
+    header[17] = b'\r';
+    header[18] = b'\n';
+}
+
+/// Append the checksum-framed RESP encoding of `record` (an array of bulk
+/// strings) to `out`, copying the bytes: nothing of `record` is kept.
+fn encode_parts_into<B: AsRef<[u8]>>(record: &[B], out: &mut Vec<u8>) {
+    let size: usize = record.iter().map(|part| part.as_ref().len() + 16).sum::<usize>() + 16;
+    frame_checksummed(out, size, |out| {
+        write_resp_header(out, b'*', record.len());
+        for part in record {
+            write_resp_bulk(out, part.as_ref());
+        }
+    });
+}
+
+/// Append the checksum-framed RESP encoding of `record` (an array of bulk
+/// strings) to `out`, copying the bytes: nothing of `record` is kept.
 fn encode_into(record: &[Bytes], out: &mut Vec<u8>) {
     encode_parts_into(record, out);
 }
 
-/// Validate and append one snapshot data record to `out`, escaping reserved
-/// leading markers so no data record can pass for the footer.
+/// Validate and append one checksum-framed snapshot data record to `out`,
+/// escaping reserved leading markers so no data record can pass for the footer.
 fn encode_snapshot_record<B: AsRef<[u8]>>(record: &[B], out: &mut Vec<u8>) -> io::Result<()> {
     check_parts(record)?;
     if record.first().is_some_and(|first| is_reserved(first.as_ref())) {
@@ -412,12 +458,13 @@ fn encode_snapshot_record<B: AsRef<[u8]>>(record: &[B], out: &mut Vec<u8>) -> io
         }
         let size: usize =
             record.iter().map(|part| part.as_ref().len() + 16).sum::<usize>() + 48;
-        out.reserve(size);
-        write_resp_header(out, b'*', record.len() + 1);
-        write_resp_bulk(out, SNAPSHOT_ESCAPE);
-        for part in record {
-            write_resp_bulk(out, part.as_ref());
-        }
+        frame_checksummed(out, size, |out| {
+            write_resp_header(out, b'*', record.len() + 1);
+            write_resp_bulk(out, SNAPSHOT_ESCAPE);
+            for part in record {
+                write_resp_bulk(out, part.as_ref());
+            }
+        });
     } else {
         encode_parts_into(record, out);
     }
@@ -471,6 +518,7 @@ pub struct WalStats {
 trait Sink: Send + Sync {
     fn write_all(&self, buf: &[u8]) -> io::Result<()>;
     fn sync(&self) -> io::Result<()>;
+    fn hint_writeback(&self, _offset: u64, _len: u64) {}
 }
 
 impl Sink for File {
@@ -480,6 +528,40 @@ impl Sink for File {
 
     fn sync(&self) -> io::Result<()> {
         self.sync_data()
+    }
+
+    fn hint_writeback(&self, offset: u64, len: u64) {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        ))]
+        {
+            use std::os::unix::io::AsRawFd;
+            const SYNC_FILE_RANGE_WRITE: u32 = 2;
+            extern "C" {
+                fn sync_file_range(fd: i32, offset: i64, nbytes: i64, flags: u32) -> i32;
+            }
+            if len > 0 && offset <= i64::MAX as u64 && len <= i64::MAX as u64 {
+                // SAFETY: `self` owns an open file descriptor;
+                // `SYNC_FILE_RANGE_WRITE` initiates non-blocking background
+                // writeback as a best-effort kernel hint.
+                unsafe {
+                    let _ = sync_file_range(
+                        self.as_raw_fd(),
+                        offset as i64,
+                        len as i64,
+                        SYNC_FILE_RANGE_WRITE,
+                    );
+                }
+            }
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        )))]
+        {
+            let _ = (offset, len);
+        }
     }
 }
 
@@ -568,6 +650,10 @@ struct Io {
     write_seq: u64,
     /// Cumulative bytes written across the lifetime of this WAL.
     total_written_bytes: u64,
+    /// Current byte position within the active WAL generation file.
+    file_offset: u64,
+    /// Per-file byte offset up to which non-blocking writeback has been initiated.
+    flushed_offset: u64,
     /// Reused to join a batch's data into one write.
     joined: Vec<u8>,
 }
@@ -890,6 +976,14 @@ impl Shared {
                     io.total_written_bytes = io.total_written_bytes.saturating_add(written_len as u64);
                     self.total_written_bytes
                         .store(io.total_written_bytes, Ordering::Release);
+                    io.file_offset = io.file_offset.saturating_add(written_len as u64);
+                    if io.file_offset.saturating_sub(io.flushed_offset) >= WAL_WRITEBACK_WINDOW {
+                        io.sink.hint_writeback(
+                            io.flushed_offset,
+                            io.file_offset - io.flushed_offset,
+                        );
+                        io.flushed_offset = io.file_offset;
+                    }
                     io.written = io.written.max(last);
                 }
                 Item::Rotate {
@@ -911,11 +1005,15 @@ impl Shared {
                     let outcome = match preopened {
                         Some(sink) => {
                             io.sink = sink;
+                            io.file_offset = 0;
+                            io.flushed_offset = 0;
                             self.state.lock().path = path;
                             Ok(())
                         }
                         None => (io.opener)(&path).map(|sink| {
                             io.sink = sink;
+                            io.file_offset = 0;
+                            io.flushed_offset = 0;
                             self.state.lock().path = path;
                         }),
                     };
@@ -963,6 +1061,7 @@ impl Wal {
     pub fn open(path: impl AsRef<Path>, policy: FsyncPolicy) -> io::Result<Wal> {
         let path = path.as_ref();
         let file = OpenOptions::new().append(true).create(true).open(path)?;
+        let initial_len = file.metadata().map_or(0, |m| m.len());
         // The file may be new: without this a crash could lose the directory
         // entry along with every fsynced record in it.
         sync_dir(parent_dir(path))?;
@@ -977,12 +1076,13 @@ impl Wal {
             }
             Ok(Arc::new(file) as Arc<dyn Sink>)
         });
-        Wal::start(path.to_path_buf(), Arc::new(file), opener, policy)
+        Wal::start(path.to_path_buf(), Arc::new(file), initial_len, opener, policy)
     }
 
     fn start(
         path: PathBuf,
         sink: Arc<dyn Sink>,
+        initial_len: u64,
         opener: Opener,
         policy: FsyncPolicy,
     ) -> io::Result<Wal> {
@@ -1006,6 +1106,8 @@ impl Wal {
                 written: 0,
                 write_seq: 0,
                 total_written_bytes: 0,
+                file_offset: initial_len,
+                flushed_offset: initial_len,
                 joined: Vec::new(),
             }),
             sync_io: Mutex::new(SyncIo {
@@ -1535,11 +1637,55 @@ impl ReplayReport {
 ///
 /// The file is not modified, and is read in pieces rather than loaded whole
 /// (though one record must fit in memory).
+/// Parse and validate a 19-byte `!<16-lowercase-hex>\r\n` checksum frame
+/// prefix at the start of `pending` (`pending[0] == b'!'`).
+///
+/// * `Ok(Some(expected_hash))` — all 19 header bytes are present and valid.
+/// * `Ok(None)` — `pending` has `< 19` bytes and every byte seen so far is a
+///   valid prefix of `!<16-lowercase-hex>\r\n` (incomplete / torn tail at EOF).
+/// * `Err(reason)` — a non-lowercase-hex byte or bad `\r\n` terminator has
+///   already arrived (immediate corruption, never a torn tail).
+fn parse_checksum_header(pending: &[u8]) -> Result<Option<u64>, &'static str> {
+    debug_assert_eq!(pending.first(), Some(&b'!'));
+    let hex_end = pending.len().min(17);
+    let mut hash = 0u64;
+    for &b in &pending[1..hex_end] {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            _ => return Err("invalid record checksum header"),
+        };
+        hash = (hash << 4) | u64::from(digit);
+    }
+    if pending.len() < 17 {
+        return Ok(None);
+    }
+    match pending.get(17) {
+        None => return Ok(None),
+        Some(&b'\r') => {}
+        Some(_) => return Err("invalid record checksum header"),
+    }
+    match pending.get(18) {
+        None => return Ok(None),
+        Some(&b'\n') => {}
+        Some(_) => return Err("invalid record checksum header"),
+    }
+    Ok(Some(hash))
+}
+
 pub fn replay<F>(path: impl AsRef<Path>, mut apply: F) -> io::Result<ReplayReport>
 where
     F: FnMut(Vec<Bytes>) -> io::Result<()>,
 {
-    let path = path.as_ref();
+    replay_with_meta(path.as_ref(), |_offset, _is_checksummed, record| apply(record))
+}
+
+/// Read the records in `path` in order, passing `(offset, is_checksummed,
+/// record)` to `apply` for each complete record.
+fn replay_with_meta<F>(path: &Path, mut apply: F) -> io::Result<ReplayReport>
+where
+    F: FnMut(u64, bool, Vec<Bytes>) -> io::Result<()>,
+{
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReplayReport::default()),
@@ -1555,24 +1701,74 @@ where
     loop {
         let pending = &buf[pos..];
         if !pending.is_empty() {
-            // `parse_command` also accepts the inline (telnet) form; a log
-            // never contains it, so anything not starting an array is damage.
-            if pending[0] != b'*' {
-                return Err(corrupt(path, offset, "record does not start with '*'"));
-            }
-            match resp::parse_command(pending) {
-                Ok((record, used)) => {
-                    if record.is_empty() {
-                        return Err(corrupt(path, offset, "empty record"));
+            match pending[0] {
+                b'!' => match parse_checksum_header(pending) {
+                    Ok(Some(expected_hash)) => {
+                        let resp_pending = &pending[CHECKSUM_FRAME_LEN..];
+                        if !resp_pending.is_empty() {
+                            if resp_pending[0] != b'*' {
+                                return Err(corrupt(
+                                    path,
+                                    offset,
+                                    "record does not start with '*'",
+                                ));
+                            }
+                            match resp::parse_command(resp_pending) {
+                                Ok((record, resp_used)) => {
+                                    let actual_hash = xxh3_64(&resp_pending[..resp_used]);
+                                    if actual_hash != expected_hash {
+                                        return Err(corrupt(
+                                            path,
+                                            offset,
+                                            "record checksum mismatch",
+                                        ));
+                                    }
+                                    if record.is_empty() {
+                                        return Err(corrupt(path, offset, "empty record"));
+                                    }
+                                    apply(offset, true, record)?;
+                                    let used = CHECKSUM_FRAME_LEN + resp_used;
+                                    pos += used;
+                                    offset += used as u64;
+                                    records += 1;
+                                    continue;
+                                }
+                                Err(ParseError::Invalid(reason)) => {
+                                    return Err(corrupt(path, offset, reason))
+                                }
+                                Err(ParseError::Incomplete) => {}
+                            }
+                        }
                     }
-                    apply(record)?;
-                    pos += used;
-                    offset += used as u64;
-                    records += 1;
-                    continue;
+                    Ok(None) => {}
+                    Err(reason) => return Err(corrupt(path, offset, reason)),
+                },
+                b'*' => match resp::parse_command(pending) {
+                    Ok((record, used)) => {
+                        if record.is_empty() {
+                            return Err(corrupt(path, offset, "empty record"));
+                        }
+                        apply(offset, false, record)?;
+                        pos += used;
+                        offset += used as u64;
+                        records += 1;
+                        continue;
+                    }
+                    Err(ParseError::Invalid(reason)) => {
+                        return Err(corrupt(path, offset, reason))
+                    }
+                    Err(ParseError::Incomplete) => {}
+                },
+                _ => {
+                    // `parse_command` also accepts the inline (telnet) form; a
+                    // log never contains it, so anything not starting a `!`
+                    // checksum frame or `*` array is damage.
+                    return Err(corrupt(
+                        path,
+                        offset,
+                        "record does not start with '!' or '*'",
+                    ));
                 }
-                Err(ParseError::Invalid(reason)) => return Err(corrupt(path, offset, reason)),
-                Err(ParseError::Incomplete) => {}
             }
         }
         if eof {
@@ -1648,13 +1844,56 @@ fn snapshot_tmp_path(path: &Path) -> PathBuf {
 /// it again. (Plain [`replay`] reads the file too, and yields header, footer
 /// and escaped records as they are stored.) Such a record therefore cannot
 /// have the maximum number of elements.
-/// Pre-encoded snapshot records ready to be written into a [`Snapshot`] or
-/// [`SnapshotWriter`] in one contiguous write, avoiding per-record allocations
-/// while copying shards.
+fn parse_wire_len_header(buf: &[u8], mut at: usize, expected_prefix: u8) -> (usize, usize) {
+    debug_assert_eq!(buf[at], expected_prefix);
+    at += 1;
+    let mut n = 0usize;
+    while buf[at] != b'\r' {
+        n = n * 10 + usize::from(buf[at] - b'0');
+        at += 1;
+    }
+    debug_assert_eq!(buf[at + 1], b'\n');
+    (n, at + 2)
+}
+
+fn resp_multibulk_wire_len(buf: &[u8]) -> usize {
+    let (count, mut at) = parse_wire_len_header(buf, 0, b'*');
+    for _ in 0..count {
+        let (bulk_len, body_at) = parse_wire_len_header(buf, at, b'$');
+        at = body_at + bulk_len + 2;
+    }
+    at
+}
+
+/// Strip the 19-byte `!<16-hex>\r\n` prefix before each RESP record in `framed`
+/// to yield pure RESP multibulk records for V1 network replication streams.
+fn strip_checksum_frames(framed: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(framed.len());
+    let mut pos = 0;
+    while pos < framed.len() {
+        debug_assert!(
+            framed.len() >= pos + CHECKSUM_FRAME_LEN && framed[pos] == b'!',
+            "SnapshotChunk record must start with checksum frame"
+        );
+        let resp_start = pos + CHECKSUM_FRAME_LEN;
+        let resp_len = resp_multibulk_wire_len(&framed[resp_start..]);
+        raw.extend_from_slice(&framed[resp_start..resp_start + resp_len]);
+        pos = resp_start + resp_len;
+    }
+    raw
+}
+
+/// Pre-encoded checksum-framed snapshot records ready to be written into a
+/// [`Snapshot`] or [`SnapshotWriter`] in one contiguous write, avoiding
+/// per-record allocations while copying shards.
 #[derive(Default)]
 pub struct SnapshotChunk {
     bytes: Vec<u8>,
     records: u64,
+    /// Lazily populated raw (unframed) RESP view for V1 replication streaming
+    /// (`SnapshotChunk::as_bytes`); never allocated on the on-disk V2 snapshot
+    /// path (`SnapshotWriter::write_chunk`).
+    raw_resp: std::sync::OnceLock<Vec<u8>>,
 }
 
 impl SnapshotChunk {
@@ -1666,6 +1905,7 @@ impl SnapshotChunk {
         SnapshotChunk {
             bytes: Vec::with_capacity(bytes),
             records: 0,
+            raw_resp: std::sync::OnceLock::new(),
         }
     }
 
@@ -1688,26 +1928,32 @@ impl SnapshotChunk {
         const MAX_RETAINED_CAPACITY: usize = 16 * 1024 * 1024;
         self.bytes.clear();
         self.records = 0;
+        let _ = self.raw_resp.take();
         if self.bytes.capacity() > MAX_RETAINED_CAPACITY {
             self.bytes.shrink_to(MAX_RETAINED_CAPACITY);
         }
     }
 
-    /// Raw encoded RESP snapshot records accumulated in this chunk.
+    /// Raw (unframed) encoded RESP snapshot records accumulated in this chunk
+    /// (used by the V1 replication snapshot stream; on-disk V2 snapshots write
+    /// the checksum-framed buffer directly via [`SnapshotWriter::write_chunk`]).
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.raw_resp
+            .get_or_init(|| strip_checksum_frames(&self.bytes))
     }
 
-    /// Append one record, applying the same validation and escaping as
-    /// [`SnapshotWriter::write`].
+    /// Append one record, applying the same validation, escaping, and in-place
+    /// checksum framing as [`SnapshotWriter::write`].
     pub fn push<B: AsRef<[u8]>>(&mut self, record: &[B]) -> io::Result<()> {
         encode_snapshot_record(record, &mut self.bytes)?;
+        let _ = self.raw_resp.take();
         self.records += 1;
         Ok(())
     }
 
     /// Append one record made of `prefix` followed by `tail`, applying the
-    /// same validation and escaping as [`SnapshotWriter::write`].
+    /// same validation, escaping, and in-place checksum framing as
+    /// [`SnapshotWriter::write`].
     pub fn push_prefixed<B: AsRef<[u8]>>(&mut self, prefix: &[&[u8]], tail: &[B]) -> io::Result<()> {
         let len = prefix.len().saturating_add(tail.len());
         let bad = |msg: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, msg.to_string()));
@@ -1731,17 +1977,19 @@ impl SnapshotChunk {
         let size: usize = prefix.iter().map(|p| p.len() + 16).sum::<usize>()
             + tail.iter().map(|p| p.as_ref().len() + 16).sum::<usize>()
             + if escaped { 48 } else { 16 };
-        self.bytes.reserve(size);
-        write_resp_header(&mut self.bytes, b'*', total as usize);
-        if escaped {
-            write_resp_bulk(&mut self.bytes, SNAPSHOT_ESCAPE);
-        }
-        for part in prefix {
-            write_resp_bulk(&mut self.bytes, part);
-        }
-        for part in tail {
-            write_resp_bulk(&mut self.bytes, part.as_ref());
-        }
+        frame_checksummed(&mut self.bytes, size, |out| {
+            write_resp_header(out, b'*', total as usize);
+            if escaped {
+                write_resp_bulk(out, SNAPSHOT_ESCAPE);
+            }
+            for part in prefix {
+                write_resp_bulk(out, part);
+            }
+            for part in tail {
+                write_resp_bulk(out, part.as_ref());
+            }
+        });
+        let _ = self.raw_resp.take();
         self.records += 1;
         Ok(())
     }
@@ -1763,26 +2011,29 @@ impl SnapshotChunk {
             ));
         }
         let extra = db_bytes.map_or(0, |d| d.len() + 32);
-        self.bytes.reserve(key.len() + expiry.len() + value.len() + extra + 64);
-        if let Some(db) = db_bytes {
-            self.bytes.extend_from_slice(b"*6\r\n$6\r\nSELECT\r\n");
-            write_resp_bulk(&mut self.bytes, db);
-            self.bytes.extend_from_slice(b"$6\r\nSTRING\r\n");
-        } else {
-            self.bytes.extend_from_slice(b"*4\r\n$6\r\nSTRING\r\n");
-        }
-        write_resp_bulk(&mut self.bytes, key);
-        write_resp_bulk(&mut self.bytes, expiry);
-        write_resp_bulk(&mut self.bytes, value);
+        let size = key.len() + expiry.len() + value.len() + extra + 64;
+        frame_checksummed(&mut self.bytes, size, |out| {
+            if let Some(db) = db_bytes {
+                out.extend_from_slice(b"*6\r\n$6\r\nSELECT\r\n");
+                write_resp_bulk(out, db);
+                out.extend_from_slice(b"$6\r\nSTRING\r\n");
+            } else {
+                out.extend_from_slice(b"*4\r\n$6\r\nSTRING\r\n");
+            }
+            write_resp_bulk(out, key);
+            write_resp_bulk(out, expiry);
+            write_resp_bulk(out, value);
+        });
+        let _ = self.raw_resp.take();
         self.records += 1;
         Ok(())
     }
 }
 
 /// Flush & initiate background page-cache writeback of `snapshot.resp.tmp`
-/// every 4 MB so dirty pages stay bounded (~8 MB max) and the final `fsync`
+/// every 1 MiB so dirty pages stay bounded (~2 MiB max) and the final `fsync`
 /// does not saturate the NVMe queue or stall WAL writes.
-const SNAPSHOT_SYNC_WINDOW: u64 = 4 * 1024 * 1024;
+const SNAPSHOT_SYNC_WINDOW: u64 = 1024 * 1024;
 
 // `POSIX_FADV_DONTNEED` is 4 on all Linux architectures except s390x (where it
 // is 6), so restrict this best-effort hint to 64-bit targets where 4 is exact.
@@ -1860,7 +2111,7 @@ impl SnapshotWriter {
         };
         writer.put(&[
             Bytes::from_static(SNAPSHOT_MAGIC),
-            Bytes::from_static(SNAPSHOT_VERSION),
+            Bytes::from_static(SNAPSHOT_VERSION_V2),
             Bytes::from(wal_generation.to_string()),
         ])?;
         Ok(writer)
@@ -1990,6 +2241,12 @@ pub struct SnapshotInfo {
     pub records: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotVersion {
+    V1,
+    V2,
+}
+
 /// Read the snapshot at `path`, calling `apply` for each record in order.
 /// Returns `None` if there is no snapshot.
 ///
@@ -2008,21 +2265,31 @@ where
         Err(e) => return Err(e),
     }
 
-    let mut generation: Option<u64> = None;
+    let mut header_info: Option<(SnapshotVersion, u64)> = None;
     // The footer is recognised by its marker, which no data record carries
     // unescaped (see `SnapshotWriter`), not by its position.
     let mut footer: Option<u64> = None;
     let mut applied = 0u64;
-    let mut offset = 0u64;
-    let report = replay(path, |mut record| {
-        let at = offset;
-        offset += encoded_len(&record);
-        if generation.is_none() {
-            generation = Some(
-                parse_header(&record)
-                    .ok_or_else(|| corrupt(path, at, "missing or unsupported snapshot header"))?,
-            );
+    let report = replay_with_meta(path, |at, is_checksummed, mut record| {
+        let Some((version, _)) = header_info else {
+            let (ver, gen) = parse_header(&record)
+                .ok_or_else(|| corrupt(path, at, "missing or unsupported snapshot header"))?;
+            if ver == SnapshotVersion::V2 && !is_checksummed {
+                return Err(corrupt(
+                    path,
+                    at,
+                    "v2 snapshot record is missing checksum frame",
+                ));
+            }
+            header_info = Some((ver, gen));
             return Ok(());
+        };
+        if version == SnapshotVersion::V2 && !is_checksummed {
+            return Err(corrupt(
+                path,
+                at,
+                "v2 snapshot record is missing checksum frame",
+            ));
         }
         if footer.is_some() {
             return Err(corrupt(path, at, "record after the snapshot footer"));
@@ -2030,7 +2297,8 @@ where
         let first = record[0].as_ref();
         if first == SNAPSHOT_END {
             footer = Some(
-                parse_footer(&record).ok_or_else(|| corrupt(path, at, "malformed snapshot footer"))?,
+                parse_footer(&record)
+                    .ok_or_else(|| corrupt(path, at, "malformed snapshot footer"))?,
             );
             return Ok(());
         }
@@ -2049,7 +2317,7 @@ where
     if report.is_torn() {
         return Err(corrupt(path, report.valid_len, "snapshot is truncated"));
     }
-    let Some(wal_generation) = generation else {
+    let Some((_, wal_generation)) = header_info else {
         return Err(corrupt(path, 0, "missing snapshot header"));
     };
     if footer != Some(applied) {
@@ -2070,17 +2338,6 @@ fn is_reserved(first: &[u8]) -> bool {
     first == SNAPSHOT_END || first == SNAPSHOT_ESCAPE
 }
 
-/// Bytes `record` occupies in a file (as a RESP array of bulk strings).
-fn encoded_len(record: &[Bytes]) -> u64 {
-    let digits = |n: usize| n.to_string().len() as u64;
-    let header = 1 + digits(record.len()) + 2;
-    let parts: u64 = record
-        .iter()
-        .map(|part| 1 + digits(part.len()) + 2 + part.len() as u64 + 2)
-        .sum();
-    header + parts
-}
-
 /// A number in the one form the writer produces: decimal digits, no sign, no
 /// leading zero (except `0` itself), within `u64`.
 fn parse_decimal(bytes: &[u8]) -> Option<u64> {
@@ -2093,12 +2350,15 @@ fn parse_decimal(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
-fn parse_header(record: &[Bytes]) -> Option<u64> {
+fn parse_header(record: &[Bytes]) -> Option<(SnapshotVersion, u64)> {
     match record {
-        [magic, version, generation]
-            if magic.as_ref() == SNAPSHOT_MAGIC && version.as_ref() == SNAPSHOT_VERSION =>
-        {
-            parse_decimal(generation)
+        [magic, version, generation] if magic.as_ref() == SNAPSHOT_MAGIC => {
+            let ver = match version.as_ref() {
+                SNAPSHOT_VERSION_V1 => SnapshotVersion::V1,
+                SNAPSHOT_VERSION_V2 => SnapshotVersion::V2,
+                _ => return None,
+            };
+            Some((ver, parse_decimal(generation)?))
         }
         _ => None,
     }
@@ -2582,6 +2842,45 @@ pub struct Snapshot {
     committed: bool,
 }
 
+/// Incrementally shrink a retired WAL file larger than `step` (`32 MiB`) in
+/// `step`-sized steps before unlinking it, bounding per-transaction extent-free
+/// metadata work in the filesystem allocator. Best-effort: open, permission or
+/// truncate errors (e.g. on read-only test directories) are ignored so
+/// `fs::remove_file` proceeds normally.
+fn incremental_truncate_before_unlink(path: &Path) {
+    incremental_truncate_with_step(path, WAL_TRUNCATE_STEP);
+}
+
+fn incremental_truncate_with_step(path: &Path, step: u64) {
+    if step == 0 {
+        return;
+    }
+    let Ok(len) = fs::metadata(path).map(|m| m.len()) else {
+        return;
+    };
+    if len <= step {
+        return;
+    }
+    let Ok(file) = OpenOptions::new().write(true).open(path) else {
+        return;
+    };
+    let mut target = len - step;
+    loop {
+        if file.set_len(target).is_err() {
+            break;
+        }
+        if target == 0 {
+            break;
+        }
+        if target <= step {
+            let _ = file.set_len(0);
+            break;
+        }
+        target -= step;
+        thread::yield_now();
+    }
+}
+
 impl Snapshot {
     /// Add one record.
     pub fn write(&mut self, record: &[Bytes]) -> io::Result<()> {
@@ -2621,6 +2920,7 @@ impl Snapshot {
             Ok(generations) => {
                 for generation in generations.into_iter().filter(|&g| g < self.generation) {
                     let path = wal_path(dir, generation);
+                    incremental_truncate_before_unlink(&path);
                     if let Err(e) = fs::remove_file(&path) {
                         tracing::warn!("removing log generation {generation}: {e}");
                         remaining_prior = remaining_prior
@@ -2683,6 +2983,8 @@ mod tests {
         /// While set, `write_all` waits (after counting itself in `writes_entered`).
         hold_writes: AtomicBool,
         writes_entered: AtomicU64,
+        /// `(offset, len)` ranges passed to `Sink::hint_writeback`.
+        writeback_hints: Mutex<Vec<(u64, u64)>>,
     }
 
     struct FakeSink(Arc<Disk>);
@@ -2717,6 +3019,10 @@ mod tests {
             self.0.synced_len.store(len, Ordering::SeqCst);
             Ok(())
         }
+
+        fn hint_writeback(&self, offset: u64, len: u64) {
+            self.0.writeback_hints.lock().push((offset, len));
+        }
     }
 
     /// A log on a fake disk. Rotation targets are fake disks too, pushed onto
@@ -2744,6 +3050,7 @@ mod tests {
         let wal = Wal::start(
             PathBuf::from("fake"),
             Arc::new(FakeSink(Arc::clone(&disk))),
+            0,
             opener,
             policy,
         )
@@ -2764,9 +3071,18 @@ mod tests {
         let mut out = Vec::new();
         let mut pos = 0;
         while pos < bytes.len() {
-            let (record, used) = resp::parse_command(&bytes[pos..]).unwrap();
+            let expected = parse_checksum_header(&bytes[pos..])
+                .expect("valid checksum header")
+                .expect("complete checksum header");
+            let resp_start = pos + CHECKSUM_FRAME_LEN;
+            let (record, used) = resp::parse_command(&bytes[resp_start..]).unwrap();
+            assert_eq!(
+                xxh3_64(&bytes[resp_start..resp_start + used]),
+                expected,
+                "checksum mismatch in FakeSink buffer at offset {pos}"
+            );
             out.push(record);
-            pos += used;
+            pos = resp_start + used;
         }
         out
     }
@@ -3560,5 +3876,184 @@ mod tests {
         assert_eq!(s5, all_pre_cut);
         assert_eq!(w5, [post_cut, after].concat());
         assert_eq!(rec5.wal_generation, 1);
+    }
+
+    #[test]
+    fn wal_triggers_writeback_hints_every_2mb_and_resets_on_rotate() {
+        let r = rig(FsyncPolicy::EverySec);
+        let chunk_512k = Bytes::from(vec![b'w'; 512 * 1024]);
+        let record = vec![
+            Bytes::from_static(b"SET"),
+            Bytes::from_static(b"big"),
+            chunk_512k,
+        ];
+
+        // 3 writes (~1.5 MiB) stay below WAL_WRITEBACK_WINDOW (2 MiB).
+        for _ in 0..3 {
+            r.wal.append(&record).unwrap();
+        }
+        assert!(r.disk.writeback_hints.lock().is_empty());
+
+        // 4th write crosses 2 MiB -> first non-blocking writeback hint from 0.
+        r.wal.append(&record).unwrap();
+        let first_hints = r.disk.writeback_hints.lock().clone();
+        assert_eq!(first_hints.len(), 1);
+        assert_eq!(first_hints[0].0, 0);
+        assert!(first_hints[0].1 >= WAL_WRITEBACK_WINDOW);
+        let first_end = first_hints[0].0 + first_hints[0].1;
+
+        // Next 4 writes cross 4 MiB -> second contiguous writeback hint.
+        for _ in 0..4 {
+            r.wal.append(&record).unwrap();
+        }
+        let hints = r.disk.writeback_hints.lock().clone();
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[1].0, first_end);
+        assert!(hints[1].1 >= WAL_WRITEBACK_WINDOW);
+
+        // A failed rotation keeps the old sink and its flushed_offset intact.
+        r.fail_rotate.store(true, Ordering::SeqCst);
+        assert!(r.wal.rotate("denied").is_err());
+        r.fail_rotate.store(false, Ordering::SeqCst);
+
+        // A successful rotation resets per-file offset & flushed_offset to 0.
+        r.wal.rotate("next").unwrap();
+        for _ in 0..4 {
+            r.wal.append(&record).unwrap();
+        }
+        let next_disk = Arc::clone(&r.rotated.lock()[0]);
+        let next_hints = next_disk.writeback_hints.lock().clone();
+        assert_eq!(next_hints.len(), 1);
+        assert_eq!(next_hints[0].0, 0);
+        assert!(next_hints[0].1 >= WAL_WRITEBACK_WINDOW);
+        r.wal.close().unwrap();
+
+        // Reopening an existing non-empty WAL starts writeback hints at initial_len.
+        let reopen_disk = Arc::new(Disk::default());
+        let initial_len = 3_000_000u64;
+        let opener: Opener = Box::new(|_| unreachable!());
+        let reopened = Wal::start(
+            PathBuf::from("reopened"),
+            Arc::new(FakeSink(Arc::clone(&reopen_disk))),
+            initial_len,
+            opener,
+            FsyncPolicy::EverySec,
+        )
+        .unwrap();
+        for _ in 0..4 {
+            reopened.append(&record).unwrap();
+        }
+        let reopen_hints = reopen_disk.writeback_hints.lock().clone();
+        assert_eq!(reopen_hints.len(), 1);
+        assert_eq!(reopen_hints[0].0, initial_len);
+        assert!(reopen_hints[0].1 >= WAL_WRITEBACK_WINDOW);
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn incremental_truncate_shrinks_large_retired_wal_and_preserves_trace() {
+        let tmp = TempDir::new("inctrunc");
+        // Small file (<= step) is left untouched by incremental_truncate_with_step.
+        let small = tmp.0.join("small.log");
+        fs::write(&small, vec![b'a'; 1024]).unwrap();
+        incremental_truncate_with_step(&small, 2048);
+        assert_eq!(fs::metadata(&small).unwrap().len(), 1024);
+
+        // Large file (> step) is truncated down to 0 bytes in bounded steps.
+        let large = tmp.0.join("large.log");
+        let f = File::create(&large).unwrap();
+        f.set_len(10_000).unwrap();
+        drop(f);
+        incremental_truncate_with_step(&large, 3_000);
+        assert_eq!(fs::metadata(&large).unwrap().len(), 0);
+
+        // Full DataDir snapshot commit retiring a > 32 MiB WAL generation (> WAL_TRUNCATE_STEP)
+        // removes it cleanly without emitting extra SyncFile events on the retired WAL.
+        let data = tmp.0.join("data");
+        let snapshot = snapshot_path(&data);
+        let (dir, _) = DataDir::open(&data, FsyncPolicy::EverySec, |_, _| Ok(())).unwrap();
+        dir.wal().append(&rec(&["SET", "k", "v"])).unwrap();
+        dir.wal().sync().unwrap();
+        let mut snap = dir.begin_snapshot().unwrap();
+        // Inflate retired wal-0 past 32 MiB (35 MiB sparse tail after cut) before commit.
+        {
+            let wal0 = OpenOptions::new().write(true).open(wal_path(&data, 0)).unwrap();
+            wal0.set_len(WAL_TRUNCATE_STEP + 3 * 1024 * 1024).unwrap();
+        }
+        trace::take(&tmp.0);
+        snap.write(&rec(&["STRING", "k", "", "v"])).unwrap();
+        snap.commit().unwrap();
+        assert!(!wal_path(&data, 0).exists());
+        assert_eq!(dir.wal_bytes(), 0);
+        assert_eq!(
+            trace::take(&tmp.0),
+            vec![
+                SyncFile(snapshot_tmp_path(&snapshot)),
+                Rename(snapshot),
+                SyncDir(data.clone()),
+                SyncDir(data),
+            ]
+        );
+        dir.close().unwrap();
+    }
+
+    #[test]
+    fn snapshot_chunk_frames_in_place_without_allocating_raw_resp_until_requested() {
+        let mut chunk = SnapshotChunk::with_capacity(512);
+        chunk
+            .push_string_record(None, b"k1", b"", b"val!with\r\n*2\r\n$3\r\n\0")
+            .unwrap();
+        chunk
+            .push_string_record(Some(b"3"), b"k2", b"99999", b"v2")
+            .unwrap();
+        chunk.push(&[SNAPSHOT_END, b"0"]).unwrap();
+        chunk
+            .push_prefixed(&[b"LIST", b"l1", b""], &[b"a", b"b"])
+            .unwrap();
+
+        // On-disk snapshot path never initializes `raw_resp` (zero extra allocation).
+        assert!(chunk.raw_resp.get().is_none());
+        assert_eq!(chunk.records(), 4);
+        assert_eq!(chunk.bytes[0], b'!');
+
+        let tmp = TempDir::new("chunk-inplace");
+        let snap_path = tmp.0.join("snapshot.resp");
+        let mut writer = SnapshotWriter::create(&snap_path, 9).unwrap();
+        writer.write_chunk(&chunk).unwrap();
+        assert!(
+            chunk.raw_resp.get().is_none(),
+            "write_chunk must write framed bytes directly without initializing raw_resp"
+        );
+        writer.commit().unwrap();
+
+        // V1 replication path (`as_bytes()`) strips the 19-byte checksum prefixes
+        // into pure RESP multibulk commands.
+        let raw = chunk.as_bytes();
+        assert_eq!(
+            raw.len(),
+            chunk.bytes_len() - (chunk.records() as usize) * CHECKSUM_FRAME_LEN
+        );
+        let mut pos = 0;
+        let mut parsed = Vec::new();
+        while pos < raw.len() {
+            assert_eq!(raw[pos], b'*');
+            let (cmd, used) = resp::parse_command(&raw[pos..]).unwrap();
+            parsed.push(cmd);
+            pos += used;
+        }
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0][1].as_ref(), b"k1");
+        assert_eq!(parsed[1][0].as_ref(), b"SELECT");
+        assert_eq!(parsed[2][0].as_ref(), SNAPSHOT_ESCAPE);
+
+        // Appending another record invalidates the cached `raw_resp` view.
+        chunk.push(&[b"STRING".as_slice(), b"k3", b"", b"v3"]).unwrap();
+        assert!(chunk.raw_resp.get().is_none());
+        assert_eq!(
+            chunk.as_bytes().len(),
+            chunk.bytes_len() - 5 * CHECKSUM_FRAME_LEN
+        );
+        chunk.clear();
+        assert!(chunk.raw_resp.get().is_none());
     }
 }

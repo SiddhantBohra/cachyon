@@ -99,6 +99,15 @@ fn encode(record: &Record) -> Vec<u8> {
     Resp::bulk_array(record.iter().cloned()).to_bytes().to_vec()
 }
 
+fn encode_v2(record: &Record) -> Vec<u8> {
+    let resp = encode(record);
+    let hash = cachyon::xxh3::xxh3_64_with_seed(&resp, 0);
+    let mut framed = Vec::with_capacity(19 + resp.len());
+    framed.extend_from_slice(format!("!{hash:016x}\r\n").as_bytes());
+    framed.extend_from_slice(&resp);
+    framed
+}
+
 fn read_all(path: &Path) -> (Vec<Record>, cachyon::persist::ReplayReport) {
     let mut records = Vec::new();
     let report = replay(path, |r| {
@@ -195,8 +204,9 @@ fn round_trip_under_both_policies() {
         assert_eq!(records, first);
         assert!(!report.is_torn());
         assert_eq!(report.valid_len, fs::metadata(&path).unwrap().len());
-        // The file is exactly the records' RESP encodings, back to back.
-        let expected: Vec<u8> = first.iter().flat_map(encode).collect();
+        // The file is exactly the records' V2 checksum-framed RESP encodings,
+        // back to back.
+        let expected: Vec<u8> = first.iter().flat_map(encode_v2).collect();
         assert_eq!(fs::read(&path).unwrap(), expected);
 
         // Reopening appends; dropping without `close` still flushes.
@@ -845,16 +855,16 @@ fn damaged_snapshot_is_rejected() {
     }
     // A footer whose count disagrees with the contents: a whole record lost
     // from the middle, or one added.
-    let footer = encode(&rec(&["CACHYON-SNAPSHOT-END", "5"]));
+    let footer = encode_v2(&rec(&["CACHYON-SNAPSHOT-END", "5"]));
     let body = &bytes[..bytes.len() - footer.len()];
     assert_eq!(&bytes[body.len()..], &footer[..]);
     for count in ["0", "4", "6"] {
-        let wrong = [body, &encode(&rec(&["CACHYON-SNAPSHOT-END", count]))[..]].concat();
+        let wrong = [body, &encode_v2(&rec(&["CACHYON-SNAPSHOT-END", count]))[..]].concat();
         let err = load(&wrong).expect_err(&format!("footer count {count}"));
         assert!(corruption(&err).is_some(), "{err}");
     }
     // A footer-like record that was not escaped, followed by more records,
-    // is a footer with trailing records, not data.
+    // is a footer with trailing records, not data (checked for both V1 and V2).
     let header = encode(&rec(&["CACHYON-SNAPSHOT", "1", "3"]));
     let unescaped = [
         header.clone(),
@@ -873,14 +883,24 @@ fn damaged_snapshot_is_rejected() {
     .concat();
     assert!(corruption(&load(&needless).unwrap_err()).is_some());
     // A plain log is not a snapshot.
-    let log: Vec<u8> = records.iter().flat_map(encode).collect();
+    let log: Vec<u8> = records.iter().flat_map(encode_v2).collect();
     assert!(corruption(&load(&log).unwrap_err()).is_some());
     // Trailing records after the footer.
-    let trailing = [&bytes[..], &encode(&rec(&["SET", "c", "3"]))[..]].concat();
+    let trailing = [&bytes[..], &encode_v2(&rec(&["SET", "c", "3"]))[..]].concat();
     assert!(corruption(&load(&trailing).unwrap_err()).is_some());
-    // An unknown version.
-    let future = String::from_utf8(bytes.clone()).unwrap().replacen("$1\r\n1\r\n", "$1\r\n2\r\n", 1);
-    assert!(corruption(&load(future.as_bytes()).unwrap_err()).is_some());
+    // An unknown version ("0", "3", "99") is rejected even when properly checksummed.
+    for unknown_ver in ["0", "3", "99"] {
+        let future = [
+            encode_v2(&rec(&["CACHYON-SNAPSHOT", unknown_ver, "3"])),
+            encode_v2(&rec(&["SET", "a", "1"])),
+            encode_v2(&rec(&["CACHYON-SNAPSHOT-END", "1"])),
+        ]
+        .concat();
+        assert!(
+            corruption(&load(&future).unwrap_err()).is_some(),
+            "version {unknown_ver}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1146,7 +1166,7 @@ fn recovery_truncates_a_torn_tail_and_appends_cleanly() {
 
     let (data, recovery, _, from_wal) = open_dir(dir, FsyncPolicy::Always).unwrap();
     assert_eq!(from_wal, records[..5]);
-    assert_eq!(recovery.truncated_bytes, encode(&records[5]).len() as u64 - 3);
+    assert_eq!(recovery.truncated_bytes, encode_v2(&records[5]).len() as u64 - 3);
     data.wal().append(&rec(&["N", "new"])).unwrap();
     drop(data);
     let mut expected = records[..5].to_vec();
@@ -1323,4 +1343,354 @@ fn snapshot_in_a_read_only_data_dir_fails_without_losing_data() {
     data.wal().append(&rec(&["c"])).unwrap();
     drop(data);
     assert_eq!(recover_all(&dir), vec![rec(&["a"]), rec(&["b"]), rec(&["c"])]);
+}
+
+// ---------------------------------------------------------------------------
+// V2 XXH3-64 checksum framing, torn-tail cuts, corruption, & V1 compatibility
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v2_torn_tail_at_every_byte_across_multiple_checksummed_records() {
+    let tmp = TempDir::new("v2-torn-every-byte");
+    let seed_path = tmp.join("seed.log");
+    let path = tmp.join("wal.log");
+    let records: Vec<Record> = vec![
+        rec(&["SET", "key", "value"]),
+        rec(&["RPUSH", "list", "a", "", "c"]),
+        vec![
+            Bytes::from_static(b"SET"),
+            Bytes::from_static(b"bin\r\n!not_a_header\r\n"),
+            Bytes::from_static(b"!0123456789abcdef\r\n*2\r\n$3\r\nfoo\r\n\0"),
+            Bytes::from_static(b""),
+        ],
+    ];
+    let wal = Wal::open(&seed_path, FsyncPolicy::Always).unwrap();
+    for r in &records {
+        wal.append(r).unwrap();
+    }
+    wal.close().unwrap();
+
+    let encoded: Vec<Vec<u8>> = records.iter().map(encode_v2).collect();
+    let full = fs::read(&seed_path).unwrap();
+    assert_eq!(full, encoded.concat());
+    let boundaries: Vec<usize> = encoded
+        .iter()
+        .scan(0, |end, e| {
+            *end += e.len();
+            Some(*end)
+        })
+        .collect();
+    let extra = rec(&["APPENDED", "after", "v2-truncation"]);
+
+    for cut in 0..=full.len() {
+        fs::write(&path, &full[..cut]).unwrap();
+        let complete = boundaries.iter().filter(|&&b| b <= cut).count();
+        let valid = if complete == 0 { 0 } else { boundaries[complete - 1] };
+
+        let (got, report) = read_all(&path);
+        assert_eq!(got, records[..complete], "cut at byte {cut}");
+        assert_eq!(report.valid_len, valid as u64, "cut at byte {cut}");
+        assert_eq!(report.file_len, cut as u64, "cut at byte {cut}");
+        assert_eq!(report.is_torn(), cut != valid, "cut at byte {cut}");
+        assert_eq!(report.torn_bytes(), (cut - valid) as u64, "cut at byte {cut}");
+
+        // Truncate to `report.valid_len`, append a fresh V2 record, and re-read
+        // across EVERY cut byte 0..=full.len() (covering every byte of every
+        // `!<16-hex>\r\n` header and every RESP payload byte).
+        truncate_to(&path, report.valid_len).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), valid as u64);
+        let wal = Wal::open(&path, FsyncPolicy::EverySec).unwrap();
+        wal.append(&extra).unwrap();
+        wal.close().unwrap();
+        let (got_after, report_after) = read_all(&path);
+        let mut expected = records[..complete].to_vec();
+        expected.push(extra.clone());
+        assert_eq!(got_after, expected, "recovery after cut at byte {cut}");
+        assert!(!report_after.is_torn(), "cut at byte {cut}");
+    }
+}
+
+#[test]
+fn single_bit_payload_and_header_corruption_detected_in_wal_and_snapshot() {
+    let tmp = TempDir::new("v2-bitflip");
+    let wal_file = tmp.join("wal.log");
+    let records = vec![
+        rec(&["SET", "alpha", "11111111"]),
+        rec(&["HSET", "beta", "field", "22222222"]),
+        rec(&["RPUSH", "gamma", "33333333", "44444444"]),
+    ];
+    let encoded: Vec<Vec<u8>> = records.iter().map(encode_v2).collect();
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(encoded.iter().scan(0, |acc, e| {
+            *acc += e.len();
+            Some(*acc)
+        }))
+        .collect();
+    let clean_wal = encoded.concat();
+
+    // 1. Single-bit payload flips in every record of a V2 WAL (keeping RESP syntax valid).
+    for (rec_idx, &rec_offset) in starts[..records.len()].iter().enumerate() {
+        let rec_end = starts[rec_idx + 1];
+        // Flip every bit of the final value's payload bytes (just before trailing `\r\n`).
+        for byte_pos in (rec_end - 10)..(rec_end - 2) {
+            for bit in 0..8u8 {
+                let mut damaged = clean_wal.clone();
+                damaged[byte_pos] ^= 1u8 << bit;
+                fs::write(&wal_file, &damaged).unwrap();
+                let mut applied = 0usize;
+                let err = replay(&wal_file, |_| {
+                    applied += 1;
+                    Ok(())
+                })
+                .expect_err("single-bit payload flip in WAL must fail checksum");
+                let info = corruption(&err).expect("must report Corruption");
+                assert_eq!(applied, rec_idx, "byte {byte_pos} bit {bit}");
+                assert_eq!(info.offset, rec_offset as u64, "byte {byte_pos} bit {bit}");
+                assert!(
+                    info.reason.contains("checksum mismatch"),
+                    "unexpected reason: {}",
+                    info.reason
+                );
+            }
+        }
+        // Flipping any hex digit inside `!<16-hex>\r\n` to a different valid lowercase hex digit
+        // must fail with `record checksum mismatch` at `rec_offset`.
+        for hex_idx in 1..=16 {
+            let mut damaged = clean_wal.clone();
+            damaged[rec_offset + hex_idx] = if damaged[rec_offset + hex_idx] == b'0' {
+                b'1'
+            } else {
+                b'0'
+            };
+            fs::write(&wal_file, &damaged).unwrap();
+            let err = replay(&wal_file, |_| Ok(())).unwrap_err();
+            let info = corruption(&err).unwrap();
+            assert_eq!(info.offset, rec_offset as u64);
+            assert!(info.reason.contains("checksum mismatch"), "{}", info.reason);
+        }
+    }
+
+    // 2. Strict `!` checksum-header grammar: non-hex garbage (`!zzzz`), uppercase hex,
+    // malformed CRLF, and non-`*` RESP lead byte must fail IMMEDIATELY as `Corruption`
+    // at `offset` (even when truncated < 19 bytes at EOF — never mistaken for a torn tail!).
+    let prefix_len = encoded[0].len();
+    let bad_tails: &[(&str, &[u8])] = &[
+        ("short non-hex !z at EOF", b"!z"),
+        ("garbage !zzzz at EOF", b"!zzzz"),
+        ("uppercase hex at EOF", b"!0123456789abcdeF"),
+        ("uppercase hex full frame", b"!0123456789ABCDEF\r\n*1\r\n$1\r\na\r\n"),
+        ("space in hex", b"!0123 56789abcdef"),
+        ("NUL in hex", b"!0123\0"),
+        ("LF instead of CR at byte 17", b"!0123456789abcdef\n"),
+        ("bad byte at byte 17", b"!0123456789abcdefX"),
+        ("bad byte after CR at byte 18", b"!0123456789abcdef\rX"),
+        ("inline command after valid header", b"!0123456789abcdef\r\nPING\r\n"),
+        ("non-array RESP after valid header", b"!0123456789abcdef\r\n+OK\r\n"),
+    ];
+    for (label, tail) in bad_tails {
+        let contents = [&encoded[0][..], tail].concat();
+        fs::write(&wal_file, &contents).unwrap();
+        let mut applied = 0usize;
+        let err = replay(&wal_file, |_| {
+            applied += 1;
+            Ok(())
+        })
+        .expect_err(label);
+        let info = corruption(&err).unwrap_or_else(|| panic!("{label}: expected Corruption"));
+        assert_eq!(applied, 1, "{label}");
+        assert_eq!(info.offset, prefix_len as u64, "{label}");
+    }
+
+    // 3. Single-bit payload & header corruption in a V2 Snapshot (header, body records, footer).
+    let snap_good = tmp.join("good.snap");
+    let snap_bad = tmp.join("bad.snap");
+    write_snapshot(&snap_good, 11, &records);
+    let clean_snap = fs::read(&snap_good).unwrap();
+    let hdr_bytes = encode_v2(&rec(&["CACHYON-SNAPSHOT", "2", "11"]));
+    let ftr_bytes = encode_v2(&rec(&["CACHYON-SNAPSHOT-END", "3"]));
+    let snap_offsets = [
+        0usize,
+        hdr_bytes.len(),
+        hdr_bytes.len() + encoded[0].len(),
+        hdr_bytes.len() + encoded[0].len() + encoded[1].len(),
+        clean_snap.len() - ftr_bytes.len(),
+    ];
+    assert_eq!(
+        snap_offsets[4],
+        hdr_bytes.len() + encoded[0].len() + encoded[1].len() + encoded[2].len()
+    );
+    for w in 0..snap_offsets.len() {
+        let rec_start = snap_offsets[w];
+        let rec_end = if w + 1 < snap_offsets.len() {
+            snap_offsets[w + 1]
+        } else {
+            clean_snap.len()
+        };
+        // Flip 1 bit in the final bulk payload byte of this record (header, body, or footer).
+        let target_byte = rec_end - 3;
+        for bit in 0..8u8 {
+            let mut damaged = clean_snap.clone();
+            damaged[target_byte] ^= 1u8 << bit;
+            fs::write(&snap_bad, &damaged).unwrap();
+            let err = load_snapshot(&snap_bad, |_| Ok(())).unwrap_err();
+            let info = corruption(&err).unwrap();
+            assert_eq!(
+                info.offset, rec_start as u64,
+                "snapshot record {w} bit {bit} reported wrong offset"
+            );
+            assert!(info.reason.contains("checksum mismatch"), "{}", info.reason);
+        }
+    }
+}
+
+#[test]
+fn v2_snapshot_rejects_unchecksummed_records_and_reports_exact_offsets() {
+    let tmp = TempDir::new("v2-strict");
+    let path = tmp.join("snapshot.resp");
+    let r0 = rec(&["STRING", "k0", "", "v0"]);
+    let r1 = rec(&["STRING", "k1", "", "v1"]);
+
+    // 1. Un-checksummed `*` V2 header -> rejected at offset 0.
+    let unchecksummed_hdr = [
+        encode(&rec(&["CACHYON-SNAPSHOT", "2", "5"])),
+        encode_v2(&r0),
+        encode_v2(&rec(&["CACHYON-SNAPSHOT-END", "1"])),
+    ]
+    .concat();
+    fs::write(&path, &unchecksummed_hdr).unwrap();
+    let err = load_snapshot(&path, |_| Ok(())).unwrap_err();
+    assert_eq!(corruption(&err).unwrap().offset, 0);
+
+    // 2. Un-checksummed `*` body record inside V2 snapshot -> rejected at exact record offset.
+    let v2_hdr = encode_v2(&rec(&["CACHYON-SNAPSHOT", "2", "5"]));
+    let v2_r0 = encode_v2(&r0);
+    let v1_r1 = encode(&r1);
+    let v2_ftr = encode_v2(&rec(&["CACHYON-SNAPSHOT-END", "2"]));
+    let mixed_body = [v2_hdr.clone(), v2_r0.clone(), v1_r1, v2_ftr.clone()].concat();
+    fs::write(&path, &mixed_body).unwrap();
+    let err = load_snapshot(&path, |_| Ok(())).unwrap_err();
+    let info = corruption(&err).unwrap();
+    assert_eq!(info.offset, (v2_hdr.len() + v2_r0.len()) as u64);
+    assert!(info.reason.contains("missing checksum"), "{}", info.reason);
+
+    // 3. Un-checksummed `*` footer inside V2 snapshot -> rejected at exact footer offset.
+    let v2_r1 = encode_v2(&r1);
+    let v1_ftr = encode(&rec(&["CACHYON-SNAPSHOT-END", "2"]));
+    let mixed_footer = [v2_hdr.clone(), v2_r0.clone(), v2_r1.clone(), v1_ftr].concat();
+    fs::write(&path, &mixed_footer).unwrap();
+    let err = load_snapshot(&path, |_| Ok(())).unwrap_err();
+    let info = corruption(&err).unwrap();
+    assert_eq!(
+        info.offset,
+        (v2_hdr.len() + v2_r0.len() + v2_r1.len()) as u64
+    );
+
+    // 4. Un-checksummed `*` trailing record after V2 footer -> rejected at exact trailing offset.
+    let trailing_v1 = [
+        v2_hdr.clone(),
+        v2_r0.clone(),
+        v2_r1.clone(),
+        v2_ftr.clone(),
+        encode(&r0),
+    ]
+    .concat();
+    fs::write(&path, &trailing_v1).unwrap();
+    let err = load_snapshot(&path, |_| Ok(())).unwrap_err();
+    assert_eq!(
+        corruption(&err).unwrap().offset,
+        (v2_hdr.len() + v2_r0.len() + v2_r1.len() + v2_ftr.len()) as u64
+    );
+
+    // 5. Malformed escaped record inside V2 snapshot reports byte-exact V2 offset
+    // (including 19-byte checksum prefixes of preceding records).
+    let bad_escape_v2 = [
+        v2_hdr.clone(),
+        v2_r0.clone(),
+        encode_v2(&rec(&["CACHYON-SNAPSHOT-ESCAPED", "STRING", "k", "", "v"])),
+        v2_ftr,
+    ]
+    .concat();
+    fs::write(&path, &bad_escape_v2).unwrap();
+    let err = load_snapshot(&path, |_| Ok(())).unwrap_err();
+    let info = corruption(&err).unwrap();
+    assert_eq!(info.offset, (v2_hdr.len() + v2_r0.len()) as u64);
+    assert!(info.reason.contains("malformed escaped record"), "{}", info.reason);
+}
+
+#[test]
+fn v1_backward_compatibility_for_fixtures_and_mixed_v1_v2_wal_upgrade() {
+    // 1. Existing V1 fixture (`tests/fixtures/before_databases`) loads cleanly.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/before_databases");
+    let (snap_records, snap_info) = read_snapshot(&fixture.join("snapshot.resp"));
+    assert_eq!(
+        snap_info,
+        Some(SnapshotInfo {
+            wal_generation: 1,
+            records: snap_records.len() as u64
+        })
+    );
+    assert!(!snap_records.is_empty());
+    let (wal_records, wal_report) = read_all(&fixture.join("wal-00000000000000000001.log"));
+    assert!(!wal_records.is_empty());
+    assert!(!wal_report.is_torn());
+
+    // 2. DataDir upgrade path: V1 `"1"` snapshot + V1 `*` WAL with torn V1 tail
+    // -> recover & truncate -> append V2 `!` records into the same WAL file
+    // -> reopen mixed V1+V2 WAL -> snapshot (upgrading on disk to V2 `"2"`) -> reopen.
+    let tmp = TempDir::new("v1-to-v2-upgrade");
+    let dir = tmp.join("data");
+    fs::create_dir_all(&dir).unwrap();
+    let s0 = rec(&["SET", "from_v1_snap", "1"]);
+    let w0 = rec(&["SET", "from_v1_wal", "2"]);
+    let v1_snap = [
+        encode(&rec(&["CACHYON-SNAPSHOT", "1", "3"])),
+        encode(&s0),
+        encode(&rec(&["CACHYON-SNAPSHOT-END", "1"])),
+    ]
+    .concat();
+    fs::write(snapshot_path(&dir), &v1_snap).unwrap();
+    let mut v1_wal_torn = encode(&w0);
+    v1_wal_torn.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$");
+    fs::write(wal_path(&dir, 3), &v1_wal_torn).unwrap();
+
+    let (data, recovery, from_snap, from_wal) = open_dir(&dir, FsyncPolicy::Always).unwrap();
+    assert_eq!(from_snap, vec![s0.clone()]);
+    assert_eq!(from_wal, vec![w0.clone()]);
+    assert_eq!(recovery.truncated_bytes, 14);
+    assert_eq!(recovery.wal_generation, 3);
+
+    // Appending now writes a V2 `!` checksummed record directly after the V1 `*` record in wal-3.
+    let w1 = rec(&["SET", "from_v2_wal", "3"]);
+    data.wal().append(&w1).unwrap();
+    data.close().unwrap();
+    drop(data);
+
+    let wal3_bytes = fs::read(wal_path(&dir, 3)).unwrap();
+    assert_eq!(wal3_bytes[0], b'*', "first record remains legacy V1");
+    assert_eq!(
+        wal3_bytes[encode(&w0).len()],
+        b'!',
+        "appended record is V2 checksum-framed"
+    );
+
+    // Reopen replays V1 snapshot + mixed V1/V2 WAL cleanly.
+    let (data, _, from_snap2, from_wal2) = open_dir(&dir, FsyncPolicy::Always).unwrap();
+    assert_eq!(from_snap2, vec![s0.clone()]);
+    assert_eq!(from_wal2, vec![w0.clone(), w1.clone()]);
+
+    // Taking a new snapshot upgrades `snapshot.resp` to V2 `"2"` checksummed format.
+    let mut snap = data.begin_snapshot().unwrap();
+    for r in [&s0, &w0, &w1] {
+        snap.write(r).unwrap();
+    }
+    snap.commit().unwrap();
+    let w2 = rec(&["SET", "post_upgrade", "4"]);
+    data.wal().append(&w2).unwrap();
+    data.close().unwrap();
+    drop(data);
+
+    let upgraded_snap = fs::read(snapshot_path(&dir)).unwrap();
+    assert_eq!(upgraded_snap[0], b'!');
+    assert!(upgraded_snap.starts_with(&encode_v2(&rec(&["CACHYON-SNAPSHOT", "2", "4"]))));
+    assert_eq!(recover_all(&dir), vec![s0, w0, w1, w2]);
 }
