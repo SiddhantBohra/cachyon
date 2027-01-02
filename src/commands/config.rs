@@ -910,7 +910,7 @@ mod tests {
         assert_eq!(run(&e, "CONFIG GET masterauth"), bulks(&["masterauth", ""]));
         assert_eq!(run(&e, "CONFIG GET replica-read-only"), bulks(&["replica-read-only", "yes"]));
         assert_eq!(run(&e, "CONFIG GET slave-read-only"), bulks(&["slave-read-only", "yes"]));
-        assert_eq!(run(&e, "CONFIG GET repl-backlog-size"), bulks(&["repl-backlog-size", "67108864"]));
+        assert_eq!(run(&e, "CONFIG GET repl-backlog-size"), bulks(&["repl-backlog-size", "16777216"]));
         assert_eq!(run(&e, "CONFIG GET repl-ping-replica-period"), bulks(&["repl-ping-replica-period", "10"]));
         assert_eq!(run(&e, "CONFIG GET repl-timeout"), bulks(&["repl-timeout", "60"]));
         assert_eq!(run(&e, "CONFIG GET min-replicas-to-write"), bulks(&["min-replicas-to-write", "0"]));

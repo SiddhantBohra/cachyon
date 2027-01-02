@@ -71,10 +71,10 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
 
-/// Default replication backlog size: 64 MiB (lazy-allocated only when a
-/// replica connects; avoids rapid ring-buffer wraps under high-throughput
-/// write storms).
-pub const DEFAULT_REPL_BACKLOG_SIZE: u64 = 64 * 1024 * 1024;
+/// Default replication backlog size: 16 MiB (allocated incrementally on demand
+/// up to capacity only when replication is active; avoids rapid ring-buffer
+/// wraps under high-throughput write storms without inflating small-instance RSS).
+pub const DEFAULT_REPL_BACKLOG_SIZE: u64 = 16 * 1024 * 1024;
 /// Default `min-replicas-max-lag`: 10 seconds (matching Redis).
 pub const DEFAULT_MIN_REPLICAS_MAX_LAG: u64 = 10;
 /// Default `repl-ping-replica-period`: 10 seconds (matching Redis).
@@ -329,9 +329,20 @@ impl Backlog {
         }
     }
 
+    fn reserve_capped(&mut self, needed_len: usize) {
+        debug_assert!(needed_len <= self.capacity);
+        if needed_len > self.buf.capacity() {
+            let next_cap = needed_len
+                .next_power_of_two()
+                .max(64 * 1024)
+                .min(self.capacity);
+            self.buf.reserve_exact(next_cap - self.buf.len());
+        }
+    }
+
     fn activate(&mut self) {
         if !self.active {
-            self.buf = vec![0u8; self.capacity];
+            self.buf.clear();
             self.write_pos = 0;
             self.histlen = 0;
             self.active = true;
@@ -372,9 +383,31 @@ impl Backlog {
         // If the write alone is >= capacity, only its trailing `cap` bytes fit.
         if data.len() >= cap {
             let tail = &data[data.len() - cap..];
-            self.buf[..cap].copy_from_slice(tail);
+            if self.buf.len() == cap {
+                self.buf[..cap].copy_from_slice(tail);
+            } else {
+                self.buf.clear();
+                self.reserve_capped(cap);
+                self.buf.extend_from_slice(tail);
+            }
             self.write_pos = 0;
             self.histlen = cap;
+            return self.current_offset;
+        }
+
+        if self.buf.len() < cap {
+            let grow = (cap - self.buf.len()).min(data.len());
+            self.reserve_capped(self.buf.len() + grow);
+            self.buf.extend_from_slice(&data[..grow]);
+            let rem = data.len() - grow;
+            if rem > 0 {
+                self.buf[..rem].copy_from_slice(&data[grow..]);
+                self.write_pos = rem;
+                self.histlen = cap;
+            } else {
+                self.histlen = self.buf.len();
+                self.write_pos = self.buf.len() % cap;
+            }
             return self.current_offset;
         }
 
@@ -442,25 +475,25 @@ impl Backlog {
             return;
         }
         let keep = self.histlen.min(new_capacity);
-        let mut new_buf = vec![0u8; new_capacity];
+        let mut new_buf = Vec::new();
         if keep > 0 {
+            let alloc_cap = keep.next_power_of_two().max(64 * 1024).min(new_capacity);
+            new_buf.reserve_exact(alloc_cap);
             let from = self.current_offset - keep as u64;
             if let BacklogRead::Data(bytes, _) = self.read_chunk(from, keep) {
-                new_buf[..keep].copy_from_slice(&bytes);
+                new_buf.extend_from_slice(&bytes);
             }
         }
         self.buf = new_buf;
         self.capacity = new_capacity;
-        self.histlen = keep;
-        self.write_pos = keep % new_capacity;
+        self.histlen = self.buf.len();
+        self.write_pos = self.histlen % new_capacity;
     }
 
     /// Reset current offset while keeping the ring active with empty history.
     fn reset_active(&mut self, offset: u64) {
-        if !self.active {
-            self.buf = vec![0u8; self.capacity];
-            self.active = true;
-        }
+        self.active = true;
+        self.buf.clear();
         self.current_offset = offset;
         self.histlen = 0;
         self.write_pos = 0;
@@ -3677,6 +3710,72 @@ mod tests {
         assert_eq!(
             b.read_chunk(19, 100),
             BacklogRead::Data(Bytes::copy_from_slice(&big[6..]), 39)
+        );
+    }
+
+    #[test]
+    fn backlog_grows_incrementally_without_overshooting_capacity() {
+        let cap = 256 * 1024;
+        let mut b = Backlog::new(cap);
+        b.activate();
+        assert_eq!(b.buf.capacity(), 0);
+        assert_eq!(b.first_byte_offset(), 1);
+
+        // Small write allocates 64 KiB, not the full 256 KiB capacity.
+        let small: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        assert_eq!(b.write(&small), 1024);
+        assert_eq!(b.buf.capacity(), 64 * 1024);
+        assert_eq!(
+            b.read_chunk(0, 1024),
+            BacklogRead::Data(Bytes::from(small.clone()), 1024)
+        );
+
+        // reset_active preserves offset semantics without pre-allocating full capacity.
+        b.reset_active(5000);
+        assert_eq!(b.first_byte_offset(), 5001);
+        assert_eq!(b.write(&small[..100]), 5100);
+        assert_eq!(b.first_byte_offset(), 5001);
+        assert_eq!(
+            b.read_chunk(5000, 100),
+            BacklogRead::Data(Bytes::copy_from_slice(&small[..100]), 5100)
+        );
+
+        // Fill up to and wrap past capacity in chunks: Vec must never overshoot `cap`.
+        let mut expected = small[..100].to_vec();
+        for chunk_idx in 0..9u8 {
+            let chunk = vec![chunk_idx.wrapping_add(1); 32 * 1024];
+            b.write(&chunk);
+            expected.extend_from_slice(&chunk);
+        }
+        assert_eq!(b.buf.capacity(), cap);
+        assert_eq!(b.buf.len(), cap);
+        assert_eq!(b.histlen, cap);
+
+        let tail = &expected[expected.len() - cap..];
+        let oldest = b.oldest_offset();
+        assert_eq!(b.read_chunk(oldest - 1, 16), BacklogRead::Evicted);
+        assert_eq!(
+            b.read_chunk(oldest, cap),
+            BacklogRead::Data(Bytes::copy_from_slice(tail), b.current_offset)
+        );
+
+        // Resizing smaller and larger preserves exact trailing bytes without overshooting.
+        let half = 128 * 1024;
+        b.resize(half);
+        assert_eq!(b.buf.capacity(), half);
+        assert_eq!(b.histlen, half);
+        assert_eq!(
+            b.read_chunk(b.oldest_offset(), half),
+            BacklogRead::Data(Bytes::copy_from_slice(&tail[cap - half..]), b.current_offset)
+        );
+
+        let larger = 512 * 1024;
+        b.resize(larger);
+        assert_eq!(b.buf.capacity(), half);
+        assert_eq!(b.histlen, half);
+        assert_eq!(
+            b.read_chunk(b.oldest_offset(), half),
+            BacklogRead::Data(Bytes::copy_from_slice(&tail[cap - half..]), b.current_offset)
         );
     }
 
