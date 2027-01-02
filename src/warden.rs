@@ -2269,10 +2269,16 @@ fn cmd_is_master_down_by_addr(sentinel: &Sentinel, args: &[Bytes]) -> Resp {
                         Resp::Integer(0),
                     ])
                 } else {
-                    // Raft-style one-vote-per-epoch persistence.
+                    // Raft-style one-vote-per-epoch persistence, plus cooldown so
+                    // this voter lets the elected leader finish promoting and
+                    // broadcasting __sentinel__:hello instead of starting a
+                    // competing higher-epoch election mid-failover.
                     if m.leader_epoch < req_epoch && current_epoch <= req_epoch {
                         m.leader = Some(req_runid.into_owned());
                         m.leader_epoch = req_epoch;
+                        let cooldown_ms = m.failover_timeout_ms.clamp(1000, 2500);
+                        m.next_election_after =
+                            Some(Instant::now() + Duration::from_millis(cooldown_ms));
                         voted_event = Some((
                             m.leader.clone().unwrap_or_else(|| "*".to_string()),
                             m.leader_epoch,
@@ -3489,10 +3495,13 @@ fn apply_replica_info(
 ) -> Option<(String, u16)> {
     let mut inner = sentinel.inner.lock();
     let m = inner.masters.get_mut(&snap.name)?;
-    let (m_ip, m_port, failover_idle) = (
+    let (m_ip, m_port, can_demote) = (
         m.ip.clone(),
         m.port,
-        m.failover_state == FailoverState::None,
+        m.failover_state == FailoverState::None
+            && !m.s_down
+            && !m.o_down
+            && m.next_election_after.is_none_or(|t| Instant::now() >= t),
     );
     let r = m.replicas.get_mut(key)?;
     let now = Instant::now();
@@ -3531,8 +3540,12 @@ fn apply_replica_info(
         r.slave_repl_offset = off;
     }
 
-    // Split-brain & stale-master reconfiguration guard.
-    if failover_idle && (r.ip != m_ip || r.port != m_port) {
+    // Split-brain & stale-master reconfiguration guard: only demote a node
+    // back to `m.ip:m.port` when this Warden believes the current primary is
+    // healthy and no failover/election cooldown is active (otherwise we could
+    // accidentally demote a newly promoted primary mid-failover before gossip
+    // arrives!).
+    if can_demote && (r.ip != m_ip || r.port != m_port) {
         let role = info.role.as_deref().unwrap_or("");
         let wrong_master = role == "master"
             || (role == "slave"
@@ -3706,7 +3719,11 @@ async fn attempt_failover(sentinel: &Arc<Sentinel>, master_name: &str, rpc_timeo
         let Some(m) = inner.masters.get_mut(master_name) else {
             return;
         };
-        if (!m.o_down && !m.manual_failover_requested) || m.failover_state != FailoverState::None {
+        if (!m.o_down && !m.manual_failover_requested)
+            || m.failover_state != FailoverState::None
+            || (!m.manual_failover_requested
+                && m.next_election_after.is_some_and(|t| Instant::now() < t))
+        {
             return;
         }
         let was_manual = m.manual_failover_requested;
@@ -3805,7 +3822,7 @@ async fn attempt_failover(sentinel: &Arc<Sentinel>, master_name: &str, rpc_timeo
     }
 
     if votes < required_votes {
-        let backoff_ms = 120 + u64::from(rand::random::<u8>() % 220);
+        let backoff_ms = 1000 + u64::from(rand::random::<u8>()) * 2;
         let mut inner = sentinel.inner.lock();
         if let Some(m) = inner.masters.get_mut(master_name) {
             if m.failover_epoch == epoch {

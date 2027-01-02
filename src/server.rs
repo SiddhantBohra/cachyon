@@ -1947,11 +1947,12 @@ fn run_command(engine: &Engine, client: &mut Client, args: &[Bytes]) -> (Resp, O
             return (redirect, None);
         }
     }
-    // Single relaxed load on standalone primaries; rejects client writes on a
-    // read-only replica (`READONLY`) or primary below `min-replicas-to-write`
-    // (`NOREPLICAS`). Commands inside `MULTI` are checked per command in `EXEC`.
-    if !queueing && engine.replication().write_guard_active() {
-        if let Some(refusal) = engine.replication().write_refusal(args) {
+    // Single relaxed load on standalone primaries; healthy Warden-armed primaries
+    // compare the already-captured `started` timestamp against the L1-resident
+    // lease deadline without calling `command::describe` or `clock_gettime`.
+    // Commands inside `MULTI` are checked per command in `EXEC`.
+    if !queueing {
+        if let Some(refusal) = engine.replication().write_refusal_fast(args, started) {
             if cluster_enabled && !is_asking_cmd {
                 client.cluster_asking = false;
             }
@@ -2439,7 +2440,8 @@ fn transaction_step(
             // to EXEC, each after the reply to the command it shows.
             let mut shown: Vec<Bytes> = Vec::new();
             let run = |args: &[Bytes]| {
-                if let Some(started) = step.replace(Instant::now()) {
+                let exec_now = Instant::now();
+                if let Some(started) = step.replace(exec_now) {
                     client.ran(engine, &queue[ran - 1], started);
                     client.take_lines(ran - 1, &mut shown);
                 }
@@ -2454,14 +2456,12 @@ fn transaction_step(
                         return Turn::Answered(refusal);
                     }
                 }
-                if engine.replication().write_guard_active() {
-                    if let Some(refusal) = engine.replication().write_refusal(args) {
-                        ran += 1;
-                        if !written.is_empty() {
-                            written.push(client.mode & RESP3 | if client.replies == Replies::Off { SILENT } else { 0 });
-                        }
-                        return Turn::Answered(refusal);
+                if let Some(refusal) = engine.replication().write_refusal_fast(args, exec_now) {
+                    ran += 1;
+                    if !written.is_empty() {
+                        written.push(client.mode & RESP3 | if client.replies == Replies::Off { SILENT } else { 0 });
                     }
+                    return Turn::Answered(refusal);
                 }
                 client.show_script(engine, args);
                 // No command is refused here for the connection having

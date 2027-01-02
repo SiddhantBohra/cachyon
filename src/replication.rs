@@ -63,7 +63,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -736,6 +736,11 @@ struct RoleState {
     generation: u64,
 }
 
+/// Bitflags for [`HotFlags::write_guard`]. Zero on standalone primaries so the
+/// hot path pays a single relaxed load and a single branch-not-taken.
+const GUARD_LEASE: u8 = 1 << 0;
+const GUARD_SLOW: u8 = 1 << 1;
+
 /// Cache-line-isolated hot-path replication flags so standalone servers pay
 /// zero false sharing on `GET`/`SET`.
 #[repr(align(128))]
@@ -744,8 +749,10 @@ struct HotFlags {
     /// must be streamed (false on standalone primaries and on replicas, which
     /// forward verbatim upstream bytes instead of re-encoding).
     streaming: AtomicBool,
-    /// True when client writes must be checked against `READONLY` or `NOREPLICAS`.
-    write_guard: AtomicBool,
+    /// Zero when no write guard applies; `GUARD_LEASE` when only a Warden
+    /// quorum lease is armed (fast deadline check skips `command::describe`);
+    /// `GUARD_SLOW` when `replica-read-only` or `min-replicas-to-write` applies.
+    write_guard: AtomicU8,
     /// True when this server is currently a replica.
     is_replica: AtomicBool,
     /// Current primary replication offset (lock-free mirror of `Backlog::current_offset`).
@@ -755,17 +762,23 @@ struct HotFlags {
     /// Current replica active database index, updated atomically alongside
     /// `replica_offset` under `master_apply_lock`.
     replica_db: AtomicU32,
+    /// Monotonic deadline (ns since `boot_instant`) until which at least
+    /// `quorum` Wardens hold valid leases. Placed in `HotFlags` so healthy
+    /// Warden-armed primaries check expiry in L1 cache without calling
+    /// `command::describe`.
+    lease_valid_until_ns: AtomicU64,
 }
 
 impl Default for HotFlags {
     fn default() -> HotFlags {
         HotFlags {
             streaming: AtomicBool::new(false),
-            write_guard: AtomicBool::new(false),
+            write_guard: AtomicU8::new(0),
             is_replica: AtomicBool::new(false),
             master_offset: AtomicU64::new(0),
             replica_offset: AtomicU64::new(0),
             replica_db: AtomicU32::new(0),
+            lease_valid_until_ns: AtomicU64::new(0),
         }
     }
 }
@@ -774,7 +787,7 @@ impl Default for HotFlags {
 struct WardenLeaseState {
     epoch: u64,
     quorum: u32,
-    /// Active lease expirations per Warden ID (`warden_id -> expires_at_mono_ms`).
+    /// Active lease expirations per Warden ID (`warden_id -> expires_at_mono_ns`).
     holders: HashMap<String, u64>,
 }
 
@@ -847,10 +860,6 @@ pub struct Replication {
     /// fenced this primary). Standalone / non-Warden primaries leave this
     /// false so the hot path pays zero cost.
     lease_fencing_enabled: AtomicBool,
-    /// Monotonic deadline (ms since `boot_instant`) until which at least
-    /// `quorum` Wardens hold valid leases. Writes past this instant fail with
-    /// [`WARDEN_FENCED_ERROR`].
-    lease_valid_until_ms: AtomicU64,
     /// Latest Warden configuration epoch observed on this primary.
     lease_epoch: AtomicU64,
     /// Quorum lease holder table (only locked on low-frequency Warden
@@ -906,7 +915,6 @@ impl Replication {
             partial_syncs: AtomicU64::new(0),
             boot_instant: Instant::now(),
             lease_fencing_enabled: AtomicBool::new(false),
-            lease_valid_until_ms: AtomicU64::new(0),
             lease_epoch: AtomicU64::new(0),
             warden_lease: Mutex::new(WardenLeaseState::default()),
         }
@@ -956,7 +964,7 @@ impl Replication {
 
     #[inline(always)]
     pub(crate) fn write_guard_active(&self) -> bool {
-        self.hot.write_guard.load(Ordering::Relaxed)
+        self.hot.write_guard.load(Ordering::Relaxed) != 0
     }
 
     #[inline(always)]
@@ -978,19 +986,31 @@ impl Replication {
     }
 
     fn refresh_write_guard(&self) {
-        let is_rep = self.is_replica();
-        let guard = if is_rep {
-            self.replica_read_only.load(Ordering::Relaxed)
+        let mut mode = 0u8;
+        if self.is_replica() {
+            if self.replica_read_only.load(Ordering::Relaxed) {
+                mode = GUARD_SLOW;
+            }
         } else {
-            self.min_replicas_to_write.load(Ordering::Relaxed) > 0
-                || self.lease_fencing_enabled.load(Ordering::Relaxed)
-        };
-        self.hot.write_guard.store(guard, Ordering::Release);
+            if self.min_replicas_to_write.load(Ordering::Relaxed) > 0 {
+                mode |= GUARD_SLOW;
+            }
+            if self.lease_fencing_enabled.load(Ordering::Relaxed) {
+                mode |= GUARD_LEASE;
+            }
+        }
+        self.hot.write_guard.store(mode, Ordering::Release);
     }
 
     #[inline]
-    fn monotonic_ms(&self) -> u64 {
-        self.boot_instant.elapsed().as_millis() as u64
+    fn monotonic_ns_at(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.boot_instant).as_nanos())
+            .unwrap_or(u64::MAX)
+    }
+
+    #[inline]
+    fn monotonic_ns(&self) -> u64 {
+        self.monotonic_ns_at(Instant::now())
     }
 
     /// Whether Warden quorum-lease self-fencing is currently armed on this primary.
@@ -999,12 +1019,17 @@ impl Replication {
         self.lease_fencing_enabled.load(Ordering::Acquire)
     }
 
+    #[inline]
+    fn is_warden_fenced_at(&self, now: Instant) -> bool {
+        self.monotonic_ns_at(now) > self.hot.lease_valid_until_ns.load(Ordering::Acquire)
+    }
+
     /// Whether this primary is currently self-fenced because its Warden quorum
     /// lease expired or was actively fenced.
     #[inline]
     pub fn is_warden_fenced(&self) -> bool {
         self.lease_fencing_enabled.load(Ordering::Acquire)
-            && self.monotonic_ms() > self.lease_valid_until_ms.load(Ordering::Acquire)
+            && self.monotonic_ns() > self.hot.lease_valid_until_ns.load(Ordering::Acquire)
     }
 
     /// Remaining milliseconds on the active Warden quorum lease (`0` if fenced
@@ -1013,9 +1038,11 @@ impl Replication {
         if !self.warden_lease_active() {
             return 0;
         }
-        self.lease_valid_until_ms
+        self.hot
+            .lease_valid_until_ns
             .load(Ordering::Acquire)
-            .saturating_sub(self.monotonic_ms())
+            .saturating_sub(self.monotonic_ns())
+            / 1_000_000
     }
 
     fn reset_warden_lease(&self) {
@@ -1023,7 +1050,7 @@ impl Replication {
         st.epoch = 0;
         st.quorum = 0;
         st.holders.clear();
-        self.lease_valid_until_ms.store(0, Ordering::Release);
+        self.hot.lease_valid_until_ns.store(0, Ordering::Release);
         self.lease_epoch.store(0, Ordering::Release);
         self.lease_fencing_enabled.store(false, Ordering::Release);
     }
@@ -1041,8 +1068,8 @@ impl Replication {
         if warden_id.is_empty() || quorum == 0 || lease_ms < MIN_WARDEN_LEASE_MS {
             return Err(Resp::error(SYNTAX));
         }
-        let now = self.monotonic_ms();
-        let deadline = now.saturating_add(lease_ms);
+        let now_ns = self.monotonic_ns();
+        let deadline_ns = now_ns.saturating_add(lease_ms.saturating_mul(1_000_000));
         let mut armed_now = false;
         {
             let mut st = self.warden_lease.lock();
@@ -1056,15 +1083,16 @@ impl Replication {
             } else {
                 st.quorum = st.quorum.max(quorum);
             }
-            st.holders.insert(warden_id, deadline);
-            st.holders.retain(|_, exp| *exp > now);
+            st.holders.insert(warden_id, deadline_ns);
+            st.holders.retain(|_, exp| *exp > now_ns);
 
             let needed = st.quorum as usize;
             if st.holders.len() >= needed {
                 let mut deadlines: Vec<u64> = st.holders.values().copied().collect();
                 deadlines.sort_unstable_by(|a, b| b.cmp(a));
                 let quorum_deadline = deadlines[needed - 1];
-                self.lease_valid_until_ms
+                self.hot
+                    .lease_valid_until_ns
                     .store(quorum_deadline, Ordering::Release);
                 self.lease_epoch.store(st.epoch, Ordering::Release);
                 if !self.lease_fencing_enabled.swap(true, Ordering::AcqRel) {
@@ -1090,7 +1118,7 @@ impl Replication {
             }
             st.epoch = epoch;
             st.holders.clear();
-            self.lease_valid_until_ms.store(0, Ordering::Release);
+            self.hot.lease_valid_until_ns.store(0, Ordering::Release);
             self.lease_epoch.store(epoch, Ordering::Release);
             if !self.lease_fencing_enabled.swap(true, Ordering::AcqRel) {
                 armed_now = true;
@@ -1197,17 +1225,56 @@ impl Replication {
 
     // ---- Write guard enforcement (`READONLY` / `NOREPLICAS`) ---------------
 
+    /// Hot-path write guard check reusing a caller-supplied [`Instant`].
+    ///
+    /// - Standalone primary (`write_guard == 0`): single relaxed load, returns `None`.
+    /// - Healthy Warden-armed primary (`write_guard == GUARD_LEASE`): compares
+    ///   `now` against the L1-resident `lease_valid_until_ns` deadline without
+    ///   calling `command::describe` or issuing an extra `clock_gettime`.
+    /// - Expired/fenced lease, replica, or `min-replicas-to-write`: delegates
+    ///   to [`write_refusal_slow`].
+    #[inline(always)]
+    pub(crate) fn write_refusal_fast(&self, args: &[Bytes], now: Instant) -> Option<Resp> {
+        let mode = self.hot.write_guard.load(Ordering::Relaxed);
+        if mode == 0 {
+            return None;
+        }
+        if mode == GUARD_LEASE && !self.is_warden_fenced_at(now) {
+            return None;
+        }
+        self.write_refusal_slow(args, Some(now))
+    }
+
     /// Check whether a client command `args` must be refused due to
     /// `replica-read-only`, Warden quorum-lease self-fencing, or
     /// `min-replicas-to-write`. Only called when [`write_guard_active`] is
     /// `true`.
-    #[inline(never)]
+    #[inline]
     pub(crate) fn write_refusal(&self, args: &[Bytes]) -> Option<Resp> {
+        let mode = self.hot.write_guard.load(Ordering::Relaxed);
+        if mode == 0 {
+            return None;
+        }
+        let now = if mode & GUARD_LEASE != 0 {
+            let t = Instant::now();
+            if mode == GUARD_LEASE && !self.is_warden_fenced_at(t) {
+                return None;
+            }
+            Some(t)
+        } else {
+            None
+        };
+        self.write_refusal_slow(args, now)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_refusal_slow(&self, args: &[Bytes], now: Option<Instant>) -> Option<Resp> {
         let row = command::describe(args).ok()?;
         if !command::is_write(row) {
             return None;
         }
-        self.write_refusal_for_write()
+        self.write_refusal_for_write_at(now)
     }
 
     /// Check whether a known write command (e.g. a write called from inside a
@@ -1215,14 +1282,23 @@ impl Replication {
     /// Warden quorum-lease self-fencing, or `min-replicas-to-write`.
     #[inline(never)]
     pub(crate) fn write_refusal_for_write(&self) -> Option<Resp> {
+        self.write_refusal_for_write_at(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_refusal_for_write_at(&self, now: Option<Instant>) -> Option<Resp> {
         if self.is_replica() {
             if self.replica_read_only() {
                 return Some(Resp::error(READONLY_ERROR));
             }
             return None;
         }
-        if self.is_warden_fenced() {
-            return Some(Resp::error(WARDEN_FENCED_ERROR));
+        if self.lease_fencing_enabled.load(Ordering::Acquire) {
+            let now_ns = now.map_or_else(|| self.monotonic_ns(), |t| self.monotonic_ns_at(t));
+            if now_ns > self.hot.lease_valid_until_ns.load(Ordering::Acquire) {
+                return Some(Resp::error(WARDEN_FENCED_ERROR));
+            }
         }
         let min = self.min_replicas_to_write();
         if min > 0 && self.good_replicas_count() < min {
@@ -3778,6 +3854,14 @@ mod tests {
         assert!(repl.write_guard_active());
         assert!(!repl.is_warden_fenced());
         assert_eq!(repl.write_refusal_for_write(), None);
+        // Healthy Warden-armed fast path allows reads and writes without calling command::describe.
+        assert_eq!(
+            repl.write_refusal_fast(
+                &[Bytes::from_static(b"SET"), Bytes::from_static(b"k"), Bytes::from_static(b"v")],
+                Instant::now()
+            ),
+            None
+        );
 
         // Minority renewal (only w1 keeps renewing while w2 stops) must NOT extend
         // the quorum deadline past w2's expiration.
@@ -3802,18 +3886,28 @@ mod tests {
             repl.write_refusal_for_write(),
             Some(Resp::error(WARDEN_FENCED_ERROR))
         );
-        // Reads are still allowed while fenced.
+        // Reads and unknown commands are still passed through while fenced.
         assert_eq!(
-            repl.write_refusal(&[Bytes::from_static(b"GET"), Bytes::from_static(b"k")]),
+            repl.write_refusal_fast(
+                &[Bytes::from_static(b"GET"), Bytes::from_static(b"k")],
+                Instant::now()
+            ),
+            None
+        );
+        assert_eq!(
+            repl.write_refusal_fast(&[Bytes::from_static(b"NOSUCHCMD")], Instant::now()),
             None
         );
         // Writes are refused with READONLY.
         assert_eq!(
-            repl.write_refusal(&[
-                Bytes::from_static(b"SET"),
-                Bytes::from_static(b"k"),
-                Bytes::from_static(b"v"),
-            ]),
+            repl.write_refusal_fast(
+                &[
+                    Bytes::from_static(b"SET"),
+                    Bytes::from_static(b"k"),
+                    Bytes::from_static(b"v"),
+                ],
+                Instant::now()
+            ),
             Some(Resp::error(WARDEN_FENCED_ERROR))
         );
 

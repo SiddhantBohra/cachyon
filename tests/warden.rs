@@ -620,13 +620,25 @@ async fn three_sentinel_discovery_and_quorum_automatic_failover() {
         Resp::ok()
     );
 
-    wait_until!(
-        Duration::from_secs(6),
-        "sibling replica reconfigured and caught up",
-        {
-            sibling_client.send(&["GET", "ha:after_failover"]).await == Resp::bulk("promoted!")
+    let catchup_deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if sibling_client.send(&["GET", "ha:after_failover"]).await == Resp::bulk("promoted!") {
+            break;
         }
-    );
+        if Instant::now() >= catchup_deadline {
+            let s_info = sibling_client.send(&["INFO", "replication"]).await;
+            let p_info = new_primary_client.send(&["INFO", "replication"]).await;
+            let mut masters = Vec::new();
+            for s in &sentinels {
+                let mut sc = s.client().await;
+                masters.push(resp_to_kv_map(sc.send(&["WARDEN", "MASTER", "mymaster"]).await));
+            }
+            panic!(
+                "sibling replica not caught up!\nnew_primary={new_master_port} sibling={sibling_port}\nprimary_info={p_info:?}\nsibling_info={s_info:?}\nsentinels={masters:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     // 9. Restart the old primary on its original port as a fresh master -> Sentinels
     //    must detect role:master mismatch and automatically demote it to replicate
