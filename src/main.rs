@@ -1066,6 +1066,20 @@ async fn run() -> Result<()> {
         (None, None) => bail!("no listening port configured"),
     }
 
+    // Transition to replica role *before* spawning the HTTP metrics server so
+    // the very first `/readyz` probe on a freshly started replica returns 503
+    // instead of racing ahead and falsely reporting 200 OK as a master.
+    engine.replication().attach_engine(&engine);
+    if let Some(pw) = &config.masterauth {
+        engine.replication().set_masterauth(pw.clone());
+    }
+    if let Some(connector) = &tls_connector {
+        engine.replication().set_tls_connector(Some(connector.clone()));
+    }
+    if let Some((host, port)) = &config.replicaof {
+        engine.replication().set_replicaof(host.clone(), *port);
+    }
+
     let (metrics_stop_tx, mut metrics_stop_rx) = tokio::sync::watch::channel(false);
     let metrics_task = metrics_listener.map(|listener| {
         let engine = Arc::clone(&engine);
@@ -1090,7 +1104,7 @@ async fn run() -> Result<()> {
         requirepass: config.requirepass.clone(),
         aclfile: config.aclfile.clone(),
         enable_debug_command: config.debug_command,
-        replicaof: config.replicaof.clone(),
+        replicaof: None,
         masterauth: config.masterauth.clone(),
         tls_connector,
         cluster: config.cluster.enabled.then_some(config.cluster.clone()),
