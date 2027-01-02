@@ -250,6 +250,9 @@ fn merge_file_and_cli(file: FileConfig, cli: FileConfig) -> FileConfig {
         cluster_announce_bus_port: cli
             .cluster_announce_bus_port
             .or(file.cluster_announce_bus_port),
+        cluster_replica_no_failover: cli
+            .cluster_replica_no_failover
+            .or(file.cluster_replica_no_failover),
         cluster_require_full_coverage: cli
             .cluster_require_full_coverage
             .or(file.cluster_require_full_coverage),
@@ -584,6 +587,10 @@ fn parse_args() -> Result<LaunchMode> {
                 cli.cluster_announce_bus_port =
                     Some(value()?.parse().context("invalid --cluster-announce-bus-port")?);
             }
+            "--cluster-replica-no-failover" | "--cluster-slave-no-failover" => {
+                cli.cluster_replica_no_failover =
+                    Some(parse_yes_no_flag("--cluster-replica-no-failover", &value()?)?);
+            }
             "--cluster-require-full-coverage" => {
                 cli.cluster_require_full_coverage =
                     Some(parse_yes_no_flag("--cluster-require-full-coverage", &value()?)?);
@@ -754,6 +761,7 @@ fn parse_args() -> Result<LaunchMode> {
             announce_port: merged.cluster_announce_port.filter(|&p| p != 0),
             announce_bus_port: merged.cluster_announce_bus_port.filter(|&p| p != 0),
             require_full_coverage: merged.cluster_require_full_coverage.unwrap_or(true),
+            replica_no_failover: merged.cluster_replica_no_failover.unwrap_or(false),
         },
         tracking_table_max_keys: merged.tracking_table_max_keys,
     })))

@@ -15,7 +15,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 /// Run the prompt until the user leaves. Returns the exit code.
-pub fn run(target: &Target, mode: Mode) -> i32 {
+pub fn run(initial_target: &Target, mode: Mode, cluster_mode: bool) -> i32 {
+    let mut target = initial_target.clone();
     let mut editor = match Editor::<CliHelper, DefaultHistory>::new() {
         Ok(editor) => editor,
         Err(error) => {
@@ -92,12 +93,19 @@ pub fn run(target: &Target, mode: Mode) -> i32 {
             }
         }
         let connection = client.as_mut().expect("connected above");
-        match connection.call(args.iter().map(|a| a.as_ref())) {
+        let slices: Vec<&[u8]> = args.iter().map(|a| a.as_ref()).collect();
+        match crate::call_with_redirects(
+            &mut target,
+            connection,
+            &slices,
+            cluster_mode,
+            mode == Mode::Human,
+        ) {
             Ok(reply) => {
                 let _ = io::stdout().write_all(&format(&reply, mode));
             }
             Err(error) => {
-                println!("(error) connection lost: {error}");
+                println!("(error) {error}");
                 client = None;
             }
         }

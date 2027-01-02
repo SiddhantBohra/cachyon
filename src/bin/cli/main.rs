@@ -9,6 +9,7 @@
 
 mod bench;
 mod client;
+mod cluster;
 mod commands;
 mod format;
 mod histogram;
@@ -27,6 +28,7 @@ use std::time::Duration;
 
 const USAGE: &str = "\
 Usage: cachyon-cli [OPTIONS] [COMMAND [ARG ...]]
+       cachyon-cli [OPTIONS] --cluster <SUBCOMMAND> [ARGS] [CLUSTER OPTIONS]
        cachyon-cli [OPTIONS] bench [BENCH OPTIONS]
        cachyon-cli [OPTIONS] latency [LATENCY OPTIONS]
 
@@ -34,6 +36,9 @@ With a command, run it and print the reply. Without one, read commands
 from standard input if it is piped, or else open an interactive prompt.
 
 Tools:
+  --cluster SUBCOMMAND  manage a Cachyon Cluster (create, check, info,
+                        add-node, del-node, reshard, rebalance, fix, call;
+                        try 'cachyon-cli --cluster help')
   bench                 load the server and report ops/s and latency
                         percentiles (cachyon-cli bench --help)
   latency               measure PING round trips, like redis-cli --latency
@@ -53,6 +58,7 @@ Options:
   -n DB                 database number
   -u, --url URL         cachyon://[USER:PASSWORD@]HOST[:PORT][/DB]
                         (redis://... also works)
+  -c                    enable cluster mode (follow MOVED / ASK redirects)
       --raw             print values as they are, one per line
                         (the default when output is not a terminal)
       --no-raw          print typed, quoted values even when piped
@@ -70,6 +76,8 @@ error, 2 for a usage or connection problem.
 
 Examples:
   cachyon-cli SET greeting hello
+  cachyon-cli -c -p 7001 GET foo
+  cachyon-cli --cluster create 127.0.0.1:7001 ... --cluster-replicas 1 --cluster-yes
   cachyon-cli --json HGETALL user:1
   printf 'SET a 1\\nINCR a\\n' | cachyon-cli
   cachyon-cli bench -t set,get -c 50 -P 16
@@ -77,13 +85,14 @@ Examples:
 ";
 
 /// Where to connect.
+#[derive(Clone)]
 pub struct Target {
-    host: String,
-    port: u16,
-    user: Option<String>,
-    password: Option<String>,
-    db: Option<u32>,
-    timeout: Duration,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) user: Option<String>,
+    pub(crate) password: Option<String>,
+    pub(crate) db: Option<u32>,
+    pub(crate) timeout: Duration,
 }
 
 /// Failure opening a connection, authenticating, or selecting a database.
@@ -203,6 +212,7 @@ struct Options {
     mode: Option<Mode>,
     repeat: u64,
     interval: Duration,
+    cluster_mode: bool,
     command: Vec<Vec<u8>>,
 }
 
@@ -210,6 +220,7 @@ enum Parsed {
     Run(Options),
     Bench(Target, bench::Config),
     Latency(Target, latency::Config),
+    Cluster(Target, cluster::Command),
     Exit(ExitCode),
 }
 
@@ -220,10 +231,14 @@ fn main() -> ExitCode {
         Ok(Parsed::Latency(target, config)) => {
             return ExitCode::from(latency::run(&target, &config) as u8)
         }
+        Ok(Parsed::Cluster(target, command)) => {
+            return ExitCode::from(cluster::run(&target, &command) as u8)
+        }
         Ok(Parsed::Exit(code)) => return code,
         Err(message) => {
             let help = match message.split_once(':') {
                 Some((tool @ ("bench" | "latency"), _)) => format!("cachyon-cli {tool} --help"),
+                Some(("cluster", _)) => "cachyon-cli --cluster help".to_string(),
                 _ => "cachyon-cli --help".to_string(),
             };
             eprintln!("cachyon-cli: {message}\nTry '{help}'.");
@@ -235,7 +250,11 @@ fn main() -> ExitCode {
         let mode = options.mode.unwrap_or(if stdout_tty { Mode::Human } else { Mode::Raw });
         one_shot(&options, mode)
     } else if io::stdin().is_terminal() {
-        repl::run(&options.target, options.mode.unwrap_or(Mode::Human))
+        repl::run(
+            &options.target,
+            options.mode.unwrap_or(Mode::Human),
+            options.cluster_mode,
+        )
     } else {
         let mode = options.mode.unwrap_or(if stdout_tty { Mode::Human } else { Mode::Raw });
         piped(&options.target, mode)
@@ -256,7 +275,7 @@ fn os_bytes(arg: std::ffi::OsString) -> Vec<u8> {
 
 /// Handle `name` if it is an option that says where to connect; `value`
 /// takes the option's argument. Shared by the tools' own option parsers.
-fn target_option(
+pub(crate) fn target_option(
     target: &mut Target,
     name: &str,
     value: &mut dyn FnMut() -> Result<String, String>,
@@ -292,6 +311,7 @@ fn parse_args(args: Vec<Vec<u8>>) -> Result<Parsed, String> {
     let mut mode = None;
     let mut repeat = 1;
     let mut interval = Duration::ZERO;
+    let mut cluster_mode = false;
     let mut args = args.into_iter();
     let mut command = Vec::new();
     while let Some(arg) = args.next() {
@@ -346,6 +366,16 @@ fn parse_args(args: Vec<Vec<u8>>) -> Result<Parsed, String> {
             "--raw" => mode = Some(Mode::Raw),
             "--no-raw" => mode = Some(Mode::Human),
             "--json" => mode = Some(Mode::Json),
+            "-c" => cluster_mode = true,
+            "--cluster" => {
+                let rest: Vec<Vec<u8>> = args.collect();
+                return Ok(match cluster::parse(rest, &mut target)
+                    .map_err(|e| format!("cluster: {e}"))?
+                {
+                    Some(cmd) => Parsed::Cluster(target, cmd),
+                    None => Parsed::Exit(ExitCode::SUCCESS),
+                });
+            }
             "-n" => target.db = Some(parse_db_option(&value()?)?),
             "-r" | "--repeat" => {
                 let v = value()?;
@@ -364,6 +394,7 @@ fn parse_args(args: Vec<Vec<u8>>) -> Result<Parsed, String> {
         mode,
         repeat,
         interval,
+        cluster_mode,
         command,
     }))
 }
@@ -489,23 +520,88 @@ fn write_failed(error: &io::Error) -> i32 {
     }
 }
 
+/// Execute one command, following `MOVED` / `ASK` redirects up to 5 hops when
+/// `cluster_mode` is enabled. Updates `target` and `client` on `MOVED`.
+pub(crate) fn call_with_redirects(
+    target: &mut Target,
+    client: &mut Client,
+    args: &[&[u8]],
+    cluster_mode: bool,
+    announce_redirect: bool,
+) -> Result<Reply, String> {
+    let mut reply = client
+        .call(args.iter().copied())
+        .map_err(|e| format!("connection lost: {e}"))?;
+    if !cluster_mode {
+        return Ok(reply);
+    }
+    for _ in 0..5 {
+        let Reply::Error(ref msg) = reply else {
+            return Ok(reply);
+        };
+        let Some((kind, slot, host, port)) = cluster::parse_redirect(msg) else {
+            return Ok(reply);
+        };
+        let next_target = Target {
+            host: host.clone(),
+            port,
+            user: target.user.clone(),
+            password: target.password.clone(),
+            db: None,
+            timeout: target.timeout,
+        };
+        let mut next_client = next_target
+            .connect()
+            .map_err(|e| next_target.connect_error(&e))?;
+        if kind == "ASK" {
+            let _ = next_client
+                .call([b"ASKING".as_slice()])
+                .map_err(|e| format!("connection lost during ASKING: {e}"))?;
+            reply = next_client
+                .call(args.iter().copied())
+                .map_err(|e| format!("connection lost after ASK redirect: {e}"))?;
+        } else {
+            if announce_redirect {
+                println!(
+                    "-> Redirected to slot [{slot}] located at {}",
+                    next_target.label()
+                );
+            }
+            *target = next_target;
+            *client = next_client;
+            reply = client
+                .call(args.iter().copied())
+                .map_err(|e| format!("connection lost after MOVED redirect: {e}"))?;
+        }
+    }
+    Ok(reply)
+}
+
 fn one_shot(options: &Options, mode: Mode) -> i32 {
-    let mut client = match options.target.connect() {
+    let mut target = options.target.clone();
+    let mut client = match target.connect() {
         Ok(client) => client,
         Err(error) => {
-            eprintln!("{}", options.target.connect_error(&error));
+            eprintln!("{}", target.connect_error(&error));
             return error.exit_code();
         }
     };
+    let cmd_slices: Vec<&[u8]> = options.command.iter().map(Vec::as_slice).collect();
     let mut failed = false;
     for i in 0..options.repeat {
         if i > 0 && !options.interval.is_zero() {
             std::thread::sleep(options.interval);
         }
-        let reply = match client.call(options.command.iter().map(Vec::as_slice)) {
+        let reply = match call_with_redirects(
+            &mut target,
+            &mut client,
+            &cmd_slices,
+            options.cluster_mode,
+            false,
+        ) {
             Ok(reply) => reply,
             Err(error) => {
-                eprintln!("cachyon-cli: connection lost: {error}");
+                eprintln!("cachyon-cli: {error}");
                 return 2;
             }
         };

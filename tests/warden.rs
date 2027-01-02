@@ -1461,3 +1461,473 @@ async fn warden_quorum_lease_config_and_dynamic_toggle() {
     primary.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn healed_minority_warden_never_demotes_promoted_primary_and_converges_immediately() {
+    let dir = temp_dir("minority-warden-heal");
+
+    // 1. Start Primary P, partition proxy p_proxy -> P, and Replica R replicating P via p_proxy.
+    let primary = DataNode::start(Options::default()).await;
+    let p_proxy = PartitionProxy::start(primary.addr).await;
+    let replica = DataNode::start(Options {
+        replicaof: Some(("127.0.0.1".to_string(), p_proxy.addr.port())),
+        ..Options::default()
+    })
+    .await;
+
+    let mut pc = primary.client().await;
+    let mut rc = replica.client().await;
+    wait_until!(Duration::from_secs(5), "replica online on primary", {
+        match pc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => String::from_utf8_lossy(&info).contains("connected_slaves:1"),
+            _ => false,
+        }
+    });
+    assert_eq!(pc.send(&["SET", "heal:seed", "v0"]).await, Resp::ok());
+    assert_eq!(pc.send(&["WAIT", "1", "3000"]).await, Resp::Integer(1));
+
+    // 2. Start 3 Wardens (W0, W1, W2; quorum=2, down_after_ms=600) monitoring P via p_proxy.
+    let mut wardens = Vec::new();
+    for i in 0..3 {
+        let mut m = MonitoredMasterConfig::new("mymaster", "127.0.0.1", p_proxy.addr.port(), 2);
+        m.down_after_ms = 600;
+        m.failover_timeout_ms = 5000;
+        m.parallel_syncs = 1;
+        let cfg = SentinelConfig {
+            config_file: Some(dir.join(format!("warden-{i}.conf"))),
+            masters: vec![m],
+            ..SentinelConfig::default()
+        };
+        wardens.push(SentinelNode::start(cfg).await);
+    }
+
+    for (idx, w) in wardens.iter().enumerate() {
+        let mut wc = w.client().await;
+        wait_until!(
+            Duration::from_secs(6),
+            format!("warden {idx} discovers replica and 2 peers"),
+            {
+                let reps_ok = matches!(
+                    wc.send(&["WARDEN", "REPLICAS", "mymaster"]).await,
+                    Resp::Array(reps) if reps.len() == 1
+                );
+                let peers_ok = matches!(
+                    wc.send(&["WARDEN", "SENTINELS", "mymaster"]).await,
+                    Resp::Array(peers) if peers.len() == 2
+                );
+                reps_ok && peers_ok
+            }
+        );
+    }
+
+    wait_until!(Duration::from_secs(4), "primary arms Warden quorum lease", {
+        match pc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => {
+                let s = String::from_utf8_lossy(&info);
+                s.contains("warden_lease_active:1") && s.contains("warden_fenced:0")
+            }
+            _ => false,
+        }
+    });
+
+    // Save W2's stale pre-partition config (config_epoch=0, knows P + R + peers W0/W1),
+    // pointing its monitored master directly at P's real port (modeling Minority Warden
+    // colocated with P on the isolated side of the partition).
+    let w2_stale_conf_path = wardens[2].conf_path.clone().unwrap();
+    let mut w2_stale_cfg = parse_sentinel_conf(&w2_stale_conf_path).unwrap();
+    assert_eq!(w2_stale_cfg.masters[0].config_epoch, 0);
+    w2_stale_cfg.masters[0].ip = "127.0.0.1".to_string();
+    w2_stale_cfg.masters[0].port = primary.addr.port();
+
+    // Isolate W2 (shut down during partition so it stays frozen at config_epoch=0 while
+    // majority W0 & W1 promote R) and blackhole p_proxy.
+    let w2_old = wardens.pop().unwrap();
+    w2_old.shutdown().await;
+    p_proxy.set_blackhole(true);
+
+    // 3. Majority W0 & W1 promote R at config_epoch >= 1 and arm R's Warden quorum lease.
+    wait_until!(Duration::from_secs(8), "majority W0 promotes R", {
+        let mut w0c = wardens[0].client().await;
+        parse_master_addr(
+            w0c.send(&["WARDEN", "GET-MASTER-ADDR-BY-NAME", "mymaster"])
+                .await,
+        ) == Some(("127.0.0.1".to_string(), replica.addr.port()))
+    });
+    wait_until!(Duration::from_secs(5), "promoted R arms lease at epoch >= 1", {
+        match rc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => {
+                let s = String::from_utf8_lossy(&info);
+                s.contains("role:master")
+                    && s.contains("warden_lease_active:1")
+                    && !s.contains("warden_lease_epoch:0")
+            }
+            _ => false,
+        }
+    });
+
+    // 4. Start continuous writes hammering promoted R while we heal the partition and
+    //    reconnect the stale minority Warden (config_epoch=0, seeing P healthy on Side A)!
+    let stop_writer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_stop = Arc::clone(&stop_writer);
+    let write_errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writer_errs = Arc::clone(&write_errors);
+    let writes_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let writer_ok = Arc::clone(&writes_ok);
+    let r_addr = replica.addr;
+    let writer = tokio::spawn(async move {
+        let mut c = Client::connect(r_addr).await;
+        let mut seq = 0u64;
+        while !writer_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let k = format!("heal:live:{seq}");
+            let v = seq.to_string();
+            match c.send(&["SET", &k, &v]).await {
+                Resp::Simple(ok) if ok == b"OK".as_slice() => {
+                    writer_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                other => {
+                    eprintln!("promoted primary write failed at seq {seq}: {other:?}");
+                    writer_errs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            seq += 1;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        seq
+    });
+
+    // Also test an isolated stale minority Warden with unreachable peers: it MUST NOT
+    // demote R even though P is reachable on its side and peers are unreachable.
+    let mut isolated_cfg = w2_stale_cfg.clone();
+    isolated_cfg.config_file = Some(dir.join("warden-isolated.conf"));
+    isolated_cfg.myid = "f".repeat(40);
+    isolated_cfg.masters[0].known_sentinels = vec![
+        ("127.0.0.1".to_string(), 1, "a".repeat(40)),
+        ("127.0.0.1".to_string(), 2, "b".repeat(40)),
+    ];
+    let isolated_w = SentinelNode::start(isolated_cfg).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    isolated_w.shutdown().await;
+
+    // Now reconnect the healed minority Warden W2 (with real W0/W1 peers) AND heal p_proxy!
+    w2_stale_cfg.config_file = Some(dir.join("warden-2-healed.conf"));
+    let w2_healed = SentinelNode::start(w2_stale_cfg).await;
+    p_proxy.set_blackhole(false);
+
+    // Minority W2 must converge quickly to promoted R without ever demoting R!
+    wait_until!(Duration::from_secs(4), "healed minority W2 converges to R", {
+        let mut w2c = w2_healed.client().await;
+        parse_master_addr(
+            w2c.send(&["WARDEN", "GET-MASTER-ADDR-BY-NAME", "mymaster"])
+                .await,
+        ) == Some(("127.0.0.1".to_string(), replica.addr.port()))
+    });
+
+    // Wait for old Primary P to auto-demote to role:slave replicating R.
+    wait_until!(Duration::from_secs(6), "old P auto-demotes and syncs from R", {
+        match pc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => {
+                let s = String::from_utf8_lossy(&info);
+                s.contains("role:slave")
+                    && s.contains(&format!("master_port:{}", replica.addr.port()))
+                    && s.contains("master_link_status:up")
+            }
+            _ => false,
+        }
+    });
+
+    // Let live writes continue a bit longer post-heal, then verify ZERO write errors!
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop_writer.store(true, std::sync::atomic::Ordering::Relaxed);
+    let total_sent = writer.await.unwrap();
+    assert!(
+        writes_ok.load(std::sync::atomic::Ordering::Relaxed) >= 50,
+        "expected continuous writes during heal, got {total_sent}"
+    );
+    assert_eq!(
+        write_errors.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "promoted primary must suffer ZERO READONLY/demotion errors during partition heal"
+    );
+
+    // Final write on R replicates cleanly to demoted old P.
+    assert_eq!(rc.send(&["SET", "heal:final", "converged"]).await, Resp::ok());
+    assert_eq!(rc.send(&["WAIT", "1", "3000"]).await, Resp::Integer(1));
+    assert_eq!(pc.send(&["GET", "heal:final"]).await, Resp::bulk("converged"));
+    assert_eq!(pc.send(&["GET", "heal:seed"]).await, Resp::bulk("v0"));
+
+    w2_healed.shutdown().await;
+    for w in wardens {
+        w.shutdown().await;
+    }
+    drop(p_proxy);
+    primary.shutdown().await;
+    replica.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// TCP proxy that models `iptables DROP`: when blackholed, existing streams stop
+/// forwarding bytes and newly accepted connections are held silently open (no
+/// reply, no EOF) until the partition heals, forcing callers to wait their full
+/// RPC timeout.
+struct SilentBlackholeProxy {
+    addr: SocketAddr,
+    blackhole: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SilentBlackholeProxy {
+    async fn start(target: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (blackhole_tx, blackhole_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut rx = blackhole_rx.clone();
+                if *rx.borrow() {
+                    // Hold socket silently open without responding until healed.
+                    tokio::spawn(async move {
+                        let _hold = inbound;
+                        while rx.changed().await.is_ok() {
+                            if !*rx.borrow() {
+                                break;
+                            }
+                        }
+                    });
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let Ok(mut outbound) = TcpStream::connect(target).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        _ = async {
+                            while rx.changed().await.is_ok() {
+                                if *rx.borrow() {
+                                    break;
+                                }
+                            }
+                        } => {
+                            // Keep inbound silently stalled until healed so open
+                            // connections also hit full RPC timeout.
+                            drop(outbound);
+                            let _hold = inbound;
+                            while rx.changed().await.is_ok() {
+                                if !*rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            blackhole: blackhole_tx,
+            task,
+        }
+    }
+
+    fn set_blackhole(&self, blocked: bool) {
+        let _ = self.blackhole.send(blocked);
+    }
+}
+
+impl Drop for SilentBlackholeProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn blackholed_minority_peer_and_old_primary_never_stall_quorum_lease_on_promoted_primary() {
+    let dir = temp_dir("blackhole-lease-renewal");
+
+    // 1. Primary P behind SilentBlackholeProxy p_proxy; Replica R replicating P via p_proxy.
+    let primary = DataNode::start(Options::default()).await;
+    let p_proxy = SilentBlackholeProxy::start(primary.addr).await;
+    let replica = DataNode::start(Options {
+        replicaof: Some(("127.0.0.1".to_string(), p_proxy.addr.port())),
+        ..Options::default()
+    })
+    .await;
+
+    let mut pc = primary.client().await;
+    let mut rc = replica.client().await;
+    wait_until!(Duration::from_secs(5), "replica online on primary", {
+        match pc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => String::from_utf8_lossy(&info).contains("connected_slaves:1"),
+            _ => false,
+        }
+    });
+    assert_eq!(pc.send(&["SET", "bh:seed", "v0"]).await, Resp::ok());
+    assert_eq!(pc.send(&["WAIT", "1", "3000"]).await, Resp::Integer(1));
+
+    // 2. Start Minority Warden W0 behind SilentBlackholeProxy w0_proxy so W1 & W2
+    //    probe W0 via w0_proxy (announcing w0_proxy's port).
+    let w0_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let w0_real_addr = w0_listener.local_addr().unwrap();
+    drop(w0_listener);
+    let w0_proxy = SilentBlackholeProxy::start(w0_real_addr).await;
+
+    let mut m0 = MonitoredMasterConfig::new("mymaster", "127.0.0.1", p_proxy.addr.port(), 2);
+    m0.down_after_ms = 600;
+    m0.failover_timeout_ms = 5000;
+    m0.parallel_syncs = 1;
+    let w0_cfg = SentinelConfig {
+        port: w0_real_addr.port(),
+        announce_ip: Some("127.0.0.1".to_string()),
+        announce_port: Some(w0_proxy.addr.port()),
+        config_file: Some(dir.join("warden-0.conf")),
+        masters: vec![m0],
+        ..SentinelConfig::default()
+    };
+    let w0 = SentinelNode::start(w0_cfg).await;
+
+    let mut majority_wardens = Vec::new();
+    for i in 1..=2 {
+        let mut m = MonitoredMasterConfig::new("mymaster", "127.0.0.1", p_proxy.addr.port(), 2);
+        m.down_after_ms = 600;
+        m.failover_timeout_ms = 5000;
+        m.parallel_syncs = 1;
+        let cfg = SentinelConfig {
+            config_file: Some(dir.join(format!("warden-{i}.conf"))),
+            masters: vec![m],
+            ..SentinelConfig::default()
+        };
+        majority_wardens.push(SentinelNode::start(cfg).await);
+    }
+
+    for (label, w) in [("W0", &w0), ("W1", &majority_wardens[0]), ("W2", &majority_wardens[1])] {
+        let mut wc = w.client().await;
+        wait_until!(
+            Duration::from_secs(6),
+            format!("{label} discovers replica and 2 peers"),
+            {
+                let reps_ok = matches!(
+                    wc.send(&["WARDEN", "REPLICAS", "mymaster"]).await,
+                    Resp::Array(reps) if reps.len() == 1
+                );
+                let peers_ok = matches!(
+                    wc.send(&["WARDEN", "SENTINELS", "mymaster"]).await,
+                    Resp::Array(peers) if peers.len() == 2
+                );
+                reps_ok && peers_ok
+            }
+        );
+    }
+
+    wait_until!(Duration::from_secs(4), "primary arms Warden quorum lease", {
+        match pc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => {
+                let s = String::from_utf8_lossy(&info);
+                s.contains("warden_lease_active:1") && s.contains("warden_fenced:0")
+            }
+            _ => false,
+        }
+    });
+
+    // 3. Silently blackhole BOTH p_proxy (old Primary) and w0_proxy (Minority Warden W0).
+    //    With down_after_ms=600, lease_ms=480ms and rpc_timeout=300ms: if probe_peers
+    //    (300ms) + probe_replicas (300ms) blocked primary lease renewal, promoted R's
+    //    480ms lease would expire every ~750ms!
+    p_proxy.set_blackhole(true);
+    w0_proxy.set_blackhole(true);
+
+    wait_until!(Duration::from_secs(8), "majority promotes R to master", {
+        let mut w1c = majority_wardens[0].client().await;
+        parse_master_addr(
+            w1c.send(&["WARDEN", "GET-MASTER-ADDR-BY-NAME", "mymaster"])
+                .await,
+        ) == Some(("127.0.0.1".to_string(), replica.addr.port()))
+    });
+    wait_until!(Duration::from_secs(5), "promoted R arms Warden quorum lease", {
+        match rc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => {
+                let s = String::from_utf8_lossy(&info);
+                s.contains("role:master")
+                    && s.contains("warden_lease_active:1")
+                    && s.contains("warden_fenced:0")
+            }
+            _ => false,
+        }
+    });
+
+    // 4. Hammer promoted R every 25ms for 2,500ms (> 5 full 480ms lease windows) while
+    //    BOTH p_proxy and w0_proxy remain silently blackholed. Every SET must return +OK!
+    let mut seq = 0u64;
+    let bh_deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < bh_deadline {
+        let k = format!("bh:live:{seq}");
+        let v = seq.to_string();
+        let reply = rc.send(&["SET", &k, &v]).await;
+        assert_eq!(
+            reply,
+            Resp::ok(),
+            "promoted R suffered lease expiration / error during blackhole at seq {seq}: {reply:?}"
+        );
+        seq += 1;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(seq >= 40, "expected >= 40 continuous writes during blackhole, got {seq}");
+
+    // 5. Heal both blackholes while continuing writes for 1,500ms; verify 0 errors across heal.
+    p_proxy.set_blackhole(false);
+    w0_proxy.set_blackhole(false);
+    let heal_deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < heal_deadline {
+        let k = format!("bh:heal:{seq}");
+        let v = seq.to_string();
+        let reply = rc.send(&["SET", &k, &v]).await;
+        assert_eq!(
+            reply,
+            Resp::ok(),
+            "promoted R suffered error across partition heal at seq {seq}: {reply:?}"
+        );
+        seq += 1;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 6. All 3 Wardens converge on R and old P auto-demotes to role:slave of R.
+    for (label, w) in [("W0", &w0), ("W1", &majority_wardens[0]), ("W2", &majority_wardens[1])] {
+        let mut wc = w.client().await;
+        wait_until!(
+            Duration::from_secs(6),
+            format!("{label} converges on promoted R"),
+            parse_master_addr(
+                wc.send(&["WARDEN", "GET-MASTER-ADDR-BY-NAME", "mymaster"])
+                    .await,
+            ) == Some(("127.0.0.1".to_string(), replica.addr.port()))
+        );
+    }
+    wait_until!(Duration::from_secs(6), "old P auto-demotes and syncs from R", {
+        match pc.send(&["INFO", "replication"]).await {
+            Resp::Bulk(info) => {
+                let s = String::from_utf8_lossy(&info);
+                s.contains("role:slave")
+                    && s.contains(&format!("master_port:{}", replica.addr.port()))
+                    && s.contains("master_link_status:up")
+            }
+            _ => false,
+        }
+    });
+
+    assert_eq!(rc.send(&["SET", "bh:final", "ok"]).await, Resp::ok());
+    assert_eq!(rc.send(&["WAIT", "1", "3000"]).await, Resp::Integer(1));
+    assert_eq!(pc.send(&["GET", "bh:final"]).await, Resp::bulk("ok"));
+    assert_eq!(pc.send(&["GET", "bh:seed"]).await, Resp::bulk("v0"));
+
+    w0.shutdown().await;
+    for w in majority_wardens {
+        w.shutdown().await;
+    }
+    drop(w0_proxy);
+    drop(p_proxy);
+    primary.shutdown().await;
+    replica.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

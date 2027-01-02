@@ -2562,6 +2562,7 @@ struct ParsedInfo {
     master_repl_offset: Option<u64>,
     slave_repl_offset: Option<u64>,
     slave_priority: Option<u32>,
+    warden_lease_epoch: Option<u64>,
     slaves: Vec<DiscoveredSlave>,
 }
 
@@ -2595,6 +2596,7 @@ fn parse_info(text: &str) -> ParsedInfo {
             "master_repl_offset" => info.master_repl_offset = val.parse().ok(),
             "slave_repl_offset" => info.slave_repl_offset = val.parse().ok(),
             "slave_priority" => info.slave_priority = val.parse().ok(),
+            "warden_lease_epoch" => info.warden_lease_epoch = val.parse().ok(),
             k if k.starts_with("slave") && k[5..].bytes().all(|b| b.is_ascii_digit()) && k.len() > 5 => {
                 let mut ip = None;
                 let mut port = None;
@@ -2688,10 +2690,23 @@ async fn run_master_monitor(
     shutdown_rx: &mut watch::Receiver<bool>,
     failover_notify: Arc<Notify>,
 ) {
-    let mut primary_conn: Option<(String, u16, RespClient)> = None;
+    let mut info_conn: Option<(String, u16, RespClient)> = None;
     let mut last_info_poll: Option<Instant> = None;
     let mut last_hello_pub: Option<Instant> = None;
     let mut hello_subs: HashMap<(String, u16), watch::Sender<bool>> = HashMap::new();
+
+    // Dedicated primary heartbeat & Warden quorum-lease renewal task, isolated
+    // from slow/blackholed peer, replica, and INFO probes so an active primary's
+    // quorum lease can never expire while a partitioned peer/replica stalls TCP.
+    let (hb_stop_tx, hb_stop_rx) = watch::channel(false);
+    let hb_notify = Arc::new(Notify::new());
+    let hb_handle = tokio::spawn(run_primary_heartbeat(
+        Arc::clone(&sentinel),
+        master_name.clone(),
+        hb_stop_rx,
+        Arc::clone(&hb_notify),
+        Arc::clone(&failover_notify),
+    ));
 
     loop {
         if *cancel_rx.borrow() || *shutdown_rx.borrow() {
@@ -2701,58 +2716,80 @@ async fn run_master_monitor(
             break;
         };
 
+        let iter_start = Instant::now();
+        let prev_target = (snap.ip.clone(), snap.port);
         let down_after = Duration::from_millis(snap.down_after_ms);
         let ping_divisor = if snap.quorum_lease { 4 } else { 3 };
-        let ping_interval = (down_after / ping_divisor).clamp(Duration::from_millis(50), Duration::from_millis(1000));
-        let info_interval = (down_after / 2).clamp(Duration::from_millis(100), Duration::from_millis(2000));
-        let hello_interval = (down_after / 2).clamp(Duration::from_millis(120), Duration::from_millis(2000));
-        let rpc_timeout = (down_after / 2).clamp(Duration::from_millis(150), Duration::from_millis(2000));
+        let ping_interval = (down_after / ping_divisor)
+            .clamp(Duration::from_millis(50), Duration::from_millis(1000));
+        let info_interval =
+            (down_after / 2).clamp(Duration::from_millis(100), Duration::from_millis(2000));
+        let hello_interval =
+            (down_after / 2).clamp(Duration::from_millis(120), Duration::from_millis(2000));
+        let rpc_timeout =
+            (down_after / 2).clamp(Duration::from_millis(150), Duration::from_millis(2000));
 
         // 1. Keep __sentinel__:hello subscribers running on primary + all known replicas.
         sync_hello_subscribers(&sentinel, &snap, &mut hello_subs);
 
-        // 2. Probe primary (PING + periodic INFO + periodic PUBLISH __sentinel__:hello).
+        // 2. Poll primary INFO + PUBLISH __sentinel__:hello (liveness PING and
+        //    REPLCONF WARDEN-LEASE renewal run concurrently in run_primary_heartbeat).
         let do_info = last_info_poll.is_none_or(|t| t.elapsed() >= info_interval);
         let do_hello = last_hello_pub.is_none_or(|t| t.elapsed() >= hello_interval);
 
-        if primary_conn
+        if info_conn
             .as_ref()
             .is_some_and(|(ip, port, _)| *ip != snap.ip || *port != snap.port)
         {
-            primary_conn = None;
+            info_conn = None;
         }
 
-        probe_primary(
-            &sentinel,
-            &snap,
-            &mut primary_conn,
-            rpc_timeout,
-            do_info,
-            do_hello,
-        )
-        .await;
+        if !snap.s_down && (do_info || do_hello) {
+            poll_primary_info_and_hello(
+                &sentinel,
+                &snap,
+                &mut info_conn,
+                rpc_timeout,
+                do_info,
+                do_hello,
+                &failover_notify,
+            )
+            .await;
 
-        if do_info {
-            last_info_poll = Some(Instant::now());
-        }
-        if do_hello {
-            last_hello_pub = Some(Instant::now());
+            if do_info {
+                last_info_poll = Some(Instant::now());
+            }
+            if do_hello {
+                last_hello_pub = Some(Instant::now());
+            }
         }
 
-        // Refresh snapshot after primary probe (new replicas or s_down may have updated).
+        // Refresh snapshot after primary INFO poll (new replicas may have appeared).
         let Some(snap) = snapshot_master(&sentinel, &master_name) else {
             break;
         };
         sync_hello_subscribers(&sentinel, &snap, &mut hello_subs);
 
-        // 3. Probe known replicas concurrently (PING + periodic INFO + hello + split-brain demotion).
-        if !snap.replicas.is_empty() {
-            probe_replicas(&sentinel, &snap, rpc_timeout, do_info, do_hello).await;
+        // 3. Probe peer Sentinels concurrently for liveness & higher-epoch master
+        //    convergence BEFORE probing replicas so a freshly healed minority Warden
+        //    never sends a stale REPLICAOF to a newly promoted primary.
+        if !snap.peers.is_empty() {
+            probe_peers(&sentinel, &snap, rpc_timeout, do_info).await;
         }
 
-        // 4. Probe peer Sentinels concurrently for liveness.
-        if !snap.peers.is_empty() {
-            probe_peers(&sentinel, &snap, rpc_timeout).await;
+        // Refresh snapshot after peer probes (a higher-epoch master may have been adopted).
+        let Some(snap) = snapshot_master(&sentinel, &master_name) else {
+            break;
+        };
+        if (snap.ip.clone(), snap.port) != prev_target {
+            info_conn = None;
+            hb_notify.notify_one();
+        }
+        sync_hello_subscribers(&sentinel, &snap, &mut hello_subs);
+
+        // 4. Probe known replicas concurrently (PING + periodic INFO + hello + split-brain demotion).
+        if !snap.replicas.is_empty() {
+            probe_replicas(&sentinel, &snap, rpc_timeout, do_info, do_hello).await;
         }
 
         // 5. Check SDOWN -> ODOWN quorum via peer Sentinels.
@@ -2775,13 +2812,17 @@ async fn run_master_monitor(
                     .is_none_or(|t| Instant::now() >= t));
         if can_attempt_failover {
             attempt_failover(&sentinel, &master_name, rpc_timeout).await;
-            primary_conn = None;
+            info_conn = None;
             last_info_poll = None;
             last_hello_pub = None;
+            hb_notify.notify_one();
         }
 
+        let sleep_for = ping_interval
+            .saturating_sub(iter_start.elapsed())
+            .max(Duration::from_millis(10));
         tokio::select! {
-            _ = tokio::time::sleep(ping_interval) => {}
+            _ = tokio::time::sleep(sleep_for) => {}
             _ = failover_notify.notified() => {}
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
@@ -2796,9 +2837,74 @@ async fn run_master_monitor(
         }
     }
 
-    // Tear down all __sentinel__:hello subscriber tasks for this master.
+    // Tear down dedicated heartbeat task and all __sentinel__:hello subscriber tasks.
+    let _ = hb_stop_tx.send(true);
+    let _ = hb_handle.await;
     for (_, tx) in hello_subs.drain() {
         let _ = tx.send(true);
+    }
+}
+
+async fn run_primary_heartbeat(
+    sentinel: Arc<Sentinel>,
+    master_name: String,
+    mut stop_rx: watch::Receiver<bool>,
+    hb_notify: Arc<Notify>,
+    failover_notify: Arc<Notify>,
+) {
+    let mut primary_conn: Option<(String, u16, RespClient)> = None;
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        let Some(snap) = snapshot_master(&sentinel, &master_name) else {
+            break;
+        };
+
+        let tick_start = Instant::now();
+        let down_after = Duration::from_millis(snap.down_after_ms);
+        let (hb_interval, hb_rpc_timeout) = if snap.quorum_lease {
+            let lease_ms = compute_warden_lease_ms(snap.down_after_ms);
+            (
+                Duration::from_millis((lease_ms / 4).clamp(25, 300)),
+                (down_after / 3).clamp(Duration::from_millis(80), Duration::from_millis(800)),
+            )
+        } else {
+            (
+                (down_after / 3).clamp(Duration::from_millis(50), Duration::from_millis(1000)),
+                (down_after / 2).clamp(Duration::from_millis(150), Duration::from_millis(2000)),
+            )
+        };
+
+        if primary_conn
+            .as_ref()
+            .is_some_and(|(ip, port, _)| *ip != snap.ip || *port != snap.port)
+        {
+            primary_conn = None;
+        }
+
+        heartbeat_primary(
+            &sentinel,
+            &snap,
+            &mut primary_conn,
+            hb_rpc_timeout,
+            &failover_notify,
+        )
+        .await;
+
+        let sleep_for = hb_interval
+            .saturating_sub(tick_start.elapsed())
+            .max(Duration::from_millis(10));
+        tokio::select! {
+            _ = tokio::time::sleep(sleep_for) => {}
+            _ = hb_notify.notified() => {}
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -3008,44 +3114,12 @@ fn process_hello_message(sentinel: &Sentinel, expected_master: &str, payload: &s
         }
 
         // Apply higher-epoch master configuration learned via gossip!
-        if m_epoch > m.config_epoch {
-            let old_ip = m.ip.clone();
-            let old_port = m.port;
+        if let Some(ev) = apply_higher_epoch_master_locked(m, m_ip, m_port, m_epoch, now) {
+            dirty = true;
+            switch_event = Some(ev);
+        } else if m_epoch > m.config_epoch {
             m.config_epoch = m_epoch;
             dirty = true;
-            if old_ip != m_ip || old_port != m_port {
-                let new_key = format!("{m_ip}:{m_port}");
-                let promoted_runid = m
-                    .replicas
-                    .remove(&new_key)
-                    .map(|r| r.runid)
-                    .unwrap_or_default();
-                // Track old primary as a replica so if it comes back up it gets demoted.
-                let old_key = format!("{old_ip}:{old_port}");
-                let mut demoted =
-                    ReplicaState::new(old_ip.clone(), old_port, m_ip.to_string(), m_port);
-                demoted.s_down = true;
-                demoted.s_down_since = Some(now);
-                demoted.role_reported = "master".to_string();
-                m.replicas.insert(old_key, demoted);
-
-                m.ip = m_ip.to_string();
-                m.port = m_port;
-                m.runid = promoted_runid;
-                m.s_down = false;
-                m.s_down_since = None;
-                m.o_down = false;
-                m.o_down_since = None;
-                m.failover_state = FailoverState::None;
-                m.manual_failover_requested = false;
-                m.next_election_after = None;
-                m.last_ok_ping_reply = now;
-                m.last_ping_reply = now;
-                m.role_reported = "master".to_string();
-                m.role_reported_time = now;
-
-                switch_event = Some(format!("{m_name} {old_ip} {old_port} {m_ip} {m_port}"));
-            }
         }
     }
 
@@ -3060,13 +3134,62 @@ fn process_hello_message(sentinel: &Sentinel, expected_master: &str, payload: &s
     }
 }
 
-async fn probe_primary(
+/// Apply a higher-epoch master configuration `(m_ip, m_port, m_epoch)` onto
+/// `m`, returning a `+switch-master` payload if the master address changed.
+fn apply_higher_epoch_master_locked(
+    m: &mut MasterState,
+    m_ip: &str,
+    m_port: u16,
+    m_epoch: u64,
+    now: Instant,
+) -> Option<String> {
+    if m_epoch <= m.config_epoch {
+        return None;
+    }
+    let old_ip = m.ip.clone();
+    let old_port = m.port;
+    m.config_epoch = m_epoch;
+    if old_ip == m_ip && old_port == m_port {
+        return None;
+    }
+    let new_key = format!("{m_ip}:{m_port}");
+    let promoted_runid = m
+        .replicas
+        .remove(&new_key)
+        .map(|r| r.runid)
+        .unwrap_or_default();
+    // Track old primary as a replica so if it comes back up it gets demoted.
+    let old_key = format!("{old_ip}:{old_port}");
+    let mut demoted = ReplicaState::new(old_ip.clone(), old_port, m_ip.to_string(), m_port);
+    demoted.s_down = true;
+    demoted.s_down_since = Some(now);
+    demoted.role_reported = "master".to_string();
+    m.replicas.insert(old_key, demoted);
+
+    m.ip = m_ip.to_string();
+    m.port = m_port;
+    m.runid = promoted_runid;
+    m.s_down = false;
+    m.s_down_since = None;
+    m.o_down = false;
+    m.o_down_since = None;
+    m.failover_state = FailoverState::None;
+    m.manual_failover_requested = false;
+    m.next_election_after = None;
+    m.last_ok_ping_reply = now;
+    m.last_ping_reply = now;
+    m.role_reported = "master".to_string();
+    m.role_reported_time = now;
+
+    Some(format!("{} {old_ip} {old_port} {m_ip} {m_port}", m.name))
+}
+
+async fn heartbeat_primary(
     sentinel: &Sentinel,
     snap: &MasterSnapshot,
     conn_slot: &mut Option<(String, u16, RespClient)>,
     rpc_timeout: Duration,
-    do_info: bool,
-    do_hello: bool,
+    failover_notify: &Notify,
 ) {
     // Record ping sent timestamp.
     {
@@ -3090,7 +3213,9 @@ async fn probe_primary(
         {
             Ok(client) => *conn_slot = Some((snap.ip.clone(), snap.port, client)),
             Err(_) => {
-                mark_primary_ping_failed(sentinel, snap);
+                if mark_primary_ping_failed(sentinel, snap) {
+                    failover_notify.notify_one();
+                }
                 return;
             }
         }
@@ -3103,14 +3228,20 @@ async fn probe_primary(
     // PING
     match client.command(&[b"PING"], rpc_timeout).await {
         Ok(Resp::Simple(s)) if s.eq_ignore_ascii_case(b"PONG") => {
-            mark_primary_ping_ok(sentinel, snap);
+            if mark_primary_ping_ok(sentinel, snap) {
+                failover_notify.notify_one();
+            }
         }
         Ok(Resp::Error(e)) if e.starts_with(b"LOADING") || e.starts_with(b"BUSY") => {
-            mark_primary_ping_ok(sentinel, snap);
+            if mark_primary_ping_ok(sentinel, snap) {
+                failover_notify.notify_one();
+            }
         }
         _ => {
             *conn_slot = None;
-            mark_primary_ping_failed(sentinel, snap);
+            if mark_primary_ping_failed(sentinel, snap) {
+                failover_notify.notify_one();
+            }
             return;
         }
     }
@@ -3159,10 +3290,38 @@ async fn probe_primary(
             Ok(Resp::Simple(_)) | Ok(Resp::Error(_)) | Ok(_) => {}
             Err(_) => {
                 *conn_slot = None;
-                return;
             }
         }
     }
+}
+
+async fn poll_primary_info_and_hello(
+    sentinel: &Sentinel,
+    snap: &MasterSnapshot,
+    conn_slot: &mut Option<(String, u16, RespClient)>,
+    rpc_timeout: Duration,
+    do_info: bool,
+    do_hello: bool,
+    failover_notify: &Notify,
+) {
+    if conn_slot.is_none() {
+        match RespClient::connect(
+            &snap.ip,
+            snap.port,
+            snap.auth_user.as_deref(),
+            snap.auth_pass.as_deref(),
+            rpc_timeout,
+        )
+        .await
+        {
+            Ok(client) => *conn_slot = Some((snap.ip.clone(), snap.port, client)),
+            Err(_) => return,
+        }
+    }
+
+    let Some((_, _, client)) = conn_slot.as_mut() else {
+        return;
+    };
 
     // Periodic INFO
     if do_info {
@@ -3170,7 +3329,9 @@ async fn probe_primary(
             Ok(Resp::Bulk(body)) => {
                 let text = String::from_utf8_lossy(&body);
                 let parsed = parse_info(&text);
-                apply_primary_info(sentinel, snap, parsed);
+                if apply_primary_info(sentinel, snap, parsed) {
+                    failover_notify.notify_one();
+                }
             }
             Ok(_) => {}
             Err(_) => {
@@ -3197,30 +3358,49 @@ async fn probe_primary(
     }
 }
 
-fn mark_primary_ping_ok(sentinel: &Sentinel, snap: &MasterSnapshot) {
+fn is_role_mismatch_sdown(m: &MasterState, now: Instant) -> bool {
+    m.role_reported == "slave"
+        && now.duration_since(m.role_reported_time)
+            >= Duration::from_millis(m.down_after_ms.saturating_add(2000))
+}
+
+fn mark_primary_ping_ok(sentinel: &Sentinel, snap: &MasterSnapshot) -> bool {
+    let mut entered_sdown = None;
     let mut cleared_sdown = None;
     let mut cleared_odown = None;
     {
         let mut inner = sentinel.inner.lock();
         let Some(m) = inner.masters.get_mut(&snap.name) else {
-            return;
+            return false;
         };
         if m.ip != snap.ip || m.port != snap.port {
-            return;
+            return false;
         }
         let now = Instant::now();
         m.last_ok_ping_reply = now;
         m.last_ping_reply = now;
-        if m.s_down {
-            m.s_down = false;
-            m.s_down_since = None;
-            cleared_sdown = Some(format!("master {} {} {}", m.name, m.ip, m.port));
+        if is_role_mismatch_sdown(m, now) {
+            if !m.s_down {
+                m.s_down = true;
+                m.s_down_since = Some(now);
+                entered_sdown = Some(format!("master {} {} {}", m.name, m.ip, m.port));
+            }
+        } else {
+            if m.s_down {
+                m.s_down = false;
+                m.s_down_since = None;
+                cleared_sdown = Some(format!("master {} {} {}", m.name, m.ip, m.port));
+            }
+            if m.o_down {
+                m.o_down = false;
+                m.o_down_since = None;
+                cleared_odown = Some(format!("master {} {} {}", m.name, m.ip, m.port));
+            }
         }
-        if m.o_down {
-            m.o_down = false;
-            m.o_down_since = None;
-            cleared_odown = Some(format!("master {} {} {}", m.name, m.ip, m.port));
-        }
+    }
+    let newly_sdown = entered_sdown.is_some();
+    if let Some(ev) = entered_sdown {
+        sentinel.publish_event("+sdown", ev);
     }
     if let Some(ev) = cleared_sdown {
         sentinel.publish_event("-sdown", ev);
@@ -3228,40 +3408,46 @@ fn mark_primary_ping_ok(sentinel: &Sentinel, snap: &MasterSnapshot) {
     if let Some(ev) = cleared_odown {
         sentinel.publish_event("-odown", ev);
     }
+    newly_sdown
 }
 
-fn mark_primary_ping_failed(sentinel: &Sentinel, snap: &MasterSnapshot) {
+fn mark_primary_ping_failed(sentinel: &Sentinel, snap: &MasterSnapshot) -> bool {
     let mut entered_sdown = None;
     {
         let mut inner = sentinel.inner.lock();
         let Some(m) = inner.masters.get_mut(&snap.name) else {
-            return;
+            return false;
         };
         if m.ip != snap.ip || m.port != snap.port {
-            return;
+            return false;
         }
         let now = Instant::now();
-        if !m.s_down && now.duration_since(m.last_ok_ping_reply) >= Duration::from_millis(m.down_after_ms) {
+        if !m.s_down
+            && now.duration_since(m.last_ok_ping_reply) >= Duration::from_millis(m.down_after_ms)
+        {
             m.s_down = true;
             m.s_down_since = Some(now);
             entered_sdown = Some(format!("master {} {} {}", m.name, m.ip, m.port));
         }
     }
+    let newly_sdown = entered_sdown.is_some();
     if let Some(ev) = entered_sdown {
         sentinel.publish_event("+sdown", ev);
     }
+    newly_sdown
 }
 
-fn apply_primary_info(sentinel: &Sentinel, snap: &MasterSnapshot, info: ParsedInfo) {
+fn apply_primary_info(sentinel: &Sentinel, snap: &MasterSnapshot, info: ParsedInfo) -> bool {
     let mut new_slave_events = Vec::new();
+    let mut entered_sdown = None;
     let mut dirty = false;
     {
         let mut inner = sentinel.inner.lock();
         let Some(m) = inner.masters.get_mut(&snap.name) else {
-            return;
+            return false;
         };
         if m.ip != snap.ip || m.port != snap.port {
-            return;
+            return false;
         }
         let now = Instant::now();
         m.info_refresh = Some(now);
@@ -3273,6 +3459,11 @@ fn apply_primary_info(sentinel: &Sentinel, snap: &MasterSnapshot, info: ParsedIn
                 m.role_reported = role;
                 m.role_reported_time = now;
             }
+        }
+        if is_role_mismatch_sdown(m, now) && !m.s_down {
+            m.s_down = true;
+            m.s_down_since = Some(now);
+            entered_sdown = Some(format!("master {} {} {}", m.name, m.ip, m.port));
         }
         if let Some(offset) = info.master_repl_offset {
             m.master_repl_offset = offset;
@@ -3307,12 +3498,17 @@ fn apply_primary_info(sentinel: &Sentinel, snap: &MasterSnapshot, info: ParsedIn
             }
         }
     }
+    let newly_sdown = entered_sdown.is_some();
+    if let Some(ev) = entered_sdown {
+        sentinel.publish_event("+sdown", ev);
+    }
     for ev in new_slave_events {
         sentinel.publish_event("+slave", ev);
     }
     if dirty {
         sentinel.flush_config_best_effort();
     }
+    newly_sdown
 }
 
 async fn probe_replicas(
@@ -3386,6 +3582,23 @@ async fn probe_one_replica(
             let parsed = parse_info(&String::from_utf8_lossy(&body));
             let need_demote = apply_replica_info(sentinel, snap, key, &parsed);
             if let Some((target_ip, target_port)) = need_demote {
+                // Re-verify under lock right before issuing REPLICAOF so a
+                // concurrent __sentinel__:hello or peer-sync epoch switch cannot
+                // race into a stale demotion of a newly promoted primary.
+                let still_valid = {
+                    let inner = sentinel.inner.lock();
+                    inner.masters.get(&snap.name).is_some_and(|m| {
+                        m.ip == target_ip
+                            && m.port == target_port
+                            && m.failover_state == FailoverState::None
+                            && !m.s_down
+                            && !m.o_down
+                            && (m.ip != rip || m.port != rport)
+                    })
+                };
+                if !still_valid {
+                    return;
+                }
                 if let Some(pass) = &snap.auth_pass {
                     let _ = client
                         .command(&[b"CONFIG", b"SET", b"masterauth", pass.as_bytes()], rpc_timeout)
@@ -3491,10 +3704,23 @@ fn apply_replica_info(
 ) -> Option<(String, u16)> {
     let mut inner = sentinel.inner.lock();
     let m = inner.masters.get_mut(&snap.name)?;
+    let has_quorum = if m.sentinels.is_empty() && m.quorum <= 1 {
+        true
+    } else {
+        let total = 1 + m.sentinels.len();
+        let majority = total / 2 + 1;
+        let live = 1 + m.sentinels.values().filter(|p| !p.s_down).count();
+        live >= (m.quorum as usize).max(majority)
+    };
+    let lease_epoch_ok = info
+        .warden_lease_epoch
+        .is_none_or(|lease_ep| lease_ep <= m.config_epoch);
     let (m_ip, m_port, can_demote) = (
         m.ip.clone(),
         m.port,
-        m.failover_state == FailoverState::None
+        has_quorum
+            && lease_epoch_ok
+            && m.failover_state == FailoverState::None
             && !m.s_down
             && !m.o_down
             && m.next_election_after.is_none_or(|t| Instant::now() >= t),
@@ -3554,13 +3780,49 @@ fn apply_replica_info(
     None
 }
 
-async fn probe_peers(sentinel: &Arc<Sentinel>, snap: &MasterSnapshot, rpc_timeout: Duration) {
+fn parse_peer_master_reply(reply: &Resp) -> Option<(String, u16, u64)> {
+    let Resp::Array(items) = reply else {
+        return None;
+    };
+    let mut ip = None;
+    let mut port = None;
+    let mut config_epoch = None;
+    for pair in items.chunks_exact(2) {
+        let (Resp::Bulk(k), Resp::Bulk(v)) = (&pair[0], &pair[1]) else {
+            continue;
+        };
+        let key = std::str::from_utf8(k).ok()?;
+        let val = std::str::from_utf8(v).ok()?;
+        match key {
+            "ip" => ip = Some(val.to_string()),
+            "port" => port = val.parse::<u16>().ok(),
+            "config-epoch" => config_epoch = val.parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    Some((ip?, port?, config_epoch?))
+}
+
+async fn probe_peers(
+    sentinel: &Arc<Sentinel>,
+    snap: &MasterSnapshot,
+    rpc_timeout: Duration,
+    do_info: bool,
+) {
     let mut handles = Vec::with_capacity(snap.peers.len());
     for (key, sip, sport) in snap.peers.clone() {
         let s = Arc::clone(sentinel);
         let mname = snap.name.clone();
         handles.push(tokio::spawn(async move {
-            let ok = match RespClient::connect(
+            let was_s_down = {
+                let inner = s.inner.lock();
+                inner
+                    .masters
+                    .get(&mname)
+                    .and_then(|m| m.sentinels.get(&key))
+                    .is_some_and(|p| p.s_down)
+            };
+            let (ok, peer_master) = match RespClient::connect(
                 &sip,
                 sport,
                 None,
@@ -3569,20 +3831,34 @@ async fn probe_peers(sentinel: &Arc<Sentinel>, snap: &MasterSnapshot, rpc_timeou
             )
             .await
             {
-                Ok(mut client) => matches!(
-                    client.command(&[b"PING"], rpc_timeout).await,
-                    Ok(Resp::Simple(p)) if p.eq_ignore_ascii_case(b"PONG")
-                ),
-                Err(_) => false,
+                Ok(mut client) => {
+                    let ping_ok = matches!(
+                        client.command(&[b"PING"], rpc_timeout).await,
+                        Ok(Resp::Simple(p)) if p.eq_ignore_ascii_case(b"PONG")
+                    );
+                    let master_info = if ping_ok && (was_s_down || do_info) {
+                        client
+                            .command(&[b"SENTINEL", b"MASTER", mname.as_bytes()], rpc_timeout)
+                            .await
+                            .ok()
+                            .and_then(|r| parse_peer_master_reply(&r))
+                    } else {
+                        None
+                    };
+                    (ping_ok, master_info)
+                }
+                Err(_) => (false, None),
             };
             let mut event: Option<(&'static str, String)> = None;
+            let mut switch_event: Option<String> = None;
+            let mut dirty = false;
             {
                 let mut inner = s.inner.lock();
                 if let Some(m) = inner.masters.get_mut(&mname) {
                     let down_after = Duration::from_millis(m.down_after_ms);
                     let (mn, mi, mp) = (m.name.clone(), m.ip.clone(), m.port);
+                    let now = Instant::now();
                     if let Some(peer) = m.sentinels.get_mut(&key) {
-                        let now = Instant::now();
                         peer.last_ping_sent = now;
                         if ok {
                             peer.last_ok_ping_reply = now;
@@ -3612,10 +3888,26 @@ async fn probe_peers(sentinel: &Arc<Sentinel>, snap: &MasterSnapshot, rpc_timeou
                             ));
                         }
                     }
+                    if let Some((pm_ip, pm_port, pm_epoch)) = peer_master {
+                        if pm_port > 0 && pm_epoch > m.config_epoch {
+                            if let Some(ev) =
+                                apply_higher_epoch_master_locked(m, &pm_ip, pm_port, pm_epoch, now)
+                            {
+                                switch_event = Some(ev);
+                            }
+                            dirty = true;
+                        }
+                    }
                 }
             }
             if let Some((ch, msg)) = event {
                 s.publish_event(ch, msg);
+            }
+            if let Some(ev) = switch_event {
+                s.publish_event("+switch-master", ev);
+            }
+            if dirty {
+                s.flush_config_best_effort();
             }
         }));
     }

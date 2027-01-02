@@ -15,7 +15,7 @@ use crate::store::now_ms;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::net::SocketAddr;
@@ -89,6 +89,8 @@ const MSG_FAIL: u8 = 4;
 const MSG_UPDATE: u8 = 5;
 const MSG_PUBLISH: u8 = 6;
 const MSG_SPUBLISH: u8 = 7;
+const MSG_FAILOVER_AUTH_REQUEST: u8 = 8;
+const MSG_FAILOVER_AUTH_ACK: u8 = 9;
 
 // Node flag bits on the wire.
 const WIRE_FLAG_MASTER: u16 = 1 << 0;
@@ -255,6 +257,7 @@ pub struct ClusterConfig {
     pub announce_port: Option<u16>,
     pub announce_bus_port: Option<u16>,
     pub require_full_coverage: bool,
+    pub replica_no_failover: bool,
 }
 
 impl Default for ClusterConfig {
@@ -268,6 +271,7 @@ impl Default for ClusterConfig {
             announce_port: None,
             announce_bus_port: None,
             require_full_coverage: true,
+            replica_no_failover: false,
         }
     }
 }
@@ -423,6 +427,8 @@ pub struct ClusterStats {
     pub update_sent: u64,
     pub publish_sent: u64,
     pub spublish_sent: u64,
+    pub auth_req_sent: u64,
+    pub auth_ack_sent: u64,
     pub ping_received: u64,
     pub pong_received: u64,
     pub meet_received: u64,
@@ -430,6 +436,8 @@ pub struct ClusterStats {
     pub update_received: u64,
     pub publish_received: u64,
     pub spublish_received: u64,
+    pub auth_req_received: u64,
+    pub auth_ack_received: u64,
 }
 
 impl ClusterStats {
@@ -441,6 +449,8 @@ impl ClusterStats {
             + self.update_sent
             + self.publish_sent
             + self.spublish_sent
+            + self.auth_req_sent
+            + self.auth_ack_sent
     }
 
     pub fn total_received(&self) -> u64 {
@@ -451,6 +461,8 @@ impl ClusterStats {
             + self.update_received
             + self.publish_received
             + self.spublish_received
+            + self.auth_req_received
+            + self.auth_ack_received
     }
 }
 
@@ -459,6 +471,11 @@ pub struct ClusterState {
     pub my_shard_id: String,
     pub current_epoch: u64,
     pub last_vote_epoch: u64,
+    pub failover_auth_time: Option<Instant>,
+    pub failover_auth_sent: bool,
+    pub failover_auth_epoch: u64,
+    pub failover_voters: HashSet<String>,
+    pub last_vote_for_master: HashMap<String, Instant>,
     pub nodes: BTreeMap<String, ClusterNode>,
     pub slot_owners: Box<[Option<String>; NUM_SLOTS]>,
     pub migrating: HashMap<u16, String>,
@@ -508,6 +525,11 @@ impl ClusterState {
             my_shard_id,
             current_epoch: 0,
             last_vote_epoch: 0,
+            failover_auth_time: None,
+            failover_auth_sent: false,
+            failover_auth_epoch: 0,
+            failover_voters: HashSet::new(),
+            last_vote_for_master: HashMap::new(),
             nodes,
             slot_owners: vec![None; NUM_SLOTS].into_boxed_slice().try_into().unwrap(),
             migrating: HashMap::new(),
@@ -840,6 +862,12 @@ enum BusCommand {
         channel: Bytes,
         message: Bytes,
     },
+    BroadcastAuthRequest(Vec<u8>),
+    SendAuthAck {
+        ip: String,
+        bus_port: u16,
+        frame: Vec<u8>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -888,6 +916,7 @@ pub struct Cluster {
     enabled: AtomicBool,
     node_timeout_ms: AtomicU64,
     require_full_coverage: AtomicBool,
+    replica_no_failover: AtomicBool,
     /// Configured `--cluster-port` (0 if unset / default `port + 10000`).
     configured_port: AtomicU16,
     /// Actual bound cluster bus port.
@@ -924,6 +953,7 @@ impl Cluster {
             enabled: AtomicBool::new(false),
             node_timeout_ms: AtomicU64::new(DEFAULT_NODE_TIMEOUT_MS),
             require_full_coverage: AtomicBool::new(true),
+            replica_no_failover: AtomicBool::new(false),
             configured_port: AtomicU16::new(0),
             bus_port: AtomicU16::new(0),
             active_links: AtomicUsize::new(0),
@@ -1024,6 +1054,14 @@ impl Cluster {
         self.require_full_coverage.store(yes, Ordering::Release);
     }
 
+    pub fn replica_no_failover(&self) -> bool {
+        self.replica_no_failover.load(Ordering::Relaxed)
+    }
+
+    pub fn set_replica_no_failover(&self, yes: bool) {
+        self.replica_no_failover.store(yes, Ordering::Release);
+    }
+
     pub fn configured_port(&self) -> u16 {
         self.configured_port.load(Ordering::Relaxed)
     }
@@ -1065,6 +1103,8 @@ impl Cluster {
             .store(config.node_timeout_ms.max(1), Ordering::Release);
         self.require_full_coverage
             .store(config.require_full_coverage, Ordering::Release);
+        self.replica_no_failover
+            .store(config.replica_no_failover, Ordering::Release);
         self.configured_port
             .store(config.cluster_port.unwrap_or(0), Ordering::Release);
         self.bus_port.store(actual_bus_port, Ordering::Release);
@@ -1158,6 +1198,18 @@ impl Cluster {
     pub fn broadcast_fail(&self, node_id: String) {
         if let Some(tx) = self.bus_tx.lock().as_ref() {
             let _ = tx.send(BusCommand::BroadcastFail(node_id));
+        }
+    }
+
+    fn broadcast_auth_request(&self, frame: Vec<u8>) {
+        if let Some(tx) = self.bus_tx.lock().as_ref() {
+            let _ = tx.send(BusCommand::BroadcastAuthRequest(frame));
+        }
+    }
+
+    fn send_auth_ack(&self, ip: String, bus_port: u16, frame: Vec<u8>) {
+        if let Some(tx) = self.bus_tx.lock().as_ref() {
+            let _ = tx.send(BusCommand::SendAuthAck { ip, bus_port, frame });
         }
     }
 
@@ -1578,6 +1630,38 @@ impl Cluster {
         frame_packet(MSG_FAIL, &payload)
     }
 
+    fn build_auth_request_packet(
+        sender_id: &str,
+        master_id: &str,
+        request_epoch: u64,
+        config_epoch: u64,
+        repl_offset: u64,
+        claimed_slots: &SlotBitmap,
+    ) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(40 + 40 + 8 + 8 + 8 + 2048);
+        write_fixed_40(&mut payload, sender_id);
+        write_fixed_40(&mut payload, master_id);
+        payload.extend_from_slice(&request_epoch.to_be_bytes());
+        payload.extend_from_slice(&config_epoch.to_be_bytes());
+        payload.extend_from_slice(&repl_offset.to_be_bytes());
+        payload.extend_from_slice(&claimed_slots.to_bytes());
+        frame_packet(MSG_FAILOVER_AUTH_REQUEST, &payload)
+    }
+
+    fn build_auth_ack_packet(
+        voter_id: &str,
+        candidate_id: &str,
+        claimed_epoch: u64,
+        current_epoch: u64,
+    ) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(40 + 40 + 8 + 8);
+        write_fixed_40(&mut payload, voter_id);
+        write_fixed_40(&mut payload, candidate_id);
+        payload.extend_from_slice(&claimed_epoch.to_be_bytes());
+        payload.extend_from_slice(&current_epoch.to_be_bytes());
+        frame_packet(MSG_FAILOVER_AUTH_ACK, &payload)
+    }
+
     fn build_publish_packet(
         &self,
         msg_type: u8,
@@ -1616,16 +1700,180 @@ impl Cluster {
             let mut cur = payload;
             let reporter = read_fixed_40(&mut cur)?;
             let failed = read_fixed_40(&mut cur)?;
+            let timeout_ms = self.node_timeout_ms();
             let mut st = self.state_write();
             st.stats.fail_received += 1;
             if failed != st.my_id {
                 if let Some(node) = st.nodes.get_mut(&failed) {
-                    node.fail = true;
-                    node.pfail = false;
-                    node.fail_reports.insert(reporter.clone(), now_ms());
+                    if !has_fresh_pong(node, timeout_ms) {
+                        node.fail = true;
+                        node.pfail = false;
+                        node.fail_reports.insert(reporter.clone(), now_ms());
+                    }
                 }
             }
             return Some((reporter, Vec::new()));
+        }
+
+        if msg_type == MSG_FAILOVER_AUTH_REQUEST {
+            let mut cur = payload;
+            let sender_id = read_fixed_40(&mut cur)?;
+            let master_id = read_fixed_40(&mut cur)?;
+            let req_epoch = read_u64(&mut cur)?;
+            let _cand_config_epoch = read_u64(&mut cur)?;
+            let cand_offset = read_u64(&mut cur)?;
+            let _slot_bytes: &[u8; 2048] = read_bytes(&mut cur, 2048)?.try_into().ok()?;
+            if !cur.is_empty() {
+                return None;
+            }
+            let timeout_ms = self.node_timeout_ms();
+            let mut ack_target: Option<(String, u16, Vec<u8>)> = None;
+            let mut should_save = false;
+            {
+                let mut st = self.state_write();
+                st.stats.auth_req_received += 1;
+                if sender_id == st.my_id {
+                    return None;
+                }
+                st.prune_blacklist();
+                if st.is_blacklisted(&sender_id) {
+                    return None;
+                }
+                if let Some(cand) = st.nodes.get_mut(&sender_id) {
+                    cand.repl_offset = cand.repl_offset.max(cand_offset);
+                }
+                if req_epoch > st.current_epoch {
+                    st.current_epoch = req_epoch;
+                    should_save = true;
+                }
+                let can_vote = st.me().is_master()
+                    && !st.me().slots.is_empty()
+                    && req_epoch > st.last_vote_epoch
+                    && st.nodes.get(&master_id).is_some_and(|m| {
+                        m.is_master() && !m.slots.is_empty() && (m.fail || m.pfail)
+                    })
+                    && st
+                        .last_vote_for_master
+                        .get(&master_id)
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(timeout_ms));
+                if can_vote {
+                    if let Some((cand_ip, cand_bus_port)) = st
+                        .nodes
+                        .get(&sender_id)
+                        .filter(|c| c.bus_port != 0)
+                        .map(|c| {
+                            let ip = if c.ip.is_empty() || c.ip == "0.0.0.0" {
+                                peer_ip.to_string()
+                            } else {
+                                c.ip.clone()
+                            };
+                            (ip, c.bus_port)
+                        })
+                    {
+                        st.last_vote_epoch = req_epoch;
+                        st.last_vote_for_master.insert(master_id, Instant::now());
+                        let frame = Self::build_auth_ack_packet(
+                            &st.my_id,
+                            &sender_id,
+                            req_epoch,
+                            st.current_epoch,
+                        );
+                        ack_target = Some((cand_ip, cand_bus_port, frame));
+                        should_save = true;
+                    }
+                }
+            }
+            if should_save {
+                let _ = self.save_config();
+            }
+            if let Some((ip, bus_port, frame)) = ack_target {
+                self.send_auth_ack(ip, bus_port, frame);
+            }
+            return Some((sender_id, Vec::new()));
+        }
+
+        if msg_type == MSG_FAILOVER_AUTH_ACK {
+            let mut cur = payload;
+            let voter_id = read_fixed_40(&mut cur)?;
+            let candidate_id = read_fixed_40(&mut cur)?;
+            let claimed_epoch = read_u64(&mut cur)?;
+            let voter_current_epoch = read_u64(&mut cur)?;
+            if !cur.is_empty() {
+                return None;
+            }
+            let mut promoted = false;
+            {
+                let mut st = self.state_write();
+                st.stats.auth_ack_received += 1;
+                if voter_id == st.my_id {
+                    return None;
+                }
+                st.prune_blacklist();
+                if st.is_blacklisted(&voter_id) {
+                    return None;
+                }
+                if voter_current_epoch > st.current_epoch {
+                    st.current_epoch = voter_current_epoch;
+                }
+                let my_id = st.my_id.clone();
+                let master_id = st.me().master_id().map(str::to_string);
+                let valid_voter = st
+                    .nodes
+                    .get(&voter_id)
+                    .is_some_and(|v| v.is_master() && !v.slots.is_empty());
+                if candidate_id == my_id
+                    && st.failover_auth_sent
+                    && claimed_epoch == st.failover_auth_epoch
+                    && valid_voter
+                {
+                    if let Some(master_id) = master_id {
+                        st.failover_voters.insert(voter_id.clone());
+                        let quorum = (st.cluster_size() / 2) + 1;
+                        if st.failover_voters.len() >= quorum {
+                            let master_slots = st
+                                .nodes
+                                .get(&master_id)
+                                .map(|m| m.slots)
+                                .unwrap_or_default();
+                            if !master_slots.is_empty() {
+                                let win_epoch = st.failover_auth_epoch.max(st.current_epoch);
+                                st.current_epoch = win_epoch;
+                                st.failover_auth_sent = false;
+                                st.failover_auth_time = None;
+                                st.failover_voters.clear();
+
+                                if let Some(old_master) = st.nodes.get_mut(&master_id) {
+                                    old_master.slots.clear_all();
+                                    old_master.role = NodeRole::Replica(my_id.clone());
+                                }
+                                {
+                                    let me = st.me_mut();
+                                    me.role = NodeRole::Master;
+                                    me.config_epoch = win_epoch;
+                                }
+                                for (start, end) in master_slots.ranges() {
+                                    for s in start..=end {
+                                        st.set_slot_owner(s, &my_id);
+                                    }
+                                }
+                                st.migrating.retain(|_, target| target != &master_id);
+                                st.importing.retain(|_, source| source != &master_id);
+                                promoted = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if promoted {
+                if let Some(eng) = self.engine.lock().as_ref().and_then(Weak::upgrade) {
+                    if eng.replication().is_replica() {
+                        eng.replication().promote_to_master();
+                    }
+                }
+                let _ = self.save_config();
+                self.broadcast_update();
+            }
+            return Some((voter_id, Vec::new()));
         }
 
         if matches!(msg_type, MSG_PUBLISH | MSG_SPUBLISH) {
@@ -1768,19 +2016,26 @@ impl Cluster {
                 node.bus_port = pkt.bus_port;
                 node.role = sender_role.clone();
                 node.config_epoch = node.config_epoch.max(pkt.config_epoch);
-                node.link_state = LinkState::Connected;
-                node.pfail = false;
-                node.fail = false;
                 node.handshake = false;
-                node.ping_sent = 0;
-                node.pong_received = now;
-                node.last_pong = Instant::now();
                 node.repl_offset = pkt.repl_offset;
+                // Only MSG_PONG proves round-trip reachability; one-way inbound
+                // MSG_PING / MSG_MEET / MSG_UPDATE must not mask half-duplex
+                // asymmetric blackholes.
+                if msg_type == MSG_PONG {
+                    node.link_state = LinkState::Connected;
+                    node.pfail = false;
+                    node.fail = false;
+                    node.fail_reports.clear();
+                    node.ping_sent = 0;
+                    node.pong_received = now;
+                    node.last_pong = Instant::now();
+                }
             }
 
             // Reconcile sender's slot bitmap.
             if matches!(sender_role, NodeRole::Master) {
                 let mut my_slots_overtaken = false;
+                let mut overtaken_owners: HashSet<String> = HashSet::new();
                 let my_id = st.my_id.clone();
                 let my_was_master = st.me().is_master();
                 let my_had_slots = !st.me().slots.is_empty();
@@ -1812,6 +2067,7 @@ impl Cluster {
                                     if old_id == &my_id {
                                         my_slots_overtaken = true;
                                     }
+                                    overtaken_owners.insert(old_id.clone());
                                     st.set_slot_owner(s, &pkt.sender_id);
                                     topology_changed = true;
                                 }
@@ -1830,6 +2086,28 @@ impl Cluster {
                     st.my_shard_id = me.shard_id.clone();
                     demote_to = Some((sender_ip.clone(), pkt.port));
                     topology_changed = true;
+                } else if let NodeRole::Replica(cur_master_id) = st.me().role.clone() {
+                    // Sibling replica auto-repointing: if a sibling took over all
+                    // slots of our current master with a higher configEpoch, switch
+                    // replication over to the newly promoted primary automatically.
+                    if cur_master_id != pkt.sender_id
+                        && overtaken_owners.contains(&cur_master_id)
+                        && st
+                            .nodes
+                            .get(&cur_master_id)
+                            .is_none_or(|m| m.slots.is_empty())
+                    {
+                        let sender_shard = pkt.shard_id.clone();
+                        let me = st.me_mut();
+                        me.role = NodeRole::Replica(pkt.sender_id.clone());
+                        me.shard_id = sender_shard;
+                        st.my_shard_id = me.shard_id.clone();
+                        st.failover_auth_time = None;
+                        st.failover_auth_sent = false;
+                        st.failover_voters.clear();
+                        demote_to = Some((sender_ip.clone(), pkt.port));
+                        topology_changed = true;
+                    }
                 }
             } else {
                 // Sender is now a replica: clear any slots it previously owned.
@@ -1905,9 +2183,12 @@ impl Cluster {
                         target.fail_reports.remove(&pkt.sender_id);
                     }
                     if g.flags & WIRE_FLAG_FAIL != 0 {
+                        let timeout_ms = self.node_timeout_ms();
                         if let Some(target) = st.nodes.get_mut(&g.id) {
-                            target.fail = true;
-                            target.pfail = false;
+                            if !has_fresh_pong(target, timeout_ms) {
+                                target.fail = true;
+                                target.pfail = false;
+                            }
                         }
                     }
                 }
@@ -1958,6 +2239,108 @@ impl Cluster {
         newly_failed
     }
 
+    /// Autonomous replica failover election driven from the cluster bus cron.
+    /// When our master enters `FAIL` with assigned slots, rank replicas by
+    /// replication offset (highest first) so the most up-to-date replica
+    /// requests `MSG_FAILOVER_AUTH_REQUEST` quorum votes from slot-owning
+    /// primaries first.
+    fn tick_replica_failover(&self, engine: &Engine) {
+        let timeout_ms = self.node_timeout_ms();
+        let my_offset = engine.replication().master_offset();
+        let mut req_frame: Option<Vec<u8>> = None;
+        let mut should_save = false;
+
+        {
+            let mut st = self.state_write();
+            if self.replica_no_failover() {
+                st.failover_auth_time = None;
+                st.failover_auth_sent = false;
+                st.failover_voters.clear();
+                return;
+            }
+            let Some(master_id) = st.me().master_id().map(str::to_string) else {
+                st.failover_auth_time = None;
+                st.failover_auth_sent = false;
+                st.failover_voters.clear();
+                return;
+            };
+            st.me_mut().repl_offset = my_offset;
+
+            let Some(master_slots) = st
+                .nodes
+                .get(&master_id)
+                .filter(|m| m.is_master() && m.fail && !m.slots.is_empty())
+                .map(|m| m.slots)
+            else {
+                st.failover_auth_time = None;
+                st.failover_auth_sent = false;
+                st.failover_voters.clear();
+                return;
+            };
+
+            let my_id = st.my_id.clone();
+            let rank = st
+                .nodes
+                .values()
+                .filter(|n| {
+                    n.id != my_id
+                        && !n.handshake
+                        && !n.fail
+                        && n.master_id() == Some(master_id.as_str())
+                        && (n.repl_offset > my_offset
+                            || (n.repl_offset == my_offset && n.id < my_id))
+                })
+                .count();
+
+            let election_timeout = Duration::from_millis((timeout_ms * 2).clamp(800, 10_000));
+            match st.failover_auth_time {
+                None => {
+                    let delay_ms = (timeout_ms / 2).clamp(150, 500)
+                        + u64::from(rand::random::<u8>() % 120)
+                        + (rank as u64) * timeout_ms.clamp(350, 1000);
+                    st.failover_auth_time =
+                        Some(Instant::now() + Duration::from_millis(delay_ms));
+                    st.failover_auth_sent = false;
+                    st.failover_voters.clear();
+                }
+                Some(auth_time) if !st.failover_auth_sent => {
+                    if Instant::now() >= auth_time {
+                        st.current_epoch += 1;
+                        let req_epoch = st.current_epoch;
+                        let config_epoch = st.me().config_epoch;
+                        st.failover_auth_epoch = req_epoch;
+                        st.failover_auth_sent = true;
+                        st.failover_voters.clear();
+                        st.failover_auth_time = Some(Instant::now());
+                        req_frame = Some(Self::build_auth_request_packet(
+                            &my_id,
+                            &master_id,
+                            req_epoch,
+                            config_epoch,
+                            my_offset,
+                            &master_slots,
+                        ));
+                        should_save = true;
+                    }
+                }
+                Some(sent_at) => {
+                    if sent_at.elapsed() >= election_timeout {
+                        st.failover_auth_time = None;
+                        st.failover_auth_sent = false;
+                        st.failover_voters.clear();
+                    }
+                }
+            }
+        }
+
+        if should_save {
+            let _ = self.save_config();
+        }
+        if let Some(frame) = req_frame {
+            self.broadcast_auth_request(frame);
+        }
+    }
+
     fn note_sent(&self, msg_type: u8) {
         let mut st = self.state.write();
         match msg_type {
@@ -1968,6 +2351,8 @@ impl Cluster {
             MSG_UPDATE => st.stats.update_sent += 1,
             MSG_PUBLISH => st.stats.publish_sent += 1,
             MSG_SPUBLISH => st.stats.spublish_sent += 1,
+            MSG_FAILOVER_AUTH_REQUEST => st.stats.auth_req_sent += 1,
+            MSG_FAILOVER_AUTH_ACK => st.stats.auth_ack_sent += 1,
             _ => {}
         }
     }
@@ -1999,6 +2384,13 @@ impl Cluster {
             self.active_links.store(st.links.len(), Ordering::Relaxed);
         }
     }
+}
+
+fn has_fresh_pong(node: &ClusterNode, timeout_ms: u64) -> bool {
+    node.link_state == LinkState::Connected
+        && node.ping_sent == 0
+        && node.pong_received > 0
+        && node.last_pong.elapsed() < Duration::from_millis((timeout_ms / 2).max(50))
 }
 
 fn moved_error(st: &ClusterState, slot: u16, owner_id: &str) -> Resp {
@@ -2288,6 +2680,8 @@ pub fn spawn_bus(
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_ping_cycle = Instant::now() - Duration::from_secs(10);
+        let mut last_update_broadcast = Instant::now() - Duration::from_secs(10);
+        let mut update_pending = false;
         let mut outbound_tasks = tokio::task::JoinSet::new();
 
         loop {
@@ -2305,12 +2699,22 @@ pub fn spawn_bus(
                             });
                         }
                         BusCommand::BroadcastUpdate => {
-                            let targets = peer_targets(&engine_cron);
-                            for (id, ip, bus_port) in targets {
-                                let eng = Arc::clone(&engine_cron);
-                                outbound_tasks.spawn(async move {
-                                    send_one_shot(&eng, &ip, bus_port, MSG_UPDATE, Some(id)).await;
-                                });
+                            // Coalesce burst slot updates (e.g. 4,096-slot rebalance) so
+                            // each MSG_UPDATE carries the full slot bitmap without spawning
+                            // tens of thousands of short-lived bus sockets.
+                            if last_update_broadcast.elapsed() >= Duration::from_millis(50) {
+                                last_update_broadcast = Instant::now();
+                                update_pending = false;
+                                let targets = peer_targets(&engine_cron);
+                                for (id, ip, bus_port) in targets {
+                                    let eng = Arc::clone(&engine_cron);
+                                    outbound_tasks.spawn(async move {
+                                        send_one_shot(&eng, &ip, bus_port, MSG_UPDATE, Some(id))
+                                            .await;
+                                    });
+                                }
+                            } else {
+                                update_pending = true;
                             }
                         }
                         BusCommand::BroadcastFail(failed_id) => {
@@ -2351,9 +2755,45 @@ pub fn spawn_bus(
                                 }
                             }
                         }
+                        BusCommand::BroadcastAuthRequest(frame) => {
+                            let targets = peer_targets(&engine_cron);
+                            let frame = Arc::new(frame);
+                            for (_id, ip, bus_port) in targets {
+                                let eng = Arc::clone(&engine_cron);
+                                let frame = Arc::clone(&frame);
+                                outbound_tasks.spawn(async move {
+                                    send_raw(
+                                        &eng,
+                                        &ip,
+                                        bus_port,
+                                        MSG_FAILOVER_AUTH_REQUEST,
+                                        &frame,
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
+                        BusCommand::SendAuthAck { ip, bus_port, frame } => {
+                            let eng = Arc::clone(&engine_cron);
+                            outbound_tasks.spawn(async move {
+                                send_raw(&eng, &ip, bus_port, MSG_FAILOVER_AUTH_ACK, &frame).await;
+                            });
+                        }
                     }
                 }
                 _ = tick.tick() => {
+                    if update_pending && last_update_broadcast.elapsed() >= Duration::from_millis(50)
+                    {
+                        last_update_broadcast = Instant::now();
+                        update_pending = false;
+                        let targets = peer_targets(&engine_cron);
+                        for (id, ip, bus_port) in targets {
+                            let eng = Arc::clone(&engine_cron);
+                            outbound_tasks.spawn(async move {
+                                send_one_shot(&eng, &ip, bus_port, MSG_UPDATE, Some(id)).await;
+                            });
+                        }
+                    }
                     let timeout_ms = engine_cron.cluster().node_timeout_ms();
                     let ping_interval = Duration::from_millis((timeout_ms / 4).clamp(100, 1000));
                     if last_ping_cycle.elapsed() >= ping_interval {
@@ -2381,6 +2821,7 @@ pub fn spawn_bus(
                     for fid in newly_failed {
                         engine_cron.cluster().broadcast_fail(fid);
                     }
+                    engine_cron.cluster().tick_replica_failover(&engine_cron);
                 }
                 Some(_) = outbound_tasks.join_next(), if !outbound_tasks.is_empty() => {}
             }

@@ -1104,6 +1104,7 @@ impl ProxiedClusterNode {
             announce_port: Some(proxy_client_port),
             announce_bus_port: Some(proxy_bus_port),
             require_full_coverage: true,
+            replica_no_failover: false,
         };
         let options = Options {
             cluster: Some(cfg),
@@ -1403,6 +1404,14 @@ async fn scenario_1_cluster_asymmetric_isolation_quorum_failover() {
     assert_eq!(cra1.cmd(&["CLUSTER", "REPLICATE", &pa.node_id]).await, Resp::ok());
     assert_eq!(cra2.cmd(&["CLUSTER", "REPLICATE", &pa.node_id]).await, Resp::ok());
     assert_eq!(crb1.cmd(&["CLUSTER", "REPLICATE", &pb.node_id]).await, Resp::ok());
+    // This scenario explicitly asserts manual `CLUSTER FAILOVER` / `FORCE` behavior
+    // (autonomous gossip failover is tested in Scenario 5 below).
+    for c in [&mut cra1, &mut cra2, &mut crb1] {
+        assert_eq!(
+            c.cmd(&["CONFIG", "SET", "cluster-replica-no-failover", "yes"]).await,
+            Resp::ok()
+        );
+    }
 
     wait_until(Duration::from_secs(6), "all 3 replicas online and acking", || async {
         online_replicas(&pa.engine) == 2 && online_replicas(&pb.engine) == 1
@@ -1654,6 +1663,254 @@ async fn scenario_1_cluster_asymmetric_isolation_quorum_failover() {
     }
 
     // Shutdown cleanly.
+    pa.shutdown().await;
+    pb.shutdown().await;
+    pc.shutdown().await;
+    ra1.shutdown().await;
+    ra2.shutdown().await;
+    rb1.shutdown().await;
+}
+
+// ============================================================================
+// Scenario 5: Autonomous Cluster Gossip Failover, Half-Duplex Blackhole & Flapping
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scenario_5_cluster_autonomous_gossip_failover_and_flapping_links() {
+    let mesh = ClusterBusMesh::new();
+    let timeout_ms = 500;
+
+    // 6-node cluster: 3 primaries (A, B, C) + 3 replicas (A1, A2 on Shard A; B1 on Shard B).
+    let pa = ProxiedClusterNode::start("s5-pa", timeout_ms, Arc::clone(&mesh)).await;
+    let pb = ProxiedClusterNode::start("s5-pb", timeout_ms, Arc::clone(&mesh)).await;
+    let pc = ProxiedClusterNode::start("s5-pc", timeout_ms, Arc::clone(&mesh)).await;
+    let ra1 = ProxiedClusterNode::start("s5-ra1", timeout_ms, Arc::clone(&mesh)).await;
+    let ra2 = ProxiedClusterNode::start("s5-ra2", timeout_ms, Arc::clone(&mesh)).await;
+    let rb1 = ProxiedClusterNode::start("s5-rb1", timeout_ms, Arc::clone(&mesh)).await;
+
+    let mut ca = pa.direct_client().await;
+    let mut cb = pb.direct_client().await;
+    let mut cc = pc.direct_client().await;
+    let mut cra1 = ra1.direct_client().await;
+    let mut cra2 = ra2.direct_client().await;
+    let mut crb1 = rb1.direct_client().await;
+
+    assert_eq!(ca.cmd(&["CLUSTER", "SET-CONFIG-EPOCH", "1"]).await, Resp::ok());
+    assert_eq!(cb.cmd(&["CLUSTER", "SET-CONFIG-EPOCH", "2"]).await, Resp::ok());
+    assert_eq!(cc.cmd(&["CLUSTER", "SET-CONFIG-EPOCH", "3"]).await, Resp::ok());
+
+    assert_eq!(ca.cmd(&["CLUSTER", "ADDSLOTSRANGE", "0", "5460"]).await, Resp::ok());
+    assert_eq!(cb.cmd(&["CLUSTER", "ADDSLOTSRANGE", "5461", "10922"]).await, Resp::ok());
+    assert_eq!(cc.cmd(&["CLUSTER", "ADDSLOTSRANGE", "10923", "16383"]).await, Resp::ok());
+
+    for (client, pport, bport) in [
+        (&mut ca, pb.proxy_client.addr().port(), pb.proxy_bus_port),
+        (&mut cb, pc.proxy_client.addr().port(), pc.proxy_bus_port),
+        (&mut cra1, pa.proxy_client.addr().port(), pa.proxy_bus_port),
+        (&mut cra2, pb.proxy_client.addr().port(), pb.proxy_bus_port),
+        (&mut crb1, pc.proxy_client.addr().port(), pc.proxy_bus_port),
+    ] {
+        assert_eq!(
+            client
+                .cmd(&["CLUSTER", "MEET", "127.0.0.1", &pport.to_string(), &bport.to_string()])
+                .await,
+            Resp::ok()
+        );
+    }
+
+    wait_until(Duration::from_secs(6), "all 6 nodes converge", || async {
+        for n in [&pa, &pb, &pc, &ra1, &ra2, &rb1] {
+            let st = n.engine.cluster().state_read();
+            let known = st.nodes.values().filter(|x| !x.handshake).count();
+            if known < 6 || !st.slot_health(true).4 {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+
+    // Attach replicas with automatic failover enabled (default cluster-replica-no-failover=no).
+    assert_eq!(cra1.cmd(&["CLUSTER", "REPLICATE", &pa.node_id]).await, Resp::ok());
+    assert_eq!(cra2.cmd(&["CLUSTER", "REPLICATE", &pa.node_id]).await, Resp::ok());
+    assert_eq!(crb1.cmd(&["CLUSTER", "REPLICATE", &pb.node_id]).await, Resp::ok());
+
+    wait_until(Duration::from_secs(6), "all 3 replicas online", || async {
+        online_replicas(&pa.engine) == 2 && online_replicas(&pb.engine) == 1
+    })
+    .await;
+
+    let k_pre = key_in_range("s5:pre", 0, 5460);
+    let k_shared = key_in_range("s5:shared", 0, 5460);
+    let k_b = key_in_range("s5:shardb", 5461, 10922);
+    assert_eq!(ca.cmd(&["SET", &k_pre, "pre_ok"]).await, Resp::ok());
+    assert_eq!(ca.cmd(&["SET", &k_shared, "v0"]).await, Resp::ok());
+    assert_eq!(ca.cmd(&["WAIT", "2", "5000"]).await, Resp::Integer(2));
+    assert_eq!(cb.cmd(&["SET", &k_b, "b_ok"]).await, Resp::ok());
+    assert_eq!(cb.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+
+    // Brief sub-timeout link jitter on Shard B must NOT trigger false FAIL or echo loops.
+    mesh.set_link_policy(
+        &pc.node_id,
+        &pb.node_id,
+        LinkPolicy {
+            c2s: LinkRule::Delay(Duration::from_millis(60)),
+            s2c: LinkRule::Delay(Duration::from_millis(60)),
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    mesh.clear_all();
+    assert!(
+        !pc.engine
+            .cluster()
+            .state_read()
+            .nodes
+            .get(&pb.node_id)
+            .is_some_and(|n| n.fail),
+        "brief link jitter must not mark healthy Primary B as FAIL"
+    );
+
+    // Reverse half-duplex asymmetric blackhole on Primary A:
+    // - A -> {B, C}: c2s=Pass, s2c=Blackhole (A's inbound MSG_PING STILL reaches B & C,
+    //   but PONGs back to A vanish and {B, C}'s outbound PINGs to A fail!).
+    // - {B, C, A1, A2, B1} -> A: Blackhole
+    // - A -> {A1, A2, B1}: Blackhole
+    // - A's client/replication proxy: Blackhole
+    for peer in [&pb.node_id, &pc.node_id] {
+        mesh.set_link_policy(
+            &pa.node_id,
+            peer,
+            LinkPolicy {
+                c2s: LinkRule::Pass,
+                s2c: LinkRule::Blackhole,
+            },
+        );
+        mesh.set_link_policy(
+            peer,
+            &pa.node_id,
+            LinkPolicy {
+                c2s: LinkRule::Blackhole,
+                s2c: LinkRule::Blackhole,
+            },
+        );
+    }
+    for peer in [&ra1.node_id, &ra2.node_id, &rb1.node_id] {
+        mesh.set_link_policy(
+            &pa.node_id,
+            peer,
+            LinkPolicy {
+                c2s: LinkRule::Blackhole,
+                s2c: LinkRule::Blackhole,
+            },
+        );
+        mesh.set_link_policy(
+            peer,
+            &pa.node_id,
+            LinkPolicy {
+                c2s: LinkRule::Blackhole,
+                s2c: LinkRule::Blackhole,
+            },
+        );
+    }
+    pa.proxy_client.set_both(LinkRule::Blackhole);
+
+    // Unacknowledged minority write on isolated A must fail WAIT 1.
+    let k_minority = key_in_range("s5:minority", 0, 5460);
+    assert_eq!(ca.cmd(&["SET", &k_minority, "stale"]).await, Resp::ok());
+    assert_eq!(ca.cmd(&["SET", &k_shared, "stale_v1"]).await, Resp::ok());
+    assert_eq!(ca.cmd(&["WAIT", "1", "250"]).await, Resp::Integer(0));
+
+    // With ZERO manual CLUSTER FAILOVER or CLUSTER REPLICATE commands:
+    // 1. Majority (B & C) detects A as FAIL despite A's one-way inbound PINGs.
+    // 2. One of {A1, A2} autonomously wins quorum MSG_FAILOVER_AUTH_REQUEST/ACK election.
+    // 3. The sibling replica automatically switches to replicate the winner!
+    wait_until(
+        Duration::from_secs(10),
+        "autonomous quorum failover promotes one Shard A replica and converges majority",
+        || async {
+            let a1_master = ra1.engine.cluster().state_read().me().is_master()
+                && ra1.engine.cluster().state_read().me().slots.count() == 5461;
+            let a2_master = ra2.engine.cluster().state_read().me().is_master()
+                && ra2.engine.cluster().state_read().me().slots.count() == 5461;
+            if a1_master == a2_master {
+                return false;
+            }
+            let winner_id = if a1_master { &ra1.node_id } else { &ra2.node_id };
+            let sibling = if a1_master { &ra2 } else { &ra1 };
+            let winner = if a1_master { &ra1 } else { &ra2 };
+            let sibling_repointed = sibling.engine.cluster().state_read().me().role
+                == NodeRole::Replica(winner_id.clone());
+            let majority_ok = [&pb, &pc, &ra1, &ra2, &rb1].iter().all(|n| {
+                let st = n.engine.cluster().state_read();
+                st.slot_owners[0].as_deref() == Some(winner_id.as_str())
+                    && st.slot_owners[5460].as_deref() == Some(winner_id.as_str())
+                    && st.slot_health(true).4
+            });
+            sibling_repointed && majority_ok && online_replicas(&winner.engine) == 1
+        },
+    )
+    .await;
+
+    let a1_won = ra1.engine.cluster().state_read().me().is_master();
+    let (winner, sibling, c_win, c_sib) = if a1_won {
+        (&ra1, &ra2, &mut cra1, &mut cra2)
+    } else {
+        (&ra2, &ra1, &mut cra2, &mut cra1)
+    };
+    assert!(
+        winner.engine.cluster().state_read().me().config_epoch
+            > pa.engine.cluster().state_read().me().config_epoch
+    );
+
+    // Majority writes on the autonomously promoted winner succeed with WAIT 1 while A is still isolated!
+    let mut maj_keys = Vec::new();
+    for i in 0..15 {
+        let k = key_in_range(&format!("s5:maj:{i}"), 0, 5460);
+        let v = format!("maj_{i}");
+        assert_eq!(c_win.cmd(&["SET", &k, &v]).await, Resp::ok());
+        maj_keys.push((k, v));
+    }
+    assert_eq!(c_win.cmd(&["SET", &k_shared, "majority_v2"]).await, Resp::ok());
+    assert_eq!(c_win.cmd(&["WAIT", "1", "5000"]).await, Resp::Integer(1));
+
+    // Heal partition -> old Primary A auto-demotes to Replica(winner) and syncs with zero split-brain.
+    mesh.clear_all();
+    pa.proxy_client.set_both(LinkRule::Pass);
+
+    wait_until(
+        Duration::from_secs(10),
+        "healed old Primary A demotes to winner and all 6 nodes converge",
+        || async {
+            let a_demoted = pa.engine.cluster().state_read().me().role
+                == NodeRole::Replica(winner.node_id.clone());
+            let two_online = online_replicas(&winner.engine) == 2;
+            let ref_owners = winner.engine.cluster().state_read().slot_owners.clone();
+            let all_agree = [&pa, &pb, &pc, &ra1, &ra2, &rb1].iter().all(|n| {
+                let st = n.engine.cluster().state_read();
+                st.slot_health(true).4 && st.slot_owners == ref_owners
+            });
+            a_demoted && two_online && all_agree
+        },
+    )
+    .await;
+
+    let k_post = key_in_range("s5:post", 0, 5460);
+    assert_eq!(c_win.cmd(&["SET", &k_post, "post_ok"]).await, Resp::ok());
+    assert_eq!(c_win.cmd(&["WAIT", "2", "5000"]).await, Resp::Integer(2));
+
+    assert_eq!(ca.cmd(&["READONLY"]).await, Resp::ok());
+    assert_eq!(c_sib.cmd(&["READONLY"]).await, Resp::ok());
+    for (label, client) in [("winner", c_win), ("sibling", c_sib), ("demoted-A", &mut ca)] {
+        assert_eq!(client.cmd(&["GET", &k_pre]).await, Resp::bulk("pre_ok"), "{label}");
+        assert_eq!(client.cmd(&["GET", &k_shared]).await, Resp::bulk("majority_v2"), "{label}");
+        assert_eq!(client.cmd(&["GET", &k_minority]).await, Resp::Null, "{label}");
+        assert_eq!(client.cmd(&["GET", &k_post]).await, Resp::bulk("post_ok"), "{label}");
+        for (k, v) in &maj_keys {
+            assert_eq!(client.cmd(&["GET", k]).await, Resp::bulk(v.clone()), "{label} {k}");
+        }
+    }
+    let _ = sibling;
+
     pa.shutdown().await;
     pb.shutdown().await;
     pc.shutdown().await;
