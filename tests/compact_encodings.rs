@@ -74,7 +74,7 @@ fn process_rss_bytes() -> Option<u64> {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
         let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
         let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        return Some(kb * 1024);
+        Some(kb * 1024)
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
