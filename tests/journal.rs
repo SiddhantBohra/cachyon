@@ -114,14 +114,14 @@ fn contents_of(engine: &Engine, db: u32, all: &mut Contents) {
                     // Each field with its own expiry, and whether the hash
                     // has ever had to do with one (`OBJECT ENCODING` shows).
                     let mut fields: Vec<_> =
-                        hash.iter().map(|(field, value)| (field, value, hash.expiry_of(field))).collect();
+                        hash.iter().map(|(field, value)| (field, value, hash.expiry_of(&field))).collect();
                     fields.sort();
                     format!("hash {fields:?} {}", hash.tracks_expiry())
                 }
                 ValueRef::Set(set) => {
                     // Each member with its own expiry, and whether the set
                     // has ever had to do with one.
-                    let mut members: Vec<_> = set.iter().map(|member| (member, set.expiry_of(member))).collect();
+                    let mut members: Vec<_> = set.iter().map(|member| (member, set.expiry_of(&member))).collect();
                     members.sort();
                     format!("set {members:?} {}", set.tracks_expiry())
                 }

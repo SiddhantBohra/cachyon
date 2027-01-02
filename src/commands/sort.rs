@@ -277,7 +277,7 @@ impl<'a> Held<'a> {
         pattern.key_for(element, &mut self.key);
         match (self.locked.shard(&self.key).get(&self.key, self.now)?, field) {
             (ValueRef::String(text), None) => Some(read(text)),
-            (ValueRef::Hash(hash), Some(field)) => hash.get(*field).map(|value| read(value)),
+            (ValueRef::Hash(hash), Some(field)) => hash.get(field).map(read),
             _ => None,
         }
     }
@@ -387,7 +387,7 @@ fn attempt_sort(
         }
         Some(ValueRef::List(list)) if direct => list.range(start..end).cloned().collect(),
         Some(ValueRef::List(list)) => list.iter().cloned().collect(),
-        Some(ValueRef::Set(set)) => set.iter().cloned().collect(),
+        Some(ValueRef::Set(set)) => set.iter().map(|member| member.to_bytes()).collect(),
         Some(ValueRef::ZSet(zset)) if direct && options.desc => {
             zset.range(len - end, len - start).rev().map(|(member, _)| member.clone()).collect()
         }

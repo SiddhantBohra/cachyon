@@ -28,14 +28,20 @@ and RESP3:
   blocking commands (`BLPOP`, `BZPOPMIN`, `XREAD BLOCK`, `CLIENT UNBLOCK`),
   pub/sub (including sharded channels), Lua scripting (`EVAL`, `EVALSHA`,
   `SCRIPT`) and `FUNCTION`/`FCALL`.
-- **Primary-replica replication & multi-node clustering:** streaming sliced-COW
-  `PSYNC`/`SYNC` replication (`REPLICAOF`/`SLAVEOF`, `REPLCONF`, `WAIT`,
-  `WAITAOF`, PSYNC2 partial resync, chained replicas, TLS replication) and
-  Redis-compatible **Cluster Mode** (all 31 `CLUSTER` subcommands, `ASKING`,
-  `READONLY`, `READWRITE`, CRC16-XMODEM hash slots with `{hash_tag}`, TCP
-  cluster bus gossip & heartbeats, `MOVED`/`ASK`/`TRYAGAIN`/`CROSSSLOT`/
-  `CLUSTERDOWN` routing, live online slot migration via `SETSLOT` + `MIGRATE`,
-  `CLUSTER FAILOVER`, and `nodes.conf` persistence).
+- **Primary-replica replication, Warden HA & multi-node clustering:**
+  streaming sliced-COW `PSYNC`/`SYNC` replication (`REPLICAOF`/`SLAVEOF`,
+  `REPLCONF`, `WAIT`, `WAITAOF`, PSYNC2 partial resync, chained replicas, TLS
+  replication), **Cachyon Warden** HA (`cachyon --warden [warden.conf]`,
+  Redis Sentinel-compatible with `--sentinel` alias, `WARDEN`/`SENTINEL`
+  commands, `__sentinel__:hello` discovery, quorum SDOWN/ODOWN + leader
+  election + automatic failover + `+switch-master` Pub/Sub + **quorum-lease
+  primary self-fencing** that rejects split-brain writes before failover on
+  network partitions + automatic old-primary demotion), and Redis-compatible **Cluster Mode** (all 31 `CLUSTER` subcommands, `ASKING`, `READONLY`, `READWRITE`,
+  CRC16-XMODEM hash slots with `{hash_tag}`, TCP cluster bus gossip,
+  heartbeats & cross-node `PUBLISH`/`SPUBLISH` propagation,
+  `MOVED`/`ASK`/`TRYAGAIN`/`CROSSSLOT`/`CLUSTERDOWN` routing, live online slot
+  migration via `SETSLOT` + `MIGRATE`, `CLUSTER FAILOVER`, and `nodes.conf`
+  persistence).
 - **Security, memory limits, persistence, operability and diagnostics:**
   TLS/mTLS (`--tls-port`, `--tls-cert-file`, `--tls-key-file`,
   `--tls-ca-cert-file`, `--tls-auth-clients`), `ACL`, `AUTH`, `--requirepass`,
@@ -59,12 +65,18 @@ and RESP3:
 - **Compact storage and hot path:** per-shard open-addressing hash tables
   indexed by randomly seeded 64-bit `XXH3`, single-allocation compact inline
   blocks for keys and short strings (up to 512 B inline; larger values and
-  collections boxed), a 1-lookup `SET` fast path, zero-allocation direct-write
-  `GET`, and `mimalloc` as the server global allocator.
-- **Opt-in durability and TLS:** per-record `XXH3-64` checksummed write-ahead
-  log (WAL) plus paced growth-based snapshot compaction when `--dir` is set
-  (`--appendfsync everysec` or `always` with startup replay and V1 backward
-  compatibility), and pure-Rust `rustls` TLS/mTLS via `--tls-port`.
+  collections boxed), Redis-style compact small-collection encodings
+  (`IntSet` sorted `i64` slices + contiguous flat `SmallHash`/`SmallSet`
+  buffers that auto-promote transparently), a 1-lookup `SET` fast path,
+  zero-allocation direct-write `GET`, and `mimalloc` as the server global
+  allocator.
+- **Opt-in durability, native `.rdb` import/export & TLS:** per-record
+  `XXH3-64` checksummed write-ahead log (WAL) plus paced growth-based snapshot
+  compaction when `--dir` is set (`--appendfsync everysec` or `always` with
+  startup replay and V1 backward compatibility), native Redis `.rdb` file
+  import & export (`--rdb-import PATH`, automatic `dump.rdb` import on an
+  empty `--dir`, `--export-rdb PATH` with CRC-64/Jones), and pure-Rust
+  `rustls` TLS/mTLS via `--tls-port`.
 
 ## Planned
 

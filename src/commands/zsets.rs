@@ -10,7 +10,7 @@ use crate::commands::owned;
 use crate::engine::{c_str, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
 use crate::resp::Resp;
 use crate::store::{Shard, Store};
-use crate::value::{Set, Value, ValueRef, ZSet};
+use crate::value::{Set, SetMember, Value, ValueRef, ZSet};
 use bytes::Bytes;
 use rand::RngExt;
 use std::collections::HashMap;
@@ -163,7 +163,7 @@ fn zadd(store: &Store, args: &[Bytes], now: u64) -> Reply {
     }
     // From here a missing key always gains its first member: without XX a
     // new member is added whatever the other options say.
-    let Value::ZSet(zset) = shard.get_or_insert_with(key, now, || Value::ZSet(ZSet::new())) else {
+    let Value::ZSet(zset) = shard.get_or_insert_with(key, now, || Value::ZSet(Box::new(ZSet::new()))) else {
         return Err(Resp::error(WRONG_TYPE));
     };
 
@@ -220,7 +220,7 @@ fn zincrby(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if new.is_nan() {
         return Err(Resp::error(NAN_RESULT));
     }
-    if let Value::ZSet(zset) = shard.get_or_insert_with(key, now, || Value::ZSet(ZSet::new())) {
+    if let Value::ZSet(zset) = shard.get_or_insert_with(key, now, || Value::ZSet(Box::new(ZSet::new()))) {
         // An existing member keeps its stored name; only a new one is copied.
         let member = if old.is_some() { member.clone() } else { owned(member) };
         // An increment that leaves the score as it was (by 0, or too small
@@ -461,7 +461,7 @@ fn replace_zset(shard: &mut Shard, key: &[u8], zset: ZSet, now: u64) -> i64 {
         shard.remove(key, now);
     } else {
         shard.settle_expired(key, now);
-        shard.set(key, Value::ZSet(zset), None);
+        shard.set(key, Value::ZSet(Box::new(zset)), None);
     }
     len as i64
 }
@@ -1137,7 +1137,7 @@ fn put_members(
     members: &[(Bytes, f64)],
     now: u64,
 ) -> Result<(), Resp> {
-    let Value::ZSet(zset) = shard.get_or_insert_with(key, now, || Value::ZSet(ZSet::new())) else {
+    let Value::ZSet(zset) = shard.get_or_insert_with(key, now, || Value::ZSet(Box::new(ZSet::new()))) else {
         return Err(Resp::error(WRONG_TYPE));
     };
     for (member, score) in members {
@@ -1375,9 +1375,11 @@ impl Source<'_> {
         }
     }
 
-    fn for_each(&self, mut visit: impl FnMut(&Bytes, f64)) {
+    fn for_each(&self, mut visit: impl FnMut(SetMember<'_>, f64)) {
         match self {
-            Source::Scored(zset) => zset.iter().for_each(|(member, score)| visit(member, score)),
+            Source::Scored(zset) => zset
+                .iter()
+                .for_each(|(member, score)| visit(SetMember::from_bytes(member), score)),
             Source::Plain(set) => set.iter().for_each(|member| visit(member, 1.0)),
         }
     }
@@ -1523,10 +1525,10 @@ fn combine(
                 let weight = weight(input);
                 source.for_each(|member, score| {
                     let value = weighted(weight, score);
-                    match scores.get_mut(member.as_ref()) {
+                    match scores.get_mut(member.as_bytes()) {
                         Some(total) => aggregate.fold(total, value),
                         None => {
-                            scores.insert(member.clone(), value);
+                            scores.insert(member.to_bytes(), value);
                         }
                     }
                 });
@@ -1541,7 +1543,7 @@ fn combine(
                 let weight = if op == SetOp::Inter { weight(first) } else { 1.0 };
                 result.reserve(source.len());
                 source.for_each(|member, score| {
-                    result.push((member.clone(), weighted(weight, score)));
+                    result.push((member.to_bytes(), weighted(weight, score)));
                 });
             }
             for &input in &order[1..] {

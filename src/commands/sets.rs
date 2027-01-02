@@ -34,12 +34,11 @@ use crate::commands::hashes::{
     MISSING_EXPIRE, UNCOUNTED_ARGUMENTS,
 };
 use crate::commands::keyspace::glob_match;
-use crate::commands::owned;
 use crate::engine::{c_str, parse_i64, wrong_arity, Reply, NOT_INTEGER, SYNTAX, WRONG_TYPE};
 use crate::journal;
 use crate::resp::Resp;
 use crate::store::{Locked, Shard, Store};
-use crate::value::{Set, Value, ValueRef};
+use crate::value::{Set, SetMember, Value, ValueRef};
 use bytes::Bytes;
 use rand::RngExt;
 use std::collections::{HashMap, HashSet};
@@ -260,7 +259,7 @@ fn smove(store: &Store, args: &[Bytes], now: u64) -> Reply {
         // Unreachable: the destination was type-checked above.
         return Err(Resp::error(WRONG_TYPE));
     };
-    let mut changed = set.insert(owned(member));
+    let mut changed = set.insert_slice(member);
     match expiry {
         Some(at) if set.expiry_of(member) != Some(at) => changed |= set.set_expiry(member, at),
         Some(_) => {}
@@ -280,7 +279,12 @@ fn smembers(store: &Store, args: &[Bytes], now: u64) -> Reply {
     };
     let mut shard = store.lock(key);
     let set = read_set(&mut shard, key, now)?;
-    Ok(Resp::Set(set.into_iter().flatten().cloned().map(Resp::Bulk).collect()))
+    Ok(Resp::Set(
+        set.into_iter()
+            .flatten()
+            .map(|member| Resp::Bulk(member.to_bytes()))
+            .collect(),
+    ))
 }
 
 /// `SISMEMBER key member`
@@ -399,7 +403,7 @@ fn srandmember(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let set = set.filter(|set| !set.is_empty());
     // One uniformly chosen member; the set is not empty.
     let pick = |set: &Set, rng: &mut rand::rngs::ThreadRng| {
-        Resp::Bulk(set.get(rng.random_range(0..set.len())).cloned().unwrap_or_default())
+        Resp::Bulk(set.get(rng.random_range(0..set.len())).unwrap_or_default())
     };
     let Some(count) = count else {
         return Ok(set.map_or(Resp::Null, |set| pick(set, &mut rng)));
@@ -410,13 +414,13 @@ fn srandmember(store: &Store, args: &[Bytes], now: u64) -> Reply {
     if count >= 0 {
         let wanted = usize::try_from(count).unwrap_or(usize::MAX);
         if wanted >= set.len() {
-            return Ok(Resp::bulk_array(set.iter().cloned()));
+            return Ok(Resp::bulk_array(set.iter().map(|member| member.to_bytes())));
         }
         // Distinct positions, uniformly: O(wanted) expected, unless `wanted`
         // is a large fraction of the set.
         let chosen = rand::seq::index::sample(&mut rng, set.len(), wanted);
         return Ok(Resp::bulk_array(
-            chosen.into_iter().filter_map(|position| set.get(position).cloned()),
+            chosen.into_iter().filter_map(|position| set.get(position)),
         ));
     }
     // With repeats: independent uniform draws. Unlike Redis, refuse a count
@@ -451,14 +455,16 @@ fn combine_members(
     let mut keys = keys.iter();
     let mut result: HashSet<Bytes> = match keys.next() {
         Some(first) => read_set(locked.shard(first), first, now)?
-            .map(|set| set.iter().cloned().collect())
+            .map(|set| set.iter().map(|member| member.to_bytes()).collect())
             .unwrap_or_default(),
         None => HashSet::new(),
     };
     for key in keys {
         let other = read_set(locked.shard(key), key, now)?;
         match (&how, other) {
-            (Combine::Union, Some(other)) => result.extend(other.iter().cloned()),
+            (Combine::Union, Some(other)) => {
+                result.extend(other.iter().map(|member| member.to_bytes()));
+            }
             (Combine::Inter, Some(other)) => result.retain(|member| other.contains(member)),
             (Combine::Inter, None) => result.clear(),
             (Combine::Diff, Some(other)) => result.retain(|member| !other.contains(member)),
@@ -788,7 +794,7 @@ fn saddex(store: &Store, args: &[Bytes], now: u64) -> Reply {
             continue;
         }
         if !set.contains(member) {
-            changed |= set.insert(owned(member));
+            changed |= set.insert_slice(member);
         }
         match expire {
             MemberExpire::At(at) if set.expiry_of(member) != Some(at) => changed |= set.set_expiry(member, at),
@@ -901,7 +907,7 @@ fn approximate_union(locked: &mut Locked<'_>, keys: &[Bytes], now: u64) -> Resul
     for key in keys {
         if let Some(set) = read_set(locked.shard(key), key, now)? {
             for member in set {
-                hll::add(&mut registers, member);
+                hll::add(&mut registers, &member);
             }
         }
     }
@@ -1053,9 +1059,9 @@ fn sscan(store: &Store, args: &[Bytes], now: u64) -> Reply {
     let (pattern, budget) = scan_options(options)?;
     // A member's position is taken before the pattern is applied, so `budget`
     // counts members examined, as in SCAN.
-    let mut candidates: Vec<(u64, &Bytes)> = set
+    let mut candidates: Vec<(u64, SetMember<'_>)> = set
         .iter()
-        .map(|member| (member_position(member), member))
+        .map(|member| (member_position(&member), member))
         .filter(|(position, _)| *position >= cursor)
         .collect();
     let mut next = 0;
@@ -1073,8 +1079,8 @@ fn sscan(store: &Store, args: &[Bytes], now: u64) -> Reply {
     }
     let members = candidates
         .into_iter()
-        .filter(|&(_, member)| pattern.is_none_or(|pattern| glob_match(pattern, member)))
-        .map(|(_, member)| member.clone())
+        .filter(|(_, member)| pattern.is_none_or(|pattern| glob_match(pattern, member)))
+        .map(|(_, member)| member.to_bytes())
         .collect();
     Ok(scan_reply(next, members))
 }
@@ -2060,11 +2066,16 @@ mod tests {
     fn a_set_without_member_expiry_keeps_nothing_for_it() {
         use crate::value::{Set, Value};
         use std::collections::HashMap;
-        assert_eq!(
-            std::mem::size_of::<Set>(),
-            std::mem::size_of::<Vec<bytes::Bytes>>()
-                + std::mem::size_of::<HashMap<bytes::Bytes, usize, crate::xxh3::RandomXxh3>>()
-                + std::mem::size_of::<usize>()
+        assert!(
+            std::mem::size_of::<Set>() <= 32,
+            "compact Set handle should be <= 32 bytes, got {}",
+            std::mem::size_of::<Set>()
+        );
+        assert!(
+            std::mem::size_of::<Set>()
+                < std::mem::size_of::<Vec<bytes::Bytes>>()
+                    + std::mem::size_of::<HashMap<bytes::Bytes, usize, crate::xxh3::RandomXxh3>>(),
+            "compact Set should be smaller than an inline Vec + HashMap"
         );
         let e = engine();
         for line in [
