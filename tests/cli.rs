@@ -745,3 +745,232 @@ fn authentication_and_db_flags_and_urls() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).ends_with(" (3 samples) ms\n"));
 }
+
+#[test]
+fn cluster_cli_create_check_info_redirect_add_rebalance_reshard_fix_del_call() {
+    use cachyon::cluster::ClusterConfig;
+    use std::path::PathBuf;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "cachyon-cli-cluster-test-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    struct ClusterTestNode {
+        port: u16,
+        _stop: tokio::sync::oneshot::Sender<()>,
+    }
+
+    let start_cluster_node = |idx: usize, dir: &PathBuf| -> ClusterTestNode {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let engine = Arc::new(Engine::new(Store::new(4)));
+        let cfg = ClusterConfig {
+            enabled: true,
+            config_file: dir.join(format!("nodes-{idx}.conf")),
+            node_timeout_ms: 2000,
+            cluster_port: Some(0),
+            announce_ip: Some("127.0.0.1".to_string()),
+            announce_port: Some(port),
+            announce_bus_port: None,
+            require_full_coverage: true,
+            replica_no_failover: false,
+        };
+        let options = server::Options {
+            cluster: Some(cfg),
+            ..server::Options::default()
+        };
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let eng_ready = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let _ = server::serve_until(listener, engine, options, async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !eng_ready.cluster().is_enabled() || eng_ready.cluster().bus_port() == 0 {
+            assert!(Instant::now() < deadline, "cluster node {idx} did not init");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ClusterTestNode {
+            port,
+            _stop: stop_tx,
+        }
+    };
+
+    // Start 7 nodes: 6 for initial 3P+3R cluster, plus 1 extra for add-node/rebalance/reshard/del-node.
+    let nodes: Vec<ClusterTestNode> = (0..7).map(|i| start_cluster_node(i, &tmp_dir)).collect();
+    let addrs: Vec<String> = nodes.iter().map(|n| format!("127.0.0.1:{}", n.port)).collect();
+
+    let run_cli = |args: &[&str]| -> Output {
+        Command::new(CLI)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    // 1. --cluster create (3 primaries + 3 replicas)
+    let create = run_cli(&[
+        "--cluster",
+        "create",
+        &addrs[0],
+        &addrs[1],
+        &addrs[2],
+        &addrs[3],
+        &addrs[4],
+        &addrs[5],
+        "--cluster-replicas",
+        "1",
+        "--cluster-yes",
+    ]);
+    assert!(
+        create.status.success(),
+        "create failed:\nstdout={}\nstderr={}",
+        stdout(&create),
+        stderr(&create)
+    );
+    assert!(stdout(&create).contains("[OK] All 16384 slots covered."));
+
+    // 2. --cluster check & --cluster info
+    let check = run_cli(&["--cluster", "check", &addrs[0], "--cluster-search-multiple-owners"]);
+    assert!(check.status.success(), "check failed: {}", stdout(&check));
+    assert!(stdout(&check).contains("[OK] All nodes agree about slots configuration."));
+
+    let info = run_cli(&["--cluster", "info", &addrs[0]]);
+    assert!(info.status.success(), "info failed: {}", stdout(&info));
+    assert!(stdout(&info).contains("in 3 masters (16384 slots)"));
+
+    // 3. Populate 30 keys across slots via `cachyon-cli -c` (automatic MOVED redirect following!)
+    for i in 0..30 {
+        let k = format!("cli:k:{i}");
+        let v = format!("val-{i}");
+        let set = run_cli(&["-c", "-p", &nodes[0].port.to_string(), "SET", &k, &v]);
+        assert!(
+            set.status.success() && stdout(&set) == "OK\n",
+            "SET {k} failed: stdout={} stderr={}",
+            stdout(&set),
+            stderr(&set)
+        );
+    }
+    for i in 0..30 {
+        let k = format!("cli:k:{i}");
+        let v = format!("val-{i}\n");
+        let get = run_cli(&["-c", "-p", &nodes[1].port.to_string(), "GET", &k]);
+        assert!(get.status.success(), "GET {k} failed: {}", stderr(&get));
+        assert_eq!(stdout(&get), v);
+    }
+
+    // 4. --cluster add-node (add 4th empty primary)
+    let add = run_cli(&["--cluster", "add-node", &addrs[6], &addrs[0]]);
+    assert!(
+        add.status.success(),
+        "add-node failed:\nstdout={}\nstderr={}",
+        stdout(&add),
+        stderr(&add)
+    );
+    let p4_id = stdout(&cli(nodes[6].port, &["CLUSTER", "MYID"])).trim().to_string();
+    let p1_id = stdout(&cli(nodes[0].port, &["CLUSTER", "MYID"])).trim().to_string();
+
+    // 5. --cluster rebalance --cluster-use-empty-masters (move ~4096 slots onto P4)
+    let rebal = run_cli(&[
+        "--cluster",
+        "rebalance",
+        &addrs[0],
+        "--cluster-use-empty-masters",
+        "--cluster-pipeline",
+        "64",
+    ]);
+    assert!(
+        rebal.status.success(),
+        "rebalance failed:\nstdout={}\nstderr={}",
+        stdout(&rebal),
+        stderr(&rebal)
+    );
+    let check2 = run_cli(&["--cluster", "check", &addrs[0]]);
+    assert!(check2.status.success(), "check after rebalance: {}", stdout(&check2));
+    assert!(stdout(&check2).contains("in 4 masters (16384 slots)"));
+
+    // All 30 keys survive rebalance intact via `-c`!
+    for i in 0..30 {
+        let k = format!("cli:k:{i}");
+        let get = run_cli(&["-c", "-p", &nodes[6].port.to_string(), "GET", &k]);
+        assert!(get.status.success());
+        assert_eq!(stdout(&get), format!("val-{i}\n"));
+    }
+
+    // 6. --cluster reshard (drain all 4096 slots off P4 back to P1)
+    let reshard = run_cli(&[
+        "--cluster",
+        "reshard",
+        &addrs[0],
+        "--cluster-from",
+        &p4_id,
+        "--cluster-to",
+        &p1_id,
+        "--cluster-slots",
+        "4096",
+        "--cluster-pipeline",
+        "64",
+        "--cluster-yes",
+    ]);
+    assert!(
+        reshard.status.success(),
+        "reshard failed:\nstdout={}\nstderr={}",
+        stdout(&reshard),
+        stderr(&reshard)
+    );
+
+    // 7. --cluster del-node (remove drained P4)
+    let del = run_cli(&["--cluster", "del-node", &addrs[0], &p4_id]);
+    assert!(
+        del.status.success(),
+        "del-node failed:\nstdout={}\nstderr={}",
+        stdout(&del),
+        stderr(&del)
+    );
+
+    // 8. --cluster fix on an intentionally left-open MIGRATING / IMPORTING slot (slot 0 on P1 -> P2)
+    let p2_id = stdout(&cli(nodes[1].port, &["CLUSTER", "MYID"])).trim().to_string();
+    assert!(cli(nodes[1].port, &["CLUSTER", "SETSLOT", "0", "IMPORTING", &p1_id]).status.success());
+    assert!(cli(nodes[0].port, &["CLUSTER", "SETSLOT", "0", "MIGRATING", &p2_id]).status.success());
+    let check_open = run_cli(&["--cluster", "check", &addrs[0]]);
+    assert!(!check_open.status.success(), "expected check to report open slot");
+    let fix = run_cli(&["--cluster", "fix", &addrs[0]]);
+    assert!(
+        fix.status.success(),
+        "fix failed:\nstdout={}\nstderr={}",
+        stdout(&fix),
+        stderr(&fix)
+    );
+    assert!(stdout(&fix).contains("[OK] No open slots found."));
+    assert!(stdout(&fix).contains("[OK] All 16384 slots covered."));
+
+    // 9. --cluster call PING across all nodes
+    let call = run_cli(&["--cluster", "call", &addrs[0], "PING"]);
+    assert!(call.status.success(), "call failed: {}", stderr(&call));
+    assert_eq!(stdout(&call).matches("PONG").count(), 6);
+
+    // Final key verification after rebalance + reshard + del-node + fix!
+    for i in 0..30 {
+        let k = format!("cli:k:{i}");
+        let get = run_cli(&["-c", "-p", &nodes[2].port.to_string(), "GET", &k]);
+        assert!(get.status.success());
+        assert_eq!(stdout(&get), format!("val-{i}\n"));
+    }
+
+    drop(nodes);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

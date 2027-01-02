@@ -96,6 +96,7 @@ enum Setting {
     ClusterConfigFile,
     ClusterNodeTimeout,
     ClusterPort,
+    ClusterReplicaNoFailover,
     ClusterRequireFullCoverage,
     /// Maximum remembered keys in the `CLIENT TRACKING` table (`0` = unlimited).
     TrackingTableMaxKeys,
@@ -111,7 +112,9 @@ const PARAMETERS: &[(&str, Setting)] = &[
     ("cluster-enabled", Setting::ClusterEnabled),
     ("cluster-node-timeout", Setting::ClusterNodeTimeout),
     ("cluster-port", Setting::ClusterPort),
+    ("cluster-replica-no-failover", Setting::ClusterReplicaNoFailover),
     ("cluster-require-full-coverage", Setting::ClusterRequireFullCoverage),
+    ("cluster-slave-no-failover", Setting::ClusterReplicaNoFailover),
     ("databases", Setting::Fixed("16")),
     ("dir", Setting::Dir),
     ("lua-time-limit", Setting::ScriptTimeLimit),
@@ -206,6 +209,13 @@ fn value(engine: &Engine, acl: Option<&Acl>, setting: Setting) -> Option<Resp> {
             Resp::bulk(engine.cluster().node_timeout_ms().to_string())
         }
         Setting::ClusterPort => Resp::bulk(engine.cluster().configured_port().to_string()),
+        Setting::ClusterReplicaNoFailover => Resp::bulk(
+            if engine.cluster().replica_no_failover() {
+                "yes"
+            } else {
+                "no"
+            },
+        ),
         Setting::ClusterRequireFullCoverage => Resp::bulk(
             if engine.cluster().require_full_coverage() {
                 "yes"
@@ -332,6 +342,7 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             | Setting::MinReplicasMaxLag
             | Setting::Slowlog(_)
             | Setting::ClusterNodeTimeout
+            | Setting::ClusterReplicaNoFailover
             | Setting::ClusterRequireFullCoverage
             | Setting::TrackingTableMaxKeys => {}
             Setting::RequirePass if acl.is_some() => {}
@@ -365,6 +376,7 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
         MinReplicasMaxLag(u64),
         Slowlog(diagnostics::Setting),
         ClusterNodeTimeout(u64),
+        ClusterReplicaNoFailover(bool),
         ClusterRequireFullCoverage(bool),
         TrackingTableMaxKeys(u64),
     }
@@ -426,6 +438,18 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             }
             continue;
         }
+        if setting == Setting::ClusterReplicaNoFailover {
+            let val = c_str(&pair[1]);
+            let enabled = if val.eq_ignore_ascii_case(b"yes") {
+                true
+            } else if val.eq_ignore_ascii_case(b"no") {
+                false
+            } else {
+                return Err(failed(name, "argument must be 'yes' or 'no'"));
+            };
+            changes.push(Change::ClusterReplicaNoFailover(enabled));
+            continue;
+        }
         if setting == Setting::ClusterRequireFullCoverage {
             let val = c_str(&pair[1]);
             let enabled = if val.eq_ignore_ascii_case(b"yes") {
@@ -483,6 +507,9 @@ fn set(engine: &Engine, acl: Option<&Acl>, args: &[Bytes]) -> Reply {
             Change::MinReplicasMaxLag(secs) => engine.replication().set_min_replicas_max_lag(secs),
             Change::Slowlog(setting) => engine.diagnostics().set(setting),
             Change::ClusterNodeTimeout(ms) => engine.cluster().set_node_timeout_ms(ms),
+            Change::ClusterReplicaNoFailover(yes) => {
+                engine.cluster().set_replica_no_failover(yes)
+            }
             Change::ClusterRequireFullCoverage(yes) => {
                 engine.cluster().set_require_full_coverage(yes)
             }
@@ -575,6 +602,7 @@ fn rewrite(engine: &Engine, acl: Option<&Acl>) -> Reply {
             .unwrap_or(config_file::DEFAULT_SLOWLOG_ENTRY_MAX_STRING_LEN),
         replicaof: current_replicaof(engine),
         cluster_node_timeout: engine.cluster().node_timeout_ms(),
+        cluster_replica_no_failover: engine.cluster().replica_no_failover(),
         cluster_require_full_coverage: engine.cluster().require_full_coverage(),
         tracking_table_max_keys: engine.store().tracking_table_max_keys(),
     };

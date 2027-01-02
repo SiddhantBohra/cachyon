@@ -103,6 +103,7 @@ pub struct FileConfig {
     pub cluster_announce_ip: Option<String>,
     pub cluster_announce_port: Option<u16>,
     pub cluster_announce_bus_port: Option<u16>,
+    pub cluster_replica_no_failover: Option<bool>,
     pub cluster_require_full_coverage: Option<bool>,
     pub tracking_table_max_keys: Option<u64>,
 }
@@ -785,6 +786,15 @@ fn apply_directive(
                 .map_err(|_| err(format!("invalid cluster-announce-bus-port '{val}'")))?;
             config.cluster_announce_bus_port = Some(port);
         }
+        "cluster-replica-no-failover" | "cluster-slave-no-failover" => {
+            let val = expect_one()?;
+            let yes = parse_yes_no(val).ok_or_else(|| {
+                err(format!(
+                    "cluster-replica-no-failover must be yes or no, not '{val}'"
+                ))
+            })?;
+            config.cluster_replica_no_failover = Some(yes);
+        }
         "cluster-require-full-coverage" => {
             let val = expect_one()?;
             let yes = parse_yes_no(val).ok_or_else(|| {
@@ -838,6 +848,7 @@ pub struct RewriteState {
     pub slowlog_entry_max_string_len: u64,
     pub replicaof: Option<(String, u16)>,
     pub cluster_node_timeout: u64,
+    pub cluster_replica_no_failover: bool,
     pub cluster_require_full_coverage: bool,
     pub tracking_table_max_keys: u64,
 }
@@ -862,11 +873,12 @@ enum MutableKey {
     SlowlogEntryMaxStringLen,
     ReplicaOf,
     ClusterNodeTimeout,
+    ClusterReplicaNoFailover,
     ClusterRequireFullCoverage,
     TrackingTableMaxKeys,
 }
 
-const ALL_MUTABLE_KEYS: [MutableKey; 20] = [
+const ALL_MUTABLE_KEYS: [MutableKey; 21] = [
     MutableKey::MaxClients,
     MutableKey::MaxMemory,
     MutableKey::MaxMemoryPolicy,
@@ -885,6 +897,7 @@ const ALL_MUTABLE_KEYS: [MutableKey; 20] = [
     MutableKey::SlowlogEntryMaxStringLen,
     MutableKey::ReplicaOf,
     MutableKey::ClusterNodeTimeout,
+    MutableKey::ClusterReplicaNoFailover,
     MutableKey::ClusterRequireFullCoverage,
     MutableKey::TrackingTableMaxKeys,
 ];
@@ -910,6 +923,9 @@ impl MutableKey {
             "slowlog-entry-max-string-len" => Some(MutableKey::SlowlogEntryMaxStringLen),
             "replicaof" | "slaveof" => Some(MutableKey::ReplicaOf),
             "cluster-node-timeout" => Some(MutableKey::ClusterNodeTimeout),
+            "cluster-replica-no-failover" | "cluster-slave-no-failover" => {
+                Some(MutableKey::ClusterReplicaNoFailover)
+            }
             "cluster-require-full-coverage" => Some(MutableKey::ClusterRequireFullCoverage),
             "tracking-table-max-keys" => Some(MutableKey::TrackingTableMaxKeys),
             _ => None,
@@ -948,6 +964,7 @@ impl MutableKey {
             MutableKey::ClusterNodeTimeout => {
                 state.cluster_node_timeout == DEFAULT_NODE_TIMEOUT_MS
             }
+            MutableKey::ClusterReplicaNoFailover => !state.cluster_replica_no_failover,
             MutableKey::ClusterRequireFullCoverage => state.cluster_require_full_coverage,
             MutableKey::TrackingTableMaxKeys => {
                 state.tracking_table_max_keys == DEFAULT_TRACKING_TABLE_MAX_KEYS
@@ -1047,6 +1064,10 @@ impl MutableKey {
                 .first()
                 .and_then(|v| v.parse::<u64>().ok())
                 .is_some_and(|v| v == state.cluster_node_timeout && args.len() == 1),
+            MutableKey::ClusterReplicaNoFailover => args
+                .first()
+                .and_then(|v| parse_yes_no(v))
+                .is_some_and(|v| v == state.cluster_replica_no_failover && args.len() == 1),
             MutableKey::ClusterRequireFullCoverage => args
                 .first()
                 .and_then(|v| parse_yes_no(v))
@@ -1111,6 +1132,14 @@ impl MutableKey {
             MutableKey::ClusterNodeTimeout => {
                 Some(format!("cluster-node-timeout {}", state.cluster_node_timeout))
             }
+            MutableKey::ClusterReplicaNoFailover => Some(format!(
+                "cluster-replica-no-failover {}",
+                if state.cluster_replica_no_failover {
+                    "yes"
+                } else {
+                    "no"
+                }
+            )),
             MutableKey::ClusterRequireFullCoverage => Some(format!(
                 "cluster-require-full-coverage {}",
                 if state.cluster_require_full_coverage {
@@ -1462,6 +1491,7 @@ slaveof 10.0.0.1 6379
             slowlog_entry_max_string_len: DEFAULT_SLOWLOG_ENTRY_MAX_STRING_LEN,
             replicaof: None,
             cluster_node_timeout: DEFAULT_NODE_TIMEOUT_MS,
+            cluster_replica_no_failover: false,
             cluster_require_full_coverage: true,
             tracking_table_max_keys: DEFAULT_TRACKING_TABLE_MAX_KEYS,
         };

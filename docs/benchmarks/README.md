@@ -12,6 +12,7 @@ values**, **0 errors**).
 | **16-vCPU All-Commands & LLM KV-Cache** | `2 × c2d-standard-16` (16 vCPU, 64 GB RAM, `30.6–30.8 Gbit/s` gVNIC) | **44 workloads across 12 Redis command families** (Strings, 16 KB–4 MB KV-Cache blobs, Hashes, Lists, Sets, ZSets, Streams, HLL/Bitmap/Geo, `JSON.*`, Vector `VSIM`, `EVALSHA`, Keyspace) × 2 alternating rounds across `cachyon-t16`, `cachyon-t8`, `redis-io8` (+ `rejson.so`), `valkey-io8`, `dragonfly-t16` | [gcp-all-commands](2027-01-01-gcp-all-commands.md) ([log 1](2027-01-01-gcp-all-commands.log), [log 2](2027-01-01-gcp-all-commands-v2.log)) |
 | **4-vCPU Small-Instance & Thread Scaling** | `2 × c2d-standard-4` (4 vCPU, 16 GB RAM, `9.68 Gbit/s` gVNIC) | **16 workloads across 9 families** × 2 alternating rounds comparing `cachyon-t4`, `cachyon-t2`, `cachyon-t1` (1 core) vs `redis-1t`, `redis-io4`, `valkey-io4`, `dragonfly-t4` (`io_uring`) | [gcp-small-vm](2027-01-01-gcp-small-vm.md) ([raw log](2027-01-01-gcp-small-vm.log)) |
 | **Eviction (`allkeys-lru`) & NVMe Persistence** | `2 × c2d-standard-16` + 375 GB Local NVMe SSD (`/mnt/nvme`) | `maxmemory 46gb` + `allkeys-lru` overhead vs default, plus checksummed `--appendfsync everysec` durability (`cachyon-persist` vs `redis-aof` vs `valkey-aof`, 3 rounds) | [gcp-lru-persist](2026-12-31-gcp-lru-persist.md) ([LRU log](2026-12-31-gcp-lru.log), [persist log](2027-01-01-gcp-persist.log)) |
+| **Production Stress Gauntlet (10M/25M, HA & Cluster)** | `2 × c2d-standard-16` + 375 GB Local NVMe SSD (`COLLOCATED`) | 10M mixed-type comparison vs Redis 8.12 & Dragonfly v2.2.3, 25M soak + 47.4M-key eviction + `BLESS`, 5M Warden HA + NVMe WAL + `iptables DROP` partition/heal, and 10M 6-node Cluster (`cachyon-cli --cluster` reshard + autonomous gossip failover) | [gcp-production-gauntlet](2027-01-02-gcp-production-gauntlet.md) |
 
 ---
 
@@ -94,6 +95,40 @@ Cachyon retains **91%** of its no-persistence speed on 1:10 mixed (`4.62M`
 ops/s) and leads Redis/Valkey AOF by **3.3×–4.7×** on batched workloads while
 keeping `p99` under `10 ms` and `p99.9` under `6 ms` across every workload
 (`18,000 / 18,000` reply checks exact).
+
+---
+
+## 4. Production Stress Gauntlet: 10M/25M Soak, Warden HA & 6-Node Cluster (`c2d-standard-16`)
+
+Full methodology and per-second chaos timelines are in
+[2027-01-02-gcp-production-gauntlet.md](2027-01-02-gcp-production-gauntlet.md):
+
+- **10M Heterogeneous Cache Comparison (`Strings`, `JSON`, `Hashes`, `Sets`, `ZSets`, `Lists`, `Streams`, `64 KB` KV):**
+  Cachyon ingests 10M mixed keys at **4.15M ops/s** (**8.6×** Redis 8.12.2,
+  **22.6×** Dragonfly v2.2.3) and sustains **3.32M / 3.25M / 2.08M ops/s**
+  (`0.12–0.23 ms` p99) across Zipf mixed, flash-hot, and write+KV storms
+  (**3.4×–7.6×** Redis/Dragonfly) with lower logical memory (`3.37 GB` vs
+  `3.47 GB` Redis).
+- **25M Soak + 47.4M-Key Eviction Storm + `BLESS`:**
+  Ingests 25M keys in `6.14s` (`4.07M ops/s`, `1.01×` RSS/used), sustains
+  **1.40M ops/s** (`0.25 ms` p99, **0 errors**) while evicting `47.4M` keys in
+  30s, preserves **2,000 / 2,000 `BLESS`ed canaries**, and establishes the
+  `--maxmemory <= 50%` RAM sizing rule for sustained heavy eviction churn
+  (`2.00×` RSS/used under 1.58M evictions/s).
+- **5M Warden HA + Local NVMe WAL + `BGREWRITEAOF` + `iptables DROP` Partition & Heal:**
+  **0** pre-partition errors across 1 GB `BGREWRITEAOF` (`812k–949k ops/s`),
+  **0 split-brain writes** on isolated primary (`t_fence_ms=1.2 ms`), `3.62s`
+  failover gap, **972k–1.25M ops/s** with **0 errors** across `30.4M` commands
+  on the promoted primary (both during blackhole and across `iptables` heal),
+  `0.20s` minority Warden convergence, automatic old-primary demotion, and
+  **2,000 / 2,000 canaries OK**.
+- **10M 6-Node Cross-VM Cluster (`cachyon-cli --cluster` + Autonomous Gossip Failover):**
+  Bootstrapped via `cachyon-cli --cluster create`, ingested 10M keys at
+  **1.20M ops/s**, live-resharded 256 slots (`157,416` keys) via
+  `cachyon-cli --cluster reshard` in `15.70s` at `678k–745k ops/s` (`0` errs),
+  survived `SIGKILL P2` with **100% autonomous `R2` quorum failover** in
+  `~2.5–3.0s` (back to `796k–810k ops/s`, `0` errs), and verified **3,000 /
+  3,000 canaries OK** (`cluster_state:ok`, `16,384` slots).
 
 ---
 

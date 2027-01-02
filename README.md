@@ -4,7 +4,29 @@ An in-memory data store and cache written in Rust that speaks the Redis wire
 protocol (RESP2 and RESP3), so `redis-cli` and existing Redis client libraries
 work with it unchanged.
 
-**Status: early development. Not ready for production use.**
+**Status (`v0.1.0`):** Production-ready for high-throughput caching, LLM
+KV-cache, JSON/vector workloads, single-shard Warden HA, and multi-node Cluster
+Mode — validated under 10M–25M-key GCP stress tests, `iptables DROP` partition
+chaos, live slot resharding, and autonomous failover.
+
+- **Tier 1 — Pure Cache / LLM KV-Cache / JSON / Vector / Ephemeral Store:**
+  Drop-in Redis replacement (`RESP2`/`RESP3`), multi-core scaling, `allkeys-lru`
+  + `BLESS` eviction protection.
+- **Tier 2 — Single-Shard HA + NVMe Durability:** Primary/replica `PSYNC2` +
+  **Cachyon Warden** (`--warden`) with quorum-lease primary self-fencing
+  (`0` split-brain writes on network partition), decoupled lease heartbeats,
+  automatic old-primary demotion, and `XXH3-64` checksummed WAL/snapshot
+  persistence (`--appendfsync everysec|always`).
+- **Tier 3 — Multi-Node Sharded Cluster:** 16,384-slot Redis Cluster Mode with
+  built-in `cachyon-cli --cluster` management (`create`, `check`, `info`,
+  `add-node`, `del-node`, `reshard`, `rebalance`, `fix`, `call`), live online
+  slot migration, and autonomous master-quorum replica failover on primary loss.
+- **Memory sizing guidance (`--maxmemory`):** Under steady non-evicting loads,
+  `RSS / used_memory` is `1.01×–1.06×` (`--maxmemory` up to **70–75%** of
+  container/host RAM). Under sustained heavy eviction churn (`> 1M`
+  evictions/s), allocator segment retention reaches `~2.0×` `RSS / used_memory`
+  — size `--maxmemory` to **`<= 50%` of container/host RAM** for eviction-heavy
+  caches.
 
 ## What works today
 
@@ -40,8 +62,11 @@ and RESP3:
   CRC16-XMODEM hash slots with `{hash_tag}`, TCP cluster bus gossip,
   heartbeats & cross-node `PUBLISH`/`SPUBLISH` propagation,
   `MOVED`/`ASK`/`TRYAGAIN`/`CROSSSLOT`/`CLUSTERDOWN` routing, live online slot
-  migration via `SETSLOT` + `MIGRATE`, `CLUSTER FAILOVER`, and `nodes.conf`
-  persistence).
+  migration via `SETSLOT` + `MIGRATE`, **autonomous master-quorum gossip
+  failover** (`MSG_FAILOVER_AUTH_REQUEST`/`ACK`, sibling replica
+  auto-repointing, `cluster-replica-no-failover` opt-out, manual `CLUSTER
+  FAILOVER`), `nodes.conf` persistence, and built-in `cachyon-cli -c` /
+  `cachyon-cli --cluster` administration).
 - **Security, memory limits, persistence, operability and diagnostics:**
   TLS/mTLS (`--tls-port`, `--tls-cert-file`, `--tls-key-file`,
   `--tls-ca-cert-file`, `--tls-auth-clients`), `ACL`, `AUTH`, `--requirepass`,
@@ -82,10 +107,21 @@ and RESP3:
 
 A semantic cache for LLM responses, durable queues, and multi-tenancy.
 
-## Build and run
+## Install, build and run
+
+### Prebuilt binaries & Docker (`v0.1.0`)
+
+Prebuilt release tarballs (`cachyon` + `cachyon-cli` + `SHA256SUMS.txt`) for
+Linux (`x86_64`, `aarch64`) and macOS (`x86_64`, `aarch64`) are published on
+[GitHub Releases](https://github.com/SiddhantBohra/cachyon/releases):
 
 ```sh
-cargo build --release
+# Docker (multi-arch linux/amd64 + linux/arm64)
+docker run --rm -p 6379:6379 -p 9121:9121 ghcr.io/siddhantbohra/cachyon:0.1.0 \
+  --port 6379 --metrics-port 9121
+
+# Or build from source
+cargo build --release --locked
 ./target/release/cachyon --port 6379
 ```
 
@@ -93,6 +129,7 @@ Options: `--bind ADDR`, `--port PORT` (`0` with `--tls-port` for TLS-only),
 `--tls-port PORT`, `--tls-cert-file PATH`, `--tls-key-file PATH`,
 `--tls-ca-cert-file PATH`, `--tls-auth-clients yes|optional|no`, `--shards N`,
 `--maxclients N`, `--requirepass PASSWORD`, `--aclfile PATH`,
+`--cluster-enabled yes|no`, `--cluster-replica-no-failover yes|no`,
 `--enable-debug-command no|local|yes`.
 
 Persistence is off unless `--dir PATH` is given. Then every change is
@@ -153,8 +190,23 @@ curl -s http://127.0.0.1:9121/readyz    # 200 OK on master/synced replica, 503 o
 ```sh
 ./target/release/cachyon-cli                        # interactive prompt
 ./target/release/cachyon-cli SET greeting hello     # one command
+./target/release/cachyon-cli -c -p 7001 GET k       # follow cluster MOVED/ASK redirects
 ./target/release/cachyon-cli --json HGETALL user:1  # JSON output
 printf 'SET a 1\nINCR a\n' | ./target/release/cachyon-cli   # commands from a pipe
+```
+
+`cachyon-cli` also ships with a built-in `--cluster` manager compatible with
+`redis-cli --cluster` workflows:
+
+```sh
+cachyon-cli --cluster create 10.0.0.1:7001 10.0.0.2:7002 10.0.0.1:7003 \
+  10.0.0.2:7005 10.0.0.1:7006 10.0.0.2:7004 --cluster-replicas 1 --cluster-yes
+cachyon-cli --cluster check 10.0.0.1:7001
+cachyon-cli --cluster info 10.0.0.1:7001
+cachyon-cli --cluster reshard 10.0.0.1:7001 --cluster-from <src-id> \
+  --cluster-to <dst-id> --cluster-slots 256 --cluster-pipeline 200 --cluster-yes
+cachyon-cli --cluster rebalance 10.0.0.1:7001 --cluster-use-empty-masters
+# Also: add-node, del-node, fix, call, help
 ```
 
 `cachyon://[USER]:PASSWORD@HOST:PORT/DB` (or `redis://...`), `-a PASSWORD`,
@@ -277,7 +329,37 @@ Dragonfly (`io_uring`)** across every compute-bound workload.
 Cachyon retains **91%** of its no-persistence speed on 1:10 mixed (`4.62M`
 ops/s, `4.16 ms` p99 / `5.57 ms` p99.9) and leads Redis/Valkey AOF by
 **3.3×–4.7×** on batched workloads (`3.92 ms` p99 / `5.18 ms` p99.9 on 1:1
-mixed). Full methodology, hardware specs, and raw reproducible logs are in
+mixed).
+
+### Production Stress Gauntlet: 10M/25M Soak, Warden HA & 6-Node Cluster (`2 × c2d-standard-16`)
+
+Full per-second chaos timelines and exact GCP verification logs are in
+[docs/benchmarks/2027-01-02-gcp-production-gauntlet.md](docs/benchmarks/2027-01-02-gcp-production-gauntlet.md):
+
+- **10M Heterogeneous Dataset (`Strings`, `JSON`, `Hashes`, `Sets`, `ZSets`, `Lists`, `Streams`, `64 KB` KV):**
+  **4.15M ops/s** ingest (**8.6×** Redis 8.12.2, **22.6×** Dragonfly v2.2.3),
+  **3.32M / 3.25M / 2.08M ops/s** (`0.12–0.23 ms` p99) across Zipf mixed,
+  flash-hot, and write+KV storms (**3.4×–7.6×** Redis/Dragonfly), `3.37 GB`
+  logical RAM (`<` Redis `3.47 GB`).
+- **25M Soak + 47.4M-Key Eviction Storm + `BLESS`:**
+  **4.07M ops/s** ingest (`1.01×` RSS/used), **1.40M ops/s** (`0.25 ms` p99,
+  **0 errors**) while evicting `47.4M` keys in 30s, **2,000 / 2,000 `BLESS`ed
+  canaries preserved**.
+- **5M Warden HA + Local NVMe WAL + `BGREWRITEAOF` + `iptables DROP` Partition & Heal:**
+  **0** errors across 1 GB `BGREWRITEAOF` (`812k–949k ops/s`), **0 split-brain
+  writes** (`t_fence_ms=1.2 ms`), `3.62s` failover gap, **972k–1.25M ops/s**
+  with **0 errors** across `30.4M` commands on the promoted primary (both during
+  blackhole and across heal), `0.20s` minority Warden convergence, automatic
+  old-primary demotion, and **2,000 / 2,000 canaries OK**.
+- **10M 6-Node Cross-VM Cluster (`cachyon-cli --cluster` + Autonomous Failover):**
+  Bootstrapped via `cachyon-cli --cluster create`, ingested 10M keys at
+  **1.20M ops/s**, live-resharded 256 slots (`157,416` keys) via
+  `cachyon-cli --cluster reshard` in `15.70s` at `678k–745k ops/s` (`0` errs),
+  survived `SIGKILL P2` with **100% autonomous `R2` quorum failover** in
+  `~2.5–3.0s` (back to `796k–810k ops/s`, `0` errs), and verified **3,000 /
+  3,000 canaries OK**.
+
+Full methodology, hardware specs, and raw reproducible logs are in
 [docs/benchmarks/README.md](docs/benchmarks/README.md).
 
 ## Test

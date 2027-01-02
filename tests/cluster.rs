@@ -58,6 +58,7 @@ impl ClusterNodeHandle {
             announce_port: Some(addr.port()),
             announce_bus_port: None,
             require_full_coverage: true,
+            replica_no_failover: false,
         };
         let options = Options {
             cluster: Some(cfg),
@@ -1180,6 +1181,12 @@ async fn failure_detection_pfail_fail_and_takeover() {
 
     let id1 = bulk_str(&c1.cmd(&["CLUSTER", "MYID"]).await);
     assert_eq!(cr.cmd(&["CLUSTER", "REPLICATE", &id1]).await, Resp::ok());
+    // Disable automatic background failover so this test deterministically exercises
+    // manual CLUSTER FAILOVER / TAKEOVER behavior.
+    assert_eq!(
+        cr.cmd(&["CONFIG", "SET", "cluster-replica-no-failover", "yes"]).await,
+        Resp::ok()
+    );
     wait_until(Duration::from_secs(3), "replica role propagates", || async {
         n2.engine
             .cluster()
