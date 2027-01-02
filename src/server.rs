@@ -1270,7 +1270,7 @@ async fn serve_replica<S: ConnectionStream + Send + 'static>(
         keepalive_tick.tick().await;
 
         loop {
-            match repl_w.read_backlog_chunk(cursor, 64 * 1024) {
+            match repl_w.read_backlog_chunk(cursor, 512 * 1024) {
                 BacklogRead::Data(bytes, next_cursor) => {
                     let write_timeout = Duration::from_secs(repl_w.repl_timeout());
                     tokio::time::timeout(write_timeout, async {
@@ -1716,11 +1716,14 @@ fn answer(
     // (And nobody tracks keys, which is one load to learn: a write would
     // have to say whose it is, see `crate::tracking`.)
     client.traffic.command(args);
-    if client.mode == PLAIN
-        && !engine.store().tracking().active()
-        && !engine.cluster().is_enabled()
-    {
-        if is_direct_get(client, args) {
+    if client.mode == PLAIN && !engine.store().tracking().active() {
+        if is_direct_get(client, args)
+            && (!engine.cluster().is_enabled()
+                || (!client.cluster_asking
+                    && engine
+                        .cluster()
+                        .fast_allows_read(&args[1], client.cluster_readonly)))
+        {
             return match run_direct_get(engine, client, args, output, large) {
                 Ok(ticket) => (ticket, Next::Go),
                 Err(refusal) => {
@@ -1805,7 +1808,13 @@ fn answer_special(
     let _protocol = (client.mode & RESP3 != 0).then(crate::resp::Resp3Scope::enter);
     let table = engine.store().tracking();
     if !table.active() {
-        if !engine.cluster().is_enabled() && is_direct_get(client, args) {
+        if is_direct_get(client, args)
+            && (!engine.cluster().is_enabled()
+                || (!client.cluster_asking
+                    && engine
+                        .cluster()
+                        .fast_allows_read(&args[1], client.cluster_readonly)))
+        {
             return match run_direct_get(engine, client, args, output, large) {
                 Ok(ticket) => (ticket, client.answered_direct(output)),
                 Err(refusal) => {
@@ -1833,7 +1842,13 @@ fn answer_special(
     if let Some(reader) = &reader {
         tracking::remember(engine.store(), reader, args);
     }
-    let (reply, ticket) = if !engine.cluster().is_enabled() && is_direct_get(client, args) {
+    let (reply, ticket) = if is_direct_get(client, args)
+        && (!engine.cluster().is_enabled()
+            || (!client.cluster_asking
+                && engine
+                    .cluster()
+                    .fast_allows_read(&args[1], client.cluster_readonly)))
+    {
         match run_direct_get(engine, client, args, output, large) {
             Ok(ticket) => (None, ticket),
             Err(refusal) => {

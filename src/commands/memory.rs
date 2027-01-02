@@ -111,9 +111,8 @@ pub(crate) fn memory(engine: &Engine, store: &Store, args: &[Bytes], now: u64) -
             Ok(Resp::Verbatim(Bytes::from_static(b"Stats not supported for the current allocator")))
         }
         b"PURGE" => {
-            // The system's allocator has nothing to be asked to give
-            // back; Redis built on it answers the same.
             no_arguments("memory|purge")?;
+            crate::purge_allocator();
             Ok(Resp::ok())
         }
         b"HELP" => {
@@ -256,7 +255,7 @@ pub(crate) fn usage(key: &[u8], value: ValueRef<'_>, expiring: bool, samples: us
             let per_node = 96 + u64::from(set.m()) * 8 + vec_bytes;
             128 + set.len() as u64 * per_node
         }
-        ValueRef::Json(doc) => doc.memory_usage() as u64,
+        ValueRef::Json(doc) => 40 + doc.memory_usage() as u64,
     };
     KEY_OVERHEAD + key.len() as u64 + if expiring { EXPIRY_OVERHEAD } else { 0 } + body
 }

@@ -790,6 +790,7 @@ fn shutdown_signals() -> Result<impl std::future::Future<Output = ()>> {
 /// it (see [`cachyon::scripting`]). There are at least two workers, so that
 /// one is left to read `SCRIPT KILL` while another runs the script.
 fn main() -> Result<()> {
+    cachyon::configure_allocator();
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime
         .enable_all()
