@@ -32,6 +32,18 @@ pub enum JsonValue {
     Object(Vec<(String, JsonValue)>),
 }
 
+/// Deterministic 16-byte-aligned heap allocation size estimate (including
+/// allocator header metadata) derived strictly from `len()` so `MEMORY USAGE`
+/// stays exact across `shrink_to_fit` and field additions/deletions.
+#[inline]
+fn alloc_bytes(n: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        ((n + 15) & !15) + 16
+    }
+}
+
 impl JsonValue {
     /// RedisJSON type name reported by `JSON.TYPE`.
     pub fn type_name(&self) -> &'static str {
@@ -54,16 +66,16 @@ impl JsonValue {
             | JsonValue::Int(_)
             | JsonValue::UInt(_)
             | JsonValue::Float(_) => 0,
-            JsonValue::String(s) => s.len(),
+            JsonValue::String(s) => alloc_bytes(s.len()),
             JsonValue::Array(items) => {
-                items.len() * size_of::<JsonValue>()
+                alloc_bytes(items.len() * size_of::<JsonValue>())
                     + items.iter().map(JsonValue::heap_bytes).sum::<usize>()
             }
             JsonValue::Object(entries) => {
-                entries.len() * size_of::<(String, JsonValue)>()
+                alloc_bytes(entries.len() * size_of::<(String, JsonValue)>())
                     + entries
                         .iter()
-                        .map(|(k, v)| k.len() + v.heap_bytes())
+                        .map(|(k, v)| alloc_bytes(k.len()) + v.heap_bytes())
                         .sum::<usize>()
             }
         }
@@ -588,8 +600,13 @@ impl<'a> JsonParser<'a> {
         while let Some(&b) = self.bytes.get(self.pos) {
             match b {
                 b'"' => {
-                    out.push_str(&self.src[chunk_start..self.pos]);
+                    let end = self.pos;
                     self.pos += 1;
+                    if out.is_empty() {
+                        return Ok(self.src[chunk_start..end].to_owned());
+                    }
+                    out.push_str(&self.src[chunk_start..end]);
+                    out.shrink_to_fit();
                     return Ok(out);
                 }
                 b'\\' => {
@@ -666,6 +683,7 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
+                    items.shrink_to_fit();
                     return Ok(JsonValue::Array(items));
                 }
                 _ => return Err(self.err("expected `,` or `]`")),
@@ -702,6 +720,9 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b'}') => {
                     self.pos += 1;
+                    if let JsonValue::Object(entries) = &mut obj {
+                        entries.shrink_to_fit();
+                    }
                     return Ok(obj);
                 }
                 _ => return Err(self.err("expected `,` or `}`")),

@@ -699,3 +699,65 @@ fn lua_script_writes_respect_maxmemory_and_eviction() {
     assert_eq!(run(&e, "GET c"), Resp::bulk("val"));
     assert!(info_u64(&e, "stats", "evicted_keys") >= 1);
 }
+
+#[test]
+fn concurrent_allkeys_lru_avoids_false_oom_and_respects_blessed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let e = Arc::new(Engine::new(Store::new(16)));
+    assert_eq!(run(&e, "CONFIG SET maxmemory-policy allkeys-lru"), Resp::ok());
+    // Seed 200 keys (~400 B each) and set maxmemory tight enough to force constant eviction.
+    for i in 0..200 {
+        run(&e, &format!("SET seed:{i} {}", "s".repeat(256)));
+    }
+    let target = (e.store().used_memory() * 3 / 4).max(16_384);
+    assert_eq!(
+        run(&e, &format!("CONFIG SET maxmemory {target}")),
+        Resp::ok()
+    );
+
+    let ooms = Arc::new(AtomicUsize::new(0));
+    let mut threads = Vec::new();
+    let payload = "p".repeat(256);
+    for tid in 0..16 {
+        let e = Arc::clone(&e);
+        let ooms = Arc::clone(&ooms);
+        let payload = payload.clone();
+        threads.push(std::thread::spawn(move || {
+            for i in 0..200 {
+                let k = format!("w:{tid}:{i}");
+                let r = e.execute_at(
+                    &[
+                        Bytes::from_static(b"SET"),
+                        Bytes::from(k),
+                        Bytes::from(payload.clone()),
+                    ],
+                    NOW + i as u64,
+                );
+                if is_oom(&r) {
+                    ooms.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    assert_eq!(r, Resp::ok());
+                }
+            }
+        }));
+    }
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(
+        ooms.load(Ordering::Relaxed),
+        0,
+        "concurrent allkeys-lru with evictable keys should not return false OOM"
+    );
+
+    // When only BLESSed keys remain above maxmemory, writes must still return OOM.
+    let e2 = Engine::new(Store::new(4));
+    assert_eq!(run(&e2, "CONFIG SET maxmemory-policy allkeys-lru"), Resp::ok());
+    assert_eq!(run(&e2, &format!("SET pinned {}", "b".repeat(4096))), Resp::ok());
+    assert_eq!(run(&e2, "BLESS SET pinned NO-EVICT"), Resp::Integer(1));
+    assert_eq!(run(&e2, "CONFIG SET maxmemory 1024"), Resp::ok());
+    assert!(is_oom(&run(&e2, "SET blocked x")));
+    assert_eq!(run(&e2, "GET pinned"), Resp::bulk("b".repeat(4096)));
+}

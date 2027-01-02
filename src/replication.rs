@@ -71,8 +71,10 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
 
-/// Default replication backlog size: 1 MiB (matching Redis).
-pub const DEFAULT_REPL_BACKLOG_SIZE: u64 = 1024 * 1024;
+/// Default replication backlog size: 64 MiB (lazy-allocated only when a
+/// replica connects; avoids rapid ring-buffer wraps under high-throughput
+/// write storms).
+pub const DEFAULT_REPL_BACKLOG_SIZE: u64 = 64 * 1024 * 1024;
 /// Default `min-replicas-max-lag`: 10 seconds (matching Redis).
 pub const DEFAULT_MIN_REPLICAS_MAX_LAG: u64 = 10;
 /// Default `repl-ping-replica-period`: 10 seconds (matching Redis).
@@ -81,8 +83,8 @@ pub const DEFAULT_REPL_PING_REPLICA_PERIOD: u64 = 10;
 pub const DEFAULT_REPL_TIMEOUT: u64 = 60;
 
 /// Default bounded per-replica catchup buffer during an in-flight full resync
-/// (64 MiB; configurable via [`Replication::set_repl_sync_buffer_limit`]).
-pub const DEFAULT_REPL_SYNC_BUFFER_LIMIT: usize = 64 * 1024 * 1024;
+/// (512 MiB; configurable via [`Replication::set_repl_sync_buffer_limit`]).
+pub const DEFAULT_REPL_SYNC_BUFFER_LIMIT: usize = 512 * 1024 * 1024;
 /// Default wire frame size for chunk-streamed snapshots (2 MiB; configurable
 /// via [`Replication::set_snapshot_frame_bytes`]).
 pub const DEFAULT_SNAPSHOT_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -1160,7 +1162,7 @@ impl Replication {
     }
 
     /// Maximum bytes buffered per replica during an in-flight full resync
-    /// before the replica is disconnected (defaults to 64 MiB).
+    /// before the replica is disconnected (defaults to 512 MiB).
     pub fn repl_sync_buffer_limit(&self) -> usize {
         self.repl_sync_buffer_limit.load(Ordering::Relaxed)
     }

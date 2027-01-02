@@ -1785,6 +1785,7 @@ impl Engine {
         }
         let mut evicted_any = false;
         let mut retries = 0usize;
+        let mut exhausted = false;
         while store.over_maxmemory() {
             match store.evict_one(policy, now) {
                 EvictOutcome::Evicted => {
@@ -1793,17 +1794,21 @@ impl Engine {
                 }
                 EvictOutcome::Retry => {
                     retries += 1;
-                    if retries >= 8 {
+                    if retries >= 64 {
+                        exhausted = true;
                         break;
                     }
                 }
-                EvictOutcome::NoneEligible => break,
+                EvictOutcome::NoneEligible => {
+                    exhausted = true;
+                    break;
+                }
             }
         }
         if evicted_any && store.tracking().broadcasting() {
             store.tracking().broadcast();
         }
-        if store.over_maxmemory() {
+        if exhausted && store.over_maxmemory() {
             return Err(Resp::error(OOM));
         }
         Ok(())

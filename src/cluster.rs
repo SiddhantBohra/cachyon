@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -531,23 +531,35 @@ impl ClusterState {
         self.nodes.get_mut(&self.my_id).expect("myself always in nodes")
     }
 
-    /// Recompute `slot_owners` from `nodes` (masters only).
+    /// Recompute `slot_owners` from `nodes` (masters only) and enforce the
+    /// strict partition invariant that every node's `slots` bitmap mirrors
+    /// `slot_owners` with zero overlap or stale bits.
     pub fn rebuild_slot_owners(&mut self) {
         for owner in self.slot_owners.iter_mut() {
             *owner = None;
         }
         // Higher config_epoch wins on any overlap.
-        let mut masters: Vec<(&String, u64, SlotBitmap)> = self
+        let mut masters: Vec<(String, u64, SlotBitmap)> = self
             .nodes
             .values()
             .filter(|n| n.is_master() && !n.handshake)
-            .map(|n| (&n.id, n.config_epoch, n.slots))
+            .map(|n| (n.id.clone(), n.config_epoch, n.slots))
             .collect();
         masters.sort_by_key(|&(_, epoch, _)| epoch);
         for (id, _, bitmap) in masters {
             for (start, end) in bitmap.ranges() {
                 for s in start..=end {
                     self.slot_owners[usize::from(s)] = Some(id.clone());
+                }
+            }
+        }
+        for node in self.nodes.values_mut() {
+            node.slots.clear_all();
+        }
+        for (s, owner) in self.slot_owners.iter().enumerate() {
+            if let Some(id) = owner {
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.slots.set(s as u16);
                 }
             }
         }
@@ -576,24 +588,25 @@ impl ClusterState {
     }
 
     /// Compute `(assigned, ok, pfail, fail)` slot counts and whether the cluster
-    /// state is `ok`.
+    /// state is `ok` in O(nodes) using the strict `slot_owners` <-> `node.slots`
+    /// partition invariant.
     pub fn slot_health(&self, require_full_coverage: bool) -> (usize, usize, usize, usize, bool) {
         let mut assigned = 0usize;
         let mut ok = 0usize;
         let mut pfail = 0usize;
         let mut fail = 0usize;
-        for owner_id in self.slot_owners.iter().flatten() {
-            assigned += 1;
-            if let Some(node) = self.nodes.get(owner_id) {
-                if node.fail {
-                    fail += 1;
-                } else if node.pfail {
-                    pfail += 1;
-                } else {
-                    ok += 1;
-                }
+        for node in self.nodes.values() {
+            let n = node.slots.count();
+            if n == 0 {
+                continue;
+            }
+            assigned += n;
+            if node.fail {
+                fail += n;
+            } else if node.pfail {
+                pfail += n;
             } else {
-                fail += 1;
+                ok += n;
             }
         }
         let state_ok = if require_full_coverage {
@@ -833,6 +846,42 @@ enum BusCommand {
 // Cluster Coordinator (owned by Engine)
 // ---------------------------------------------------------------------------
 
+const SLOT_OTHER: u8 = 0;
+const SLOT_LOCAL_MASTER_CLEAN: u8 = 1;
+const SLOT_MY_MASTER_CLEAN: u8 = 2;
+
+const HEALTH_FULL_OK: u8 = 1;
+const HEALTH_PARTIAL_OK: u8 = 2;
+
+/// Write guard for [`ClusterState`] that automatically refreshes the
+/// lock-free L1-resident slot routing table when dropped.
+pub struct ClusterWriteGuard<'a> {
+    cluster: &'a Cluster,
+    guard: parking_lot::RwLockWriteGuard<'a, ClusterState>,
+}
+
+impl std::ops::Deref for ClusterWriteGuard<'_> {
+    type Target = ClusterState;
+
+    #[inline]
+    fn deref(&self) -> &ClusterState {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for ClusterWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ClusterState {
+        &mut self.guard
+    }
+}
+
+impl Drop for ClusterWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.cluster.refresh_fast_routing(&self.guard);
+    }
+}
+
 /// Cluster coordinator owned by [`Engine`].
 pub struct Cluster {
     /// Hot-path lock-free predicate: `false` in standalone mode.
@@ -845,6 +894,10 @@ pub struct Cluster {
     bus_port: AtomicU16,
     /// Active inbound + outbound cluster bus TCP links.
     active_links: AtomicUsize,
+    /// Lock-free cluster health bits (`HEALTH_FULL_OK`, `HEALTH_PARTIAL_OK`).
+    fast_health: AtomicU8,
+    /// Lock-free per-slot ownership/migration cache (`SLOT_*`).
+    fast_slots: Box<[AtomicU8; NUM_SLOTS]>,
     state: RwLock<ClusterState>,
     engine: Mutex<Option<Weak<Engine>>>,
     hub: Mutex<Option<Weak<crate::pubsub::Hub>>>,
@@ -861,6 +914,12 @@ impl Cluster {
     /// Create a disabled standalone cluster coordinator (zero background work).
     pub fn new_disabled() -> Self {
         let cfg = ClusterConfig::default();
+        let fast_slots = (0..NUM_SLOTS)
+            .map(|_| AtomicU8::new(SLOT_OTHER))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
         Self {
             enabled: AtomicBool::new(false),
             node_timeout_ms: AtomicU64::new(DEFAULT_NODE_TIMEOUT_MS),
@@ -868,10 +927,71 @@ impl Cluster {
             configured_port: AtomicU16::new(0),
             bus_port: AtomicU16::new(0),
             active_links: AtomicUsize::new(0),
+            fast_health: AtomicU8::new(0),
+            fast_slots,
             state: RwLock::new(ClusterState::new(&cfg)),
             engine: Mutex::new(None),
             hub: Mutex::new(None),
             bus_tx: Mutex::new(None),
+        }
+    }
+
+    fn refresh_fast_routing(&self, st: &ClusterState) {
+        let mut table = [SLOT_OTHER; NUM_SLOTS];
+        let (assigned, _ok, _pfail, fail, _) = st.slot_health(true);
+        let me_role = &st.me().role;
+        let my_id = &st.my_id;
+        for (id, node) in &st.nodes {
+            if node.slots.is_empty() {
+                continue;
+            }
+            let kind = match me_role {
+                NodeRole::Master if id == my_id => SLOT_LOCAL_MASTER_CLEAN,
+                NodeRole::Replica(mid) if id == mid => SLOT_MY_MASTER_CLEAN,
+                _ => SLOT_OTHER,
+            };
+            if kind != SLOT_OTHER {
+                for (start, end) in node.slots.ranges() {
+                    table[usize::from(start)..=usize::from(end)].fill(kind);
+                }
+            }
+        }
+        for &s in st.migrating.keys() {
+            table[usize::from(s)] = SLOT_OTHER;
+        }
+        for &s in st.importing.keys() {
+            table[usize::from(s)] = SLOT_OTHER;
+        }
+        for (dst, &val) in self.fast_slots.iter().zip(table.iter()) {
+            dst.store(val, Ordering::Relaxed);
+        }
+        let mut health_bits = 0u8;
+        if assigned == NUM_SLOTS && fail == 0 {
+            health_bits |= HEALTH_FULL_OK;
+        }
+        if assigned > 0 && fail == 0 {
+            health_bits |= HEALTH_PARTIAL_OK;
+        }
+        self.fast_health.store(health_bits, Ordering::Release);
+    }
+
+    /// Lock-free check for whether a single-key read (e.g. direct `GET`) may
+    /// execute directly on this node without acquiring `ClusterState`.
+    #[inline]
+    pub fn fast_allows_read(&self, key: &[u8], client_readonly: bool) -> bool {
+        let need = if self.require_full_coverage() {
+            HEALTH_FULL_OK
+        } else {
+            HEALTH_PARTIAL_OK
+        };
+        if (self.fast_health.load(Ordering::Acquire) & need) == 0 {
+            return false;
+        }
+        let slot = key_hash_slot(key);
+        match self.fast_slots[usize::from(slot)].load(Ordering::Relaxed) {
+            SLOT_LOCAL_MASTER_CLEAN => true,
+            SLOT_MY_MASTER_CLEAN => client_readonly,
+            _ => false,
         }
     }
 
@@ -924,8 +1044,11 @@ impl Cluster {
         self.state.read()
     }
 
-    pub fn state_write(&self) -> parking_lot::RwLockWriteGuard<'_, ClusterState> {
-        self.state.write()
+    pub fn state_write(&self) -> ClusterWriteGuard<'_> {
+        ClusterWriteGuard {
+            cluster: self,
+            guard: self.state.write(),
+        }
     }
 
     /// Initialize cluster mode with configuration, listening address, and bus
@@ -959,7 +1082,7 @@ impl Cluster {
 
         let replica_target: Option<(String, u16)>;
         {
-            let mut st = self.state.write();
+            let mut st = self.state_write();
             st.config_file = config.config_file.clone();
             st.announce_ip = config.announce_ip.clone();
             st.announce_port = config.announce_port;
@@ -983,6 +1106,7 @@ impl Cluster {
             };
         }
 
+        engine.store().enable_slot_index();
         self.enabled.store(true, Ordering::Release);
         if let Some((host, port)) = replica_target {
             engine.replication().set_replicaof(host, port);
@@ -994,7 +1118,7 @@ impl Cluster {
     /// Enable cluster mode directly for unit tests without spawning a bus.
     pub fn enable_for_test(&self, ip: &str, port: u16, bus_port: u16) {
         self.bus_port.store(bus_port, Ordering::Release);
-        let mut st = self.state.write();
+        let mut st = self.state_write();
         let me = st.me_mut();
         me.ip = ip.to_string();
         me.port = port;
@@ -1146,6 +1270,18 @@ impl Cluster {
         client_asking: bool,
     ) -> Result<(), Resp> {
         let req_full = self.require_full_coverage();
+        let need = if req_full {
+            HEALTH_FULL_OK
+        } else {
+            HEALTH_PARTIAL_OK
+        };
+        if (self.fast_health.load(Ordering::Acquire) & need) != 0 {
+            match self.fast_slots[usize::from(slot)].load(Ordering::Relaxed) {
+                SLOT_LOCAL_MASTER_CLEAN => return Ok(()),
+                SLOT_MY_MASTER_CLEAN if !is_write && client_readonly => return Ok(()),
+                _ => {}
+            }
+        }
         let migrating_target: Option<(String, u16)>;
         {
             let st = self.state.read();
@@ -1331,14 +1467,30 @@ impl Cluster {
         if row.key_specs.is_empty() {
             return Ok(None);
         }
+        let is_write = !command::has_flag(row, "readonly");
+        let is_restore_asking = row.name == "RESTORE-ASKING";
+        if !row.movable_keys && row.first_key > 0 && row.first_key == row.last_key {
+            if let Some(key) = args.get(row.first_key as usize) {
+                let slot = key_hash_slot(key);
+                self.check_slot_for_keys(
+                    engine,
+                    slot,
+                    &[key],
+                    is_write,
+                    is_restore_asking,
+                    client_readonly,
+                    client_asking,
+                )?;
+                return Ok(Some(slot));
+            }
+            return Ok(None);
+        }
         let Ok(keys) = command::keys(row, args) else {
             return Ok(None);
         };
         if keys.is_empty() {
             return Ok(None);
         }
-        let is_write = !command::has_flag(row, "readonly");
-        let is_restore_asking = row.name == "RESTORE-ASKING";
         let slot = self.check_keys(
             engine,
             &keys,
@@ -1464,7 +1616,7 @@ impl Cluster {
             let mut cur = payload;
             let reporter = read_fixed_40(&mut cur)?;
             let failed = read_fixed_40(&mut cur)?;
-            let mut st = self.state.write();
+            let mut st = self.state_write();
             st.stats.fail_received += 1;
             if failed != st.my_id {
                 if let Some(node) = st.nodes.get_mut(&failed) {
@@ -1527,7 +1679,7 @@ impl Cluster {
         let now = now_ms();
 
         {
-            let mut st = self.state.write();
+            let mut st = self.state_write();
             match msg_type {
                 MSG_MEET => st.stats.meet_received += 1,
                 MSG_PING => st.stats.ping_received += 1,
@@ -1559,6 +1711,11 @@ impl Cluster {
                 .map(|(k, _)| k.clone())
                 .collect();
             for hid in handshake_ids {
+                for s in 0..NUM_SLOTS as u16 {
+                    if st.slot_owners[usize::from(s)].as_deref() == Some(hid.as_str()) {
+                        st.clear_slot_owner(s);
+                    }
+                }
                 st.nodes.remove(&hid);
                 topology_changed = true;
             }
@@ -1775,7 +1932,7 @@ impl Cluster {
         let report_window = timeout_ms.saturating_mul(2);
         let now = now_ms();
         let mut newly_failed = Vec::new();
-        let mut st = self.state.write();
+        let mut st = self.state_write();
         let master_count = st.master_count();
         let quorum = (master_count / 2) + 1;
         let my_id = st.my_id.clone();
@@ -2672,5 +2829,149 @@ mod tests {
                 .unwrap_err(),
             Resp::error(format!("MOVED {foo_slot} 127.0.0.1:7001"))
         );
+    }
+
+    #[test]
+    fn fast_routing_matches_state_across_roles_migration_fail_and_reset() {
+        let args = |parts: &[&str]| -> Vec<Bytes> {
+            parts.iter().map(|s| Bytes::copy_from_slice(s.as_bytes())).collect()
+        };
+        let engine = Engine::new(crate::store::Store::new(4));
+        let cluster = engine.cluster();
+        cluster.enable_for_test("127.0.0.1", 7001, 17001);
+        let peer_id = "2".repeat(40);
+        let my_id = cluster.my_id();
+
+        {
+            let mut st = cluster.state_write();
+            st.nodes.insert(
+                peer_id.clone(),
+                ClusterNode {
+                    id: peer_id.clone(),
+                    shard_id: peer_id.clone(),
+                    ip: "127.0.0.1".into(),
+                    port: 7002,
+                    bus_port: 17002,
+                    role: NodeRole::Master,
+                    config_epoch: 1,
+                    slots: SlotBitmap::default(),
+                    link_state: LinkState::Connected,
+                    pfail: false,
+                    fail: false,
+                    handshake: false,
+                    noaddr: false,
+                    fail_reports: HashMap::new(),
+                    ping_sent: 0,
+                    pong_received: 0,
+                    last_pong: Instant::now(),
+                    repl_offset: 0,
+                },
+            );
+            for s in 0..8192u16 {
+                st.set_slot_owner(s, &my_id);
+            }
+            for s in 8192..NUM_SLOTS as u16 {
+                st.set_slot_owner(s, &peer_id);
+            }
+        }
+
+        // Local master clean slot allows both read and write via fast path.
+        let lkey = (0..1000u32)
+            .map(|i| format!("l{i}"))
+            .find(|k| key_hash_slot(k.as_bytes()) < 8192)
+            .unwrap();
+        let lslot = key_hash_slot(lkey.as_bytes());
+        let rkey = (0..1000u32)
+            .map(|i| format!("r{i}"))
+            .find(|k| key_hash_slot(k.as_bytes()) >= 8192)
+            .unwrap();
+        assert!(cluster.fast_allows_read(lkey.as_bytes(), false));
+        assert!(!cluster.fast_allows_read(rkey.as_bytes(), false));
+        assert!(cluster
+            .check_command(&engine, &args(&["SET", &lkey, "v"]), false, false)
+            .is_ok());
+        assert!(matches!(
+            cluster.check_command(&engine, &args(&["GET", &rkey]), false, false),
+            Err(Resp::Error(e)) if String::from_utf8_lossy(&e).starts_with("MOVED ")
+        ));
+
+        // MIGRATING disables fast path and returns ASK when key absent.
+        {
+            let mut st = cluster.state_write();
+            st.migrating.insert(lslot, peer_id.clone());
+        }
+        assert!(!cluster.fast_allows_read(lkey.as_bytes(), false));
+        assert!(matches!(
+            cluster.check_command(&engine, &args(&["GET", &lkey]), false, false),
+            Err(Resp::Error(e)) if String::from_utf8_lossy(&e).starts_with("ASK ")
+        ));
+
+        // IMPORTING disables fast path; ASKING allows access on peer slot.
+        let rslot = key_hash_slot(rkey.as_bytes());
+        {
+            let mut st = cluster.state_write();
+            st.migrating.clear();
+            st.importing.insert(rslot, peer_id.clone());
+        }
+        assert!(!cluster.fast_allows_read(rkey.as_bytes(), false));
+        assert!(cluster
+            .check_command(&engine, &args(&["GET", &rkey]), false, true)
+            .is_ok());
+        assert!(matches!(
+            cluster.check_command(&engine, &args(&["GET", &rkey]), false, false),
+            Err(Resp::Error(e)) if String::from_utf8_lossy(&e).starts_with("MOVED ")
+        ));
+
+        // Replica of peer_id allows READONLY reads on peer's clean slots, not writes.
+        {
+            let mut st = cluster.state_write();
+            st.importing.clear();
+            st.me_mut().role = NodeRole::Replica(peer_id.clone());
+            for s in 0..8192u16 {
+                st.set_slot_owner(s, &peer_id);
+            }
+            // Clear my stale ownership bits via rebuild_slot_owners partition invariant.
+            st.rebuild_slot_owners();
+        }
+        assert!(!cluster.fast_allows_read(rkey.as_bytes(), false));
+        assert!(cluster.fast_allows_read(rkey.as_bytes(), true));
+        assert!(matches!(
+            cluster.check_command(&engine, &args(&["SET", &rkey, "v"]), true, false),
+            Err(Resp::Error(e)) if String::from_utf8_lossy(&e).starts_with("MOVED ")
+        ));
+
+        // Node FAIL marks fast_health down -> CLUSTERDOWN.
+        {
+            let mut st = cluster.state_write();
+            st.nodes.get_mut(&peer_id).unwrap().fail = true;
+        }
+        assert!(!cluster.fast_allows_read(rkey.as_bytes(), true));
+        assert!(matches!(
+            cluster.check_command(&engine, &args(&["GET", &rkey]), true, false),
+            Err(Resp::Error(e)) if String::from_utf8_lossy(&e).starts_with("CLUSTERDOWN")
+        ));
+
+        // Recover & FAILOVER back to myself; then RESET clears fast table.
+        {
+            let mut st = cluster.state_write();
+            st.nodes.get_mut(&peer_id).unwrap().fail = false;
+            st.nodes.get_mut(&peer_id).unwrap().slots.clear_all();
+            st.me_mut().role = NodeRole::Master;
+            for s in 0..NUM_SLOTS as u16 {
+                st.set_slot_owner(s, &my_id);
+            }
+            st.rebuild_slot_owners();
+        }
+        assert!(cluster.fast_allows_read(rkey.as_bytes(), false));
+        assert_eq!(cluster.state_read().slot_health(true).0, NUM_SLOTS);
+        {
+            let mut st = cluster.state_write();
+            for owner in st.slot_owners.iter_mut() {
+                *owner = None;
+            }
+            st.nodes.get_mut(&my_id).unwrap().slots.clear_all();
+            st.nodes.remove(&peer_id);
+        }
+        assert!(!cluster.fast_allows_read(rkey.as_bytes(), false));
     }
 }

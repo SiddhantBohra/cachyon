@@ -2896,13 +2896,7 @@ async fn run_hello_subscriber(
                 _ = cancel_rx.changed() => return,
                 res = read_fut => match res {
                     Ok(v) => v,
-                    Err(err) => {
-                        // On idle timeout, keep waiting if connection is alive; on EOF/IO error reconnect.
-                        if err.to_string().contains("read timeout") {
-                            continue;
-                        }
-                        break;
-                    }
+                    Err(_) => break,
                 }
             };
 
@@ -3385,7 +3379,7 @@ async fn probe_one_replica(
             .and_then(|m| m.replicas.get(key))
             .is_none_or(|r| r.info_refresh.is_none() || r.role_reported != "slave")
     };
-    mark_replica_ping_ok(sentinel, snap, key);
+    let recovered = mark_replica_ping_ok(sentinel, snap, key);
 
     if need_info {
         if let Ok(Resp::Bulk(body)) = client.command(&[b"INFO"], rpc_timeout).await {
@@ -3419,7 +3413,7 @@ async fn probe_one_replica(
         }
     }
 
-    if do_hello {
+    if do_hello || recovered {
         if let Some(payload) = format_hello_payload(sentinel, &snap.name) {
             let _ = client
                 .command(
@@ -3431,7 +3425,7 @@ async fn probe_one_replica(
     }
 }
 
-fn mark_replica_ping_ok(sentinel: &Sentinel, snap: &MasterSnapshot, key: &str) {
+fn mark_replica_ping_ok(sentinel: &Sentinel, snap: &MasterSnapshot, key: &str) -> bool {
     let mut cleared = None;
     {
         let mut inner = sentinel.inner.lock();
@@ -3453,9 +3447,11 @@ fn mark_replica_ping_ok(sentinel: &Sentinel, snap: &MasterSnapshot, key: &str) {
             }
         }
     }
+    let recovered = cleared.is_some();
     if let Some(ev) = cleared {
         sentinel.publish_event("-sdown", ev);
     }
+    recovered
 }
 
 fn mark_replica_ping_failed(sentinel: &Sentinel, snap: &MasterSnapshot, key: &str) {

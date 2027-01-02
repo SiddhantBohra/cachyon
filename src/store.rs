@@ -561,6 +561,12 @@ pub struct Shard {
     /// Empty unless some key of this shard's database is blessed, so
     /// removals and scans pay for one `is_empty` here and nothing else.
     blessed: HashSet<Bytes>,
+    /// Whether the per-shard cluster slot index is active (mirrors
+    /// `Counters::slot_index_enabled`). Zero work when `false`.
+    slot_index_active: bool,
+    /// Per-database cluster slot index `(slot, BlockAddr)` populated only when
+    /// cluster mode is enabled. Empty (`0` heap bytes) in standalone mode.
+    slot_index: Packed<(u16, BlockAddr)>,
     /// The store's hasher (a copy: same seed, same hashes).
     hasher: Hasher,
     /// Shared store counters (memory limit, policy, used memory, LRU clock).
@@ -703,6 +709,7 @@ struct Parked {
     table: Table,
     expiries: Expiries,
     fields: FieldExpiries,
+    slot_index: Packed<(u16, BlockAddr)>,
     blessed: HashSet<Bytes>,
     watched: HashMap<Box<[u8]>, Watched>,
     waiting: HashMap<Box<[u8]>, Queue>,
@@ -1112,30 +1119,48 @@ impl Shard {
 
     #[inline]
     fn table_insert(&mut self, hash: u32, block: Block) -> usize {
-        if self.cow_active {
+        let slot_entry = self
+            .slot_index_active
+            .then(|| (crate::cluster::key_hash_slot(block.key()), block.addr()));
+        let at = if self.cow_active {
             if let Some(scan) = self
                 .cow
                 .as_mut()
                 .and_then(|c| c.active_scan_mut(self.open))
             {
-                return self.table.insert_tracked(hash, block, scan);
+                self.table.insert_tracked(hash, block, scan)
+            } else {
+                self.table.insert(hash, block)
             }
+        } else {
+            self.table.insert(hash, block)
+        };
+        if let Some(entry) = slot_entry {
+            self.slot_index.insert(entry);
         }
-        self.table.insert(hash, block)
+        at
     }
 
     #[inline]
     fn table_remove(&mut self, at: usize) -> (Block, bool) {
-        if self.cow_active {
+        let res = if self.cow_active {
             if let Some(scan) = self
                 .cow
                 .as_mut()
                 .and_then(|c| c.active_scan_mut(self.open))
             {
-                return self.table.remove_tracked(at, scan);
+                self.table.remove_tracked(at, scan)
+            } else {
+                (self.table.remove(at), false)
             }
+        } else {
+            (self.table.remove(at), false)
+        };
+        if self.slot_index_active {
+            let slot = crate::cluster::key_hash_slot(res.0.key());
+            self.slot_index.remove(&(slot, res.0.addr()));
         }
-        (self.table.remove(at), false)
+        res
     }
 
     #[inline]
@@ -1545,6 +1570,7 @@ impl Shard {
         std::mem::swap(&mut self.table, &mut parked.table);
         std::mem::swap(&mut self.expiries, &mut parked.expiries);
         std::mem::swap(&mut self.fields, &mut parked.fields);
+        std::mem::swap(&mut self.slot_index, &mut parked.slot_index);
         std::mem::swap(&mut self.blessed, &mut parked.blessed);
         std::mem::swap(&mut self.watched, &mut parked.watched);
         std::mem::swap(&mut self.waiting, &mut parked.waiting);
@@ -1626,6 +1652,7 @@ impl Shard {
             std::mem::take(&mut self.table),
             std::mem::take(&mut self.expiries),
             std::mem::take(&mut self.fields),
+            std::mem::take(&mut self.slot_index),
             std::mem::take(&mut self.blessed),
             std::mem::take(&mut self.memory_bytes),
         );
@@ -1634,8 +1661,9 @@ impl Shard {
         std::mem::swap(&mut self.table, &mut data.0);
         std::mem::swap(&mut self.expiries, &mut data.1);
         std::mem::swap(&mut self.fields, &mut data.2);
-        std::mem::swap(&mut self.blessed, &mut data.3);
-        std::mem::swap(&mut self.memory_bytes, &mut data.4);
+        std::mem::swap(&mut self.slot_index, &mut data.3);
+        std::mem::swap(&mut self.blessed, &mut data.4);
+        std::mem::swap(&mut self.memory_bytes, &mut data.5);
         if !self.waiting.is_empty() {
             self.signal_all();
         }
@@ -1643,8 +1671,9 @@ impl Shard {
         self.table = data.0;
         self.expiries = data.1;
         self.fields = data.2;
-        self.blessed = data.3;
-        self.memory_bytes = data.4;
+        self.slot_index = data.3;
+        self.blessed = data.4;
+        self.memory_bytes = data.5;
         if !self.waiting.is_empty() {
             self.signal_all();
         }
@@ -1888,15 +1917,22 @@ impl Shard {
     }
 
     /// Replace the block in slot `at` with `f` of it (same key), keeping
-    /// `expiries` and memory accounting in step.
+    /// `expiries`, `slot_index` and memory accounting in step.
     fn rebuild(&mut self, at: usize, f: impl FnOnce(Block) -> Block) {
         self.reconcile_dirty_boxed();
         let old_block = self.table.block(at);
         let old = expiry_entry(old_block);
+        let old_addr = old_block.addr();
         let old_mem = old_block.mem_bytes();
         self.table.map_block(at, f);
         let new_block = self.table.block(at);
+        let new_addr = new_block.addr();
         let new_mem = new_block.mem_bytes();
+        if self.slot_index_active && old_addr != new_addr {
+            let slot = crate::cluster::key_hash_slot(new_block.key());
+            self.slot_index.remove(&(slot, old_addr));
+            self.slot_index.insert((slot, new_addr));
+        }
         self.expiries.replace(old, expiry_entry(new_block));
         self.adjust_memory(old_mem, new_mem);
     }
@@ -2318,6 +2354,7 @@ impl Shard {
         self.table.clear();
         self.expiries.clear();
         self.fields.clear();
+        self.slot_index = Packed::new();
         self.blessed.clear();
     }
 
@@ -3294,6 +3331,8 @@ struct Counters {
     /// in-process equivalent of Linux fork-COW pages). Only touched while a
     /// snapshot is in progress, so zero hot-path overhead otherwise.
     cow_memory: AtomicU64,
+    /// Whether the per-shard cluster slot index is enabled on this store.
+    slot_index_enabled: AtomicBool,
     /// Serializes COW snapshot epochs on this store so background disk
     /// compaction (`Journal::snapshot`) and replication full-resync snapshots
     /// (`Replication::start_streaming_snapshot`) never overlap on per-shard
@@ -4303,8 +4342,60 @@ impl Store {
         shard.contains(key, now)
     }
 
+    /// Enable the per-shard cluster slot index (`O(log n)` updates,
+    /// `O(count)` single-shard `GETKEYSINSLOT`) and index any keys already
+    /// loaded prior to `Cluster::enable`.
+    pub fn enable_slot_index(&self) {
+        if self.counters.slot_index_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut all = self.lock_all();
+        if self.counters.slot_index_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        for shard in all.shards_mut() {
+            shard.slot_index_active = true;
+            shard.each_database(|_, s| {
+                let mut entries: Vec<(u16, BlockAddr)> = s
+                    .table
+                    .iter()
+                    .map(|(_, block)| (crate::cluster::key_hash_slot(block.key()), block.addr()))
+                    .collect();
+                entries.sort_unstable();
+                s.slot_index = Packed::from_sorted(&entries);
+            });
+        }
+        self.counters
+            .slot_index_enabled
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether the per-shard cluster slot index is enabled.
+    #[inline]
+    pub fn is_slot_index_enabled(&self) -> bool {
+        self.counters.slot_index_enabled.load(Ordering::Acquire)
+    }
+
     /// Count live keys whose Redis Cluster hash slot equals `slot`.
     pub fn count_keys_in_slot(&self, slot: u16, now: u64) -> usize {
+        if self.is_slot_index_enabled() {
+            let mut count = 0usize;
+            for index in 0..self.shards.len() {
+                let shard = self.lock_shard(index);
+                for (_, addr) in shard
+                    .slot_index
+                    .iter_from(&(slot, BlockAddr::LOWEST))
+                    .take_while(|&(s, _)| s == slot)
+                {
+                    if let Some(block) = shard.block_at_addr(addr) {
+                        if !block.expired(now) && !shard.all_fields_expired(block, now) {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            return count;
+        }
         let mut all = self.lock_all_to_read();
         let mut count = 0usize;
         for shard in all.shards_mut() {
@@ -4321,6 +4412,27 @@ impl Store {
     pub fn get_keys_in_slot(&self, slot: u16, count: usize, now: u64) -> Vec<Bytes> {
         if count == 0 {
             return Vec::new();
+        }
+        if self.is_slot_index_enabled() {
+            let mut out = Vec::with_capacity(count.min(256));
+            for index in 0..self.shards.len() {
+                let shard = self.lock_shard(index);
+                for (_, addr) in shard
+                    .slot_index
+                    .iter_from(&(slot, BlockAddr::LOWEST))
+                    .take_while(|&(s, _)| s == slot)
+                {
+                    if let Some(block) = shard.block_at_addr(addr) {
+                        if !block.expired(now) && !shard.all_fields_expired(block, now) {
+                            out.push(Bytes::copy_from_slice(block.key()));
+                            if out.len() >= count {
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+            return out;
         }
         let mut all = self.lock_all_to_read();
         let mut out = Vec::with_capacity(count.min(256));
@@ -4352,19 +4464,38 @@ impl Store {
     /// Delete all live keys in this database whose hash slot lies in any of
     /// `ranges` (inclusive `(start, end)` pairs), returning the deleted keys.
     pub fn trim_slots(&self, ranges: &[(u16, u16)], now: u64) -> Vec<Bytes> {
+        let indexed = self.is_slot_index_enabled();
         let mut all = self.lock_all();
         let mut deleted = Vec::new();
         for shard in all.shards_mut() {
-            let matching: Vec<Bytes> = shard
-                .iter_live(now)
-                .filter_map(|(key, _)| {
-                    let slot = crate::cluster::key_hash_slot(key);
-                    ranges
-                        .iter()
-                        .any(|&(s, e)| slot >= s && slot <= e)
-                        .then(|| Bytes::copy_from_slice(key))
-                })
-                .collect();
+            let matching: Vec<Bytes> = if indexed {
+                let mut keys = Vec::new();
+                for &(start, end) in ranges {
+                    for (_, addr) in shard
+                        .slot_index
+                        .iter_from(&(start, BlockAddr::LOWEST))
+                        .take_while(|&(s, _)| s <= end)
+                    {
+                        if let Some(block) = shard.block_at_addr(addr) {
+                            if !block.expired(now) && !shard.all_fields_expired(block, now) {
+                                keys.push(Bytes::copy_from_slice(block.key()));
+                            }
+                        }
+                    }
+                }
+                keys
+            } else {
+                shard
+                    .iter_live(now)
+                    .filter_map(|(key, _)| {
+                        let slot = crate::cluster::key_hash_slot(key);
+                        ranges
+                            .iter()
+                            .any(|&(s, e)| slot >= s && slot <= e)
+                            .then(|| Bytes::copy_from_slice(key))
+                    })
+                    .collect()
+            };
             for key in matching {
                 if shard.delete(&key, now) {
                     deleted.push(key);
@@ -7598,5 +7729,54 @@ mod tests {
                 panic!("seed {seed}: {} diffs\n{}\nlog:\n{}", diff.len(), diff.join("\n"), log.join("\n"));
             }
         }
+    }
+
+    #[test]
+    fn slot_index_tracks_lifecycle_and_prepopulated_keys() {
+        let store = Store::new(8);
+        assert!(!store.is_slot_index_enabled());
+
+        // Pre-populate keys before enabling the slot index.
+        let slot_a = crate::cluster::key_hash_slot(b"{alpha}:1");
+        let slot_b = crate::cluster::key_hash_slot(b"{beta}:1");
+        assert_ne!(slot_a, slot_b);
+        store.lock(b"{alpha}:1").set_string(b"{alpha}:1", b"v1", None);
+        store.lock(b"{alpha}:2").set_string(b"{alpha}:2", b"v2", None);
+        store.lock(b"{alpha}:exp").set_string(b"{alpha}:exp", b"v3", Some(10));
+        store.lock(b"{beta}:1").set_string(b"{beta}:1", b"b1", None);
+
+        store.enable_slot_index();
+        assert!(store.is_slot_index_enabled());
+
+        // At now=5, all 3 alpha keys are live; at now=20, expired key is filtered out.
+        assert_eq!(store.count_keys_in_slot(slot_a, 5), 3);
+        assert_eq!(store.count_keys_in_slot(slot_a, 20), 2);
+        let mut got = store.get_keys_in_slot(slot_a, 10, 20);
+        got.sort();
+        assert_eq!(got, vec![Bytes::from_static(b"{alpha}:1"), Bytes::from_static(b"{alpha}:2")]);
+        assert_eq!(store.get_keys_in_slot(slot_a, 1, 20).len(), 1);
+
+        // Insert & overwrite (inline -> boxed triggers rebuild with new BlockAddr).
+        store.lock(b"{alpha}:3").set_string(b"{alpha}:3", b"short", None);
+        store.lock(b"{alpha}:3").set_string(b"{alpha}:3", &vec![b'x'; 1024], None);
+        assert_eq!(store.count_keys_in_slot(slot_a, 20), 3);
+
+        // SWAPDB exchanges slot indexes cleanly.
+        store.swap_databases(0, 1, 20);
+        assert_eq!(store.count_keys_in_slot(slot_a, 20), 0);
+        assert_eq!(store.database(1).count_keys_in_slot(slot_a, 20), 3);
+        store.swap_databases(0, 1, 20);
+        assert_eq!(store.count_keys_in_slot(slot_a, 20), 3);
+
+        // TRIMSLOTS removes only the requested range.
+        let removed = store.trim_slots(&[(slot_a, slot_a)], 20);
+        assert_eq!(removed.len(), 3);
+        assert_eq!(store.count_keys_in_slot(slot_a, 20), 0);
+        assert_eq!(store.count_keys_in_slot(slot_b, 20), 1);
+
+        // clear() wipes the slot index.
+        store.clear();
+        assert_eq!(store.count_keys_in_slot(slot_b, 20), 0);
+        assert!(store.get_keys_in_slot(slot_b, 10, 20).is_empty());
     }
 }
